@@ -1126,3 +1126,28 @@ async def test_telegram_positions_pagination_and_active_force_exit_flow(
     assert "市价强平: 7 笔" in edited_markups[-1][2]
     assert store.list_non_terminal_intents() == []
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_telegram_drain_stale_updates_skips_backlog_on_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: List[tuple[Optional[int], int]] = []
+
+    def _fake_sync_get(
+        self: TelegramBotController,
+        offset: Optional[int],
+        timeout_sec: int,
+    ) -> List[Dict[str, Any]]:
+        calls.append((offset, timeout_sec))
+        if offset == -1:
+            return [{"update_id": 777, "message": {"chat": {"id": 1001}, "text": "/status"}}]
+        return []
+
+    monkeypatch.setattr(TelegramBotController, "_sync_get_updates", _fake_sync_get)
+    cfg = TelegramConfig(bot_token="123:ABC", chat_id="1001")
+    ctrl = TelegramBotController(cfg)
+    new_offset = await ctrl.drain_stale_updates()
+    assert new_offset == 778
+    assert ctrl._offset == 778
+    assert calls == [(-1, 0), (778, 0)]

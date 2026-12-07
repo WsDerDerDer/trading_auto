@@ -401,3 +401,43 @@ async def test_scanner_unpatched_dual_mode_router_and_maker_clamping(tmp_path: P
     assert clamped_short == Decimal("34.51")
 
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_deduplicates_identical_scanner_error_alerts(
+    tmp_path: Path,
+) -> None:
+    from exbot.telegram import TelegramConfig, TelegramNotifier
+
+    sent: List[tuple[str, str]] = []
+    notifier = TelegramNotifier(
+        TelegramConfig(bot_token="123:ABC", chat_id="1001"),
+        send_fn=lambda cid, txt: sent.append((cid, txt)),
+    )
+    store = IntentStore(tmp_path / "dedup_err.sqlite")
+    backend = DryRunBackend()
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=backend,
+        notifier=notifier,
+    )
+
+    class _AlwaysFailScanner:
+        config = StrategyScannerConfig(strategy_name="Dual_Mode_Regime_Router")
+
+        async def scan_and_submit(self, *_args: Any, **_kwargs: Any) -> ScanResult:
+            raise RuntimeError("boom_same_error")
+
+    times = iter([1_000, 16_000, 31_000, 305_000])
+    await runner.run_loop(
+        poll_interval_sec=0.001,
+        max_iterations=4,
+        now_ms_fn=lambda: next(times),
+        strategy_scanner=_AlwaysFailScanner(),
+        issue_alert_cooldown_ms=300_000,
+    )
+    error_msgs = [msg for _, msg in sent if "boom_same_error" in msg]
+    # 第 1 次立即告警，第 2/3 次在冷却期内被抑制，第 4 次超过 300s 再次告警
+    assert len(error_msgs) == 2
+    store.close()

@@ -2559,6 +2559,7 @@ class ExecutionRunner:
         kill_switch_fn: Optional[Callable[[], Any]] = None,
         telegram_controller: Optional[Any] = None,
         strategy_scanner: Optional[Any] = None,
+        issue_alert_cooldown_ms: int = 300_000,
     ) -> List[ReconcileSummary]:
         """受控轮询循环：对账、过期撤单、失效/超时/宏观冲突/Kill-Switch 自动退出、策略扫盘并支持干净退出。"""
         if poll_interval_sec <= 0:
@@ -2568,6 +2569,8 @@ class ExecutionRunner:
 
         summaries: List[ReconcileSummary] = []
         iteration = 0
+        last_issue_sig: Optional[Tuple[Any, ...]] = None
+        last_issue_notify_ms: int = 0
         if strategy_scanner is not None:
             self._strategy_scanner = strategy_scanner
         tg_stop_event = stop_event or asyncio.Event()
@@ -2646,16 +2649,39 @@ class ExecutionRunner:
                     summaries.append(summary)
 
                     if summary.has_issues:
-                        await self._notify(
-                            "reconcile_issues" if not summary.errors else "error",
-                            "轮询对账/运行异常告警",
-                            {
-                                "missing_stop_losses": len(summary.missing_stop_losses),
-                                "orphan_positions": len(summary.orphan_positions),
-                                "orphan_orders": len(summary.orphan_orders),
-                                "errors": summary.errors[:3] if summary.errors else None,
-                            },
+                        issue_sig: Tuple[Any, ...] = (
+                            len(summary.missing_stop_losses),
+                            len(summary.orphan_positions),
+                            len(summary.orphan_orders),
+                            tuple(
+                                (
+                                    str(e.get("intent_id") or ""),
+                                    str(e.get("stage") or ""),
+                                    str(e.get("error") or ""),
+                                )
+                                for e in summary.errors[:3]
+                            ),
                         )
+                        should_notify = (
+                            issue_sig != last_issue_sig
+                            or issue_alert_cooldown_ms <= 0
+                            or (now_ms - last_issue_notify_ms) >= issue_alert_cooldown_ms
+                        )
+                        if should_notify:
+                            last_issue_sig = issue_sig
+                            last_issue_notify_ms = now_ms
+                            await self._notify(
+                                "reconcile_issues" if not summary.errors else "error",
+                                "轮询对账/运行异常告警",
+                                {
+                                    "missing_stop_losses": len(summary.missing_stop_losses),
+                                    "orphan_positions": len(summary.orphan_positions),
+                                    "orphan_orders": len(summary.orphan_orders),
+                                    "errors": summary.errors[:3] if summary.errors else None,
+                                },
+                            )
+                    else:
+                        last_issue_sig = None
 
                     if kill_active:
                         break

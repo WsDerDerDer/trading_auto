@@ -1407,10 +1407,36 @@ class TelegramBotController:
                 processed += 1
         return processed
 
+    async def drain_stale_updates(self) -> Optional[int]:
+        """启动轮询前跳过历史未确认的旧消息/回调，避免重启后重放测试指令。"""
+        if self._offset is not None or self._poll_fn is not None:
+            return self._offset
+        try:
+            updates = await asyncio.to_thread(self._sync_get_updates, -1, 0)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = _redact_token(str(exc), self.config.bot_token)
+            logger.warning("Telegram 启动清理历史 updates 失败: %s", self.last_error)
+            return self._offset
+        max_id: Optional[int] = None
+        for upd in updates:
+            if isinstance(upd, Mapping) and isinstance(upd.get("update_id"), int):
+                uid = upd["update_id"]
+                max_id = uid if max_id is None else max(max_id, uid)
+        if max_id is not None:
+            self._offset = max_id + 1
+            # 确认 offset 以使 Telegram 服务端清理历史队列
+            try:
+                await asyncio.to_thread(self._sync_get_updates, self._offset, 0)
+            except Exception:  # noqa: BLE001
+                pass
+        return self._offset
+
     async def run_polling(self, runner: Any, stop_event: asyncio.Event) -> None:
         """持续轮询 Telegram 指令与回调直到 ``stop_event`` 被置位。"""
         if self.config.auto_sync_menu and self._poll_fn is None:
             await self.sync_menu()
+        if self._poll_fn is None:
+            await self.drain_stale_updates()
         while not stop_event.is_set():
             await self.poll_once(runner)
             if stop_event.is_set():
