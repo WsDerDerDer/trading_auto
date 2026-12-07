@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from exbacktest.models import Bar
-from exexec.exchanges.common import quantize_to_step, split_symbol
+from exexec.exchanges.common import floor_to_step, quantize_to_step, split_symbol
 from exexec.models import ZERO, MarginMode, MarketPrecision, Side
 
 from strategies.soxl_data import CausalMarketFeed, TF_MS
@@ -372,7 +372,17 @@ class StrategyScanner:
         disable_split = equity < Decimal("50")
         if not disable_split and ZERO < tp1_frac < ONE:
             min_leg = precision.min_notional or Decimal("5")
-            if est_notional * tp1_frac < min_leg or est_notional * (ONE - tp1_frac) < min_leg:
+            est_qty = floor_to_step(est_notional / entry_px, precision.amount_step)
+            leg1_qty = floor_to_step(est_qty * tp1_frac, precision.amount_step)
+            leg2_qty = est_qty - leg1_qty
+            if (
+                est_notional * tp1_frac < min_leg
+                or est_notional * (ONE - tp1_frac) < min_leg
+                or leg1_qty * entry_px < min_leg
+                or leg2_qty * entry_px < min_leg
+                or leg1_qty < precision.min_amount
+                or leg2_qty < precision.min_amount
+            ):
                 disable_split = True
 
         if disable_split:

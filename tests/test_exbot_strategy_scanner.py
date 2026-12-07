@@ -620,3 +620,71 @@ def test_cli_watch_aligns_atr_timeframe_with_strategy(
     )
     assert rc == 0
     assert seen_tf == ["1h"]
+
+
+def test_small_equity_disables_split_when_quantized_leg_below_min_notional(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from exbacktest.models import Bar
+    from exexec.models import Side
+    from exbot.risk import AccountRiskPolicy
+
+    store = IntentStore(tmp_path / "quant_leg.sqlite")
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("1.00"),
+        max_daily_loss_quote=Decimal("2.00"),
+        max_open_positions=1,
+        max_leverage=Decimal("1.5"),
+        allow_live=False,
+    )
+    runner = ExecutionRunner(
+        policy=policy,
+        store=store,
+        backend=DryRunBackend(),
+        config=RunnerConfig(confirm_live=False),
+    )
+    scanner = StrategyScanner(StrategyScannerConfig(strategy_name="Dual_Mode_Regime_Router"))
+    # est_notional = 1.00 / (3.33 / 35.00) ≈ 10.51 -> est_notional * 0.5 = 5.25 >= 5,
+    # but with amount_step=0.1, est_qty = 0.3, leg1_qty = floor(0.15, 0.1) = 0.1 -> 3.50 < 5.
+    prec = MarketPrecision(
+        amount_step=Decimal("0.1"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.1"),
+    )
+    bar = Bar(
+        ts=1_796_436_000_000,
+        open=Decimal("34.50"),
+        high=Decimal("35.20"),
+        low=Decimal("34.40"),
+        close=Decimal("35.00"),
+        volume=Decimal("1000"),
+        symbol="SOXL/USDT:USDT",
+        timeframe="30m",
+        closed=True,
+    )
+    plan = SimpleNamespace(
+        side=Side.BUY,
+        hard_sl=Decimal("31.67"),
+        tp1_price=Decimal("39.66"),
+        tp2_price=Decimal("46.99"),
+        tp1_frac=Decimal("0.5"),
+        sizing=SimpleNamespace(
+            target_leverage=Decimal("1.5"),
+            conviction_score=1.5,
+            conviction_reasons=("test",),
+        ),
+    )
+    intent = scanner._build_intent_from_plan(
+        intent_id="test-quant-leg",
+        plan=plan,
+        entry_bar=bar,
+        precision=prec,
+        equity=Decimal("60"),
+        runner=runner,
+        now_ms=bar.ts,
+    )
+    assert intent is not None
+    assert len(intent.take_profits) == 1
+    assert intent.take_profits[0].price == Decimal("46.99")
+    assert intent.take_profits[0].ratio == Decimal("1")
+    store.close()
