@@ -367,6 +367,14 @@ def main(argv: List[str] | None = None) -> int:
         def _maybe_backup(summary: Dict[str, Any]) -> None:
             if args.backup_dir is None and not args.rclone_remote:
                 return
+            out_dir = Path(args.backup_dir) if args.backup_dir is not None else (args.db.parent / "backups")
+            latest_primary = out_dir / "latest" / f"{args.db.stem}_latest.sqlite.gz"
+            changed = int(summary.get("rows_upserted") or 0) + int(summary.get("gaps_filled") or 0)
+            if changed == 0 and latest_primary.exists():
+                summary["backup"] = {"ok": True, "skipped": "no_new_rows", "latest": str(latest_primary)}
+                if not args.json:
+                    print("[backup] skipped (no new rows; latest already up-to-date)", flush=True)
+                return
             bk = _run_backup()
             summary["backup"] = bk
             if not args.json:

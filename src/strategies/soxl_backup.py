@@ -13,7 +13,7 @@ import subprocess
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 
-DEFAULT_BACKUP_KEEP_DAYS = 14
+DEFAULT_BACKUP_KEEP_DAYS = 3
 DEFAULT_RCLONE_TIMEOUT_SEC = 180
 
 
@@ -66,7 +66,7 @@ def prune_old_backups(
     now_ts: Optional[float] = None,
     prefixes: Sequence[str] = (),
 ) -> List[Path]:
-    """清理 backup_dir 下超过 keep_days 天的 .gz 历史快照。"""
+    """清理 backup_dir 下超过 keep_days 天的日期归档 .gz 文件（永不删除 *_latest.*）。"""
     if keep_days <= 0 or not backup_dir.exists():
         return []
     cutoff_ts = (now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()) - (
@@ -75,6 +75,8 @@ def prune_old_backups(
     removed: List[Path] = []
     for item in backup_dir.iterdir():
         if not item.is_file() or not item.name.endswith(".gz"):
+            continue
+        if "_latest." in item.name:
             continue
         if prefixes and not any(item.name.startswith(p) for p in prefixes):
             continue
@@ -133,6 +135,35 @@ def upload_via_rclone(
     }
 
 
+def prune_remote_via_rclone(
+    remote_daily: str,
+    keep_days: int,
+    *,
+    rclone_bin: str = "rclone",
+    timeout_sec: int = DEFAULT_RCLONE_TIMEOUT_SEC,
+    runner: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
+) -> Dict[str, Any]:
+    """清理云端 daily 子目录下超过 keep_days 天的旧日期快照。"""
+    if keep_days <= 0:
+        return {"ok": True, "skipped": "keep_days_disabled"}
+    exec_fn = runner or subprocess.run
+    cmd = [rclone_bin, "delete", remote_daily.rstrip("/"), "--min-age", f"{keep_days}d"]
+    try:
+        proc = exec_fn(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return {"ok": True, "remote": remote_daily}
+        msg = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()
+        return {"ok": False, "remote": remote_daily, "error": msg}
+    except Exception as exc:  # pragma: no cover - defensive
+        return {"ok": False, "remote": remote_daily, "error": str(exc)}
+
+
 def run_backup_pipeline(
     db_path: Path,
     *,
@@ -145,15 +176,20 @@ def run_backup_pipeline(
     rclone_runner: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """执行：SQLite 热备快照 → gzip 压缩 → 清理本地超期快照 → 可选 rclone 上传。"""
+    """执行：SQLite 热备 → latest 固定快照 + 可选 daily 滚动副本 → 仅在上传成功后清理超期旧副本。"""
     ts = now_utc or datetime.now(timezone.utc)
     date_tag = ts.strftime("%Y%m%d")
     resolved_db = Path(db_path)
     out_dir = Path(backup_dir) if backup_dir is not None else (resolved_db.parent / "backups")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    latest_dir = out_dir / "latest"
+    daily_dir = out_dir / "daily"
+    latest_dir.mkdir(parents=True, exist_ok=True)
+    if keep_days > 0:
+        daily_dir.mkdir(parents=True, exist_ok=True)
 
     archived: List[Dict[str, Any]] = []
-    archive_paths: List[Path] = []
+    latest_paths: List[Path] = []
+    daily_paths: List[Path] = []
     errors: List[Dict[str, str]] = []
     prefixes: List[str] = []
 
@@ -165,13 +201,19 @@ def run_backup_pipeline(
             continue
         stem = src_db.stem
         prefixes.append(f"{stem}_")
-        raw_snap = out_dir / f".{stem}_{date_tag}.sqlite.snap"
-        gz_path = out_dir / f"{stem}_{date_tag}.sqlite.gz"
+        raw_snap = latest_dir / f".{stem}.sqlite.snap"
+        latest_gz = latest_dir / f"{stem}_latest.sqlite.gz"
         try:
             backup_sqlite_file(src_db, raw_snap)
-            gz_bytes = gzip_file(raw_snap, gz_path)
-            archived.append({"file": gz_path.name, "bytes": gz_bytes, "kind": "sqlite"})
-            archive_paths.append(gz_path)
+            gz_bytes = gzip_file(raw_snap, latest_gz)
+            archived.append({"file": latest_gz.name, "bytes": gz_bytes, "kind": "sqlite"})
+            latest_paths.append(latest_gz)
+            if keep_days > 0:
+                daily_gz = daily_dir / f"{stem}_{date_tag}.sqlite.gz"
+                tmp_daily = daily_dir / f".{daily_gz.name}.tmp"
+                shutil.copy2(latest_gz, tmp_daily)
+                os.replace(tmp_daily, daily_gz)
+                daily_paths.append(daily_gz)
         except Exception as exc:
             errors.append({"file": src_db.name, "error": str(exc)})
         finally:
@@ -185,38 +227,89 @@ def run_backup_pipeline(
         stem = src_file.stem
         suffix = src_file.suffix
         prefixes.append(f"{stem}_")
-        gz_path = out_dir / f"{stem}_{date_tag}{suffix}.gz"
+        latest_gz = latest_dir / f"{stem}_latest{suffix}.gz"
         try:
-            gz_bytes = gzip_file(src_file, gz_path)
-            archived.append({"file": gz_path.name, "bytes": gz_bytes, "kind": "file"})
-            archive_paths.append(gz_path)
+            gz_bytes = gzip_file(src_file, latest_gz)
+            archived.append({"file": latest_gz.name, "bytes": gz_bytes, "kind": "file"})
+            latest_paths.append(latest_gz)
+            if keep_days > 0:
+                daily_gz = daily_dir / f"{stem}_{date_tag}{suffix}.gz"
+                tmp_daily = daily_dir / f".{daily_gz.name}.tmp"
+                shutil.copy2(latest_gz, tmp_daily)
+                os.replace(tmp_daily, daily_gz)
+                daily_paths.append(daily_gz)
         except Exception as exc:
             errors.append({"file": src_file.name, "error": str(exc)})
 
-    pruned = prune_old_backups(
-        out_dir,
-        keep_days,
-        now_ts=ts.timestamp(),
-        prefixes=tuple(prefixes),
-    )
-
     upload_res: Optional[Dict[str, Any]] = None
+    remote_pruned = False
     if rclone_remote:
-        upload_res = upload_via_rclone(
-            archive_paths,
-            rclone_remote,
+        base_remote = rclone_remote.rstrip("/")
+        latest_upload = upload_via_rclone(
+            latest_paths,
+            f"{base_remote}/latest",
             rclone_bin=rclone_bin,
             runner=rclone_runner,
         )
-        if not upload_res.get("ok"):
-            errors.extend(upload_res.get("errors") or [])
+        daily_upload = (
+            upload_via_rclone(
+                daily_paths,
+                f"{base_remote}/daily",
+                rclone_bin=rclone_bin,
+                runner=rclone_runner,
+            )
+            if keep_days > 0 and daily_paths
+            else {"ok": True, "uploaded": [], "errors": []}
+        )
+        upload_ok = bool(latest_upload.get("ok")) and bool(daily_upload.get("ok"))
+        upload_res = {
+            "ok": upload_ok,
+            "remote": base_remote,
+            "latest": latest_upload,
+            "daily": daily_upload,
+            "uploaded": list(latest_upload.get("uploaded") or []),
+            "errors": [*(latest_upload.get("errors") or []), *(daily_upload.get("errors") or [])],
+        }
+        if not upload_ok:
+            errors.extend(upload_res["errors"])
+        elif keep_days > 0:
+            # 仅当本轮 latest + daily 上传全部成功后，才清理云端超期冗余副本
+            prune_res = prune_remote_via_rclone(
+                f"{base_remote}/daily",
+                keep_days,
+                rclone_bin=rclone_bin,
+                runner=rclone_runner,
+            )
+            remote_pruned = bool(prune_res.get("ok"))
+
+    # 本地也仅在无错误（latest 已确认落盘且若配了远端也已上传成功）时清理超期旧副本
+    pruned: List[Path] = []
+    if len(errors) == 0:
+        pruned = prune_old_backups(
+            daily_dir,
+            keep_days,
+            now_ts=ts.timestamp(),
+            prefixes=tuple(prefixes),
+        )
+        # 顺手清理旧版根目录遗留的散落日期文件（仅在 latest 已存在时）
+        if latest_paths:
+            pruned.extend(
+                prune_old_backups(
+                    out_dir,
+                    0 if keep_days <= 0 else 1,
+                    now_ts=ts.timestamp() + 86400.0,
+                    prefixes=tuple(prefixes),
+                )
+            )
 
     return {
         "ok": len(errors) == 0,
         "date_tag": date_tag,
         "backup_dir": str(out_dir),
+        "latest_dir": str(latest_dir),
         "archived": archived,
         "pruned_count": len(pruned),
+        "remote_pruned": remote_pruned,
         "upload": upload_res,
         "errors": errors,
     }
