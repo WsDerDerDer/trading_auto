@@ -1,0 +1,1351 @@
+# -*- coding: utf-8 -*-
+"""exbot Telegram Bot 通知与交互式菜单/指令控制。
+
+环境变量（从 ``.env`` 或进程环境读取，绝不打印或写入日志）：
+* ``TELEGRAM_BOT_TOKEN`` —— BotFather 颁发的 Bot Token；
+* ``TELEGRAM_CHAT_ID`` —— 默认推送与授权会话 ID；
+* ``TELEGRAM_ALLOWED_CHAT_IDS`` —— 可选，逗号分隔的额外授权会话 ID。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+
+import requests
+from dotenv import dotenv_values
+
+__all__ = [
+    "DEFAULT_BOT_COMMANDS",
+    "TelegramConfig",
+    "ExecutionNotifier",
+    "TelegramNotifier",
+    "TelegramBotController",
+    "build_notification_reply_markup",
+    "format_notification_message",
+    "load_telegram_config",
+]
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
+    {"command": "menu", "description": "打开主控菜单与快捷按钮"},
+    {"command": "status", "description": "查看运行状态与止盈止损点位"},
+    {"command": "positions", "description": "查看并管理在途/持仓意图"},
+    {"command": "pnl", "description": "查看已实现盈亏与风控配额"},
+    {"command": "reconcile", "description": "立即执行一次对账巡检"},
+    {"command": "pause", "description": "手动暂停监控与新单提交"},
+    {"command": "resume", "description": "手动恢复运行与轮询对账"},
+    {"command": "help", "description": "显示控制指令说明"},
+)
+
+
+def _redact_token(text: str, token: str) -> str:
+    if not token:
+        return text
+    return text.replace(token, "***")
+
+
+def _read_env_map(env_path: Optional[Path] = None) -> Dict[str, str]:
+    path = env_path if env_path is not None else Path(".env")
+    merged: Dict[str, str] = {}
+    if path.exists():
+        raw = dotenv_values(path)
+        for k, v in raw.items():
+            if v is not None:
+                merged[str(k)] = str(v)
+    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALLOWED_CHAT_IDS"):
+        val = os.environ.get(k)
+        if val is not None and val != "":
+            merged[k] = val
+    return merged
+
+
+@dataclass(frozen=True)
+class TelegramConfig:
+    """Telegram Bot 连接与授权配置（repr 掩码 token）。"""
+
+    bot_token: str
+    chat_id: str
+    allowed_chat_ids: Tuple[str, ...] = ()
+    poll_timeout_sec: int = 15
+    request_timeout_sec: float = 10.0
+    allowed_updates: Tuple[str, ...] = ("message", "edited_message", "callback_query")
+    auto_sync_menu: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.bot_token.strip():
+            raise ValueError("TELEGRAM_BOT_TOKEN 不能为空")
+        if not self.chat_id.strip():
+            raise ValueError("TELEGRAM_CHAT_ID 不能为空")
+        if not self.allowed_chat_ids:
+            object.__setattr__(self, "allowed_chat_ids", (str(self.chat_id).strip(),))
+
+    def __repr__(self) -> str:
+        return (
+            f"TelegramConfig(bot_token='***', chat_id={self.chat_id!r}, "
+            f"allowed_chat_ids={self.allowed_chat_ids!r})"
+        )
+
+    __str__ = __repr__
+
+    def is_authorized(self, chat_id: str | int) -> bool:
+        cid = str(chat_id).strip()
+        return cid in self.allowed_chat_ids
+
+
+def load_telegram_config(env_path: Optional[Path] = None) -> Optional[TelegramConfig]:
+    """从环境或 ``.env`` 加载 Telegram 配置；未配置时返回 ``None``。"""
+    env = _read_env_map(env_path)
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return None
+    raw_allowed = env.get("TELEGRAM_ALLOWED_CHAT_IDS", "").strip()
+    allowed: List[str] = [chat_id]
+    if raw_allowed:
+        for item in raw_allowed.split(","):
+            s = item.strip()
+            if s and s not in allowed:
+                allowed.append(s)
+    return TelegramConfig(
+        bot_token=token,
+        chat_id=chat_id,
+        allowed_chat_ids=tuple(allowed),
+    )
+
+
+class ExecutionNotifier(Protocol):
+    """执行事件通知器协议。"""
+
+    async def notify(self, event_type: str, title: str, details: Mapping[str, Any]) -> None: ...
+
+
+def _format_tp_targets(raw: Any) -> str:
+    if not raw:
+        return "-"
+    if isinstance(raw, (list, tuple)):
+        parts: List[str] = []
+        for item in raw:
+            if isinstance(item, Mapping):
+                px = item.get("price", "?")
+                ratio = item.get("ratio", "?")
+                parts.append(f"{px}({ratio})")
+            else:
+                parts.append(str(item))
+        return ", ".join(parts) if parts else "-"
+    return str(raw)
+
+
+def _safe_decimal(raw: Any) -> Decimal:
+    try:
+        return Decimal(str(raw if raw not in (None, "") else "0"))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal("0")
+
+
+def _encode_intent_callback(prefix: str, intent_id: str) -> str:
+    raw = f"{prefix}:{intent_id}"
+    if len(raw.encode("utf-8")) <= 64:
+        return raw
+    short_key = hashlib.sha1(intent_id.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}:#{short_key}"
+
+
+def _format_pnl_value(raw: Any) -> str:
+    try:
+        dec = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return str(raw)
+    if dec > 0:
+        return f"🟢 +{dec}"
+    if dec < 0:
+        return f"🔴 {dec}"
+    return f"⚪ {dec}"
+
+
+def format_notification_message(event_type: str, title: str, details: Mapping[str, Any]) -> str:
+    """将执行事件格式化为易读的纯文本 Telegram 消息（避免 HTML/Markdown 转义脆弱性）。"""
+    icon_map = {
+        "signal_approved": "📡",
+        "signal_rejected": "🚫",
+        "signal_expired": "⌛",
+        "entry_placed": "📥",
+        "entry_filled": "✅",
+        "stop_loss_updated": "🛡️",
+        "intent_closed": "🏁",
+        "intent_canceled": "❎",
+        "error": "🚨",
+        "reconcile_issues": "⚠️",
+        "runner_paused": "⏸️",
+        "runner_resumed": "▶️",
+    }
+    icon = icon_map.get(event_type, "ℹ️")
+    lines = [f"{icon} [{event_type}] {title}"]
+
+    summary_parts: List[str] = []
+    if details.get("symbol"):
+        summary_parts.append(str(details["symbol"]))
+    if details.get("direction"):
+        d_str = str(details["direction"]).upper()
+        if "LONG" in d_str:
+            summary_parts.append("LONG 📈")
+        elif "SHORT" in d_str:
+            summary_parts.append("SHORT 📉")
+        else:
+            summary_parts.append(d_str)
+    if "dry_run" in details and details["dry_run"] is not None:
+        summary_parts.append("🧪 DRY-RUN" if details["dry_run"] else "🔴 LIVE")
+    if summary_parts:
+        lines.append("📌 " + " · ".join(summary_parts))
+
+    ordered_keys = (
+        "intent_id",
+        "symbol",
+        "direction",
+        "execution_mode",
+        "dry_run",
+        "status",
+        "reference_price",
+        "entry_price",
+        "avg_entry_price",
+        "suggested_qty",
+        "filled_qty",
+        "effective_leverage",
+        "stop_loss",
+        "new_stop_loss",
+        "take_profits",
+        "stop_order_id",
+        "tp_order_ids",
+        "realized_pnl",
+        "reason",
+        "error",
+    )
+    seen = set()
+    for key in ordered_keys:
+        if key in details and details[key] is not None:
+            seen.add(key)
+            if key == "take_profits":
+                val: Any = _format_tp_targets(details[key])
+            elif key == "realized_pnl":
+                val = _format_pnl_value(details[key])
+            else:
+                val = details[key]
+            lines.append(f"- {key}: {val}")
+    for key, val in details.items():
+        if key not in seen and val is not None:
+            lines.append(f"- {key}: {val}")
+    return "\n".join(lines)
+
+
+def build_notification_reply_markup(
+    event_type: str,
+    details: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """为执行事件构造上下文快捷操作内联键盘。"""
+    raw_intent_id = details.get("intent_id")
+    intent_id = str(raw_intent_id).strip() if raw_intent_id else ""
+    if event_type in ("signal_approved", "entry_placed", "entry_filled", "stop_loss_updated"):
+        rows: List[List[Dict[str, str]]] = []
+        if intent_id:
+            rows.append(
+                [
+                    {
+                        "text": "🔎 查看该意图",
+                        "callback_data": _encode_intent_callback("iv", intent_id),
+                    }
+                ]
+            )
+        rows.extend(
+            [
+                [
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                    {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                ],
+                [
+                    {"text": "⏸️ 暂停运行", "callback_data": "action:pause"},
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ],
+            ]
+        )
+        return {"inline_keyboard": rows}
+    if event_type in ("reconcile_issues", "error"):
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "🔍 立即对账", "callback_data": "menu:reconcile"},
+                    {"text": "⏸️ 暂停运行", "callback_data": "action:pause"},
+                ],
+                [
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ],
+            ]
+        }
+    if event_type == "runner_paused":
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "▶️ 恢复运行", "callback_data": "action:resume"},
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
+    if event_type in ("runner_resumed", "intent_closed", "intent_canceled", "signal_expired", "signal_rejected"):
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ]
+            ]
+        }
+    return None
+
+
+class TelegramNotifier:
+    """异步 Telegram Bot 消息推送器（异常隔离，token 自动脱敏）。"""
+
+    def __init__(
+        self,
+        config: TelegramConfig,
+        *,
+        send_fn: Optional[Callable[[str, str], Any]] = None,
+        send_markup_fn: Optional[Callable[[str, str, Optional[Mapping[str, Any]]], Any]] = None,
+        edit_fn: Optional[Callable[[str, int, str, Optional[Mapping[str, Any]]], Any]] = None,
+        answer_cb_fn: Optional[Callable[[str, Optional[str], bool], Any]] = None,
+    ) -> None:
+        self.config = config
+        self._send_fn = send_fn
+        self._send_markup_fn = send_markup_fn
+        self._edit_fn = edit_fn
+        self._answer_cb_fn = answer_cb_fn
+        self.last_error: Optional[str] = None
+
+    def _post_api(self, method: str, payload: Mapping[str, Any]) -> Any:
+        url = f"https://api.telegram.org/bot{self.config.bot_token}/{method}"
+        resp = requests.post(
+            url,
+            json=dict(payload),
+            timeout=self.config.request_timeout_sec,
+        )
+        if resp.status_code >= 400:
+            desc = ""
+            try:
+                err_json = resp.json()
+                if isinstance(err_json, dict):
+                    desc = str(err_json.get("description", ""))
+            except Exception:  # noqa: BLE001
+                desc = ""
+            if method == "editMessageText" and "message is not modified" in desc.lower():
+                return {"ok": True, "result": True}
+            resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and not data.get("ok"):
+            desc = str(data.get("description", data))
+            if method == "editMessageText" and "message is not modified" in desc.lower():
+                return data
+            raise RuntimeError(f"Telegram {method} 返回 ok=false: {desc}")
+        return data
+
+    def _sync_send(
+        self,
+        chat_id: str,
+        text: str,
+        reply_markup: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        payload: Dict[str, Any] = {"chat_id": chat_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = dict(reply_markup)
+        self._post_api("sendMessage", payload)
+
+    def _sync_edit(
+        self,
+        chat_id: str,
+        message_id: int,
+        text: str,
+        reply_markup: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": int(message_id),
+            "text": text,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = dict(reply_markup)
+        self._post_api("editMessageText", payload)
+
+    def _sync_answer_callback(
+        self,
+        callback_query_id: str,
+        text: Optional[str] = None,
+        show_alert: bool = False,
+    ) -> None:
+        payload: Dict[str, Any] = {
+            "callback_query_id": callback_query_id,
+            "show_alert": bool(show_alert),
+        }
+        if text:
+            payload["text"] = text[:200]
+        self._post_api("answerCallbackQuery", payload)
+
+    async def send_text(
+        self,
+        text: str,
+        *,
+        chat_id: Optional[str] = None,
+        reply_markup: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        target = str(chat_id or self.config.chat_id)
+        try:
+            if self._send_markup_fn is not None:
+                res = self._send_markup_fn(target, text, reply_markup)
+                if asyncio.iscoroutine(res):
+                    await res
+            elif self._send_fn is not None:
+                res = self._send_fn(target, text)
+                if asyncio.iscoroutine(res):
+                    await res
+            else:
+                await asyncio.to_thread(self._sync_send, target, text, reply_markup)
+            self.last_error = None
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = _redact_token(str(exc), self.config.bot_token)
+            logger.warning("Telegram 发送失败: %s", self.last_error)
+            return False
+
+    async def edit_message_text(
+        self,
+        chat_id: str | int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        target = str(chat_id)
+        try:
+            if self._edit_fn is not None:
+                res = self._edit_fn(target, int(message_id), text, reply_markup)
+                if asyncio.iscoroutine(res):
+                    await res
+            elif self._send_markup_fn is not None:
+                res = self._send_markup_fn(target, text, reply_markup)
+                if asyncio.iscoroutine(res):
+                    await res
+            elif self._send_fn is not None:
+                res = self._send_fn(target, text)
+                if asyncio.iscoroutine(res):
+                    await res
+            else:
+                await asyncio.to_thread(
+                    self._sync_edit,
+                    target,
+                    int(message_id),
+                    text,
+                    reply_markup,
+                )
+            self.last_error = None
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = _redact_token(str(exc), self.config.bot_token)
+            logger.warning("Telegram 编辑消息失败: %s", self.last_error)
+            return False
+
+    async def answer_callback_query(
+        self,
+        callback_query_id: str,
+        *,
+        text: Optional[str] = None,
+        show_alert: bool = False,
+    ) -> bool:
+        try:
+            if self._answer_cb_fn is not None:
+                res = self._answer_cb_fn(callback_query_id, text, show_alert)
+                if asyncio.iscoroutine(res):
+                    await res
+            elif self._send_fn is None and self._send_markup_fn is None and self._edit_fn is None:
+                await asyncio.to_thread(
+                    self._sync_answer_callback,
+                    callback_query_id,
+                    text,
+                    show_alert,
+                )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = _redact_token(str(exc), self.config.bot_token)
+            logger.warning("Telegram answerCallbackQuery 失败: %s", self.last_error)
+            return False
+
+    async def notify(self, event_type: str, title: str, details: Mapping[str, Any]) -> None:
+        text = format_notification_message(event_type, title, details)
+        reply_markup = build_notification_reply_markup(event_type, details)
+        await self.send_text(text, reply_markup=reply_markup)
+
+
+class TelegramBotController:
+    """Telegram Bot 交互式菜单、内联键盘与指令轮询控制器。"""
+
+    def __init__(
+        self,
+        config: TelegramConfig,
+        *,
+        notifier: Optional[TelegramNotifier] = None,
+        send_fn: Optional[Callable[[str, str], Any]] = None,
+        send_markup_fn: Optional[Callable[[str, str, Optional[Mapping[str, Any]]], Any]] = None,
+        edit_fn: Optional[Callable[[str, int, str, Optional[Mapping[str, Any]]], Any]] = None,
+        answer_cb_fn: Optional[Callable[[str, Optional[str], bool], Any]] = None,
+        poll_fn: Optional[Callable[[Optional[int], int], Any]] = None,
+        menu_sync_fn: Optional[Callable[[Sequence[Mapping[str, str]]], Any]] = None,
+    ) -> None:
+        self.config = config
+        self.notifier = notifier or TelegramNotifier(
+            config,
+            send_fn=send_fn,
+            send_markup_fn=send_markup_fn,
+            edit_fn=edit_fn,
+            answer_cb_fn=answer_cb_fn,
+        )
+        self._poll_fn = poll_fn
+        self._menu_sync_fn = menu_sync_fn
+        self._offset: Optional[int] = None
+        self.last_error: Optional[str] = None
+        self._intent_id_by_token: Dict[str, str] = {}
+
+    def _encode_intent_cb(self, prefix: str, intent_id: str) -> str:
+        encoded = _encode_intent_callback(prefix, intent_id)
+        if encoded.startswith(f"{prefix}:#"):
+            short_key = encoded.split(":#", 1)[1]
+            self._intent_id_by_token[short_key] = intent_id
+        return encoded
+
+    def _resolve_intent_cb(self, raw_id: str, runner: Any = None) -> str:
+        if raw_id.startswith("#"):
+            key = raw_id[1:]
+            if key in self._intent_id_by_token:
+                return self._intent_id_by_token[key]
+            store = getattr(runner, "store", None)
+            if store is not None:
+                for rec in store.list_intents():
+                    h = hashlib.sha1(rec.intent_id.encode("utf-8")).hexdigest()[:12]
+                    if h == key:
+                        self._intent_id_by_token[key] = rec.intent_id
+                        return rec.intent_id
+        return raw_id
+
+    def _sync_register_menu(self, commands: Sequence[Mapping[str, str]]) -> None:
+        self.notifier._post_api(
+            "setMyCommands",
+            {"commands": [dict(c) for c in commands]},
+        )
+        self.notifier._post_api(
+            "setChatMenuButton",
+            {"menu_button": {"type": "commands"}},
+        )
+
+    async def sync_menu(
+        self,
+        commands: Optional[Sequence[Mapping[str, str]]] = None,
+    ) -> bool:
+        """向 Telegram 注册 Bot 命令菜单（setMyCommands + setChatMenuButton）。"""
+        cmd_list = list(commands or DEFAULT_BOT_COMMANDS)
+        try:
+            if self._menu_sync_fn is not None:
+                res = self._menu_sync_fn(cmd_list)
+                if asyncio.iscoroutine(res):
+                    await res
+            else:
+                await asyncio.to_thread(self._sync_register_menu, cmd_list)
+            self.last_error = None
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = _redact_token(str(exc), self.config.bot_token)
+            logger.warning("Telegram 同步菜单失败: %s", self.last_error)
+            return False
+
+    def _sync_get_updates(self, offset: Optional[int], timeout_sec: int) -> List[Dict[str, Any]]:
+        url = f"https://api.telegram.org/bot{self.config.bot_token}/getUpdates"
+        params: Dict[str, Any] = {
+            "timeout": timeout_sec,
+            "allowed_updates": json.dumps(list(self.config.allowed_updates)),
+        }
+        if offset is not None:
+            params["offset"] = offset
+        resp = requests.get(
+            url,
+            params=params,
+            timeout=float(timeout_sec) + self.config.request_timeout_sec,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            return []
+        result = payload.get("result")
+        return list(result) if isinstance(result, list) else []
+
+    async def _fetch_updates(self) -> List[Dict[str, Any]]:
+        if self._poll_fn is not None:
+            res = self._poll_fn(self._offset, self.config.poll_timeout_sec)
+            if asyncio.iscoroutine(res):
+                res = await res
+            return list(res or [])
+        return await asyncio.to_thread(
+            self._sync_get_updates,
+            self._offset,
+            self.config.poll_timeout_sec,
+        )
+
+    @staticmethod
+    def _runner_paused(runner: Any) -> bool:
+        return bool(getattr(runner, "paused", False))
+
+    @staticmethod
+    def _safe_list_non_terminal(runner: Any) -> List[Any]:
+        store = getattr(runner, "store", None)
+        if store is None:
+            return []
+        return list(store.list_non_terminal_intents())
+
+    @staticmethod
+    def _safe_list_all(runner: Any) -> List[Any]:
+        store = getattr(runner, "store", None)
+        if store is None:
+            return []
+        return list(store.list_intents())
+
+    @classmethod
+    def _calc_pnl_stats(cls, runner: Any) -> Dict[str, Any]:
+        records = cls._safe_list_all(runner)
+        total_pnl = Decimal("0")
+        closed_cnt = 0
+        win_cnt = 0
+        loss_cnt = 0
+        active_cnt = 0
+        for rec in records:
+            status_val = str(getattr(rec, "status", ""))
+            if status_val in ("pending", "validated", "entering", "active", "paused", "closing"):
+                active_cnt += 1
+            try:
+                pnl = Decimal(str(getattr(rec, "realized_pnl", "0") or "0"))
+            except (InvalidOperation, ValueError):
+                pnl = Decimal("0")
+            total_pnl += pnl
+            if status_val == "closed":
+                closed_cnt += 1
+                if pnl > 0:
+                    win_cnt += 1
+                elif pnl < 0:
+                    loss_cnt += 1
+        return {
+            "total_intents": len(records),
+            "active_intents": active_cnt,
+            "closed_intents": closed_cnt,
+            "win_intents": win_cnt,
+            "loss_intents": loss_cnt,
+            "total_realized_pnl": total_pnl,
+        }
+
+    def build_main_menu(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        paused = self._runner_paused(runner)
+        stats = self._calc_pnl_stats(runner)
+        state_badge = "⏸️ PAUSED (已暂停)" if paused else "🟢 RUNNING (运行中)"
+        toggle_btn = (
+            {"text": "▶️ 恢复运行", "callback_data": "action:resume"}
+            if paused
+            else {"text": "⏸️ 暂停运行", "callback_data": "action:pause"}
+        )
+        text = (
+            "🎛️ exbot 主控菜单\n"
+            f"- 运行状态: {state_badge}\n"
+            f"- 在途/活跃意图: {stats['active_intents']}\n"
+            f"- 累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])}\n"
+            "请选择下方操作按钮或直接发送 `/` 指令："
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                    {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                ],
+                [
+                    {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
+                    {"text": "🔍 立即对账", "callback_data": "menu:reconcile"},
+                ],
+                [
+                    toggle_btn,
+                    {"text": "❓ 指令帮助", "callback_data": "menu:help"},
+                ],
+                [
+                    {"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"},
+                ],
+            ]
+        }
+        return text, markup
+
+    @classmethod
+    def _format_status(cls, runner: Any) -> str:
+        paused = cls._runner_paused(runner)
+        records = cls._safe_list_non_terminal(runner)
+        lines = [
+            f"📊 exbot 状态: {'PAUSED (已暂停)' if paused else 'RUNNING (运行中)'}",
+            f"- 活跃/在途意图数: {len(records)}",
+        ]
+        for rec in records[:10]:
+            tps = ", ".join(f"{tp.price}({tp.ratio})" for tp in rec.intent.take_profits) or "-"
+            entry_px = rec.avg_entry_price or rec.intent.entry_price or "-"
+            lines.append(
+                f"  • {rec.intent_id} | {rec.intent.symbol} {rec.intent.direction} "
+                f"| status={rec.status} | qty={rec.filled_qty}/{rec.suggested_qty} "
+                f"| entry={entry_px} | SL={rec.intent.stop_loss} | TP=[{tps}]"
+            )
+        return "\n".join(lines)
+
+    def _build_status_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        paused = self._runner_paused(runner)
+        toggle_btn = (
+            {"text": "▶️ 恢复运行", "callback_data": "action:resume"}
+            if paused
+            else {"text": "⏸️ 暂停运行", "callback_data": "action:pause"}
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 刷新状态", "callback_data": "menu:status"},
+                    {"text": "📦 意图管理", "callback_data": "menu:positions"},
+                ],
+                [
+                    toggle_btn,
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ],
+            ]
+        }
+        return self._format_status(runner), markup
+
+    def _build_positions_view(
+        self,
+        runner: Any,
+        *,
+        page: int = 0,
+        page_size: int = 6,
+    ) -> Tuple[str, Dict[str, Any]]:
+        records = self._safe_list_non_terminal(runner)
+        if not records:
+            text = "📦 当前没有在途或活跃意图。"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🔄 刷新", "callback_data": "menu:positions"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+            return text, markup
+
+        size = max(1, int(page_size))
+        total_pages = max(1, (len(records) + size - 1) // size)
+        cur_page = max(0, min(int(page), total_pages - 1))
+        start = cur_page * size
+        end = start + size
+        page_records = records[start:end]
+
+        header = (
+            f"📦 在途/活跃意图列表 (第 {cur_page + 1}/{total_pages} 页，共 {len(records)} 笔):"
+            if total_pages > 1
+            else f"📦 在途/活跃意图列表 ({len(records)} 笔):"
+        )
+        lines = [header]
+        rows: List[List[Dict[str, str]]] = []
+        for rec in page_records:
+            mode_tag = "DRY" if rec.dry_run else "LIVE"
+            lines.append(
+                f"• [{mode_tag}] {rec.intent_id} | {rec.intent.symbol} {rec.intent.direction} "
+                f"| {rec.status} | qty={rec.filled_qty}/{rec.suggested_qty} | SL={rec.intent.stop_loss}"
+            )
+            rows.append(
+                [
+                    {
+                        "text": f"🔎 {rec.intent_id[:18]} ({rec.status})",
+                        "callback_data": self._encode_intent_cb("iv", rec.intent_id),
+                    }
+                ]
+            )
+        if total_pages > 1:
+            nav_row: List[Dict[str, str]] = []
+            if cur_page > 0:
+                nav_row.append(
+                    {"text": "⬅️ 上一页", "callback_data": f"menu:positions:{cur_page - 1}"}
+                )
+            if cur_page + 1 < total_pages:
+                nav_row.append(
+                    {"text": "➡️ 下一页", "callback_data": f"menu:positions:{cur_page + 1}"}
+                )
+            if nav_row:
+                rows.append(nav_row)
+        rows.append(
+            [
+                {"text": "🔄 刷新列表", "callback_data": f"menu:positions:{cur_page}"},
+                {"text": "📱 主菜单", "callback_data": "menu:home"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": rows}
+
+    def _build_intent_detail_view(self, runner: Any, intent_id: str) -> Tuple[str, Dict[str, Any]]:
+        store = getattr(runner, "store", None)
+        rec = store.get_intent(intent_id) if store is not None else None
+        if rec is None:
+            return (
+                f"⚠️ 未找到意图: {intent_id}",
+                {"inline_keyboard": [[{"text": "↩️ 返回列表", "callback_data": "menu:positions"}]]},
+            )
+        tps = ", ".join(f"{tp.price}({tp.ratio})" for tp in rec.intent.take_profits) or "-"
+        lines = [
+            f"🔎 意图详情: {rec.intent_id}",
+            f"- 标的/方向: {rec.intent.symbol} {rec.intent.direction}",
+            f"- 模式/状态: {'DRY-RUN' if rec.dry_run else 'LIVE'} · {rec.status}",
+            f"- 数量: {rec.filled_qty} / {rec.suggested_qty} (杠杆 {rec.effective_leverage}x)",
+            f"- 入场价: {rec.avg_entry_price or rec.intent.entry_price or '-'}",
+            f"- 止损/止盈: SL={rec.intent.stop_loss} | TP=[{tps}]",
+            f"- 订单ID: entry={rec.entry_order_id or '-'} | sl={rec.stop_order_id or '-'}",
+            f"- 已实现盈亏: {_format_pnl_value(rec.realized_pnl)}",
+        ]
+        rows: List[List[Dict[str, str]]] = []
+        status_val = str(rec.status)
+        if status_val in ("pending", "validated", "entering", "active", "paused", "closing"):
+            action_row: List[Dict[str, str]] = [
+                {
+                    "text": "❎ 撤单关闭",
+                    "callback_data": self._encode_intent_cb("ica", rec.intent_id),
+                }
+            ]
+            if status_val in ("active", "closing") or (
+                status_val == "entering" and _safe_decimal(rec.filled_qty) > Decimal("0")
+            ):
+                action_row.append(
+                    {
+                        "text": "🏁 市价强平",
+                        "callback_data": self._encode_intent_cb("iea", rec.intent_id),
+                    }
+                )
+            rows.append(action_row)
+        rows.append(
+            [
+                {"text": "🔄 刷新", "callback_data": self._encode_intent_cb("iv", rec.intent_id)},
+                {"text": "↩️ 返回列表", "callback_data": "menu:positions"},
+                {"text": "📱 主菜单", "callback_data": "menu:home"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": rows}
+
+    def _build_pnl_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        stats = self._calc_pnl_stats(runner)
+        policy = getattr(runner, "policy", None)
+        lines = [
+            "💰 盈亏与风控概览",
+            f"- 累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])}",
+            f"- 意图统计: 总计 {stats['total_intents']} | 在途 {stats['active_intents']} | 已平仓 {stats['closed_intents']} (胜 {stats['win_intents']} / 负 {stats['loss_intents']})",
+        ]
+        if policy is not None:
+            lines.extend(
+                [
+                    "🛡️ 风控配额:",
+                    f"- 单笔最大风险: {getattr(policy, 'max_single_risk_quote', '-')}",
+                    f"- 单日最大亏损: {getattr(policy, 'max_daily_loss_quote', '-')}",
+                    f"- 最大持仓数/杠杆: {getattr(policy, 'max_open_positions', '-')} / {getattr(policy, 'max_leverage', '-')}x",
+                    f"- allow_live={getattr(policy, 'allow_live', False)} | kill_switch={getattr(policy, 'kill_switch', False)}",
+                ]
+            )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 刷新", "callback_data": "menu:pnl"},
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ]
+            ]
+        }
+        return "\n".join(lines), markup
+
+    @staticmethod
+    def _build_help_view() -> Tuple[str, Dict[str, Any]]:
+        text = (
+            "🤖 exbot 控制指令与菜单说明:\n"
+            "/menu - 打开交互式主控菜单\n"
+            "/status - 查看运行状态与止盈止损点位\n"
+            "/positions - 查看与管理在途/持仓意图\n"
+            "/pnl - 查看已实现盈亏与风控配额\n"
+            "/reconcile - 立即执行一次对账巡检\n"
+            "/pause - 手动暂停监控与新单\n"
+            "/resume - 手动恢复运行\n"
+            "/cancel <intent_id> - 撤销指定意图挂单\n"
+            "/exit <intent_id> - 市价强平指定活跃意图\n"
+            "/panic - 暂停并全撤/强平所有在途意图（需二次确认）\n"
+            "/help - 显示帮助"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "📱 打开主菜单", "callback_data": "menu:home"},
+                    {"text": "📊 查看状态", "callback_data": "menu:status"},
+                ]
+            ]
+        }
+        return text, markup
+
+    async def _run_reconcile_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        reconcile_fn = getattr(runner, "reconcile_all", None)
+        if not callable(reconcile_fn):
+            return (
+                "⚠️ 当前 runner 不支持 reconcile_all。",
+                {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+            )
+        try:
+            summary = await reconcile_fn()
+            text = (
+                f"🔍 对账巡检完成 ({'⚠️ 发现异常' if summary.has_issues else '✅ 正常'})\n"
+                f"- 检查意图: {summary.checked_intents} | 对账更新: {summary.reconciled_intents} | 已平仓: {summary.closed_intents}\n"
+                f"- 缺失止损: {len(summary.missing_stop_losses)} | 孤儿持仓: {len(summary.orphan_positions)} | 孤儿挂单: {len(summary.orphan_orders)}\n"
+                f"- 错误数: {len(summary.errors)}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            text = f"🚨 对账巡检异常: {_redact_token(str(exc), self.config.bot_token)}"
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 再次对账", "callback_data": "menu:reconcile"},
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
+        return text, markup
+
+    async def _execute_panic(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        if hasattr(runner, "pause"):
+            runner.pause(reason="telegram_panic")
+        records = self._safe_list_non_terminal(runner)
+        canceled = 0
+        exited = 0
+        errors: List[str] = []
+        for rec in records:
+            status_val = str(rec.status)
+            try:
+                if status_val in ("active", "closing") or (
+                    status_val == "entering" and _safe_decimal(rec.filled_qty) > Decimal("0")
+                ):
+                    await runner.force_exit_intent(rec.intent_id, reason="telegram_panic")
+                    exited += 1
+                else:
+                    await runner.cancel_intent(rec.intent_id)
+                    canceled += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{rec.intent_id}: {exc}")
+        lines = [
+            "🛑 已执行紧急暂停与清理:",
+            "- runner 状态: PAUSED",
+            f"- 撤单关闭: {canceled} 笔 | 市价强平: {exited} 笔",
+        ]
+        if errors:
+            lines.append(f"- 异常 ({len(errors)}): " + "; ".join(errors[:3]))
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "▶️ 恢复运行", "callback_data": "action:resume"},
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ]
+            ]
+        }
+        return "\n".join(lines), markup
+
+    async def _reply_or_edit(
+        self,
+        chat_id: str | int,
+        message_id: Optional[int],
+        text: str,
+        reply_markup: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        if message_id is not None:
+            await self.notifier.edit_message_text(
+                chat_id,
+                message_id,
+                text,
+                reply_markup=reply_markup,
+            )
+        else:
+            await self.notifier.send_text(
+                text,
+                chat_id=str(chat_id),
+                reply_markup=reply_markup,
+            )
+
+    def _build_cancel_confirm_view(
+        self, runner: Any, intent_id: str
+    ) -> Tuple[str, Dict[str, Any]]:
+        store = getattr(runner, "store", None)
+        if store is not None and store.get_intent(intent_id) is None:
+            return (
+                f"⚠️ 未找到意图: {intent_id}",
+                {
+                    "inline_keyboard": [
+                        [
+                            {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                            {"text": "📱 主菜单", "callback_data": "menu:home"},
+                        ]
+                    ]
+                },
+            )
+        reply = f"⚠️ 确认撤销意图 {intent_id} 的所有挂单并关闭吗？"
+        markup = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "❎ 确认撤单",
+                        "callback_data": self._encode_intent_cb("icd", intent_id),
+                    },
+                    {
+                        "text": "↩️ 取消",
+                        "callback_data": self._encode_intent_cb("iv", intent_id),
+                    },
+                ]
+            ]
+        }
+        return reply, markup
+
+    def _build_exit_confirm_view(
+        self, runner: Any, intent_id: str
+    ) -> Tuple[str, Dict[str, Any]]:
+        store = getattr(runner, "store", None)
+        if store is not None and store.get_intent(intent_id) is None:
+            return (
+                f"⚠️ 未找到意图: {intent_id}",
+                {
+                    "inline_keyboard": [
+                        [
+                            {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                            {"text": "📱 主菜单", "callback_data": "menu:home"},
+                        ]
+                    ]
+                },
+            )
+        reply = f"⚠️ 确认市价强平意图 {intent_id} 并关闭吗？"
+        markup = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "🏁 确认市价强平",
+                        "callback_data": self._encode_intent_cb("ied", intent_id),
+                    },
+                    {
+                        "text": "↩️ 取消",
+                        "callback_data": self._encode_intent_cb("iv", intent_id),
+                    },
+                ]
+            ]
+        }
+        return reply, markup
+
+    async def handle_command(self, runner: Any, chat_id: str | int, text: str) -> Optional[str]:
+        if not self.config.is_authorized(chat_id):
+            return None
+        parts = text.strip().split()
+        if not parts:
+            return None
+        cmd = parts[0].split("@")[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("/start", "/menu"):
+            reply, markup = self.build_main_menu(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/pause":
+            runner.pause(reason="telegram")
+            reply = "⏸️ 已手动暂停 exbot（停止轮询对账与新单提交）。发送 /resume 恢复。"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "▶️ 恢复运行", "callback_data": "action:resume"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/resume":
+            runner.resume(reason="telegram")
+            reply = "▶️ 已手动恢复 exbot 运行。"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "📊 状态概览", "callback_data": "menu:status"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/status":
+            reply, markup = self._build_status_view(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd in ("/positions", "/intents"):
+            reply, markup = self._build_positions_view(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/pnl":
+            reply, markup = self._build_pnl_view(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/reconcile":
+            reply, markup = await self._run_reconcile_view(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/cancel":
+            if not arg:
+                reply, markup = self._build_positions_view(runner)
+                reply = "请选择要撤单的意图，或发送 /cancel <intent_id>：\n" + reply
+                await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+                return reply
+            reply, markup = self._build_cancel_confirm_view(runner, arg)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/exit":
+            if not arg:
+                reply, markup = self._build_positions_view(runner)
+                reply = "请选择要强平的意图，或发送 /exit <intent_id>：\n" + reply
+                await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+                return reply
+            reply, markup = self._build_exit_confirm_view(runner, arg)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/panic":
+            records = self._safe_list_non_terminal(runner)
+            reply = (
+                f"⚠️ 确认执行紧急暂停并清理全部 {len(records)} 笔在途意图吗？\n"
+                "此操作将立即暂停 runner、撤销挂单并市价平掉已有持仓。"
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🛑 确认执行紧急清理", "callback_data": "action:panic_exec"},
+                        {"text": "↩️ 取消", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/help":
+            reply, markup = self._build_help_view()
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        return None
+
+    async def handle_callback(
+        self,
+        runner: Any,
+        chat_id: str | int,
+        message_id: Optional[int],
+        data: str,
+        *,
+        callback_query_id: Optional[str] = None,
+    ) -> Optional[str]:
+        if not self.config.is_authorized(chat_id):
+            if callback_query_id:
+                await self.notifier.answer_callback_query(
+                    callback_query_id,
+                    text="未授权会话",
+                    show_alert=True,
+                )
+            return None
+
+        cb_notice: Optional[str] = None
+        reply: Optional[str] = None
+        markup: Optional[Dict[str, Any]] = None
+
+        if data == "menu:home":
+            reply, markup = self.build_main_menu(runner)
+            cb_notice = "主菜单"
+        elif data == "menu:status":
+            reply, markup = self._build_status_view(runner)
+            cb_notice = "状态已刷新"
+        elif data == "menu:positions":
+            reply, markup = self._build_positions_view(runner, page=0)
+            cb_notice = "列表已刷新"
+        elif data.startswith("menu:positions:"):
+            try:
+                page = int(data.split(":", 2)[2])
+            except (ValueError, IndexError):
+                page = 0
+            reply, markup = self._build_positions_view(runner, page=page)
+            cb_notice = f"第 {page + 1} 页"
+        elif data == "menu:pnl":
+            reply, markup = self._build_pnl_view(runner)
+            cb_notice = "盈亏统计已刷新"
+        elif data == "menu:reconcile":
+            reply, markup = await self._run_reconcile_view(runner)
+            cb_notice = "对账完成"
+        elif data == "menu:help":
+            reply, markup = self._build_help_view()
+            cb_notice = "帮助"
+        elif data == "menu:panic_confirm":
+            records = self._safe_list_non_terminal(runner)
+            reply = (
+                f"⚠️ 确认执行紧急暂停并清理全部 {len(records)} 笔在途意图吗？\n"
+                "此操作将立即暂停 runner、撤销挂单并市价平掉已有持仓。"
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🛑 确认执行紧急清理", "callback_data": "action:panic_exec"},
+                        {"text": "↩️ 取消返回", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+            cb_notice = "请确认"
+        elif data == "action:pause":
+            runner.pause(reason="telegram")
+            reply, markup = self.build_main_menu(runner)
+            cb_notice = "⏸️ 已暂停运行"
+        elif data == "action:resume":
+            runner.resume(reason="telegram")
+            reply, markup = self.build_main_menu(runner)
+            cb_notice = "▶️ 已恢复运行"
+        elif data == "action:panic_exec":
+            reply, markup = await self._execute_panic(runner)
+            cb_notice = "🛑 已执行紧急清理"
+        elif data.startswith("iv:"):
+            intent_id = self._resolve_intent_cb(data[3:], runner)
+            reply, markup = self._build_intent_detail_view(runner, intent_id)
+            cb_notice = "意图详情"
+        elif data.startswith("ica:"):
+            intent_id = self._resolve_intent_cb(data[4:], runner)
+            reply, markup = self._build_cancel_confirm_view(runner, intent_id)
+            cb_notice = "请确认撤单"
+        elif data.startswith("icd:"):
+            intent_id = self._resolve_intent_cb(data[4:], runner)
+            try:
+                rec = await runner.cancel_intent(intent_id)
+                reply = f"❎ 已撤单关闭意图: {rec.intent_id} (status={rec.status})"
+                cb_notice = "撤单成功"
+            except Exception as exc:  # noqa: BLE001
+                reply = f"🚨 撤单失败 ({intent_id}): {_redact_token(str(exc), self.config.bot_token)}"
+                cb_notice = "撤单失败"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "📦 返回列表", "callback_data": "menu:positions"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+        elif data.startswith("iea:"):
+            intent_id = self._resolve_intent_cb(data[4:], runner)
+            reply, markup = self._build_exit_confirm_view(runner, intent_id)
+            cb_notice = "请确认强平"
+        elif data.startswith("ied:"):
+            intent_id = self._resolve_intent_cb(data[4:], runner)
+            try:
+                rec = await runner.force_exit_intent(intent_id, reason="telegram_manual_exit")
+                reply = (
+                    f"🏁 已市价强平意图: {rec.intent_id} "
+                    f"(status={rec.status}, pnl={_format_pnl_value(rec.realized_pnl)})"
+                )
+                cb_notice = "强平完成"
+            except Exception as exc:  # noqa: BLE001
+                reply = f"🚨 强平失败 ({intent_id}): {_redact_token(str(exc), self.config.bot_token)}"
+                cb_notice = "强平失败"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "📦 返回列表", "callback_data": "menu:positions"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+        else:
+            cb_notice = "未知操作"
+
+        if callback_query_id:
+            await self.notifier.answer_callback_query(callback_query_id, text=cb_notice)
+        if reply is not None:
+            await self._reply_or_edit(chat_id, message_id, reply, reply_markup=markup)
+        return reply
+
+    async def poll_once(self, runner: Any) -> int:
+        """拉取一批 Telegram updates 并处理授权指令与内联按钮回调，返回已处理更新数。"""
+        processed = 0
+        try:
+            updates = await self._fetch_updates()
+            self.last_error = None
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = _redact_token(str(exc), self.config.bot_token)
+            logger.warning("Telegram getUpdates 失败: %s", self.last_error)
+            return 0
+
+        for upd in updates:
+            if not isinstance(upd, Mapping):
+                continue
+            upd_id = upd.get("update_id")
+            if isinstance(upd_id, int):
+                self._offset = max(self._offset or 0, upd_id + 1)
+
+            cb = upd.get("callback_query")
+            if isinstance(cb, Mapping):
+                cb_id = str(cb.get("id") or "")
+                cb_data = cb.get("data")
+                cb_msg = cb.get("message")
+                cb_chat_id = None
+                cb_msg_id: Optional[int] = None
+                if isinstance(cb_msg, Mapping):
+                    chat = cb_msg.get("chat")
+                    if isinstance(chat, Mapping) and "id" in chat:
+                        cb_chat_id = chat["id"]
+                    if isinstance(cb_msg.get("message_id"), int):
+                        cb_msg_id = cb_msg["message_id"]
+                if cb_chat_id is None:
+                    frm = cb.get("from")
+                    if isinstance(frm, Mapping) and "id" in frm:
+                        cb_chat_id = frm["id"]
+                if cb_chat_id is not None and isinstance(cb_data, str):
+                    await self.handle_callback(
+                        runner,
+                        cb_chat_id,
+                        cb_msg_id,
+                        cb_data,
+                        callback_query_id=cb_id or None,
+                    )
+                    processed += 1
+                continue
+
+            msg = upd.get("message") or upd.get("edited_message")
+            if not isinstance(msg, Mapping):
+                continue
+            chat = msg.get("chat")
+            if not isinstance(chat, Mapping) or "id" not in chat:
+                continue
+            text = msg.get("text")
+            if not isinstance(text, str) or not text.strip().startswith("/"):
+                continue
+            res = await self.handle_command(runner, chat["id"], text)
+            if res is not None:
+                processed += 1
+        return processed
+
+    async def run_polling(self, runner: Any, stop_event: asyncio.Event) -> None:
+        """持续轮询 Telegram 指令与回调直到 ``stop_event`` 被置位。"""
+        if self.config.auto_sync_menu and self._poll_fn is None:
+            await self.sync_menu()
+        while not stop_event.is_set():
+            await self.poll_once(runner)
+            if stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=0.5)
+                break
+            except asyncio.TimeoutError:
+                continue

@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""账户级风控与下单前预检（RiskGuard）。
+
+独立于任何策略与 AI 建议之外的硬约束层：
+* 检查 Kill-Switch、实盘开关、日内亏损熔断、最大同时持仓数；
+* 按「单笔风险预算 / 止损距离」计算仓位，并受 ``max_notional_quote`` 封顶；
+* 复用 :mod:`exexec.exchanges.common` 的步长量化与最小名义额校验，
+  确保算出的数量与价格可直接送入 :class:`exexec.exchanges.ExchangeAdapter`。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import List, Optional
+
+from exexec.exchanges.common import (
+    check_min_amount,
+    check_min_notional,
+    floor_to_step,
+    quantize_to_step,
+)
+from exexec.models import ZERO, MarketPrecision
+
+from .guards import ExecutionGuard
+from .intent import TradeDirection, TradeIntent
+
+__all__ = [
+    "AccountRiskPolicy",
+    "RiskCheckContext",
+    "RiskCheckResult",
+    "RiskGuard",
+]
+
+
+@dataclass(frozen=True)
+class AccountRiskPolicy:
+    """账户级硬风控策略。"""
+
+    max_single_risk_quote: Decimal
+    max_daily_loss_quote: Decimal
+    max_open_positions: int
+    max_leverage: Decimal = Decimal("3")
+    allow_live: bool = False
+    kill_switch: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_single_risk_quote <= ZERO:
+            raise ValueError("max_single_risk_quote 必须 > 0")
+        if self.max_daily_loss_quote <= ZERO:
+            raise ValueError("max_daily_loss_quote 必须 > 0")
+        if self.max_open_positions < 1:
+            raise ValueError("max_open_positions 必须 >= 1")
+        if self.max_leverage < Decimal("1"):
+            raise ValueError("max_leverage 必须 >= 1")
+
+
+@dataclass(frozen=True)
+class RiskCheckContext:
+    """预检时刻的账户与市场上下文。"""
+
+    daily_realized_pnl: Decimal
+    open_positions_count: int
+    market_precision: MarketPrecision
+    reference_price: Decimal
+    ts_ms: Optional[int] = None
+    available_margin_quote: Optional[Decimal] = None
+
+
+@dataclass(frozen=True)
+class RiskCheckResult:
+    """预检结论与量化后的建议仓位。"""
+
+    approved: bool
+    reasons: List[str] = field(default_factory=list)
+    quantized_entry: Decimal = ZERO
+    quantized_stop_loss: Decimal = ZERO
+    suggested_qty: Decimal = ZERO
+    estimated_notional: Decimal = ZERO
+    estimated_max_loss: Decimal = ZERO
+    effective_leverage: Decimal = Decimal("1")
+    us_open_capped: bool = False
+    macro_blackout_event: Optional[str] = None
+    macro_regime_capped: bool = False
+
+
+class RiskGuard:
+    """独立风控闸门：未通过预检的 TradeIntent 不允许进入执行引擎。"""
+
+    def __init__(
+        self,
+        policy: AccountRiskPolicy,
+        execution_guard: Optional[ExecutionGuard] = None,
+    ) -> None:
+        self.policy = policy
+        self.execution_guard = execution_guard
+
+    def validate(self, intent: TradeIntent, ctx: RiskCheckContext) -> RiskCheckResult:
+        """执行全部风控与精度校验，并返回建议仓位。"""
+        reasons: List[str] = []
+
+        if self.policy.kill_switch:
+            reasons.append("账户 Kill-Switch 已激活，禁止开仓")
+
+        if not intent.dry_run and not self.policy.allow_live:
+            reasons.append("账户策略未开启 allow_live，拒绝实盘意图")
+
+        if ctx.daily_realized_pnl <= -self.policy.max_daily_loss_quote:
+            reasons.append(
+                f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{self.policy.max_daily_loss_quote}"
+            )
+
+        if ctx.open_positions_count >= self.policy.max_open_positions:
+            reasons.append(
+                f"已达最大同时持仓数上限: {ctx.open_positions_count} >= {self.policy.max_open_positions}"
+            )
+
+        if intent.risk_budget_quote > self.policy.max_single_risk_quote:
+            reasons.append(
+                f"单笔风险预算超限: {intent.risk_budget_quote} > {self.policy.max_single_risk_quote}"
+            )
+
+        eff_leverage = intent.leverage if intent.leverage is not None else Decimal("1")
+        us_open_capped = False
+        macro_regime_capped = False
+        macro_event: Optional[str] = None
+        if self.execution_guard is not None and ctx.ts_ms is not None:
+            g_eval = self.execution_guard.evaluate(ctx.ts_ms, requested_leverage=eff_leverage)
+            if not g_eval.allow_entry:
+                macro_event = g_eval.macro_event
+                reasons.append(f"执行护栏拦截: {g_eval.block_reason}")
+            elif g_eval.leverage_cap is not None and eff_leverage > g_eval.leverage_cap:
+                eff_leverage = g_eval.leverage_cap
+                us_open_capped = True
+
+        # Agent 宏观状态机杠杆约束（与 ex_macro_regime 标签对齐）
+        if intent.macro_regime:
+            mr = intent.macro_regime.lower().strip()
+            regime_cap: Optional[Decimal] = None
+            if mr in ("risk_off_systemic", "liquidity_squeeze"):
+                regime_cap = Decimal("1.00") if intent.direction == TradeDirection.LONG else Decimal("1.75")
+            elif mr in ("rate_shock", "risk_off_broad", "risk_off_mild"):
+                if intent.direction == TradeDirection.LONG:
+                    regime_cap = Decimal("1.25")
+            elif mr == "risk_on":
+                if intent.direction == TradeDirection.SHORT:
+                    regime_cap = Decimal("1.25")
+            if regime_cap is not None and eff_leverage > regime_cap:
+                eff_leverage = regime_cap
+                macro_regime_capped = True
+
+        if eff_leverage > self.policy.max_leverage:
+            reasons.append(
+                f"杠杆倍数超限: {eff_leverage} > {self.policy.max_leverage}"
+            )
+
+        raw_entry = intent.entry_price if intent.entry_price is not None else ctx.reference_price
+        if raw_entry <= ZERO:
+            reasons.append(f"参考入场价无效: {raw_entry}")
+            return RiskCheckResult(approved=False, reasons=reasons)
+
+        price_tick = ctx.market_precision.price_tick
+        amount_step = ctx.market_precision.amount_step
+        q_entry = quantize_to_step(raw_entry, price_tick)
+        q_sl = quantize_to_step(intent.stop_loss, price_tick)
+
+        if intent.direction == TradeDirection.LONG and q_sl >= q_entry:
+            reasons.append(f"量化后做多止损 ({q_sl}) 不低于入场价 ({q_entry})")
+        elif intent.direction == TradeDirection.SHORT and q_sl <= q_entry:
+            reasons.append(f"量化后做空止损 ({q_sl}) 不高于入场价 ({q_entry})")
+
+        stop_distance = abs(q_entry - q_sl)
+        if stop_distance <= ZERO:
+            reasons.append("止损距离量化后为 0")
+            return RiskCheckResult(
+                approved=False,
+                reasons=reasons,
+                quantized_entry=q_entry,
+                quantized_stop_loss=q_sl,
+            )
+
+        # 以风险预算与名义额上限（受可用保证金 × effective_leverage 约束）两者取小，再按 amount_step 向下取整
+        risk_qty = intent.risk_budget_quote / stop_distance
+        effective_max_notional = intent.max_notional_quote
+        if ctx.available_margin_quote is not None:
+            margin_notional_cap = max(ZERO, ctx.available_margin_quote) * eff_leverage
+            effective_max_notional = min(effective_max_notional, margin_notional_cap)
+        cap_qty = effective_max_notional / q_entry
+        q_qty = floor_to_step(min(risk_qty, cap_qty), amount_step)
+
+        if q_qty <= ZERO:
+            reasons.append("按步长向下取整后下单数量为 0")
+        else:
+            if not check_min_amount(q_qty, ctx.market_precision.min_amount):
+                reasons.append(
+                    f"数量 {q_qty} 低于交易所最小下单量 {ctx.market_precision.min_amount}"
+                )
+            if not check_min_notional(q_entry, q_qty, ctx.market_precision.min_notional):
+                reasons.append(
+                    f"名义额 {q_entry * q_qty} 低于最小名义额 {ctx.market_precision.min_notional}"
+                )
+
+        if reasons:
+            return RiskCheckResult(
+                approved=False,
+                reasons=reasons,
+                quantized_entry=q_entry,
+                quantized_stop_loss=q_sl,
+                effective_leverage=eff_leverage,
+                us_open_capped=us_open_capped,
+                macro_blackout_event=macro_event,
+                macro_regime_capped=macro_regime_capped,
+            )
+
+        return RiskCheckResult(
+            approved=True,
+            reasons=[],
+            quantized_entry=q_entry,
+            quantized_stop_loss=q_sl,
+            suggested_qty=q_qty,
+            estimated_notional=q_entry * q_qty,
+            estimated_max_loss=stop_distance * q_qty,
+            effective_leverage=eff_leverage,
+            us_open_capped=us_open_capped,
+            macro_blackout_event=macro_event,
+            macro_regime_capped=macro_regime_capped,
+        )

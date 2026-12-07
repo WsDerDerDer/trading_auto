@@ -1,0 +1,27 @@
+# Scenario A: Post-event right-side LONG above $42.40
+# Valid ONLY AFTER CPI blackout ends (2026-12-10 15:30 UTC)
+# Stop distance = 42.40 - 39.55 = $2.85 | TP = $48.80 (R:R = 2.25:1)
+# Qty = floor(1.00 / 2.85, 0.01) = 0.35 | Notional = 14.84 USDT (>= 5.0, <= 30.0)
+
+intent_id: "soxl-2026w50-a-breakout-long"
+exchange: "binance"
+symbol: "SOXL/USDT:USDT"
+market_type: "cross"
+direction: "long"
+execution_mode: "bracket"
+entry_price: "42.40"
+stop_loss: "39.55"
+take_profits:
+  - price: "48.80"
+    ratio: "1.00"
+risk_budget_quote: "1.00"
+max_notional_quote: "30.00"
+leverage: "1.5"
+trailing_atr_mult: "1.5"
+expires_at_ms: 1797022800000  # 2026-12-11T21:00:00Z (Friday US close)
+max_hold_ms: 172800000        # 48h
+invalidation_price_low: "38.00"
+invalidation_max_atr: "5.60"  # 4H ATR threshold (~2.5x 4H ATR $2.23)
+macro_regime: null
+thesis: "Scenario A: Post-CPI right-side LONG after 2026-12-10 15:30Z; entry=$42.40, SL=$39.55, single TP=$48.80 (2.25:1)."
+dry_run: true

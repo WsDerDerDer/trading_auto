@@ -1,0 +1,2165 @@
+# -*- coding: utf-8 -*-
+"""exbot 执行护栏、状态持久化、执行编排与 CLI 离线单元测试。"""
+
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+import yaml
+
+from exbot import (
+    AccountRiskPolicy,
+    DryRunBackend,
+    ExecutionGuard,
+    ExecutionGuardConfig,
+    ExecutionMode,
+    ExecutionRunner,
+    IntentStatus,
+    IntentStore,
+    MacroEvent,
+    RunnerConfig,
+    TradeIntent,
+    et_to_utc_ms,
+    is_us_open_window,
+)
+from exbot.cli import main as cli_main
+from exbot.intent import TakeProfitTarget, TradeDirection
+from exexec.models import MarginMode, MarketPrecision, OrderStatus
+
+
+def _soxl_precision() -> MarketPrecision:
+    return MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    )
+
+
+def _policy(allow_live: bool = False) -> AccountRiskPolicy:
+    return AccountRiskPolicy(
+        max_single_risk_quote=Decimal("500"),
+        max_daily_loss_quote=Decimal("1500"),
+        max_open_positions=3,
+        max_leverage=Decimal("3"),
+        allow_live=allow_live,
+    )
+
+
+def _sample_soxl_intent(
+    *,
+    intent_id: str = "soxl-test-001",
+    mode: str = "bracket",
+    dry_run: bool = True,
+    leverage: str = "2.85",
+    expires_at_ms: int | None = None,
+) -> TradeIntent:
+    raw = {
+        "intent_id": intent_id,
+        "exchange": "binance",
+        "symbol": "SOXL/USDT:USDT",
+        "market_type": "cross",
+        "direction": "long",
+        "execution_mode": mode,
+        "entry_price": "30.00",
+        "entry_zone": ["29.00", "30.50"] if mode == "dca" else None,
+        "stop_loss": "27.50",
+        "take_profits": [
+            {"price": "33.00", "ratio": "0.5"},
+            {"price": "36.00", "ratio": "0.5"},
+        ],
+        "risk_budget_quote": "250",
+        "max_notional_quote": "5000",
+        "leverage": leverage,
+        "expires_at_ms": expires_at_ms,
+        "dry_run": dry_run,
+    }
+    return TradeIntent.from_dict(raw)
+
+
+def test_execution_guard_macro_blackout_and_us_open_dst() -> None:
+    guard = ExecutionGuard(ExecutionGuardConfig())
+    # 2026-07-29 FOMC at 14:00 EDT (summer DST)
+    fomc_ts = et_to_utc_ms(2026, 7, 29, 14, 0)
+    assert guard.evaluate(fomc_ts).allow_entry is False
+    assert guard.evaluate(fomc_ts - 2 * 3_600_000).macro_event == "FOMC"
+    assert guard.evaluate(fomc_ts + 2 * 3_600_000).macro_event == "FOMC"
+    assert guard.evaluate(fomc_ts - 2 * 3_600_000 - 1).allow_entry is True
+
+    # US Open 09:30 EDT on normal weekday (2026-07-20 Mon) -> caps leverage to 1.0x, allows entry
+    us_open_edt = et_to_utc_ms(2026, 7, 20, 9, 30)
+    assert is_us_open_window(us_open_edt) is True
+    ev_open = guard.evaluate(us_open_edt, requested_leverage=Decimal("2.85"))
+    assert ev_open.allow_entry is True
+    assert ev_open.us_open_active is True
+    assert ev_open.leverage_cap == Decimal("1.00")
+
+    # US Open 09:30 EST in winter (2026-11-16 Mon) -> caps leverage to 1.0x
+    us_open_est = et_to_utc_ms(2026, 11, 16, 9, 30)
+    assert is_us_open_window(us_open_est) is True
+    assert guard.effective_leverage(us_open_est, Decimal("2.85")) == Decimal("1.00")
+
+    # Outside US Open (10:15 ET) -> not capped
+    after_open = et_to_utc_ms(2026, 11, 16, 10, 15)
+    assert is_us_open_window(after_open) is False
+    assert guard.effective_leverage(after_open, Decimal("2.85")) == Decimal("2.85")
+
+    # Weekend 09:30 ET -> not US open
+    weekend = et_to_utc_ms(2026, 11, 14, 9, 30)
+    assert is_us_open_window(weekend) is False
+
+
+@pytest.mark.asyncio
+async def test_runner_triple_live_gate_and_expiry(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "state.sqlite")
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=False),
+        store=store,
+        backend=DryRunBackend(),
+        config=RunnerConfig(confirm_live=False),
+    )
+
+    # 1. Live intent rejected when allow_live=False / confirm_live=False
+    live_intent = _sample_soxl_intent(intent_id="live-001", dry_run=False)
+    rec = await runner.submit_intent(
+        live_intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=et_to_utc_ms(2026, 7, 20, 11, 0),
+    )
+    assert rec.status == IntentStatus.REJECTED
+    assert "allow_live" in (rec.reject_reason or "")
+
+    # 2. Expired intent -> EXPIRED
+    now_ms = et_to_utc_ms(2026, 7, 20, 11, 0)
+    expired_intent = _sample_soxl_intent(intent_id="exp-001", expires_at_ms=now_ms - 1000)
+    rec_exp = await runner.submit_intent(
+        expired_intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=now_ms,
+    )
+    assert rec_exp.status == IntentStatus.EXPIRED
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_bracket_reconcile_tp1_breakeven_and_stop_fill(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "state.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(
+        policy=_policy(),
+        store=store,
+        backend=backend,
+    )
+    # Submit during US open 09:30 ET -> leverage capped to 1.00x
+    ts_open = et_to_utc_ms(2026, 7, 20, 9, 30)
+    intent = _sample_soxl_intent(intent_id="brk-001", mode="bracket", leverage="2.85")
+    rec = await runner.submit_intent(
+        intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_open,
+    )
+    assert rec.status == IntentStatus.ACTIVE
+    assert rec.effective_leverage == "1.00"
+    assert rec.suggested_qty == "100.00"  # 250 / (30 - 27.5) = 100
+    assert rec.stop_order_id is not None
+    assert len(rec.tp_order_ids) == 2
+
+    # Simulate TP1 fill -> Stop-Market moves to fee-adjusted breakeven
+    old_sl_id = rec.stop_order_id
+    backend.simulate_fill(rec.tp_order_ids[0], Decimal("33.00"))
+    rec2 = await runner.reconcile_intent("brk-001", precision=_soxl_precision())
+    assert rec2.stop_order_id is not None
+    assert rec2.stop_order_id != old_sl_id
+    new_sl_ord = await backend.fetch_order(rec2.stop_order_id, intent.symbol)
+    assert new_sl_ord.price == Decimal("30.04")  # 30.00 * 1.0012 = 30.036 -> 30.04
+    assert new_sl_ord.amount == Decimal("50.00")
+
+    # Simulate Stop-Market fill -> cancels TP2 and closes intent
+    backend.simulate_fill(rec2.stop_order_id, Decimal("30.04"))
+    rec3 = await runner.reconcile_intent("brk-001", precision=_soxl_precision())
+    assert rec3.status == IntentStatus.CLOSED
+    tp2_ord = await backend.fetch_order(rec.tp_order_ids[1], intent.symbol)
+    assert tp2_ord.status == OrderStatus.CANCELED
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_dca_and_cancel(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "state.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=False)
+    runner = ExecutionRunner(
+        policy=_policy(),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(dca_slices=3),
+    )
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+    intent = _sample_soxl_intent(intent_id="dca-001", mode="dca")
+    rec = await runner.submit_intent(
+        intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    assert len((rec.entry_order_id or "").split(",")) == 3
+
+    rec_canceled = await runner.cancel_intent("dca-001")
+    assert rec_canceled.status == IntentStatus.CLOSED
+    store.close()
+
+
+def test_cli_check_plan_run_status_and_safety(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    intent_path = tmp_path / "intent.yaml"
+    db_path = tmp_path / "cli_state.sqlite"
+    intent_path.write_text(
+        yaml.safe_dump(_sample_soxl_intent(intent_id="cli-001").to_dict()),
+        encoding="utf-8",
+    )
+
+    ts_mid = str(et_to_utc_ms(2026, 7, 20, 12, 0))
+    # 1. check --json
+    rc = cli_main(["check", "--intent", str(intent_path), "--ts-ms", ts_mid, "--json"])
+    assert rc == 0
+    out_check = json.loads(capsys.readouterr().out)
+    assert out_check["schema_version"] == 1
+    assert out_check["approved"] is True
+    assert out_check["suggested_qty"] == "100.00"
+
+    # 2. plan --json
+    rc = cli_main(["plan", "--intent", str(intent_path), "--ts-ms", ts_mid, "--json"])
+    assert rc == 0
+    out_plan = json.loads(capsys.readouterr().out)
+    assert out_plan["stop_loss_order"]["order_type"] == "stop_market"
+
+    # 3. run --json (dry-run)
+    rc = cli_main([
+        "run",
+        "--intent", str(intent_path),
+        "--state-db", str(db_path),
+        "--ts-ms", ts_mid,
+        "--json",
+    ])
+    assert rc == 0
+    out_run = json.loads(capsys.readouterr().out)
+    assert out_run["record"]["dry_run"] is True
+    assert out_run["record"]["status"] == "active"
+
+    # 4. status --json
+    rc = cli_main(["status", "--state-db", str(db_path), "--intent-id", "cli-001", "--json"])
+    assert rc == 0
+    out_status = json.loads(capsys.readouterr().out)
+    assert out_status["record"]["intent_id"] == "cli-001"
+    assert len(out_status["events"]) >= 1
+
+    # 5. --live without --confirm-live must fail with exit 1
+    rc_live = cli_main(["run", "--intent", str(intent_path), "--live", "--json"])
+    assert rc_live == 1
+    assert capsys.readouterr().out == ""
+
+    # 6. cancel --json
+    rc_cancel = cli_main(["cancel", "--state-db", str(db_path), "--intent-id", "cli-001", "--json"])
+    assert rc_cancel == 0
+    out_cancel = json.loads(capsys.readouterr().out)
+    assert out_cancel["record"]["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_runner_dca_vwap_entering_reconcile_and_idempotent_breakeven(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "dca.sqlite")
+    # 1. Immediate fill DCA -> VWAP across slices (30.50, 29.75, 29.00)
+    b1 = DryRunBackend(fill_entries_immediately=True)
+    r1 = ExecutionRunner(policy=_policy(), store=store, backend=b1, config=RunnerConfig(dca_slices=3))
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+    rec1 = await r1.submit_intent(
+        _sample_soxl_intent(intent_id="dca-vwap", mode="dca"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec1.avg_entry_price is not None
+    # Last slice is 29.00, VWAP must be strictly > 29.00 (~29.75)
+    assert Decimal(rec1.avg_entry_price) > Decimal("29.50")
+
+    # 2. Deferred fill -> ENTERING -> reconcile -> ACTIVE -> TP1 -> idempotent breakeven
+    b2 = DryRunBackend(fill_entries_immediately=False)
+    r2 = ExecutionRunner(policy=_policy(), store=store, backend=b2)
+    rec2 = await r2.submit_intent(
+        _sample_soxl_intent(intent_id="brk-ent", mode="bracket"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec2.status == IntentStatus.ENTERING
+    assert rec2.entry_order_id is not None
+    b2.simulate_fill(rec2.entry_order_id, Decimal("30.00"))
+    rec2_act = await r2.reconcile_intent("brk-ent", precision=_soxl_precision())
+    assert rec2_act.status == IntentStatus.ACTIVE
+    assert rec2_act.filled_qty == "100.00"
+    assert rec2_act.avg_entry_price == "30" or Decimal(rec2_act.avg_entry_price or "0") == Decimal("30")
+
+    # Trigger TP1 -> moves SL to breakeven
+    b2.simulate_fill(rec2_act.tp_order_ids[0], Decimal("33.00"))
+    rec2_be1 = await r2.reconcile_intent("brk-ent", precision=_soxl_precision())
+    be_sl_id = rec2_be1.stop_order_id
+    assert be_sl_id is not None
+
+    # Reconcile again -> MUST NOT replace breakeven SL a second time
+    rec2_be2 = await r2.reconcile_intent("brk-ent", precision=_soxl_precision())
+    assert rec2_be2.stop_order_id == be_sl_id
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_realized_pnl_and_daily_loss_circuit_breaker(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "pnl.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("500"),
+        max_daily_loss_quote=Decimal("200"),
+        max_open_positions=3,
+        max_leverage=Decimal("3"),
+        allow_live=False,
+    )
+    runner = ExecutionRunner(policy=policy, store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+    rec = await runner.submit_intent(
+        _sample_soxl_intent(intent_id="loss-001", mode="bracket"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.stop_order_id is not None
+    # Stop loss fills at 27.50 -> realized PnL = (27.50 - 30.00) * 100 = -250 <= -200
+    backend.simulate_fill(rec.stop_order_id, Decimal("27.50"))
+    closed = await runner.reconcile_intent("loss-001", precision=_soxl_precision())
+    assert closed.status == IntentStatus.CLOSED
+    assert Decimal(closed.realized_pnl) == Decimal("-250.00")
+    assert store.total_realized_pnl() == Decimal("-250.00")
+
+    # Next intent must be rejected by daily loss circuit breaker
+    rec_next = await runner.submit_intent(
+        _sample_soxl_intent(intent_id="loss-002", mode="bracket"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid + 60_000,
+    )
+    assert rec_next.status == IntentStatus.REJECTED
+    assert "熔断" in (rec_next.reject_reason or "")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_adapter_backend_and_exchange_stop_market_offline(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from exbot.runner import AdapterBackend
+    from exexec.config import ExchangeConfig
+    from exexec.exchanges.base import Secrets
+    from exexec.exchanges.binance import BinanceAdapter
+    from exexec.exchanges.okx import OkxAdapter
+    from exexec.models import MarginMode, Side
+
+    # 1. OkxAdapter.create_stop_market_order with mocked ccxt
+    okx_cfg = ExchangeConfig(name="okx", sandbox=True)
+    okx = OkxAdapter(okx_cfg, Secrets("k", "s", "p"), sandbox=True)
+    okx._margin_mode = MarginMode.CROSS
+    okx._markets_loaded = True
+    okx._precision_cache["SOXL/USDT:USDT"] = _soxl_precision()
+    okx._ex = MagicMock()
+    okx._ex.market = MagicMock(return_value={"id": "SOXL-USDT-SWAP", "swap": True, "contract": True})
+    okx._ex.create_order = AsyncMock(return_value={
+        "id": "okx-sl-1",
+        "clientOrderId": "cid-1",
+        "status": "open",
+        "side": "sell",
+        "price": "27.50",
+        "amount": "100.00",
+        "filled": "0",
+        "remaining": "100.00",
+        "timestamp": 1_700_000_000_000,
+    })
+
+    backend = AdapterBackend(okx)
+    store = IntentStore(tmp_path / "live_sim.sqlite")
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=True),
+    )
+    # Place stop_market directly via AdapterBackend
+    from exbot.runner import PlannedOrder
+    sl_res = await backend.place_order(
+        PlannedOrder(
+            role="stop_loss",
+            symbol="SOXL/USDT:USDT",
+            side=Side.SELL,
+            order_type="stop_market",
+            qty=Decimal("100.00"),
+            price=None,
+            stop_price=Decimal("27.50"),
+            reduce_only=True,
+            margin=True,
+            client_id="cid-1",
+        )
+    )
+    assert sl_res.id == "okx-sl-1"
+    okx._ex.create_order.assert_awaited_once()
+    call_args = okx._ex.create_order.call_args[0]
+    assert call_args[1] == "market"
+    assert call_args[5]["triggerPrice"] == "27.50"
+    assert call_args[5]["tdMode"] == "cross"
+    assert call_args[5]["reduceOnly"] is True
+
+    # 2. BinanceAdapter.create_stop_market_order with mocked ccxt
+    bn_cfg = ExchangeConfig(name="binance", sandbox=True)
+    bn = BinanceAdapter(bn_cfg, Secrets("k", "s"), sandbox=True)
+    bn._margin_mode = MarginMode.CROSS
+    bn._markets_loaded = True
+    bn._precision_cache["SOXL/USDT:USDT"] = _soxl_precision()
+    bn._ex = MagicMock()
+    bn._ex.market = MagicMock(return_value={"id": "SOXLUSDT", "swap": True, "contract": True})
+    bn._ex.create_order = AsyncMock(return_value={
+        "id": "bn-sl-1",
+        "clientOrderId": "cid-2",
+        "status": "open",
+        "side": "sell",
+        "price": "27.50",
+        "amount": "100.00",
+        "filled": "0",
+        "remaining": "100.00",
+        "timestamp": 1_700_000_000_000,
+    })
+    bn_res = await bn.create_stop_market_order(
+        "SOXL/USDT:USDT", Side.SELL, Decimal("100.00"), Decimal("27.50"),
+        reduce_only=True, margin=True, client_id="cid-2"
+    )
+    assert bn_res.id == "bn-sl-1"
+    bn_args = bn._ex.create_order.call_args[0]
+    assert bn_args[1] == "STOP_MARKET"
+    assert bn_args[5]["stopPrice"] == "27.50"
+    assert bn_args[5]["reduceOnly"] is True
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_submit_intent_incremental_persistence_on_crash(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "crash.sqlite")
+    inner = DryRunBackend(fill_entries_immediately=True)
+
+    class CrashOnStopBackend:
+        async def place_order(self, order):
+            if order.role == "stop_loss":
+                raise RuntimeError("simulated network drop before stop_loss")
+            return await inner.place_order(order)
+
+        async def cancel_order(self, order_id: str, symbol: str):
+            return await inner.cancel_order(order_id, symbol)
+
+        async def fetch_order(self, order_id: str, symbol: str):
+            return await inner.fetch_order(order_id, symbol)
+
+    runner = ExecutionRunner(
+        policy=_policy(),
+        store=store,
+        backend=CrashOnStopBackend(),
+    )
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+    intent = _sample_soxl_intent(intent_id="crash-sl-001", mode="bracket")
+
+    with pytest.raises(RuntimeError, match="simulated network drop"):
+        await runner.submit_intent(
+            intent,
+            precision=_soxl_precision(),
+            reference_price=Decimal("30.00"),
+            ts_ms=ts_mid,
+        )
+
+    persisted = store.get_intent("crash-sl-001")
+    assert persisted is not None
+    assert persisted.status == IntentStatus.ACTIVE
+    assert persisted.entry_order_id is not None
+    assert persisted.filled_qty == "100.00"
+    assert persisted.avg_entry_price is not None
+    assert Decimal(persisted.avg_entry_price) == Decimal("30")
+    assert persisted.stop_order_id is None
+
+    events = [e["event_type"] for e in store.list_events("crash-sl-001")]
+    assert "plan_persisted" in events
+    assert "submit_interrupted" in events
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_gap_breakeven_sl_order_and_failure_safety(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "zerogap.sqlite")
+    inner = DryRunBackend(fill_entries_immediately=True)
+    call_seq: list[str] = []
+    fail_next_sl_place = False
+    fail_next_cancel = False
+
+    class SpyBackend:
+        async def place_order(self, order):
+            nonlocal fail_next_sl_place
+            call_seq.append(f"place:{order.role}")
+            if order.role == "stop_loss" and fail_next_sl_place:
+                fail_next_sl_place = False
+                raise RuntimeError("new SL rejected")
+            return await inner.place_order(order)
+
+        async def cancel_order(self, order_id: str, symbol: str):
+            nonlocal fail_next_cancel
+            call_seq.append(f"cancel:{order_id}")
+            if fail_next_cancel:
+                fail_next_cancel = False
+                raise RuntimeError("cancel timeout")
+            return await inner.cancel_order(order_id, symbol)
+
+        async def fetch_order(self, order_id: str, symbol: str):
+            return await inner.fetch_order(order_id, symbol)
+
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=SpyBackend())
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+    rec = await runner.submit_intent(
+        _sample_soxl_intent(intent_id="zgap-001", mode="bracket"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    old_sl_id = rec.stop_order_id
+    assert old_sl_id is not None
+
+    # TP1 fills, but placing new breakeven SL fails -> old SL MUST NOT be canceled
+    inner.simulate_fill(rec.tp_order_ids[0], Decimal("33.00"))
+    fail_next_sl_place = True
+    call_seq.clear()
+    with pytest.raises(RuntimeError, match="new SL rejected"):
+        await runner.reconcile_intent("zgap-001", precision=_soxl_precision())
+
+    assert call_seq == ["place:stop_loss"]
+    old_sl_ord = await inner.fetch_order(old_sl_id, "SOXL/USDT:USDT")
+    assert old_sl_ord.status == OrderStatus.OPEN
+    assert store.get_intent("zgap-001").stop_order_id == old_sl_id
+
+    # Retry succeeds, but canceling old SL fails -> new SL is placed BEFORE cancel & persisted
+    fail_next_cancel = True
+    call_seq.clear()
+    rec_be = await runner.reconcile_intent("zgap-001", precision=_soxl_precision())
+    assert rec_be.stop_order_id is not None
+    assert rec_be.stop_order_id != old_sl_id
+    assert call_seq == ["place:stop_loss", f"cancel:{old_sl_id}"]
+    events = [e["event_type"] for e in store.list_events("zgap-001")]
+    assert "old_stop_cancel_failed" in events
+    assert "stop_moved_to_breakeven" in events
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_all_detects_missing_sl_orphan_position_and_orphan_order(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from exbot.runner import AdapterBackend
+    from exexec.models import OrderResult, Position, Side
+
+    store = IntentStore(tmp_path / "rec_all.sqlite")
+    # 1. Pre-populate an ACTIVE intent with missing stop_order_id (simulating crash)
+    intent = _sample_soxl_intent(intent_id="orphan-check-001", dry_run=False)
+    from exbot.store import IntentRecord
+
+    store.upsert_intent(
+        IntentRecord(
+            intent_id=intent.intent_id,
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="100.00",
+            effective_leverage="1.00",
+            entry_order_id="ex-entry-1",
+            stop_order_id=None,
+            tp_order_ids=["ex-tp-1"],
+            filled_qty="100.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1_700_000_000_000,
+            updated_ts_ms=1_700_000_000_000,
+        )
+    )
+
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(
+        side_effect=lambda oid, sym: OrderResult(
+            id=oid,
+            client_id=None,
+            status=OrderStatus.CLOSED if oid == "ex-entry-1" else OrderStatus.OPEN,
+            side=Side.BUY if oid == "ex-entry-1" else Side.SELL,
+            price=Decimal("30.00") if oid == "ex-entry-1" else Decimal("33.00"),
+            amount=Decimal("100.00"),
+            filled=Decimal("100.00") if oid == "ex-entry-1" else Decimal("0"),
+            remaining=Decimal("0") if oid == "ex-entry-1" else Decimal("100.00"),
+            avg_price=Decimal("30.00") if oid == "ex-entry-1" else None,
+        )
+    )
+    mock_adapter.fetch_positions = AsyncMock(
+        return_value=[
+            Position(symbol="SOXL/USDT:USDT", side="long", contracts=Decimal("100.00")),
+            Position(symbol="BTC/USDT:USDT", side="long", contracts=Decimal("0.5")),  # orphan!
+        ]
+    )
+    mock_adapter.fetch_open_orders = AsyncMock(
+        side_effect=lambda sym: (
+            [
+                OrderResult(
+                    id="ex-tp-1",
+                    client_id=None,
+                    status=OrderStatus.OPEN,
+                    side=Side.SELL,
+                    price=Decimal("33.00"),
+                    amount=Decimal("50.00"),
+                    filled=Decimal("0"),
+                    remaining=Decimal("50.00"),
+                ),
+                OrderResult(
+                    id="ex-stale-sl",
+                    client_id="exbe_old",
+                    status=OrderStatus.OPEN,
+                    side=Side.SELL,
+                    price=Decimal("27.50"),
+                    amount=Decimal("100.00"),
+                    filled=Decimal("0"),
+                    remaining=Decimal("100.00"),
+                ),
+            ]
+            if sym == "SOXL/USDT:USDT"
+            else []
+        )
+    )
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+    summary = await runner.reconcile_all()
+    assert summary.checked_intents == 1
+    assert summary.reconciled_intents == 1
+    assert summary.has_issues is True
+    assert len(summary.missing_stop_losses) == 1
+    assert summary.missing_stop_losses[0]["reason"] == "missing_stop_order_id"
+    assert len(summary.orphan_positions) == 1
+    assert summary.orphan_positions[0]["symbol"] == "BTC/USDT:USDT"
+    assert len(summary.orphan_orders) == 1
+    assert summary.orphan_orders[0]["order_id"] == "ex-stale-sl"
+    store.close()
+
+
+def test_cli_reconcile_clean_and_missing_sl(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    intent_path = tmp_path / "intent.yaml"
+    db_path = tmp_path / "reconcile_cli.sqlite"
+    intent_path.write_text(
+        yaml.safe_dump(_sample_soxl_intent(intent_id="cli-rec-001").to_dict()),
+        encoding="utf-8",
+    )
+    ts_mid = str(et_to_utc_ms(2026, 7, 20, 12, 0))
+
+    # 1. Run dry-run intent -> clean DB
+    rc_run = cli_main(["run", "--intent", str(intent_path), "--state-db", str(db_path), "--ts-ms", ts_mid, "--json"])
+    assert rc_run == 0
+    capsys.readouterr()
+
+    # 2. Reconcile clean DB -> exit 0, has_issues=False
+    rc_ok = cli_main(["reconcile", "--state-db", str(db_path), "--json"])
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["command"] == "reconcile"
+    assert out_ok["checked_intents"] == 1
+    assert out_ok["has_issues"] is False
+
+    # 3. Simulate missing stop_order_id in DB -> reconcile exits 1 with missing_stop_losses
+    store = IntentStore(db_path)
+    rec = store.get_intent("cli-rec-001")
+    assert rec is not None
+    rec.stop_order_id = None
+    store.upsert_intent(rec)
+    store.close()
+
+    rc_bad = cli_main(["reconcile", "--state-db", str(db_path), "--json"])
+    assert rc_bad == 1
+    out_bad = json.loads(capsys.readouterr().out)
+    assert out_bad["has_issues"] is True
+    assert len(out_bad["missing_stop_losses"]) == 1
+
+    # 4. Reconcile with --intent-id
+    rc_id = cli_main(["reconcile", "--state-db", str(db_path), "--intent-id", "cli-rec-001", "--json"])
+    assert rc_id == 1
+    out_id = json.loads(capsys.readouterr().out)
+    assert out_id["intent_id"] == "cli-rec-001"
+    assert out_id["has_issues"] is True
+
+
+@pytest.mark.asyncio
+async def test_dca_partial_crash_persists_entry_progress_on_reconcile(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "dca_crash.sqlite")
+    inner = DryRunBackend(fill_entries_immediately=False)
+    placed_entries = 0
+
+    class CrashOnThirdDcaBackend:
+        async def place_order(self, order):
+            nonlocal placed_entries
+            if order.role == "entry":
+                placed_entries += 1
+                if placed_entries == 3:
+                    raise RuntimeError("simulated network drop on DCA slice 3")
+                res = await inner.place_order(order)
+                if placed_entries == 1:
+                    return inner.simulate_fill(res.id, order.price)
+                return res
+            return await inner.place_order(order)
+
+        async def cancel_order(self, order_id: str, symbol: str):
+            return await inner.cancel_order(order_id, symbol)
+
+        async def fetch_order(self, order_id: str, symbol: str):
+            return await inner.fetch_order(order_id, symbol)
+
+        async def fetch_open_orders(self, symbol: str):
+            return await inner.fetch_open_orders(symbol)
+
+        async def fetch_positions(self, symbol=None):
+            return await inner.fetch_positions(symbol)
+
+    runner = ExecutionRunner(
+        policy=_policy(),
+        store=store,
+        backend=CrashOnThirdDcaBackend(),
+        config=RunnerConfig(dca_slices=3),
+    )
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+    intent = _sample_soxl_intent(intent_id="dca-crash-001", mode="dca")
+
+    with pytest.raises(RuntimeError, match="DCA slice 3"):
+        await runner.submit_intent(
+            intent,
+            precision=_soxl_precision(),
+            reference_price=Decimal("30.00"),
+            ts_ms=ts_mid,
+        )
+
+    mid_rec = store.get_intent("dca-crash-001")
+    assert mid_rec is not None
+    assert mid_rec.status == IntentStatus.ACTIVE
+    assert mid_rec.stop_order_id is None
+    assert mid_rec.entry_order_id is not None
+    entry_ids = mid_rec.entry_order_id.split(",")
+    assert len(entry_ids) == 2
+    first_filled = Decimal(mid_rec.filled_qty)
+    assert first_filled > Decimal("0")
+
+    # Slice 2 fills later on exchange -> reconcile_intent MUST persist updated filled_qty & avg_entry_price
+    inner.simulate_fill(entry_ids[1], Decimal("29.75"))
+    rec_after = await runner.reconcile_intent("dca-crash-001", precision=_soxl_precision())
+    assert Decimal(rec_after.filled_qty) > first_filled
+    reloaded = store.get_intent("dca-crash-001")
+    assert reloaded is not None
+    assert reloaded.filled_qty == rec_after.filled_qty
+    assert reloaded.avg_entry_price == rec_after.avg_entry_price
+
+    # reconcile_all must flag missing_stop_order_id
+    summary = await runner.reconcile_all()
+    assert summary.has_issues is True
+    assert len(summary.missing_stop_losses) == 1
+    assert summary.missing_stop_losses[0]["reason"] == "missing_stop_order_id"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_all_conditional_stop_order_not_in_open_orders(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from exbot.runner import AdapterBackend
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, Position, Side
+
+    store = IntentStore(tmp_path / "cond_sl.sqlite")
+    intent = _sample_soxl_intent(intent_id="cond-sl-001", dry_run=False)
+    store.upsert_intent(
+        IntentRecord(
+            intent_id=intent.intent_id,
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="100.00",
+            effective_leverage="1.00",
+            entry_order_id="ex-entry-1",
+            stop_order_id="ex-algo-sl-1",
+            tp_order_ids=["ex-tp-1"],
+            filled_qty="100.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1_700_000_000_000,
+            updated_ts_ms=1_700_000_000_000,
+        )
+    )
+
+    sl_status = OrderStatus.OPEN
+
+    def _fetch_order(oid: str, sym: str) -> OrderResult:
+        if oid == "ex-entry-1":
+            return OrderResult(
+                id=oid,
+                client_id=None,
+                status=OrderStatus.CLOSED,
+                side=Side.BUY,
+                price=Decimal("30.00"),
+                amount=Decimal("100.00"),
+                filled=Decimal("100.00"),
+                remaining=Decimal("0"),
+                avg_price=Decimal("30.00"),
+            )
+        if oid == "ex-algo-sl-1":
+            return OrderResult(
+                id=oid,
+                client_id=None,
+                status=sl_status,
+                side=Side.SELL,
+                price=Decimal("27.50"),
+                amount=Decimal("100.00"),
+                filled=Decimal("0"),
+                remaining=Decimal("100.00"),
+            )
+        return OrderResult(
+            id=oid,
+            client_id=None,
+            status=OrderStatus.OPEN,
+            side=Side.SELL,
+            price=Decimal("33.00"),
+            amount=Decimal("50.00"),
+            filled=Decimal("0"),
+            remaining=Decimal("50.00"),
+        )
+
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(side_effect=_fetch_order)
+    mock_adapter.fetch_positions = AsyncMock(
+        return_value=[Position(symbol="SOXL/USDT:USDT", side="long", contracts=Decimal("100.00"))]
+    )
+    # Simulate OKX/Binance fetch_open_orders omitting conditional algo SL order
+    mock_adapter.fetch_open_orders = AsyncMock(
+        return_value=[
+            OrderResult(
+                id="ex-tp-1",
+                client_id=None,
+                status=OrderStatus.OPEN,
+                side=Side.SELL,
+                price=Decimal("33.00"),
+                amount=Decimal("50.00"),
+                filled=Decimal("0"),
+                remaining=Decimal("50.00"),
+            )
+        ]
+    )
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+
+    # 1. Conditional SL is OPEN via fetch_order -> no false positive!
+    clean_summary = await runner.reconcile_all()
+    assert clean_summary.has_issues is False
+    assert clean_summary.missing_stop_losses == ()
+
+    # 2. Conditional SL was canceled on exchange -> MUST be detected
+    sl_status = OrderStatus.CANCELED
+    bad_summary = await runner.reconcile_all()
+    assert bad_summary.has_issues is True
+    assert len(bad_summary.missing_stop_losses) == 1
+    assert bad_summary.missing_stop_losses[0]["reason"] == "stop_order_not_open_on_exchange"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_cancels_remaining_open_entries_on_sl_and_tp_close(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "cancel_rem_entries.sqlite")
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    # Case A: SL triggers while DCA slices 2 & 3 are still OPEN -> must cancel slices 2 & 3
+    b_sl = DryRunBackend(fill_entries_immediately=False)
+    r_sl = ExecutionRunner(policy=_policy(), store=store, backend=b_sl, config=RunnerConfig(dca_slices=3))
+    rec_sl = await r_sl.submit_intent(
+        _sample_soxl_intent(intent_id="dca-close-sl", mode="dca"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    entry_ids_sl = (rec_sl.entry_order_id or "").split(",")
+    assert len(entry_ids_sl) == 3
+    b_sl.simulate_fill(entry_ids_sl[0], Decimal("30.50"))
+    rec_sl_act = await r_sl.reconcile_intent("dca-close-sl", precision=_soxl_precision())
+    assert rec_sl_act.stop_order_id is not None
+
+    b_sl.simulate_fill(rec_sl_act.stop_order_id, Decimal("27.50"))
+    rec_sl_closed = await r_sl.reconcile_intent("dca-close-sl", precision=_soxl_precision())
+    assert rec_sl_closed.status == IntentStatus.CLOSED
+    for oid in entry_ids_sl[1:]:
+        assert (await b_sl.fetch_order(oid, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+
+    # Case B: All TPs fill while DCA slices 2 & 3 are still OPEN -> must cancel slices 2 & 3 + SL
+    b_tp = DryRunBackend(fill_entries_immediately=False)
+    r_tp = ExecutionRunner(policy=_policy(), store=store, backend=b_tp, config=RunnerConfig(dca_slices=3))
+    rec_tp = await r_tp.submit_intent(
+        _sample_soxl_intent(intent_id="dca-close-tp", mode="dca"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    entry_ids_tp = (rec_tp.entry_order_id or "").split(",")
+    b_tp.simulate_fill(entry_ids_tp[0], Decimal("30.50"))
+    rec_tp_act = await r_tp.reconcile_intent("dca-close-tp", precision=_soxl_precision())
+    assert len(rec_tp_act.tp_order_ids) == 2
+    for tp_id in rec_tp_act.tp_order_ids:
+        b_tp.simulate_fill(tp_id, Decimal("34.00"))
+    rec_tp_closed = await r_tp.reconcile_intent("dca-close-tp", precision=_soxl_precision())
+    assert rec_tp_closed.status == IntentStatus.CLOSED
+    for oid in entry_ids_tp[1:]:
+        assert (await b_tp.fetch_order(oid, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+    assert (await b_tp.fetch_order(rec_tp_act.stop_order_id, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_submit_intent_idempotency_lock(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "idem.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    intent = _sample_soxl_intent(intent_id="idem-001", mode="bracket")
+    rec1 = await runner.submit_intent(
+        intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    placed_after_first = len(backend.placed_log)
+    assert placed_after_first > 0
+
+    # Duplicate submit with same intent_id -> idempotent return, zero new orders
+    rec2 = await runner.submit_intent(
+        intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid + 1000,
+    )
+    assert rec2.intent_id == rec1.intent_id
+    assert rec2.entry_order_id == rec1.entry_order_id
+    assert len(backend.placed_log) == placed_after_first
+    events = [e["event_type"] for e in store.list_events("idem-001")]
+    assert "duplicate_submit_ignored" in events
+
+    # Rejected intent CAN be re-submitted after fixing policy
+    bad_runner = ExecutionRunner(policy=_policy(allow_live=False), store=store, backend=backend)
+    live_intent = _sample_soxl_intent(intent_id="idem-rej-001", dry_run=False)
+    rec_rej = await bad_runner.submit_intent(
+        live_intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec_rej.status == IntentStatus.REJECTED
+    # Now retry with dry_run=True and same intent_id
+    fixed_intent = _sample_soxl_intent(intent_id="idem-rej-001", dry_run=True)
+    rec_ok = await runner.submit_intent(
+        fixed_intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid + 2000,
+    )
+    assert rec_ok.status == IntentStatus.ACTIVE
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_submit_intent_rollback_on_mid_submit_failure(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from exbot.runner import AdapterBackend
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, Side
+
+    store = IntentStore(tmp_path / "rollback.sqlite")
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    # Case A: DCA slice 3 fails while slices 1 & 2 are OPEN -> slices 1 & 2 MUST be canceled
+    inner_a = DryRunBackend(fill_entries_immediately=False)
+    placed_count = 0
+
+    class CrashSlice3Backend:
+        async def place_order(self, order):
+            nonlocal placed_count
+            if order.role == "entry":
+                placed_count += 1
+                if placed_count == 3:
+                    raise RuntimeError("slice 3 rejected")
+            return await inner_a.place_order(order)
+
+        async def cancel_order(self, order_id: str, symbol: str):
+            return await inner_a.cancel_order(order_id, symbol)
+
+        async def fetch_order(self, order_id: str, symbol: str):
+            return await inner_a.fetch_order(order_id, symbol)
+
+    r_a = ExecutionRunner(
+        policy=_policy(),
+        store=store,
+        backend=CrashSlice3Backend(),
+        config=RunnerConfig(dca_slices=3),
+    )
+    with pytest.raises(RuntimeError, match="slice 3 rejected"):
+        await r_a.submit_intent(
+            _sample_soxl_intent(intent_id="rb-dca-001", mode="dca"),
+            precision=_soxl_precision(),
+            reference_price=Decimal("30.00"),
+            ts_ms=ts_mid,
+        )
+    rec_a = store.get_intent("rb-dca-001")
+    assert rec_a is not None
+    for oid in (rec_a.entry_order_id or "").split(","):
+        assert (await inner_a.fetch_order(oid, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+
+    # Case B: Entry filled immediately, SL placement fails on AdapterBackend -> emergency reduce-only market close
+    mock_adapter = MagicMock()
+    mock_adapter.load_markets = AsyncMock()
+    mock_adapter.prepare_margin = AsyncMock()
+    mock_adapter.fetch_balance = AsyncMock(return_value={})
+    mock_adapter.create_order = AsyncMock(
+        return_value=OrderResult(
+            id="ex-ent-1",
+            client_id="cid-ent",
+            status=OrderStatus.CLOSED,
+            side=Side.BUY,
+            price=Decimal("30.00"),
+            amount=Decimal("100.00"),
+            filled=Decimal("100.00"),
+            remaining=Decimal("0"),
+            avg_price=Decimal("30.00"),
+        )
+    )
+    mock_adapter.create_stop_market_order = AsyncMock(side_effect=RuntimeError("SL rejected"))
+    mock_adapter.create_market_order = AsyncMock(
+        return_value=OrderResult(
+            id="ex-emg-1",
+            client_id="cid-emg",
+            status=OrderStatus.CLOSED,
+            side=Side.SELL,
+            price=Decimal("29.95"),
+            amount=Decimal("100.00"),
+            filled=Decimal("100.00"),
+            remaining=Decimal("0"),
+            avg_price=Decimal("29.95"),
+        )
+    )
+
+    r_b = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+    with pytest.raises(RuntimeError, match="SL rejected"):
+        await r_b.submit_intent(
+            _sample_soxl_intent(intent_id="rb-emg-001", mode="bracket", dry_run=False),
+            precision=_soxl_precision(),
+            reference_price=Decimal("30.00"),
+            ts_ms=ts_mid,
+        )
+    mock_adapter.create_market_order.assert_awaited_once()
+    call_kw = mock_adapter.create_market_order.call_args.kwargs
+    assert call_kw["reduce_only"] is True
+    rec_b = store.get_intent("rb-emg-001")
+    assert rec_b is not None
+    assert rec_b.status == IntentStatus.CLOSED
+    events_b = [e["event_type"] for e in store.list_events("rb-emg-001")]
+    assert "emergency_close_executed" in events_b
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_fill_driven_sl_tp_no_reduce_only_at_zero_position(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "fill_driven.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=False)
+    runner = ExecutionRunner(
+        policy=_policy(),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(dca_slices=3),
+    )
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    # 1. Submit with 0 immediate fills -> MUST NOT place any reduce_only SL/TP orders
+    rec = await runner.submit_intent(
+        _sample_soxl_intent(intent_id="fd-001", mode="dca"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    assert rec.stop_order_id is None
+    assert rec.tp_order_ids == []
+    assert all(o.role == "entry" and o.reduce_only is False for o in backend.placed_log)
+
+    # 2. Slice 1 fills (33.33 of 100.00) -> reconcile places SL & TPs sized to 33.33
+    entry_ids = (rec.entry_order_id or "").split(",")
+    backend.simulate_fill(entry_ids[0], Decimal("30.50"))
+    rec_act = await runner.reconcile_intent("fd-001", precision=_soxl_precision())
+    assert rec_act.status == IntentStatus.ACTIVE
+    assert rec_act.stop_order_id is not None
+    sl_1 = await backend.fetch_order(rec_act.stop_order_id, "SOXL/USDT:USDT")
+    assert sl_1.amount == Decimal("33.33")
+    assert len(rec_act.tp_order_ids) == 2
+    tp_total_1 = sum(
+        [(await backend.fetch_order(tid, "SOXL/USDT:USDT")).amount for tid in rec_act.tp_order_ids],
+        Decimal("0"),
+    )
+    assert tp_total_1 == Decimal("33.33")
+
+    # 3. Slice 2 fills (total_filled = 66.66) -> reconcile resizes SL & TPs to 66.66
+    old_sl_id = rec_act.stop_order_id
+    backend.simulate_fill(entry_ids[1], Decimal("29.75"))
+    rec_2 = await runner.reconcile_intent("fd-001", precision=_soxl_precision())
+    assert rec_2.stop_order_id is not None
+    assert rec_2.stop_order_id != old_sl_id
+    assert (await backend.fetch_order(old_sl_id, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+    sl_2 = await backend.fetch_order(rec_2.stop_order_id, "SOXL/USDT:USDT")
+    assert sl_2.amount == Decimal("66.66")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_adapter_backend_lifecycle_no_fallback_and_stop_price_parsing(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import ccxt
+
+    from exbot.runner import AdapterBackend, PlannedOrder
+    from exexec.config import ExchangeConfig
+    from exexec.exchanges.base import GridOrderRejected, Secrets
+    from exexec.exchanges.binance import BinanceAdapter
+    from exexec.exchanges.common import parse_order_result
+    from exexec.models import MarginMode, Side
+
+    # 1. parse_order_result parses stopPrice / triggerPrice into OrderResult.stop_price
+    parsed_sl = parse_order_result(
+        {
+            "id": "bn-stop-1",
+            "clientOrderId": "different_cid",
+            "status": "open",
+            "side": "sell",
+            "price": None,
+            "stopPrice": "30.04",
+            "amount": "50.00",
+            "filled": "0",
+            "remaining": "50.00",
+        },
+        exchange="binance",
+    )
+    assert parsed_sl.stop_price == Decimal("30.04")
+    assert parsed_sl.price is None
+
+    # 2. AdapterBackend lifecycle wiring + post_only fallback="none"
+    bn_cfg = ExchangeConfig(name="binance", sandbox=True)  # default order.fallback is "limit"
+    bn = BinanceAdapter(bn_cfg, Secrets("k", "s"), sandbox=True)
+    bn._margin_mode = MarginMode.CROSS
+    bn._ex = MagicMock()
+    bn._ex.load_markets = AsyncMock(return_value={})
+    bn._ex.market = MagicMock(
+        return_value={
+            "id": "SOXLUSDT",
+            "swap": True,
+            "contract": True,
+            "precision": {"amount": 0.01, "price": 0.01},
+            "limits": {"amount": {"min": 0.01}, "cost": {"min": 5}},
+        }
+    )
+    bn._ex.precisionMode = 4
+    bn._ex.set_margin_mode = AsyncMock()
+    bn._ex.set_leverage = AsyncMock()
+    bn._ex.set_position_mode = AsyncMock()
+    bn._ex.fetch_balance = AsyncMock(return_value={"USDT": {"free": "1000", "used": "0", "total": "1000"}})
+    bn._ex.close = AsyncMock()
+    bn._ex.create_order = AsyncMock(
+        side_effect=ccxt.OrderImmediatelyFillable("Order would immediately match and take.")
+    )
+
+    backend = AdapterBackend(bn)
+    await backend.load_markets()
+    await backend.prepare_margin("SOXL/USDT:USDT", MarginMode.CROSS, 2)
+    bn._ex.set_position_mode.assert_awaited_once_with(False, "SOXL/USDT:USDT")
+    prec = await backend.market_precision("SOXL/USDT:USDT")
+    assert prec.amount_step == Decimal("0.01")
+    bals = await backend.fetch_balance("USDT")
+    assert bals["USDT"].free == Decimal("1000")
+
+    # post_only=True via AdapterBackend MUST NOT fall back to GTC taker
+    with pytest.raises(GridOrderRejected):
+        await backend.place_order(
+            PlannedOrder(
+                role="entry",
+                symbol="SOXL/USDT:USDT",
+                side=Side.BUY,
+                order_type="limit",
+                qty=Decimal("10"),
+                price=Decimal("30.00"),
+                post_only=True,
+                reduce_only=False,
+                margin=True,
+                client_id="cid-po",
+            )
+        )
+    assert bn._ex.create_order.await_count == 1
+    await backend.close()
+    bn._ex.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_runner_run_loop_expiry_cancellation_and_cli_watch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import asyncio
+
+    db_path = tmp_path / "watch.sqlite"
+    store = IntentStore(db_path)
+    backend = DryRunBackend(fill_entries_immediately=False)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    # Submit resting intent that expires at ts_mid + 5000
+    rec = await runner.submit_intent(
+        _sample_soxl_intent(intent_id="watch-exp-001", mode="bracket", expires_at_ms=ts_mid + 5000),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    assert rec.entry_order_id is not None
+
+    # Run loop at ts_mid + 10000 -> resting entry order canceled, status -> EXPIRED
+    stop_ev = asyncio.Event()
+    summaries = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=2,
+        stop_event=stop_ev,
+        now_ms_fn=lambda: ts_mid + 10_000,
+    )
+    assert len(summaries) == 2
+    rec_after = store.get_intent("watch-exp-001")
+    assert rec_after is not None
+    assert rec_after.status == IntentStatus.EXPIRED
+    assert (await backend.fetch_order(rec.entry_order_id, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+    events = [e["event_type"] for e in store.list_events("watch-exp-001")]
+    assert "expired_canceled" in events
+    store.close()
+
+
+def test_cli_watch_subcommand(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    db_path = tmp_path / "watch_cli.sqlite"
+    intent_path = tmp_path / "intent.yaml"
+    intent_path.write_text(
+        yaml.safe_dump(_sample_soxl_intent(intent_id="cli-watch-001").to_dict()),
+        encoding="utf-8",
+    )
+    ts_mid = str(et_to_utc_ms(2026, 7, 20, 12, 0))
+    assert cli_main(["run", "--intent", str(intent_path), "--state-db", str(db_path), "--ts-ms", ts_mid, "--json"]) == 0
+    capsys.readouterr()
+
+    rc = cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(db_path),
+            "--interval",
+            "0.01",
+            "--max-iterations",
+            "1",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out_watch = json.loads(capsys.readouterr().out)
+    assert out_watch["command"] == "watch"
+    assert out_watch["iterations"] == 1
+    assert out_watch["has_issues"] is False
+
+
+@pytest.mark.asyncio
+async def test_run_loop_does_not_expire_filled_entering_intent(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "watch_filled.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=False)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    rec = await runner.submit_intent(
+        _sample_soxl_intent(intent_id="watch-fill-001", mode="bracket", expires_at_ms=ts_mid + 5000),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    assert rec.entry_order_id is not None
+
+    # Entry fills on exchange right before expiry tick, while SQLite still says ENTERING / filled_qty=0
+    backend.simulate_fill(rec.entry_order_id, Decimal("30.00"))
+    summaries = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        now_ms_fn=lambda: ts_mid + 10_000,
+    )
+    assert len(summaries) == 1
+    assert summaries[0].has_issues is False
+
+    rec_after = store.get_intent("watch-fill-001")
+    assert rec_after is not None
+    assert rec_after.status == IntentStatus.ACTIVE
+    assert Decimal(rec_after.filled_qty) == Decimal("100.00")
+    assert rec_after.stop_order_id is not None
+    assert len(rec_after.tp_order_ids) == 2
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_rollback_unfilled_marks_rejected_and_allows_retry_and_sub_unit_resize_client_ids(
+    tmp_path: Path,
+) -> None:
+    store = IntentStore(tmp_path / "rb_retry.sqlite")
+    inner = DryRunBackend(fill_entries_immediately=False)
+    fail_slice_2 = True
+
+    class FailSlice2Backend:
+        async def place_order(self, order):
+            nonlocal fail_slice_2
+            if order.role == "entry" and fail_slice_2 and len(inner.placed_log) == 1:
+                fail_slice_2 = False
+                raise RuntimeError("transient slice 2 error")
+            return await inner.place_order(order)
+
+        async def cancel_order(self, order_id: str, symbol: str):
+            return await inner.cancel_order(order_id, symbol)
+
+        async def fetch_order(self, order_id: str, symbol: str):
+            return await inner.fetch_order(order_id, symbol)
+
+        async def fetch_open_orders(self, symbol: str):
+            return await inner.fetch_open_orders(symbol)
+
+        async def fetch_positions(self, symbol=None):
+            return await inner.fetch_positions(symbol)
+
+    runner = ExecutionRunner(
+        policy=_policy(),
+        store=store,
+        backend=FailSlice2Backend(),
+        config=RunnerConfig(dca_slices=3),
+    )
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+    btc_prec = MarketPrecision(
+        amount_step=Decimal("0.001"),
+        price_tick=Decimal("0.1"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.001"),
+    )
+    btc_intent = TradeIntent(
+        intent_id="btc-dca-resize-001",
+        exchange="binance",
+        symbol="BTC/USDT:USDT",
+        direction=TradeDirection.LONG,
+        market_type=MarginMode.CROSS,
+        execution_mode=ExecutionMode.DCA,
+        entry_price=Decimal("50000"),
+        entry_zone=(Decimal("49000"), Decimal("50000")),
+        stop_loss=Decimal("48000"),
+        take_profits=(
+            TakeProfitTarget(price=Decimal("52000"), ratio=Decimal("0.5")),
+            TakeProfitTarget(price=Decimal("54000"), ratio=Decimal("0.5")),
+        ),
+        risk_budget_quote=Decimal("30"),
+        max_notional_quote=Decimal("1000"),
+        leverage=Decimal("2"),
+        dry_run=True,
+    )
+
+    with pytest.raises(RuntimeError, match="transient slice 2 error"):
+        await runner.submit_intent(
+            btc_intent,
+            precision=btc_prec,
+            reference_price=Decimal("50000"),
+            ts_ms=ts_mid,
+        )
+    rec_rb = store.get_intent("btc-dca-resize-001")
+    assert rec_rb is not None
+    assert rec_rb.status == IntentStatus.REJECTED
+    assert (await runner.reconcile_all()).checked_intents == 0
+
+    # Retry with same intent_id now succeeds
+    rec_ok = await runner.submit_intent(
+        btc_intent,
+        precision=btc_prec,
+        reference_price=Decimal("50000"),
+        ts_ms=ts_mid + 1000,
+    )
+    assert rec_ok.status == IntentStatus.ENTERING
+    entry_ids = (rec_ok.entry_order_id or "").split(",")
+    assert len(entry_ids) == 3
+
+    # Fill slices 1, 2, 3 sequentially (all sub-unit 0.005 BTC) -> distinct SL & TP client_ids
+    inner.simulate_fill(entry_ids[0], Decimal("50000"))
+    r1 = await runner.reconcile_intent("btc-dca-resize-001", precision=btc_prec)
+    inner.simulate_fill(entry_ids[1], Decimal("49500"))
+    r2 = await runner.reconcile_intent("btc-dca-resize-001", precision=btc_prec)
+    inner.simulate_fill(entry_ids[2], Decimal("49000"))
+    r3 = await runner.reconcile_intent("btc-dca-resize-001", precision=btc_prec)
+
+    sl_cids = [
+        (await inner.fetch_order(r.stop_order_id, "BTC/USDT:USDT")).client_id
+        for r in (r1, r2, r3)
+        if r.stop_order_id
+    ]
+    assert len(sl_cids) == 3
+    assert len(set(sl_cids)) == 3
+
+    tp0_cids = [
+        (await inner.fetch_order(r.tp_order_ids[0], "BTC/USDT:USDT")).client_id
+        for r in (r1, r2, r3)
+    ]
+    assert len(set(tp0_cids)) == 3
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_intent_closes_when_all_entries_canceled_unfilled(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "term_unfilled.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=False)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    rec = await runner.submit_intent(
+        _sample_soxl_intent(intent_id="unfilled-cancel-001", mode="bracket"),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    assert rec.entry_order_id is not None
+
+    await backend.cancel_order(rec.entry_order_id, "SOXL/USDT:USDT")
+    rec_after = await runner.reconcile_intent("unfilled-cancel-001", precision=_soxl_precision())
+    assert rec_after.status == IntentStatus.CLOSED
+    events = [e["event_type"] for e in store.list_events("unfilled-cancel-001")]
+    assert "entries_terminated_unfilled" in events
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_update_trailing_stop_monotonic_and_zero_gap(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "trail.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    intent = TradeIntent(
+        intent_id="trail-soxl-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("30.00"),
+        stop_loss=Decimal("28.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("36.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("20"),
+        max_notional_quote=Decimal("200"),
+        leverage=Decimal("2"),
+        trailing_atr_mult=Decimal("2.0"),
+        dry_run=True,
+    )
+    rec = await runner.submit_intent(
+        intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ACTIVE
+    init_sl_id = rec.stop_order_id
+    assert init_sl_id is not None
+
+    # 1. Price below entry -> no trailing update
+    rec1 = await runner.update_trailing_stop(
+        "trail-soxl-001", reference_price=Decimal("29.50"), atr=Decimal("1.00"), precision=_soxl_precision()
+    )
+    assert rec1.stop_order_id == init_sl_id
+
+    # 2. Price rises to 33.00 with ATR=1.00 -> trail = 33.00 - 2.00 = 31.00 > 28.00
+    rec2 = await runner.update_trailing_stop(
+        "trail-soxl-001", reference_price=Decimal("33.00"), atr=Decimal("1.00"), precision=_soxl_precision()
+    )
+    assert rec2.stop_order_id != init_sl_id
+    new_sl = await backend.fetch_order(rec2.stop_order_id, "SOXL/USDT:USDT")
+    old_sl = await backend.fetch_order(init_sl_id, "SOXL/USDT:USDT")
+    assert new_sl.stop_price == Decimal("31.00")
+    assert new_sl.status == OrderStatus.OPEN
+    assert old_sl.status == OrderStatus.CANCELED
+
+    # 3. Price pulls back to 32.00 (trail would be 30.00 < 31.00) -> MUST NOT move SL backward
+    sl_before_pullback = rec2.stop_order_id
+    rec3 = await runner.update_trailing_stop(
+        "trail-soxl-001", reference_price=Decimal("32.00"), atr=Decimal("1.00"), precision=_soxl_precision()
+    )
+    assert rec3.stop_order_id == sl_before_pullback
+
+    events = [e["event_type"] for e in store.list_events("trail-soxl-001")]
+    assert "stop_trailed" in events
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_update_trailing_stop_short_and_failure_safety(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from exbot.runner import AdapterBackend
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, Side
+
+    store = IntentStore(tmp_path / "trail_short.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    short_intent = TradeIntent(
+        intent_id="trail-short-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.SHORT,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("30.00"),
+        stop_loss=Decimal("32.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("24.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("20"),
+        max_notional_quote=Decimal("200"),
+        leverage=Decimal("2"),
+        trailing_atr_mult=Decimal("2.0"),
+        dry_run=True,
+    )
+    rec = await runner.submit_intent(
+        short_intent,
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ACTIVE
+    init_sl_id = rec.stop_order_id
+    assert init_sl_id is not None
+
+    # 1. Price above entry -> no trailing update
+    r1 = await runner.update_trailing_stop(
+        "trail-short-001", reference_price=Decimal("30.50"), atr=Decimal("1.00"), precision=_soxl_precision(), ts_ms=ts_mid
+    )
+    assert r1.stop_order_id == init_sl_id
+
+    # 2. Price drops to 27.00 -> trail = 27.00 + 2.00 = 29.00 < 32.00
+    r2 = await runner.update_trailing_stop(
+        "trail-short-001", reference_price=Decimal("27.00"), atr=Decimal("1.00"), precision=_soxl_precision(), ts_ms=ts_mid
+    )
+    assert r2.stop_order_id != init_sl_id
+    sl2 = await backend.fetch_order(r2.stop_order_id, "SOXL/USDT:USDT")
+    assert sl2.stop_price == Decimal("29.00")
+    assert sl2.side == Side.BUY
+    assert (await backend.fetch_order(init_sl_id, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+
+    # 3. Price bounces to 28.00 (trail 30.00 > 29.00) -> monotonic, MUST NOT move SL up
+    r3 = await runner.update_trailing_stop(
+        "trail-short-001", reference_price=Decimal("28.00"), atr=Decimal("1.00"), precision=_soxl_precision(), ts_ms=ts_mid
+    )
+    assert r3.stop_order_id == r2.stop_order_id
+
+    # 4. Price drops further to 26.00 with identical ts_ms -> distinct client_id
+    r4 = await runner.update_trailing_stop(
+        "trail-short-001", reference_price=Decimal("26.00"), atr=Decimal("1.00"), precision=_soxl_precision(), ts_ms=ts_mid
+    )
+    sl4 = await backend.fetch_order(r4.stop_order_id, "SOXL/USDT:USDT")
+    assert sl4.stop_price == Decimal("28.00")
+    assert sl4.client_id != sl2.client_id
+
+    # 5. AdapterBackend failure safety: place_order fails -> old SL stays OPEN & stop_order_id unchanged
+    store_live = IntentStore(tmp_path / "trail_fail.sqlite")
+    fail_intent = TradeIntent(
+        intent_id="trail-fail-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("30.00"),
+        stop_loss=Decimal("28.00"),
+        risk_budget_quote=Decimal("20"),
+        max_notional_quote=Decimal("200"),
+        leverage=Decimal("2"),
+        trailing_atr_mult=Decimal("2.0"),
+        dry_run=False,
+    )
+    store_live.upsert_intent(
+        IntentRecord(
+            intent_id="trail-fail-001",
+            intent=fail_intent,
+            status=IntentStatus.ACTIVE,
+            dry_run=False,
+            suggested_qty="5.00",
+            effective_leverage="2",
+            entry_order_id="e1",
+            stop_order_id="sl-old",
+            tp_order_ids=[],
+            filled_qty="5.00",
+            avg_entry_price="30.00",
+            created_ts_ms=ts_mid,
+            updated_ts_ms=ts_mid,
+        )
+    )
+    old_sl_ord = OrderResult(
+        id="sl-old",
+        client_id="c-old",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=None,
+        stop_price=Decimal("28.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("5.00"),
+    )
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(return_value=old_sl_ord)
+    mock_adapter.create_stop_market_order = AsyncMock(side_effect=RuntimeError("binance 503"))
+    mock_adapter.cancel_order = AsyncMock()
+    live_runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store_live,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+
+    with pytest.raises(RuntimeError, match="binance 503"):
+        await live_runner.update_trailing_stop(
+            "trail-fail-001", reference_price=Decimal("33.00"), atr=Decimal("1.00"), precision=_soxl_precision(), ts_ms=ts_mid
+        )
+    mock_adapter.cancel_order.assert_not_called()
+    assert store_live.get_intent("trail-fail-001").stop_order_id == "sl-old"
+
+    # 6. place_order succeeds, cancel_order fails -> new SL active, old_stop_cancel_failed recorded
+    new_sl_ord = OrderResult(
+        id="sl-new",
+        client_id="c-new",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=None,
+        stop_price=Decimal("31.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("5.00"),
+    )
+    mock_adapter.create_stop_market_order = AsyncMock(return_value=new_sl_ord)
+    mock_adapter.cancel_order = AsyncMock(side_effect=RuntimeError("cancel timeout"))
+    rec_after = await live_runner.update_trailing_stop(
+        "trail-fail-001", reference_price=Decimal("33.00"), atr=Decimal("1.00"), precision=_soxl_precision(), ts_ms=ts_mid
+    )
+    assert rec_after.stop_order_id == "sl-new"
+    fail_events = [e["event_type"] for e in store_live.list_events("trail-fail-001")]
+    assert "old_stop_cancel_failed" in fail_events
+    assert "stop_trailed" in fail_events
+
+    store.close()
+    store_live.close()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_invalidation_price_high_and_low_with_partial_tp(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "inv_px.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    # 1. Favorable out-of-bounds: LONG entry=30, TP1=33 (filled), invalidation_price_high=38.00
+    raw_hi = _sample_soxl_intent(intent_id="inv-hi-001").to_dict()
+    raw_hi["invalidation_price_low"] = "28.00"
+    raw_hi["invalidation_price_high"] = "38.00"
+    rec = await runner.submit_intent(
+        TradeIntent.from_dict(raw_hi),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+    assert rec.status == IntentStatus.ACTIVE
+    assert Decimal(rec.filled_qty) == Decimal("100.00")
+    # TP1 (50 qty) fills first
+    backend.simulate_fill(rec.tp_order_ids[0], Decimal("33.00"))
+    await runner.reconcile_intent("inv-hi-001", precision=_soxl_precision(), ts_ms=ts_mid + 1000)
+
+    # Tick 1: price 34.00 within [28, 38] -> stays ACTIVE; Tick 2: price 38.50 >= 38.00 -> auto-exit remaining 50 qty
+    prices = iter([Decimal("34.00"), Decimal("38.50")])
+
+    def _price_fn(_sym: str) -> Decimal:
+        px = next(prices)
+        backend.set_price("SOXL/USDT:USDT", px)
+        return px
+
+    summaries = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=5,
+        now_ms_fn=lambda: ts_mid + 2000,
+        price_fn=_price_fn,
+    )
+    assert len(summaries) == 2
+    assert len(summaries[0].auto_exited_intents) == 0
+    assert len(summaries[1].auto_exited_intents) == 1
+    assert summaries[1].auto_exited_intents[0]["event_type"] == "invalidation_exit"
+
+    closed_rec = store.get_intent("inv-hi-001")
+    assert closed_rec is not None
+    assert closed_rec.status == IntentStatus.CLOSED
+    assert "price_above_invalidation" in (closed_rec.reject_reason or "")
+    # TP1: (33-30)*50 = 150; emergency close: (38.5-30)*50 = 425 -> total 575
+    assert Decimal(closed_rec.realized_pnl) == Decimal("575.0000")
+    assert (await backend.fetch_order(closed_rec.tp_order_ids[1], "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+    assert (await backend.fetch_order(closed_rec.stop_order_id, "SOXL/USDT:USDT")).status == OrderStatus.CANCELED
+
+    # 2. Adverse out-of-bounds via DryRunBackend.set_price (fetch_ticker fallback, no price_fn)
+    raw_lo = _sample_soxl_intent(intent_id="inv-lo-001").to_dict()
+    raw_lo["invalidation_price_low"] = "28.00"
+    rec_lo = await runner.submit_intent(
+        TradeIntent.from_dict(raw_lo),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid + 3000,
+    )
+    assert rec_lo.status == IntentStatus.ACTIVE
+    backend.set_price("SOXL/USDT:USDT", Decimal("27.90"))
+    summaries_lo = await runner.run_loop(poll_interval_sec=0.01, max_iterations=3)
+    assert len(summaries_lo) == 1
+    rec_lo_after = store.get_intent("inv-lo-001")
+    assert rec_lo_after is not None and rec_lo_after.status == IntentStatus.CLOSED
+    assert "price_below_invalidation" in (rec_lo_after.reject_reason or "")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_invalidation_max_atr(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "inv_atr.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    raw = _sample_soxl_intent(intent_id="inv-atr-001").to_dict()
+    raw["invalidation_max_atr"] = "2.50"
+    await runner.submit_intent(
+        TradeIntent.from_dict(raw),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+
+    atrs = iter([Decimal("2.10"), Decimal("2.75")])
+    summaries = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=5,
+        atr_fn=lambda _sym: next(atrs),
+    )
+    assert len(summaries) == 2
+    assert summaries[1].auto_exited_intents[0]["event_type"] == "invalidation_exit"
+    rec_after = store.get_intent("inv-atr-001")
+    assert rec_after is not None and rec_after.status == IntentStatus.CLOSED
+    assert "atr_exceeded_invalidation" in (rec_after.reject_reason or "")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_max_hold_ms_only_counts_active_duration(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "max_hold.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=False)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    t0 = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    raw = _sample_soxl_intent(intent_id="hold-001").to_dict()
+    raw["max_hold_ms"] = 60_000
+    rec = await runner.submit_intent(
+        TradeIntent.from_dict(raw),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=t0,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    assert rec.activated_ts_ms is None
+
+    # 1. Still ENTERING at t0 + 70_000 -> max_hold_ms must NOT trigger on unfilled ENTERING
+    s1 = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        now_ms_fn=lambda: t0 + 70_000,
+    )
+    assert len(s1[0].auto_exited_intents) == 0
+    assert store.get_intent("hold-001").status == IntentStatus.ENTERING
+
+    # 2. Entry fills at t_fill = t0 + 70_000 -> activated_ts_ms = t_fill
+    backend.simulate_fill(rec.entry_order_id, Decimal("30.00"))
+    s2 = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        now_ms_fn=lambda: t0 + 70_000,
+    )
+    assert len(s2[0].auto_exited_intents) == 0
+    rec_act = store.get_intent("hold-001")
+    assert rec_act is not None and rec_act.status == IntentStatus.ACTIVE
+    assert rec_act.activated_ts_ms == t0 + 70_000
+
+    # 3. At t_fill + 30_000 -> still ACTIVE; at t_fill + 60_000 -> max_hold_exit triggers & exits loop
+    clock = iter([t0 + 100_000, t0 + 130_000])
+    backend.set_price("SOXL/USDT:USDT", Decimal("31.00"))
+    s3 = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=5,
+        now_ms_fn=lambda: next(clock),
+    )
+    assert len(s3) == 2
+    assert s3[1].auto_exited_intents[0]["event_type"] == "max_hold_exit"
+    rec_done = store.get_intent("hold-001")
+    assert rec_done is not None and rec_done.status == IntentStatus.CLOSED
+    assert "max_hold_exceeded" in (rec_done.reject_reason or "")
+    assert Decimal(rec_done.realized_pnl) == Decimal("100.0000")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_macro_regime_conflict_and_kill_switch_auto_exit(tmp_path: Path) -> None:
+    store = IntentStore(tmp_path / "macro_ks.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(policy=_policy(), store=store, backend=backend)
+    ts_mid = et_to_utc_ms(2026, 7, 20, 12, 0)
+
+    # Submit two intents with different macro_regime tags
+    raw_on = _sample_soxl_intent(intent_id="mr-on-001").to_dict()
+    raw_on["macro_regime"] = "risk_on"
+    await runner.submit_intent(
+        TradeIntent.from_dict(raw_on),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+
+    raw_off = _sample_soxl_intent(intent_id="mr-off-001").to_dict()
+    raw_off["macro_regime"] = "risk_off_systemic"
+    await runner.submit_intent(
+        TradeIntent.from_dict(raw_off),
+        precision=_soxl_precision(),
+        reference_price=Decimal("30.00"),
+        ts_ms=ts_mid,
+    )
+
+    # Tick 1: macro_regime changes to risk_off_systemic -> mr-on-001 exits, mr-off-001 stays ACTIVE
+    # Tick 2: kill_switch_fn returns True -> mr-off-001 exits & run_loop breaks immediately
+    ks_flags = iter([False, True])
+    summaries = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=10,
+        macro_regime_fn=lambda: "risk_off_systemic",
+        kill_switch_fn=lambda: next(ks_flags),
+    )
+    assert len(summaries) == 2
+    assert len(summaries[0].auto_exited_intents) == 1
+    assert summaries[0].auto_exited_intents[0]["intent_id"] == "mr-on-001"
+    assert summaries[0].auto_exited_intents[0]["event_type"] == "macro_regime_exit"
+
+    assert len(summaries[1].auto_exited_intents) == 1
+    assert summaries[1].auto_exited_intents[0]["intent_id"] == "mr-off-001"
+    assert summaries[1].auto_exited_intents[0]["event_type"] == "kill_switch_exit"
+
+    assert store.get_intent("mr-on-001").status == IntentStatus.CLOSED
+    assert store.get_intent("mr-off-001").status == IntentStatus.CLOSED
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_force_exit_failure_keeps_stop_loss_intact_and_sqlite_migration(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import sqlite3
+    from exbot.runner import AdapterBackend
+    from exexec.models import OrderResult, Side
+
+    # 1. Legacy SQLite DB without activated_ts_ms migrates cleanly
+    legacy_db = tmp_path / "legacy.sqlite"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute(
+        """
+        CREATE TABLE intents (
+            intent_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            dry_run INTEGER NOT NULL,
+            intent_json TEXT NOT NULL,
+            suggested_qty TEXT NOT NULL,
+            effective_leverage TEXT NOT NULL,
+            entry_order_id TEXT,
+            stop_order_id TEXT,
+            tp_order_ids_json TEXT NOT NULL DEFAULT '[]',
+            filled_qty TEXT NOT NULL DEFAULT '0',
+            avg_entry_price TEXT,
+            realized_pnl TEXT NOT NULL DEFAULT '0',
+            reject_reason TEXT,
+            created_ts_ms INTEGER NOT NULL,
+            updated_ts_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE audit_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms INTEGER NOT NULL,
+            intent_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+    migrated_store = IntentStore(legacy_db)
+    assert migrated_store.list_intents() == []
+    migrated_store.close()
+
+    # 2. If close_position_market fails during kill_switch, SL order is NOT canceled
+    from exbot.store import IntentRecord
+
+    store = IntentStore(tmp_path / "fail_exit.sqlite")
+    live_intent = _sample_soxl_intent(intent_id="fail-exit-001", dry_run=False)
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="fail-exit-001",
+            status=IntentStatus.ACTIVE,
+            intent=live_intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.85",
+            entry_order_id="e-1",
+            stop_order_id="sl-1",
+            tp_order_ids=[],
+            filled_qty="10.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    e_closed = OrderResult(
+        id="e-1",
+        client_id="c-e1",
+        status=OrderStatus.CLOSED,
+        side=Side.BUY,
+        price=Decimal("30.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.00"),
+    )
+    sl_open = OrderResult(
+        id="sl-1",
+        client_id="c-sl",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=None,
+        stop_price=Decimal("27.50"),
+        amount=Decimal("10.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("10.00"),
+    )
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(side_effect=lambda oid, _sym: e_closed if oid == "e-1" else sl_open)
+    mock_adapter.fetch_positions = AsyncMock(return_value=[])
+    mock_adapter.fetch_open_orders = AsyncMock(return_value=[sl_open])
+    mock_adapter.create_market_order = AsyncMock(side_effect=RuntimeError("close timeout"))
+    mock_adapter.cancel_order = AsyncMock()
+
+    runner = ExecutionRunner(
+        policy=AccountRiskPolicy(
+            max_single_risk_quote=Decimal("500"),
+            max_daily_loss_quote=Decimal("1500"),
+            max_open_positions=3,
+            max_leverage=Decimal("3"),
+            allow_live=True,
+            kill_switch=True,
+        ),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+    summaries = await runner.run_loop(poll_interval_sec=0.01, max_iterations=5)
+    assert len(summaries) == 1
+    assert summaries[0].has_issues is True
+    assert any("close timeout" in e["error"] for e in summaries[0].errors)
+    mock_adapter.cancel_order.assert_not_called()
+    assert store.get_intent("fail-exit-001").status == IntentStatus.ACTIVE
+    assert any(e["event_type"] == "auto_exit_close_failed" for e in store.list_events("fail-exit-001"))
+    store.close()
+
+
+def test_cli_watch_auto_exit_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    db_path = tmp_path / "watch_exit_cli.sqlite"
+    intent_path = tmp_path / "intent.yaml"
+    raw = _sample_soxl_intent(intent_id="cli-exit-001").to_dict()
+    raw["macro_regime"] = "risk_on"
+    intent_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    ts_mid = str(et_to_utc_ms(2026, 7, 20, 12, 0))
+    assert cli_main(["run", "--intent", str(intent_path), "--state-db", str(db_path), "--ts-ms", ts_mid, "--json"]) == 0
+    capsys.readouterr()
+
+    rc = cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(db_path),
+            "--interval",
+            "0.01",
+            "--max-iterations",
+            "5",
+            "--macro-regime",
+            "risk_off_systemic",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["iterations"] == 1
+    assert out["summaries"][0]["auto_exited_intents"][0]["event_type"] == "macro_regime_exit"
+
+
+def test_cli_watch_ref_price_invalidation_computes_realized_pnl(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "watch_px_cli.sqlite"
+    intent_path = tmp_path / "intent.yaml"
+    raw = _sample_soxl_intent(intent_id="cli-px-exit-001").to_dict()
+    raw["invalidation_price_high"] = "35.00"
+    intent_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    ts_mid = str(et_to_utc_ms(2026, 7, 20, 12, 0))
+    assert cli_main(["run", "--intent", str(intent_path), "--state-db", str(db_path), "--ts-ms", ts_mid, "--json"]) == 0
+    capsys.readouterr()
+
+    rc = cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(db_path),
+            "--interval",
+            "0.01",
+            "--max-iterations",
+            "3",
+            "--ref-price",
+            "38.50",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["iterations"] == 1
+    exited = out["summaries"][0]["auto_exited_intents"][0]
+    assert exited["event_type"] == "invalidation_exit"
+    assert Decimal(exited["realized_pnl"]) == Decimal("850.0000")
+
+
+@pytest.mark.asyncio
+async def test_force_exit_entry_cancel_failure_and_price_fetch_error_surfacing(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    from exbot.runner import AdapterBackend
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, Side
+
+    store = IntentStore(tmp_path / "entry_cancel_fail.sqlite")
+    raw = _sample_soxl_intent(intent_id="ent-fail-001", dry_run=False).to_dict()
+    raw["invalidation_price_high"] = "35.00"
+    intent = TradeIntent.from_dict(raw)
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="ent-fail-001",
+            status=IntentStatus.ENTERING,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.85",
+            entry_order_id="e-open-1",
+            stop_order_id=None,
+            tp_order_ids=[],
+            filled_qty="0",
+            avg_entry_price=None,
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    e_open = OrderResult(
+        id="e-open-1",
+        client_id="c-e1",
+        status=OrderStatus.OPEN,
+        side=Side.BUY,
+        price=Decimal("30.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("10.00"),
+    )
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(return_value=e_open)
+    mock_adapter.fetch_positions = AsyncMock(return_value=[])
+    mock_adapter.fetch_open_orders = AsyncMock(return_value=[e_open])
+    mock_adapter.fetch_ticker = AsyncMock(side_effect=RuntimeError("ticker timeout"))
+    mock_adapter.cancel_order = AsyncMock(side_effect=RuntimeError("cancel failed"))
+
+    runner = ExecutionRunner(
+        policy=AccountRiskPolicy(
+            max_single_risk_quote=Decimal("500"),
+            max_daily_loss_quote=Decimal("1500"),
+            max_open_positions=3,
+            max_leverage=Decimal("3"),
+            allow_live=True,
+            kill_switch=False,
+        ),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+
+    # 1. fetch_ticker failure surfaces in summary.errors instead of being silently swallowed
+    s_px = await runner.run_loop(poll_interval_sec=0.01, max_iterations=1)
+    assert s_px[0].has_issues is True
+    assert any(e["stage"] == "price_fetch" and "ticker timeout" in e["error"] for e in s_px[0].errors)
+    assert store.get_intent("ent-fail-001").status == IntentStatus.ENTERING
+
+    # 2. Entry cancel failure during kill_switch keeps intent non-terminal (NOT CLOSED)
+    runner_ks = ExecutionRunner(
+        policy=AccountRiskPolicy(
+            max_single_risk_quote=Decimal("500"),
+            max_daily_loss_quote=Decimal("1500"),
+            max_open_positions=3,
+            max_leverage=Decimal("3"),
+            allow_live=True,
+            kill_switch=True,
+        ),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+    s_ks = await runner_ks.run_loop(poll_interval_sec=0.01, max_iterations=3)
+    assert len(s_ks) == 1
+    assert s_ks[0].has_issues is True
+    assert len(s_ks[0].auto_exited_intents) == 0
+    assert any("入场挂单撤销失败" in e["error"] for e in s_ks[0].errors)
+    assert store.get_intent("ent-fail-001").status == IntentStatus.ENTERING
+    assert any(e["event_type"] == "auto_exit_cancel_failed" for e in store.list_events("ent-fail-001"))
+    store.close()
