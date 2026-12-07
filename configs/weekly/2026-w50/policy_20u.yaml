@@ -1,10 +1,10 @@
 # 2026-W50 (2026-12-07 ~ 2026-12-11) AccountRiskPolicy
 # Scope: Binance USD-M Perpetual Futures (SOXL/USDT:USDT, One-Way Mode)
-# Account Equity: 20 USDT | Max Leverage: 1.5x | Default: Dry-Run only
+# Account Equity: 20 USDT | Max Leverage: 1.5x | Live Enabled
 
 max_single_risk_quote: "1.00"
 max_daily_loss_quote: "2.00"
 max_open_positions: 1
 max_leverage: "1.5"
-allow_live: false
+allow_live: true
 kill_switch: false
