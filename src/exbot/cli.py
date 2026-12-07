@@ -816,7 +816,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument(
         "--strategy",
         default=None,
-        help="可选：自动策略扫描器名称（如 Dual30mV3 / Dual30mV3_BO / Dual_Mode_Regime_Router / Regime_Breakout_OI_Trend / MTF_SR_Flow_Reversal）",
+        help="可选：自动策略扫描器名称（如 Regime_Breakout_OI_Trend / Dual_Mode_Regime_Router）",
     )
     sp_watch.add_argument(
         "--scan-interval",

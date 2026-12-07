@@ -5,8 +5,8 @@
 1. 在 ``ExecutionRunner.run_loop`` 中定期拉取已收盘多周期 K 线（严格过滤未收盘 bar，
    遵循 ``docs/lessons.md`` D2）；
 2. 构造因果市场视图 :class:`~strategies.soxl_data.CausalMarketFeed`，调用
-   ``STRATEGY_REGISTRY`` 中已验证的策略（如 ``Dual_Mode_Regime_Router``、
-   ``Regime_Breakout_OI_Trend``、``MTF_SR_Flow_Reversal``）评估最新已收盘 bar；
+   ``STRATEGY_REGISTRY`` 中已验证的策略（``Regime_Breakout_OI_Trend``、
+   ``Dual_Mode_Regime_Router``）评估最新已收盘 bar；
 3. 当策略产出 ``_EntryPlan`` 时，按当前账户权益与 :class:`AccountRiskPolicy`
    封装为确定性的 :class:`TradeIntent`（幂等 ``intent_id``），并交由
    ``runner.submit_intent()`` 走完三重实盘门控、风控预检、下单与原生止损挂载。
@@ -49,28 +49,17 @@ logger = logging.getLogger(__name__)
 ONE = Decimal("1")
 
 _STRATEGY_SLUGS: Dict[str, str] = {
-    "Dual30mV3": "d30v3",
-    "Dual30mV3_BO": "d30v3bo",
     "Dual_Mode_Regime_Router": "dmrr",
     "Regime_Breakout_OI_Trend": "rbot",
-    "MTF_SR_Flow_Reversal": "msfr",
-    "Baseline_Range_4h": "br4h",
 }
 
 _STRATEGY_TIMEFRAMES: Dict[str, Tuple[str, ...]] = {
-    "Dual30mV3": ("30m", "1h", "4h"),
-    "Dual30mV3_BO": ("30m", "1h", "4h"),
     "Dual_Mode_Regime_Router": ("30m", "1h", "4h"),
     "Regime_Breakout_OI_Trend": ("1h", "4h"),
-    "MTF_SR_Flow_Reversal": ("1h", "4h"),
-    "Baseline_Range_4h": ("4h",),
 }
 
 _STRATEGY_TRAIL_ACTIVATION_ATR_MULT: Dict[str, Decimal] = {
-    "Dual30mV3": Decimal("1.4"),
-    "Dual30mV3_BO": Decimal("1.4"),
     "Dual_Mode_Regime_Router": Decimal("1.5"),
-    "MTF_SR_Flow_Reversal": Decimal("1.4"),
     "Regime_Breakout_OI_Trend": Decimal("1.2"),
 }
 
@@ -536,7 +525,7 @@ class StrategyScanner:
                     "label": "动量未超买&不过热",
                     "met": bool(long_rsi_ok and body_ok),
                     "current": f"4hRSI={self._fmt_num(rsi4, 1)} 1hRSI={self._fmt_num(rsi1, 1)}",
-                    "target": "4h<59 & 1h<68 & 实体<=2.6ATR",
+                    "target": "4h<62 & 1h<72 & 实体<=2.6ATR",
                 },
                 {
                     "label": "止损宽度门控",

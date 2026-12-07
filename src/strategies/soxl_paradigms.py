@@ -50,6 +50,20 @@ def _is_blocked_session(ts_ms: int) -> bool:
     return 16 * 60 <= hm < 20 * 60
 
 
+def _macro_constraints(
+    macro_regime: Optional[str],
+) -> Tuple[bool, bool, Optional[Decimal], Optional[Decimal]]:
+    """Map macro_regime to (allow_long, allow_short, long_lev_cap, short_lev_cap)."""
+    mr = macro_regime.lower().strip() if macro_regime else None
+    if mr in ("risk_off_systemic", "liquidity_squeeze"):
+        return False, True, Decimal("1.00"), Decimal("1.75")
+    if mr in ("rate_shock", "risk_off_broad", "risk_off_mild"):
+        return True, True, Decimal("1.00"), None
+    if mr == "risk_on":
+        return True, True, None, Decimal("1.00")
+    return True, True, None, None
+
+
 def _collect_sr_levels(
     tech_4h: Optional[Dict[str, Any]],
     tech_1h: Optional[Dict[str, Any]],
@@ -815,6 +829,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
         risk_budget: RiskBudget = RiskBudget(),
         channel_bars: int = 8,
         cooldown_bars: int = 4,
+        macro_regime: Optional[str] = None,
         execution_guard: Optional[Any] = None,
         exchange_stop_loss: bool = False,
     ) -> None:
@@ -830,6 +845,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
         )
         self.channel_bars = channel_bars
         self.cooldown_bars = cooldown_bars
+        self.macro_regime = macro_regime.lower().strip() if macro_regime else None
         self._peak_price: Optional[Decimal] = None
         self._trough_price: Optional[Decimal] = None
 
@@ -895,9 +911,13 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             or (adx4 is not None and adx4 >= 20.0 and dim4 is not None and dip4 is not None and dim4 > dip4)
             or (macd4_hist is not None and macd4_hist < 0)
         )
+        allow_long, allow_short, macro_long_cap, macro_short_cap = _macro_constraints(
+            self.macro_regime
+        )
         not_bull_surge = not (macd4_hist is not None and macd4_hist > 0 and rsi4 > 40.0)
         if (
-            bar.close < chan_lo
+            allow_short
+            and bar.close < chan_lo
             and bar.close < bar.open
             and vol_ratio >= 1.10
             and bear_1h
@@ -929,6 +949,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
                 hard_sl=hard_sl,
                 equity=eq,
                 precision=prec,
+                target_leverage=macro_short_cap,
                 conviction_score=score,
                 conviction_reasons=reasons,
                 global_account_ratio=g_ratio,
@@ -961,7 +982,8 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             or (macd4_hist is not None and macd4_hist > 0)
         )
         if (
-            bar.close > chan_hi
+            allow_long
+            and bar.close > chan_hi
             and bar.close > bar.open
             and vol_ratio >= 1.15
             and bull_1h
@@ -993,6 +1015,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
                 hard_sl=hard_sl,
                 equity=eq,
                 precision=prec,
+                target_leverage=macro_long_cap,
                 conviction_score=score,
                 conviction_reasons=reasons,
                 global_account_ratio=g_ratio,
@@ -1135,14 +1158,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
 
     def _macro_constraints(self) -> Tuple[bool, bool, Optional[Decimal], Optional[Decimal]]:
         """Map agent-judged macro_regime to directional & leverage constraints."""
-        mr = self.macro_regime
-        if mr in ("risk_off_systemic", "liquidity_squeeze"):
-            return False, True, Decimal("1.00"), Decimal("1.75")
-        if mr in ("rate_shock", "risk_off_broad", "risk_off_mild"):
-            return True, True, Decimal("1.00"), None
-        if mr == "risk_on":
-            return True, True, None, Decimal("1.00")
-        return True, True, None, None
+        return _macro_constraints(self.macro_regime)
 
     def _eval_router(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
@@ -2070,16 +2086,6 @@ class Dual30mV3_BO(Dual30mV3):
 
 
 STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
-    "Baseline_Range_4h": {
-        "factory": RangeStrategy,
-        "exec_timeframe": "4h",
-        "description": "Prior baseline (backtest_soxl_range.py proposed 4h 1x long-only)",
-    },
-    "MTF_SR_Flow_Reversal": {
-        "factory": MTF_SR_Flow_Reversal,
-        "exec_timeframe": "1h",
-        "description": "1h exec + 4h structural S/R & Volume Profile two-way fade + L/S/funding filters",
-    },
     "Regime_Breakout_OI_Trend": {
         "factory": Regime_Breakout_OI_Trend,
         "exec_timeframe": "1h",
@@ -2088,25 +2094,12 @@ STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
     "Dual_Mode_Regime_Router": {
         "factory": Dual_Mode_Regime_Router,
         "exec_timeframe": "30m",
-        "description": "30m exec + 1h momentum + 4h ADX/BB regime router (Range fade vs Trend S/R-flip pullback)",
-    },
-    "Dual30mV3": {
-        "factory": Dual30mV3,
-        "exec_timeframe": "30m",
-        "description": "30m dual-engine bo30 (32-bar breakout) + pb30 (1h EMA20 pullback) with eff_atr=max(atr30,0.65*atr1h)",
-    },
-    "Dual30mV3_BO": {
-        "factory": Dual30mV3_BO,
-        "exec_timeframe": "30m",
-        "description": "30m breakout-only variant of Dual30mV3 (bo30 32-bar breakout, enable_pb30=False)",
+        "description": "30m exec + 1h momentum + 4h ADX/BB regime router (Trend S/R-flip pullback + range/chop avoidance)",
     },
 }
 
 __all__ = [
-    "MTF_SR_Flow_Reversal",
     "Regime_Breakout_OI_Trend",
     "Dual_Mode_Regime_Router",
-    "Dual30mV3",
-    "Dual30mV3_BO",
     "STRATEGY_REGISTRY",
 ]

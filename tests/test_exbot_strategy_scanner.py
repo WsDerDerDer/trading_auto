@@ -86,10 +86,21 @@ def test_bars_from_ohlcv_rows_filters_unclosed_and_dedups() -> None:
 
 
 def test_scanner_config_rejects_unknown_strategy() -> None:
-    with pytest.raises(ValueError, match="未知策略"):
-        StrategyScannerConfig(strategy_name="NonExistentStrategy")
-    with pytest.raises(ValueError, match="generate_entry"):
-        StrategyScannerConfig(strategy_name="Baseline_Range_4h")
+    from strategies.soxl_paradigms import STRATEGY_REGISTRY
+
+    assert set(STRATEGY_REGISTRY.keys()) == {
+        "Regime_Breakout_OI_Trend",
+        "Dual_Mode_Regime_Router",
+    }
+    for bad in (
+        "NonExistentStrategy",
+        "Baseline_Range_4h",
+        "MTF_SR_Flow_Reversal",
+        "Dual30mV3",
+        "Dual30mV3_BO",
+    ):
+        with pytest.raises(ValueError, match="未知策略"):
+            StrategyScannerConfig(strategy_name=bad)
 
 
 @pytest.mark.asyncio
@@ -822,75 +833,43 @@ def test_breakout_signal_snapshot_clean_o1_checklist_gates() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dual30mv3_scanner_registration_floor_atr_and_ceil_leverage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_plan_a_strategy_registration_floor_atr_and_macro_plumbing(
+    tmp_path: Path,
 ) -> None:
-    from exbot.guards import et_to_utc_ms
-    from exbot.intent import ExecutionMode
     from exbot.live import make_live_atr_fn
     from exbot.strategy_scanner import _STRATEGY_SLUGS, _STRATEGY_TIMEFRAMES
-    import exbot.cli as cli_mod
-
-    assert _STRATEGY_SLUGS["Dual30mV3"] == "d30v3"
-    assert _STRATEGY_TIMEFRAMES["Dual30mV3"] == ("30m", "1h", "4h")
-
-    scanner = StrategyScanner(
-        StrategyScannerConfig(
-            strategy_name="Dual30mV3",
-            enable_derivatives=True,
-            execution_mode=ExecutionMode.IOC,
-            trailing_atr_mult=Decimal("2.2"),
-            trailing_activation_atr_mult=Decimal("1.4"),
-        )
-    )
-    ts_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
-    bar = Bar(
-        ts=ts_ms,
-        open=Decimal("29.80"),
-        high=Decimal("30.30"),
-        low=Decimal("29.70"),
-        close=Decimal("30.10"),
-        volume=Decimal("200"),
-        symbol="SOXL/USDT:USDT",
-        timeframe="30m",
-        closed=True,
+    from strategies.soxl_paradigms import (
+        STRATEGY_REGISTRY,
+        Dual_Mode_Regime_Router,
+        Regime_Breakout_OI_Trend,
+        _macro_constraints,
     )
 
-    class _FakeSnap30:
-        def bars(self, tf: str, limit: int = 34) -> List[Bar]:
-            return [bar] * 33
+    assert set(STRATEGY_REGISTRY.keys()) == {
+        "Regime_Breakout_OI_Trend",
+        "Dual_Mode_Regime_Router",
+    }
+    assert STRATEGY_REGISTRY["Regime_Breakout_OI_Trend"]["factory"] is Regime_Breakout_OI_Trend
+    assert STRATEGY_REGISTRY["Dual_Mode_Regime_Router"]["factory"] is Dual_Mode_Regime_Router
+    assert _STRATEGY_SLUGS["Regime_Breakout_OI_Trend"] == "rbot"
+    assert _STRATEGY_SLUGS["Dual_Mode_Regime_Router"] == "dmrr"
+    assert _STRATEGY_TIMEFRAMES["Regime_Breakout_OI_Trend"] == ("1h", "4h")
+    assert _STRATEGY_TIMEFRAMES["Dual_Mode_Regime_Router"] == ("30m", "1h", "4h")
 
-        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
-            if tf == "30m":
-                return {
-                    "volatility": {"atr14": 0.40},
-                    "trend": {"ema20": 29.8, "ema50": 29.2},
-                    "momentum": {"rsi14": 55.0},
-                    "volume": {"vol20": {"ratio": 1.30}},
-                }
-            if tf == "1h":
-                return {
-                    "volatility": {"atr14": 0.90},
-                    "trend": {"ema20": 29.6, "ema50": 29.0},
-                    "momentum": {"rsi14": 54.0},
-                }
-            return {
-                "trend": {"ema20": 29.0, "ema50": 28.5},
-                "momentum": {"rsi14": 52.0, "macd": {"hist": 0.15}},
-                "volatility": {"atr14": 1.4, "atr_pctile": 50.0},
-            }
+    # Verify macro_regime constraints are shared & accepted by Regime_Breakout_OI_Trend
+    assert _macro_constraints("liquidity_squeeze") == (False, True, Decimal("1.00"), Decimal("1.75"))
+    assert _macro_constraints("rate_shock") == (True, True, Decimal("1.00"), None)
+    assert _macro_constraints("risk_on") == (True, True, None, Decimal("1.00"))
+    assert _macro_constraints(None) == (True, True, None, None)
 
-    sig = scanner._compute_signal_snapshot(bar, _FakeSnap30())
-    assert sig["strategy_name"] == "Dual30mV3"
-    assert sig["metrics"]["eff_atr"] == pytest.approx(max(0.40, 0.65 * 0.90))
-    assert len(sig["long_conditions"]) == 8
-    assert len(sig["short_conditions"]) == 8
-    assert "30m通道" in sig["summary_line"]
+    import inspect
+    assert "macro_regime" in inspect.signature(Regime_Breakout_OI_Trend.__init__).parameters
+    assert "macro_regime" in inspect.signature(Dual_Mode_Regime_Router.__init__).parameters
 
     # Test make_live_atr_fn with 1h floor: atr_30m small, atr_1h larger -> 0.65 * atr_1h wins
     class _FakeAtrBackend:
         async def fetch_ohlcv(self, symbol: str, *, timeframe: str = "4h", limit: int = 60) -> List[List[Any]]:
-            # 20 closed + 1 unclosed; 30m range=0.20, 1h range=2.00 -> 0.65*2.00 = 1.30 > 0.20
             rng = 0.20 if timeframe == "30m" else 2.00
             rows = []
             for i in range(21):
@@ -902,7 +881,7 @@ async def test_dual30mv3_scanner_registration_floor_atr_and_ceil_leverage(
     assert eff_atr_dec > Decimal("1.00")
 
 
-def test_cli_watch_ceil_leverage_and_dual30mv3_floor(
+def test_cli_watch_ceil_leverage_for_active_strategy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import exbot.cli as cli_mod
@@ -951,7 +930,7 @@ def test_cli_watch_ceil_leverage_and_dual30mv3_floor(
             "--symbol",
             "SOXL/USDT:USDT",
             "--strategy",
-            "Dual30mV3",
+            "Dual_Mode_Regime_Router",
             "--live",
             "--confirm-live",
             "--interval",
@@ -968,21 +947,11 @@ def test_cli_watch_ceil_leverage_and_dual30mv3_floor(
 
 
 @pytest.mark.asyncio
-async def test_dual30mv3_bo_registration_snapshot_and_activation_plumbing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_active_strategies_activation_plumbing_and_rsi_target_sync(
+    tmp_path: Path,
 ) -> None:
     from exbot.guards import et_to_utc_ms
-    from exbot.strategy_scanner import _STRATEGY_SLUGS, _STRATEGY_TIMEFRAMES
-    from strategies.soxl_paradigms import STRATEGY_REGISTRY, Dual30mV3_BO
-    import exbot.cli as cli_mod
 
-    assert "Dual30mV3_BO" in STRATEGY_REGISTRY
-    assert STRATEGY_REGISTRY["Dual30mV3_BO"]["factory"] is Dual30mV3_BO
-    assert STRATEGY_REGISTRY["Dual30mV3_BO"]["exec_timeframe"] == "30m"
-    assert _STRATEGY_SLUGS["Dual30mV3_BO"] == "d30v3bo"
-    assert _STRATEGY_TIMEFRAMES["Dual30mV3_BO"] == ("30m", "1h", "4h")
-
-    scanner = StrategyScanner(StrategyScannerConfig(strategy_name="Dual30mV3_BO"))
     ts_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
     bar = Bar(
         ts=ts_ms,
@@ -992,40 +961,10 @@ async def test_dual30mv3_bo_registration_snapshot_and_activation_plumbing(
         close=Decimal("30.10"),
         volume=Decimal("200"),
         symbol="SOXL/USDT:USDT",
-        timeframe="30m",
+        timeframe="1h",
         closed=True,
     )
 
-    class _FakeSnap30:
-        def bars(self, tf: str, limit: int = 34) -> List[Bar]:
-            return [bar] * 33
-
-        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
-            if tf == "30m":
-                return {
-                    "volatility": {"atr14": 0.40},
-                    "trend": {"ema20": 29.8, "ema50": 29.2},
-                    "momentum": {"rsi14": 55.0},
-                    "volume": {"vol20": {"ratio": 1.30}},
-                }
-            if tf == "1h":
-                return {
-                    "volatility": {"atr14": 0.90},
-                    "trend": {"ema20": 29.6, "ema50": 29.0},
-                    "momentum": {"rsi14": 54.0},
-                }
-            return {
-                "trend": {"ema20": 29.0, "ema50": 28.5},
-                "momentum": {"rsi14": 52.0, "macd": {"hist": 0.15}},
-                "volatility": {"atr14": 1.4, "atr_pctile": 50.0},
-            }
-
-    sig = scanner._compute_signal_snapshot(bar, _FakeSnap30())
-    assert sig["strategy_name"] == "Dual30mV3_BO"
-    assert len(sig["long_conditions"]) == 8
-    assert "30m通道" in sig["summary_line"]
-
-    # Default trailing_activation_atr_mult plumbing without explicit config
     store = IntentStore(tmp_path / "act_plumb.sqlite")
     runner = ExecutionRunner(
         policy=_policy_20u(allow_live=False),
@@ -1058,15 +997,12 @@ async def test_dual30mv3_bo_registration_snapshot_and_activation_plumbing(
             qty=Decimal("0.50"),
             notional=Decimal("15.05"),
             conviction_score=1.5,
-            conviction_reasons=("dual30m_bo30",),
+            conviction_reasons=("channel_breakout",),
         ),
         equity_before=Decimal("20"),
     )
     for strat_name, expected_act in (
-        ("Dual30mV3", Decimal("1.4")),
-        ("Dual30mV3_BO", Decimal("1.4")),
         ("Dual_Mode_Regime_Router", Decimal("1.5")),
-        ("MTF_SR_Flow_Reversal", Decimal("1.4")),
         ("Regime_Breakout_OI_Trend", Decimal("1.2")),
     ):
         sc = StrategyScanner(StrategyScannerConfig(strategy_name=strat_name))
@@ -1085,7 +1021,7 @@ async def test_dual30mv3_bo_registration_snapshot_and_activation_plumbing(
     # Explicit config override must win
     sc_override = StrategyScanner(
         StrategyScannerConfig(
-            strategy_name="Dual30mV3_BO",
+            strategy_name="Regime_Breakout_OI_Trend",
             trailing_activation_atr_mult=Decimal("2.0"),
         )
     )
@@ -1230,20 +1166,20 @@ async def test_scanner_enforces_cooldown_bars_from_store_closed_positions(
 
     scanner = StrategyScanner(
         StrategyScannerConfig(
-            strategy_name="Dual30mV3_BO",
+            strategy_name="Dual_Mode_Regime_Router",
             symbol="SOXL/USDT:USDT",
             scan_interval_sec=1.0,
         ),
         ohlcv_fn=ohlcv_fn,
     )
 
-    # Patch _eval_dual so that if cooldown did NOT block generate_entry, it would return a valid plan
+    # Patch _eval_router so that if cooldown did NOT block generate_entry, it would return a valid plan
     orig_factory = scanner._factory
 
     def _wrapped_factory(feed: Any, **kwargs: Any) -> Any:
         strat = orig_factory(feed, **kwargs)
 
-        def _force_eval_dual(ctx: Any, bar: Bar, _snap: Any) -> _EntryPlan:
+        def _force_eval_router(ctx: Any, bar: Bar, _snap: Any) -> _EntryPlan:
             entry = bar.close
             sl = (entry - Decimal("1.50")).quantize(Decimal("0.01"))
             return _EntryPlan(
@@ -1265,12 +1201,12 @@ async def test_scanner_enforces_cooldown_bars_from_store_closed_positions(
                     qty=Decimal("0.50"),
                     notional=Decimal("15.00"),
                     conviction_score=2.0,
-                    conviction_reasons=("dual30m_bo30",),
+                    conviction_reasons=("dual_mode_router",),
                 ),
                 equity_before=ctx.equity(),
             )
 
-        monkeypatch.setattr(strat, "_eval_dual", _force_eval_dual)
+        monkeypatch.setattr(strat, "_eval_router", _force_eval_router)
         return strat
 
     monkeypatch.setattr(scanner, "_factory", _wrapped_factory)
@@ -1368,7 +1304,7 @@ async def test_scanner_cooldown_ignores_other_symbols_and_non_closed_intents(
 
     scanner = StrategyScanner(
         StrategyScannerConfig(
-            strategy_name="Dual30mV3_BO",
+            strategy_name="Dual_Mode_Regime_Router",
             symbol="SOXL/USDT:USDT",
             scan_interval_sec=1.0,
         ),
@@ -1381,7 +1317,7 @@ async def test_scanner_cooldown_ignores_other_symbols_and_non_closed_intents(
     def _wrapped_factory(feed: Any, **kwargs: Any) -> Any:
         strat = orig_factory(feed, **kwargs)
 
-        def _force_eval_dual(ctx: Any, bar: Bar, _snap: Any) -> _EntryPlan:
+        def _force_eval_router(ctx: Any, bar: Bar, _snap: Any) -> _EntryPlan:
             entry = bar.close
             sl = (entry - Decimal("1.50")).quantize(Decimal("0.01"))
             return _EntryPlan(
@@ -1403,12 +1339,12 @@ async def test_scanner_cooldown_ignores_other_symbols_and_non_closed_intents(
                     qty=Decimal("0.50"),
                     notional=Decimal("15.00"),
                     conviction_score=2.0,
-                    conviction_reasons=("dual30m_bo30",),
+                    conviction_reasons=("dual_mode_router",),
                 ),
                 equity_before=ctx.equity(),
             )
 
-        monkeypatch.setattr(strat, "_eval_dual", _force_eval_dual)
+        monkeypatch.setattr(strat, "_eval_router", _force_eval_router)
         return strat
 
     monkeypatch.setattr(scanner, "_factory", _wrapped_factory)
