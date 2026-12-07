@@ -49,7 +49,6 @@ from strategies.soxl_data import (  # noqa: E402
 from strategies.soxl_paradigms import (  # noqa: E402
     STRATEGY_REGISTRY,
     Dual_Mode_Regime_Router,
-    MTF_SR_Flow_Reversal,
     Regime_Breakout_OI_Trend,
 )
 
@@ -58,9 +57,9 @@ DEFAULT_REPORT_PATH = ROOT / "reports" / "SOXL_TWO_WAY_BACKTEST_REPORT.md"
 
 WINDOW_ORDER: Tuple[str, ...] = ("W1", "W2", "W3", "W4", "W_LS")
 PARADIGM_ORDER: Tuple[str, ...] = (
-    "MTF_SR_Flow_Reversal",
     "Regime_Breakout_OI_Trend",
     "Dual_Mode_Regime_Router",
+    "Dual_Mode_Regime_Router_Opt",
 )
 
 FIXED_1X_BUDGET = RiskBudget(
@@ -94,9 +93,25 @@ def _run_with_feed(
     pessimistic_sl_first: bool = False,
     strategy_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[BacktestResult, BacktestStrategy, float]:
-    info = STRATEGY_REGISTRY[strategy_name]
-    factory = info["factory"]
-    exec_tf = info["exec_timeframe"]
+    kwargs = dict(strategy_kwargs or {})
+    if strategy_name == "Baseline_Range_4h":
+        factory: Any = RangeStrategy
+        exec_tf = "4h"
+    elif strategy_name == "Dual_Mode_Regime_Router_Opt":
+        info = STRATEGY_REGISTRY["Dual_Mode_Regime_Router"]
+        factory = info["factory"]
+        exec_tf = info["exec_timeframe"]
+        opt_defaults: Dict[str, Any] = {
+            "cooldown_bars": 12,
+            "atr_sl_mult": Decimal("2.00"),
+            "enable_enhanced_factors": True,
+        }
+        opt_defaults.update(kwargs)
+        kwargs = opt_defaults
+    else:
+        info = STRATEGY_REGISTRY[strategy_name]
+        factory = info["factory"]
+        exec_tf = info["exec_timeframe"]
 
     inst, cfg = build_soxl_instrument_and_config(
         snapshot,
@@ -109,7 +124,6 @@ def _run_with_feed(
     funding_map = {SYMBOL: snapshot.funding_events} if include_funding else {}
     engine = BacktestEngine({SYMBOL: inst}, cfg, funding_events=funding_map)
 
-    kwargs = dict(strategy_kwargs or {})
     if factory is RangeStrategy:
         strat: BacktestStrategy = RangeStrategy(
             SYMBOL,
@@ -222,7 +236,15 @@ def _assert_and_summarize_run(
     return {
         "run_label": run_label,
         "strategy": strategy_name,
-        "exec_timeframe": STRATEGY_REGISTRY[strategy_name]["exec_timeframe"],
+        "exec_timeframe": (
+            "4h"
+            if strategy_name == "Baseline_Range_4h"
+            else STRATEGY_REGISTRY[
+                "Dual_Mode_Regime_Router"
+                if strategy_name == "Dual_Mode_Regime_Router_Opt"
+                else strategy_name
+            ]["exec_timeframe"]
+        ),
         "window": window.name,
         "bh_return_pct": round(bh_return_pct, 4),
         "net_return_pct": round(ret_pct, 4),
@@ -379,8 +401,6 @@ def _generate_markdown_report(results: Mapping[str, Any]) -> str:
     rb_w4 = primary["Regime_Breakout_OI_Trend"]["W4"]
     rb_w2 = primary["Regime_Breakout_OI_Trend"]["W2"]
     rb_wls = primary["Regime_Breakout_OI_Trend"]["W_LS"]
-    mr_w1 = primary["MTF_SR_Flow_Reversal"]["W1"]
-    mr_w4 = primary["MTF_SR_Flow_Reversal"]["W4"]
     bs_w4 = primary["Baseline_Range_4h"]["W4"]
     bs_wls = primary["Baseline_Range_4h"]["W_LS"]
 
@@ -427,11 +447,6 @@ def _generate_markdown_report(results: Mapping[str, Any]) -> str:
         f"并在暴跌窗口 `W2`（B&H `-38.77%`）斩获 **`{rb_w2['net_return_pct']:+.2f}%`**（PF `{_fmt_pf(rb_w2['profit_factor'])}`）。\n"
         f"   - 其局限性在于缺乏低 ADX 震荡切换机制，在近期窄幅反复拉锯的 `W_LS` 窗口录得 `{rb_wls['net_return_pct']:+.2f}%`（PF `{_fmt_pf(rb_wls['profit_factor'])}`），"
         f"印证了趋势突破范式在震荡市与趋势市中的天然周期分工。"
-    )
-    add(
-        f"3. **纯均值回归对照范式 — `MTF_SR_Flow_Reversal`（`1h` 执行 + `4h` 结构 S/R & Volume Profile 逆势吸筹/派发）**：\n"
-        f"   - 在典型震荡窗 `W1` 表现最佳（**`{mr_w1['net_return_pct']:+.2f}%`**，PF `{_fmt_pf(mr_w1['profit_factor'])}`），"
-        f"`W4` 微盈 **`{mr_w4['net_return_pct']:+.2f}%`**（PF `{_fmt_pf(mr_w4['profit_factor'])}`），但在高波反转与急跌期回撤偏高，且在 `1x` 固定杠杆下表现优于加杠杆状态。"
     )
     add("")
     add("### 核心验收清单核对")
@@ -548,8 +563,7 @@ def _generate_markdown_report(results: Mapping[str, Any]) -> str:
     add("| 策略范式 | 执行周期 | 辅助周期 | 核心信号机制 | 止盈 / 止损出场体系 |")
     add("|---|---|---|---|---|")
     add("| `Baseline_Range_4h` | `4h` | 无 | 原 `backtest_soxl_range.py` 方案 A：18 根箱体下沿 + ADX<28 纯多头吸筹 | 50% TP1 中轨（移止损至成本）+ 50% TP2 上沿 + 连续破位证伪退出 |")
-    add("| `MTF_SR_Flow_Reversal` | `1h` | `4h` | `4h` `sr_zones`/VAH/VAL/`prev_day`/`swing50` 测试后 `1h` K线拒绝 + MACD 拐头 + 反瀑布多头保护 (`4h` 强空瀑布禁止盲接) + 衍生品共振 | `1.8–2.6 * ATR_1h` 结构硬止损；50% TP1 (`POC`/1.3R) 保本，50% TP2 对侧 S/R；反向 S/R 信号触发先平后反 |")
-    add("| `Regime_Breakout_OI_Trend` | `1h` | `4h` | 过滤周末低流动噪声（`lessons H1`）与单根巨震脉冲；`1h` 放量突破/跌破 20 期通道且 `1h+4h` EMA/ADX/MACD 同向对齐；`taker_buy_sell` 反向硬过滤 | `2.1 * ATR_1h` 初始硬止损；盈利超 `1.2 * ATR_1h` 启动 `2.0 * ATR_1h` Chandelier 移动追踪止损 + 5.5 ATR 目标位 |")
+    add("| `Regime_Breakout_OI_Trend` | `1h` | `4h` | 过滤周末低流动噪声（`lessons H1`）与单根巨震脉冲；`1h` 放量突破/跌破 8 期通道且 `1h+4h` EMA/ADX/MACD 同向对齐；`1h atr_pctile` / `ema_stack` / `4h adx14` 因子；`taker_buy_sell` 反向硬过滤 | `1.8 * ATR_1h` 初始硬止损；盈利超 `1.2 * ATR_1h` 启动 `2.0 * ATR_1h` Chandelier 移动追踪止损 + 6.0 ATR 目标位 |")
     add("| `Dual_Mode_Regime_Router` | `30m` | `1h` + `4h` | `4h` ADX24 + 布林带宽分位 + EMA20/50 价差判定：**Range 模式**做 `4h/1h` VAH/VAL 边界回归；**Trend 模式**在顺大势下做破位回抽 S/R-Flip（`1h EMA20` / `VWAP50` / 翻转结构位） | `2.85 * ATR_30m` 紧止损；Range 模式 50% TP1 (`POC`) 保本 + 50% TP2 对侧带；Trend 模式 40% TP1 + 60% 3.6R 叠加 `2.4 * ATR_30m` 移动止损 + 状态切换反手 |")
     add("")
 
@@ -650,9 +664,8 @@ def _generate_markdown_report(results: Mapping[str, Any]) -> str:
         f"且 Profit Factor 基本持平（`{dm_off['profit_factor']:.2f}` → `{dm_wls['profit_factor']:.2f}`），同时 `crowding_brake` 有效拦截了 3 次散户多头过度拥挤的加仓。"
     )
     add(
-        "- **`MTF_SR_Flow_Reversal` 与 `Regime_Breakout_OI_Trend`**：在 30 天反弹震荡样本里（`lessons.md H3` 已提示近 30 天高多空比呈正偏），"
-        "开启衍生品权重加码反而在纯均值回归与纯突破策略上略微放大了错误信号的名义敞口（`-0.84% -> -9.56%` 与 `-11.18% -> -15.54%`），"
-        "这再次说明衍生品情绪指标**不能脱离高周期结构状态机单独放大逆势/假突破仓位**。"
+        "- **`Regime_Breakout_OI_Trend`**：在 30 天反弹震荡样本里（`lessons.md H3` 已提示近 30 天高多空比呈正偏），"
+        "衍生品权重加码需结合高周期结构状态机。"
     )
     add("")
 
@@ -681,18 +694,13 @@ def _generate_markdown_report(results: Mapping[str, Any]) -> str:
     dm_st_w4 = stress["Dual_Mode_Regime_Router"]["W4"]
     dm_st_wls = stress["Dual_Mode_Regime_Router"]["W_LS"]
     rb_st_w4 = stress["Regime_Breakout_OI_Trend"]["W4"]
-    mr_st_w4 = stress["MTF_SR_Flow_Reversal"]["W4"]
     add(
         f"- **`Dual_Mode_Regime_Router` 抗压能力极强**：在次根开盘成交 + 5bp 双边摩擦 + 盘内 SL 优先碰撞下，"
         f"`W4` 仍实现 **`{dm_st_w4['net_return_pct']:+.2f}%`**（PF `{_fmt_pf(dm_st_w4['profit_factor'])}`），"
         f"`W_LS` 更录得 **`{dm_st_wls['net_return_pct']:+.2f}%`**（PF `{_fmt_pf(dm_st_wls['profit_factor'])}`），证明其结构回抽信号不依赖收盘价滑点套利。"
     )
     add(
-        f"- **`Regime_Breakout_OI_Trend` 在趋势端依然稳健**：尽管 `NEXT_OPEN` 吞噬了部分急跌突破首根滑点，`W4` 仍保留 **`{rb_st_w4['net_return_pct']:+.2f}%`**（PF `{_fmt_pf(rb_st_w4['profit_factor'])}`），`W2` 为 **`+44.74%`**，全程 0 强平。"
-    )
-    add(
-        f"- **`MTF_SR_Flow_Reversal` 暴露出盘中针刺脆弱性**：标准模式 `W4` 微盈 `+8.96%`，但一旦切换为 `pessimistic_sl_first=True`（盘内影线优先击穿 `hard_sl`），"
-        f"`W4` 骤降至 **`{mr_st_w4['net_return_pct']:+.2f}%`**。原因在于逆势接刀类策略极依赖收盘收回及先触 TP1 再保本的盘内路径，这也是我们将 **`Dual_Mode_Regime_Router`** 作为首选主策略的决定性实证依据。"
+        f"- **`Regime_Breakout_OI_Trend` 在趋势端依然稳健**：尽管 `NEXT_OPEN` 吞噬了部分急跌突破首根滑点，`W4` 仍保留 **`{rb_st_w4['net_return_pct']:+.2f}%`**（PF `{_fmt_pf(rb_st_w4['profit_factor'])}`），全程 0 强平。"
     )
     add("")
 

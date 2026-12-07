@@ -1112,6 +1112,62 @@ def test_cli_watch_dual_mode_router_uses_4h_035_atr_floor(
 
 
 @pytest.mark.asyncio
+async def test_scanner_forwards_dmrr_optimized_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = 1_796_611_200_000
+
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        return _make_ohlcv(tf=tf, count=80, end_closed_ms=now_ms)
+
+    store = IntentStore(tmp_path / "dmrr_opt_fwd.sqlite")
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=DryRunBackend(fill_entries_immediately=True),
+        config=RunnerConfig(confirm_live=False),
+    )
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual_Mode_Regime_Router",
+            symbol="SOXL/USDT:USDT",
+            cooldown_bars=12,
+            atr_sl_mult=Decimal("2.00"),
+            enable_enhanced_factors=True,
+            smooth_leverage=True,
+        ),
+        ohlcv_fn=ohlcv_fn,
+    )
+
+    import functools
+
+    captured: Dict[str, Any] = {}
+    orig_factory = scanner._factory
+
+    @functools.wraps(orig_factory)
+    def _spy_factory(feed: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        strat = orig_factory(feed, **kwargs)
+        captured["instance"] = strat
+        return strat
+
+    monkeypatch.setattr(scanner, "_factory", _spy_factory)
+    await scanner.scan_and_submit(runner, now_ms=now_ms)
+    store.close()
+
+    assert captured["cooldown_bars"] == 12
+    assert captured["atr_sl_mult"] == Decimal("2.00")
+    assert captured["enable_enhanced_factors"] is True
+    assert captured["risk_budget"].smooth_leverage is True
+    inst = captured["instance"]
+    assert inst.cooldown_bars == 12
+    assert inst.atr_sl_mult == Decimal("2.00")
+    assert inst.enable_enhanced_factors is True
+    assert inst.risk_budget.smooth_leverage is True
+
+
+@pytest.mark.asyncio
 async def test_scanner_enforces_cooldown_bars_from_store_closed_positions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1410,3 +1466,59 @@ async def test_run_live_daemon_dual_mode_router_uses_4h_035_atr_floor(
     assert seen_atr_kw == [
         {"timeframe": "30m", "floor_timeframe": "4h", "floor_mult": Decimal("0.35")}
     ]
+
+
+@pytest.mark.asyncio
+async def test_scanner_forwards_dmrr_optimized_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = 1_796_611_200_000
+
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        return _make_ohlcv(tf=tf, count=80, end_closed_ms=now_ms)
+
+    store = IntentStore(tmp_path / "dmrr_opt_fwd.sqlite")
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=DryRunBackend(fill_entries_immediately=True),
+        config=RunnerConfig(confirm_live=False),
+    )
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual_Mode_Regime_Router",
+            symbol="SOXL/USDT:USDT",
+            cooldown_bars=12,
+            atr_sl_mult=Decimal("2.00"),
+            enable_enhanced_factors=True,
+            smooth_leverage=True,
+        ),
+        ohlcv_fn=ohlcv_fn,
+    )
+
+    import functools
+
+    captured: Dict[str, Any] = {}
+    orig_factory = scanner._factory
+
+    @functools.wraps(orig_factory)
+    def _spy_factory(feed: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        strat = orig_factory(feed, **kwargs)
+        captured["instance"] = strat
+        return strat
+
+    monkeypatch.setattr(scanner, "_factory", _spy_factory)
+    await scanner.scan_and_submit(runner, now_ms=now_ms)
+    store.close()
+
+    assert captured["cooldown_bars"] == 12
+    assert captured["atr_sl_mult"] == Decimal("2.00")
+    assert captured["enable_enhanced_factors"] is True
+    assert captured["risk_budget"].smooth_leverage is True
+    inst = captured["instance"]
+    assert inst.cooldown_bars == 12
+    assert inst.atr_sl_mult == Decimal("2.00")
+    assert inst.enable_enhanced_factors is True
+    assert inst.risk_budget.smooth_leverage is True

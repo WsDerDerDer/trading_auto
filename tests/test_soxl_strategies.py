@@ -1927,3 +1927,303 @@ def test_smooth_leverage_scaling_monotonic_and_bounded() -> None:
     assert levs[0] == Decimal("1.00")
     assert levs[-1] == Decimal("3.00")
     assert Decimal("1.00") < levs[2] < Decimal("3.00")
+
+
+def test_regime_breakout_smooth_leverage_and_new_factors() -> None:
+    """Verify Regime_Breakout_OI_Trend defaults (smooth_leverage, sl=1.8, tp2=6.0)
+    and new causal factors (atr_pctile_1h, 1h ema_stack, 4h adx_strong).
+    """
+    from exbot.guards import et_to_utc_ms
+    from strategies.soxl_paradigms import Regime_Breakout_OI_Trend
+
+    regular_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+
+    class _FactorSnap:
+        def __init__(self, *, atr_pctile: float, ema_stack: str, adx4: float) -> None:
+            self._atr_pctile = atr_pctile
+            self._ema_stack = ema_stack
+            self._adx4 = adx4
+
+        def bars(self, tf: str, limit: int = 25) -> List[Bar]:
+            prior = [
+                Bar(
+                    ts=regular_ms - (21 - i) * 3_600_000,
+                    open=Decimal("29.40"),
+                    high=Decimal("29.80"),
+                    low=Decimal("29.00"),
+                    close=Decimal("29.50"),
+                    volume=Decimal("100"),
+                    symbol="SOXL/USDT:USDT",
+                    timeframe="1h",
+                    closed=True,
+                )
+                for i in range(20)
+            ]
+            cur = Bar(
+                ts=regular_ms,
+                open=Decimal("29.30"),
+                high=Decimal("29.40"),
+                low=Decimal("28.70"),
+                close=Decimal("28.80"),
+                volume=Decimal("200"),
+                symbol="SOXL/USDT:USDT",
+                timeframe="1h",
+                closed=True,
+            )
+            return prior + [cur]
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "1h":
+                return {
+                    "volatility": {"atr14": 0.60, "atr_pctile": self._atr_pctile},
+                    "volume": {"vol20": {"ratio": 1.20}},
+                    "trend": {
+                        "ema20": 29.1,
+                        "ema50": 29.6,
+                        "ema_stack": self._ema_stack,
+                        "adx14": {"adx": 24.0, "di_plus": 14.0, "di_minus": 28.0},
+                    },
+                    "momentum": {"rsi14": 42.0},
+                }
+            return {
+                "trend": {
+                    "ema20": 29.8,
+                    "ema50": 29.0,
+                    "adx14": {"adx": self._adx4, "di_plus": 15.0, "di_minus": 26.0},
+                },
+                "momentum": {"rsi14": 42.0, "macd": {"hist": -0.2}},
+            }
+
+        def taker_buy_sell_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def global_account_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def funding_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def top_position_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def oi_quote_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeCtx:
+        def equity(self) -> Decimal:
+            return Decimal("1000")
+
+        class _Inst:
+            precision = MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        instrument = _Inst()
+        broker = type("_B", (), {"_inst": staticmethod(lambda _s: _FakeCtx.instrument)})()
+
+    strat = Regime_Breakout_OI_Trend(None)  # type: ignore[arg-type]
+    assert strat.risk_budget.smooth_leverage is True
+    assert strat.sl_atr_mult == Decimal("1.80")
+    assert strat.tp2_atr_mult == Decimal("6.00")
+
+    snap_strong = _FactorSnap(atr_pctile=30.0, ema_stack="bear_stack", adx4=28.0)
+    bar = snap_strong.bars("1h")[-1]
+    plan_strong = strat.generate_entry(_FakeCtx(), bar, snap_strong)  # type: ignore[arg-type]
+    assert plan_strong is not None
+    assert "low_atr_pctile" in plan_strong.sizing.conviction_reasons
+    assert "1h_bear_stack" in plan_strong.sizing.conviction_reasons
+    assert "4h_adx_strong" in plan_strong.sizing.conviction_reasons
+    # sl = 28.80 + 1.80 * 0.60 = 29.88
+    assert plan_strong.hard_sl == Decimal("29.88")
+
+    snap_weak = _FactorSnap(atr_pctile=85.0, ema_stack="tangled", adx4=20.0)
+    plan_weak = strat.generate_entry(_FakeCtx(), bar, snap_weak)  # type: ignore[arg-type]
+    assert plan_weak is not None
+    assert "high_atr_pctile_brake" in plan_weak.sizing.conviction_reasons
+    assert plan_strong.sizing.conviction_score > plan_weak.sizing.conviction_score
+    assert plan_strong.sizing.actual_entry_leverage > plan_weak.sizing.actual_entry_leverage
+
+
+def test_dual_mode_router_enhanced_factors_and_opt_params() -> None:
+    """Verify Dual_Mode_Regime_Router enhanced factors & optimized SL/cooldown params."""
+    from exbot.guards import et_to_utc_ms
+    from strategies.soxl_paradigms import Dual_Mode_Regime_Router
+
+    regular_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+
+    class _DMFakeSnap:
+        def __init__(self, *, atr_pctile: float, adx4: float) -> None:
+            self._atr_pctile = atr_pctile
+            self._adx4 = adx4
+
+        def bars(self, tf: str, limit: int = 34) -> List[Bar]:
+            if tf == "30m":
+                return [
+                    Bar(ts=regular_ms - 1_800_000, open=Decimal("30.0"), high=Decimal("30.5"), low=Decimal("29.5"), close=Decimal("30.2"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="30m", closed=True),
+                    Bar(ts=regular_ms, open=Decimal("30.0"), high=Decimal("30.6"), low=Decimal("29.4"), close=Decimal("30.5"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="30m", closed=True),
+                ]
+            return [
+                Bar(ts=regular_ms - 14_400_000, open=Decimal("30"), high=Decimal("31"), low=Decimal("29"), close=Decimal("30"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="4h", closed=True),
+            ]
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "30m":
+                return {"volatility": {"atr14": 0.40}, "momentum": {"rsi14": 55.0}}
+            if tf == "1h":
+                return {
+                    "last_ts": regular_ms,
+                    "trend": {"ema20": 30.2, "ema50": 29.8},
+                    "momentum": {"rsi14": 55.0, "macd": {"hist": 0.2}},
+                    "volatility": {"atr_pctile": self._atr_pctile},
+                    "volume": {"vwap50": 30.0},
+                    "levels": {},
+                }
+            return {
+                "last_ts": regular_ms,
+                "trend": {"ema20": 31.5, "ema50": 29.0, "adx14": {"adx": self._adx4, "di_plus": 25.0, "di_minus": 15.0}},
+                "volatility": {"atr14": 1.20, "bandwidth_pctile": 50.0},
+                "momentum": {"rsi14": 52.0, "macd": {"hist": 0.3}},
+                "levels": {},
+                "volume": {},
+            }
+
+        def global_account_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def funding_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def top_position_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def taker_buy_sell_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def oi_quote_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeCtx:
+        def equity(self) -> Decimal:
+            return Decimal("1000")
+
+        class _Inst:
+            precision = MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        instrument = _Inst()
+        broker = type("_B", (), {"_inst": staticmethod(lambda _s: _FakeCtx.instrument)})()
+
+    strat = Dual_Mode_Regime_Router(
+        None,  # type: ignore[arg-type]
+        cooldown_bars=12,
+        atr_sl_mult=Decimal("2.00"),
+        enable_enhanced_factors=True,
+    )
+    strat._prev_rsi_30m = 44.0
+    bar = _DMFakeSnap(atr_pctile=35.0, adx4=28.0).bars("30m")[-1]
+    plan_hi = strat.generate_entry(_FakeCtx(), bar, _DMFakeSnap(atr_pctile=35.0, adx4=28.0))  # type: ignore[arg-type]
+    plan_lo = strat.generate_entry(_FakeCtx(), bar, _DMFakeSnap(atr_pctile=85.0, adx4=24.0))  # type: ignore[arg-type]
+    assert plan_hi is not None and plan_lo is not None
+    assert "low_atr_pctile" in plan_hi.sizing.conviction_reasons
+    assert "4h_adx_strong" in plan_hi.sizing.conviction_reasons
+    assert "high_atr_pctile_brake" in plan_lo.sizing.conviction_reasons
+    assert plan_hi.sizing.conviction_score > plan_lo.sizing.conviction_score
+    # eff_atr_30 = max(0.40, 0.35 * 1.20) = 0.42 -> sl = 30.50 - 2.00 * 0.42 = 29.66
+    assert plan_hi.hard_sl == Decimal("29.66")
+
+
+def test_dual_mode_router_range_mode_enhanced_factors() -> None:
+    """Verify enable_enhanced_factors also applies in Dual_Mode_Regime_Router Range Mode."""
+    from exbot.guards import et_to_utc_ms
+    from strategies.soxl_paradigms import Dual_Mode_Regime_Router
+
+    regular_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+
+    class _RangeFakeSnap:
+        def __init__(self, *, atr_pctile: float) -> None:
+            self._atr_pctile = atr_pctile
+
+        def bars(self, tf: str, limit: int = 34) -> List[Bar]:
+            if tf == "30m":
+                return [
+                    Bar(ts=regular_ms - 1_800_000, open=Decimal("30.3"), high=Decimal("30.4"), low=Decimal("29.8"), close=Decimal("30.0"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="30m", closed=True),
+                    Bar(ts=regular_ms, open=Decimal("29.9"), high=Decimal("30.4"), low=Decimal("29.7"), close=Decimal("30.3"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="30m", closed=True),
+                ]
+            return [
+                Bar(ts=regular_ms - 14_400_000, open=Decimal("30.0"), high=Decimal("30.8"), low=Decimal("29.9"), close=Decimal("30.2"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="4h", closed=True),
+            ]
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "30m":
+                return {"volatility": {"atr14": 0.40}, "momentum": {"rsi14": 34.0}}
+            if tf == "1h":
+                return {
+                    "last_ts": regular_ms,
+                    "trend": {"ema20": 30.2, "ema50": 30.1},
+                    "momentum": {"rsi14": 40.0, "macd": {"hist": 0.1}},
+                    "volatility": {"atr_pctile": self._atr_pctile},
+                    "volume": {"vwap50": 30.2},
+                    "levels": {"vp": {"poc": 30.8, "vah": 31.5, "val": 30.0}},
+                }
+            return {
+                "last_ts": regular_ms,
+                "trend": {"ema20": 30.2, "ema50": 30.1, "adx14": {"adx": 18.0, "di_plus": 16.0, "di_minus": 15.0}},
+                "volatility": {"atr14": 1.00, "bandwidth_pctile": 40.0},
+                "momentum": {"rsi14": 38.0, "macd": {"hist": 0.1}},
+                "levels": {
+                    "sr_zones": {"support": [{"price": 30.0}], "resistance": [{"price": 31.5}]},
+                    "vp": {"poc": 30.8, "vah": 31.5, "val": 30.0},
+                },
+                "volume": {},
+            }
+
+        def global_account_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def funding_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def top_position_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def taker_buy_sell_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def oi_quote_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeCtx:
+        def equity(self) -> Decimal:
+            return Decimal("1000")
+
+        class _Inst:
+            precision = MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        instrument = _Inst()
+        broker = type("_B", (), {"_inst": staticmethod(lambda _s: _FakeCtx.instrument)})()
+
+    strat = Dual_Mode_Regime_Router(
+        None,  # type: ignore[arg-type]
+        enable_range_fade=True,
+        enable_enhanced_factors=True,
+        atr_sl_mult=Decimal("2.00"),
+    )
+    bar = _RangeFakeSnap(atr_pctile=35.0).bars("30m")[-1]
+    plan_hi = strat.generate_entry(_FakeCtx(), bar, _RangeFakeSnap(atr_pctile=35.0))  # type: ignore[arg-type]
+    plan_lo = strat.generate_entry(_FakeCtx(), bar, _RangeFakeSnap(atr_pctile=85.0))  # type: ignore[arg-type]
+    assert plan_hi is not None and plan_lo is not None
+    assert "low_atr_pctile" in plan_hi.sizing.conviction_reasons
+    assert "high_atr_pctile_brake" in plan_lo.sizing.conviction_reasons
+    assert plan_hi.sizing.conviction_score > plan_lo.sizing.conviction_score

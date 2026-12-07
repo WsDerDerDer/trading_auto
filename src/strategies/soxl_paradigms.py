@@ -397,6 +397,7 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
     """
 
     exec_timeframe = "1h"
+    macro_regime: Optional[str] = None
 
     def __init__(
         self,
@@ -817,6 +818,9 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
     """
 
     exec_timeframe = "1h"
+    macro_regime: Optional[str] = None
+    sl_atr_mult: Decimal = Decimal("1.80")
+    tp2_atr_mult: Decimal = Decimal("6.00")
 
     def __init__(
         self,
@@ -826,9 +830,11 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
         eval_start_ts: int = 0,
         eval_end_decision_ts: Optional[int] = None,
         pessimistic_sl_first: bool = False,
-        risk_budget: RiskBudget = RiskBudget(),
+        risk_budget: RiskBudget = RiskBudget(smooth_leverage=True),
         channel_bars: int = 8,
         cooldown_bars: int = 4,
+        sl_atr_mult: Decimal = Decimal("1.80"),
+        tp2_atr_mult: Decimal = Decimal("6.00"),
         macro_regime: Optional[str] = None,
         execution_guard: Optional[Any] = None,
         exchange_stop_loss: bool = False,
@@ -845,6 +851,8 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
         )
         self.channel_bars = channel_bars
         self.cooldown_bars = cooldown_bars
+        self.sl_atr_mult = sl_atr_mult
+        self.tp2_atr_mult = tp2_atr_mult
         self.macro_regime = macro_regime.lower().strip() if macro_regime else None
         self._peak_price: Optional[Decimal] = None
         self._trough_price: Optional[Decimal] = None
@@ -899,6 +907,8 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             return None
 
         vol_ratio = vol20_1h.get("ratio") or 1.0
+        atr_pctile_1h = (t1.get("volatility") or {}).get("atr_pctile")
+        ema_stack_1h = tr1.get("ema_stack")
         atr_dec = Decimal(str(atr_1h))
         prec = self._precision(ctx)
         tick = prec.price_tick
@@ -940,9 +950,22 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             if vol_ratio >= 1.35:
                 score += 0.30
                 reasons.append("volume_expansion")
+            if atr_pctile_1h is not None:
+                if atr_pctile_1h <= 45.0:
+                    score += 0.35
+                    reasons.append("low_atr_pctile")
+                elif atr_pctile_1h >= 75.0:
+                    score -= 0.45
+                    reasons.append("high_atr_pctile_brake")
+            if ema_stack_1h == "bear_stack":
+                score += 0.30
+                reasons.append("1h_bear_stack")
+            if adx4 is not None and adx4 >= 25.0:
+                score += 0.25
+                reasons.append("4h_adx_strong")
 
-            hard_sl = _q(bar.close + Decimal("2.1") * atr_dec, tick)
-            tp2 = _q(max(bar.close - Decimal("5.5") * atr_dec, Decimal("0.05")), tick)
+            hard_sl = _q(bar.close + self.sl_atr_mult * atr_dec, tick)
+            tp2 = _q(max(bar.close - self.tp2_atr_mult * atr_dec, Decimal("0.05")), tick)
             sizing = compute_dynamic_sizing(
                 side=Side.SELL,
                 ref_entry=bar.close,
@@ -1006,9 +1029,22 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             if vol_ratio >= 1.35:
                 score += 0.30
                 reasons.append("volume_expansion")
+            if atr_pctile_1h is not None:
+                if atr_pctile_1h <= 45.0:
+                    score += 0.35
+                    reasons.append("low_atr_pctile")
+                elif atr_pctile_1h >= 75.0:
+                    score -= 0.45
+                    reasons.append("high_atr_pctile_brake")
+            if ema_stack_1h == "bull_stack":
+                score += 0.30
+                reasons.append("1h_bull_stack")
+            if adx4 is not None and adx4 >= 25.0:
+                score += 0.25
+                reasons.append("4h_adx_strong")
 
-            hard_sl = _q(bar.close - Decimal("2.1") * atr_dec, tick)
-            tp2 = _q(bar.close + Decimal("5.5") * atr_dec, tick)
+            hard_sl = _q(bar.close - self.sl_atr_mult * atr_dec, tick)
+            tp2 = _q(bar.close + self.tp2_atr_mult * atr_dec, tick)
             sizing = compute_dynamic_sizing(
                 side=Side.BUY,
                 ref_entry=bar.close,
@@ -1107,6 +1143,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
     """
 
     exec_timeframe = "30m"
+    macro_regime: Optional[str] = None
 
     def __init__(
         self,
@@ -1120,6 +1157,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         cooldown_bars: int = 6,
         atr_sl_mult: Decimal = Decimal("2.40"),
         enable_range_fade: bool = False,
+        enable_enhanced_factors: bool = False,
         execution_guard: Optional[Any] = None,
         exchange_stop_loss: bool = False,
         macro_regime: Optional[str] = None,
@@ -1137,6 +1175,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         self.cooldown_bars = cooldown_bars
         self.atr_sl_mult = atr_sl_mult
         self.enable_range_fade = enable_range_fade
+        self.enable_enhanced_factors = enable_enhanced_factors
         self.macro_regime = macro_regime.lower().strip() if macro_regime else None
         self._peak_price: Optional[Decimal] = None
         self._trough_price: Optional[Decimal] = None
@@ -1180,7 +1219,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         e50_30 = tr30.get("ema50")
         vol_ratio_30 = ((t30.get("volume") or {}).get("vol20") or {}).get("ratio") or 1.0
 
-        t1 = snap.technicals("1h", groups=["trend", "momentum", "volume", "levels"])
+        t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume", "levels"])
         t4 = snap.technicals("4h")
         if not t1 or not t4:
             return None
@@ -1211,6 +1250,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         e20_1 = tr1.get("ema20")
         e50_1 = tr1.get("ema50")
         vwap_1 = (t1.get("volume") or {}).get("vwap50")
+        atr_pctile_1h = (t1.get("volatility") or {}).get("atr_pctile")
 
         close_f = float(bar.close)
         cluster_tol = (0.04 * atr_4h) if atr_4h > 0 else (0.15 * atr_30)
@@ -1279,6 +1319,16 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.BUY, tf="1h")
                             score = 1.05 + d_bonus
                             reasons = ["range_mode_long_fade"] + d_reasons + (["sr_strong_wick"] if strong_wick else [])
+                            if getattr(self, "enable_enhanced_factors", False):
+                                if atr_pctile_1h is not None:
+                                    if atr_pctile_1h <= 45.0:
+                                        score += 0.30
+                                        reasons.append("low_atr_pctile")
+                                    elif atr_pctile_1h >= 75.0:
+                                        score -= 0.45
+                                        reasons.append("high_atr_pctile_brake")
+                                if strong_wick:
+                                    score += 0.25
 
                             hard_sl = _q(bar.close - sl_m * atr_dec, tick)
                             risk_f = float(bar.close - hard_sl)
@@ -1337,6 +1387,16 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.SELL, tf="1h")
                             score = 1.05 + d_bonus
                             reasons = ["range_mode_short_fade"] + d_reasons + (["sr_strong_wick"] if strong_wick else [])
+                            if getattr(self, "enable_enhanced_factors", False):
+                                if atr_pctile_1h is not None:
+                                    if atr_pctile_1h <= 45.0:
+                                        score += 0.30
+                                        reasons.append("low_atr_pctile")
+                                    elif atr_pctile_1h >= 75.0:
+                                        score -= 0.45
+                                        reasons.append("high_atr_pctile_brake")
+                                if strong_wick:
+                                    score += 0.25
 
                             hard_sl = _q(bar.close + sl_m * atr_dec, tick)
                             risk_f = float(hard_sl - bar.close)
@@ -1436,6 +1496,19 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                     if e20_1 is not None and e50_1 is not None and e20_1 < e50_1:
                         score += 0.35
                         reasons.append("1h_ema_bear")
+                    if getattr(self, "enable_enhanced_factors", False):
+                        if atr_pctile_1h is not None:
+                            if atr_pctile_1h <= 45.0:
+                                score += 0.30
+                                reasons.append("low_atr_pctile")
+                            elif atr_pctile_1h >= 75.0:
+                                score -= 0.45
+                                reasons.append("high_atr_pctile_brake")
+                        if adx4 is not None and adx4 >= 26.0:
+                            score += 0.25
+                            reasons.append("4h_adx_strong")
+                        if strong_wick:
+                            score += 0.25
 
                     target_lev: Optional[Decimal] = None
                     for cap in (macro_short_cap, chop_cap):
@@ -1514,6 +1587,19 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                     if e20_1 is not None and e50_1 is not None and e20_1 > e50_1:
                         score += 0.35
                         reasons.append("1h_ema_bull")
+                    if getattr(self, "enable_enhanced_factors", False):
+                        if atr_pctile_1h is not None:
+                            if atr_pctile_1h <= 45.0:
+                                score += 0.30
+                                reasons.append("low_atr_pctile")
+                            elif atr_pctile_1h >= 75.0:
+                                score -= 0.45
+                                reasons.append("high_atr_pctile_brake")
+                        if adx4 is not None and adx4 >= 26.0:
+                            score += 0.25
+                            reasons.append("4h_adx_strong")
+                        if strong_wick:
+                            score += 0.25
 
                     target_lev = None
                     for cap in (macro_long_cap, chop_cap):
@@ -1637,6 +1723,7 @@ class Dual30mV3(SOXLBaseStrategy):
     """
 
     exec_timeframe = "30m"
+    macro_regime: Optional[str] = None
 
     def __init__(
         self,
