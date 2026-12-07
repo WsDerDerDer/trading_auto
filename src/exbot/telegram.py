@@ -44,6 +44,8 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "pause", "description": "手动暂停监控与新单提交"},
     {"command": "resume", "description": "手动恢复运行与轮询对账"},
     {"command": "autoscan", "description": "开关或查看自动策略扫盘"},
+    {"command": "datastatus", "description": "查看 SOXL/QQQ 数据归档状态"},
+    {"command": "collect", "description": "立即手动执行一次数据归集"},
     {"command": "help", "description": "显示控制指令说明"},
 )
 
@@ -690,6 +692,10 @@ class TelegramBotController:
                 {"text": "🔍 立即对账", "callback_data": "menu:reconcile"},
             ],
             [
+                {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
+                {"text": "🔄 手动收集", "callback_data": "action:collect_now"},
+            ],
+            [
                 toggle_btn,
                 {"text": "❓ 指令帮助", "callback_data": "menu:help"},
             ],
@@ -898,6 +904,76 @@ class TelegramBotController:
         }
         return "\n".join(lines), markup
 
+    @classmethod
+    def _build_data_status_view(cls, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        collector = getattr(runner, "data_collector", None)
+        cov: Optional[Dict[str, Any]] = None
+        if collector is not None and hasattr(collector, "store") and hasattr(collector.store, "get_coverage_summary"):
+            try:
+                cov = collector.store.get_coverage_summary()
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    f"🚨 读取数据集状态失败: {exc}",
+                    {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+                )
+        else:
+            try:
+                from strategies.soxl_collector import DEFAULT_ARCHIVE_DB_PATH, SOXLArchiveStore
+
+                if DEFAULT_ARCHIVE_DB_PATH.exists():
+                    with SOXLArchiveStore(DEFAULT_ARCHIVE_DB_PATH) as tmp_store:
+                        cov = tmp_store.get_coverage_summary()
+            except Exception:
+                cov = None
+
+        if cov is None:
+            return (
+                "ℹ️ 当前未挂载数据归集器，且默认归档库不存在。",
+                {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+            )
+
+        lines = [f"🗄️ 数据集合状态\n- 库路径: {cov.get('db_path', '-')}"]
+        sections = (
+            ("klines", "K线"),
+            ("funding_rates", "资金费"),
+            ("open_interest", "OI"),
+            ("long_short_ratios", "多空比"),
+            ("taker_buy_sell", "主动买卖"),
+            ("market_snapshots", "盘口快照"),
+        )
+        total_series = 0
+        total_gaps = 0
+        for key, label in sections:
+            rows = cov.get(key) or []
+            total_series += len(rows)
+            sec_rows = sum(int(r.get("count") or 0) for r in rows)
+            sec_gaps = sum(int(r.get("internal_gap_count") or 0) for r in rows)
+            total_gaps += sec_gaps
+            last_iso = max((str(r.get("last_iso") or "") for r in rows), default="-")
+            gap_tag = f" ⚠️gaps={sec_gaps}" if sec_gaps > 0 else " ✅gaps=0"
+            if key == "market_snapshots":
+                gap_tag = ""
+            lines.append(f"- {label}: {len(rows)} 序列 | {sec_rows} 行 | 最新 {last_iso}{gap_tag}")
+
+        lines.append(f"- 汇总: {total_series} 序列 | 总内部缺口 {total_gaps}")
+        runs = cov.get("recent_runs") or []
+        if runs:
+            r0 = runs[0]
+            lines.append(
+                f"- 最近归集: #{r0.get('id')} {r0.get('started_iso')} "
+                f"status={r0.get('status')} rows={r0.get('rows_upserted')} gaps_filled={r0.get('gaps_filled')}"
+            )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 刷新状态", "callback_data": "menu:data_status"},
+                    {"text": "📥 手动收集", "callback_data": "action:collect_now"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
+        return "\n".join(lines), markup
+
     @staticmethod
     def _build_help_view() -> Tuple[str, Dict[str, Any]]:
         text = (
@@ -910,6 +986,8 @@ class TelegramBotController:
             "/pause - 手动暂停监控与新单\n"
             "/resume - 手动恢复运行\n"
             "/autoscan [on|off] - 开关或查看自动策略扫盘\n"
+            "/datastatus - 查看 SOXL/QQQ 数据归档状态\n"
+            "/collect - 立即手动执行一次数据归集\n"
             "/cancel <intent_id> - 撤销指定意图挂单\n"
             "/exit <intent_id> - 市价强平指定活跃意图\n"
             "/panic - 暂停并全撤/强平所有在途意图（需二次确认）\n"
@@ -1199,6 +1277,26 @@ class TelegramBotController:
             }
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
+        if cmd == "/datastatus":
+            reply, markup = self._build_data_status_view(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/collect":
+            trigger_fn = getattr(runner, "trigger_data_collection", None)
+            if callable(trigger_fn):
+                _started, reply = trigger_fn()
+            else:
+                reply = "ℹ️ 当前 runner 不支持手动数据归集。"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
         if cmd == "/help":
             reply, markup = self._build_help_view()
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
@@ -1249,6 +1347,25 @@ class TelegramBotController:
         elif data == "menu:reconcile":
             reply, markup = await self._run_reconcile_view(runner)
             cb_notice = "对账完成"
+        elif data == "menu:data_status":
+            reply, markup = self._build_data_status_view(runner)
+            cb_notice = "数据集状态已刷新"
+        elif data == "action:collect_now":
+            trigger_fn = getattr(runner, "trigger_data_collection", None)
+            if callable(trigger_fn):
+                started, reply = trigger_fn()
+                cb_notice = "已启动手动收集" if started else "正在收集中"
+            else:
+                reply = "ℹ️ 当前 runner 不支持手动数据归集。"
+                cb_notice = "不支持"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
         elif data == "menu:help":
             reply, markup = self._build_help_view()
             cb_notice = "帮助"

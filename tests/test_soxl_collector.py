@@ -716,3 +716,99 @@ def test_multi_asset_soxl_and_qqq_collection() -> None:
         assert "QQQ" in seen_okx_ccy
         assert len(store.query_klines(symbol="SOXL/USDT:USDT", timeframe="1h")) == 3
         assert len(store.query_klines(symbol="QQQ/USDT:USDT", timeframe="1h")) == 3
+
+
+def test_telegram_menu_data_status_and_manual_collect() -> None:
+    import asyncio
+    from exbot.cli import _default_policy
+    from exbot.runner import DryRunBackend, ExecutionRunner, RunnerConfig
+    from exbot.store import IntentStore
+    from exbot.telegram import TelegramBotController, TelegramConfig, TelegramNotifier
+
+    sent: List[Tuple[str, str]] = []
+
+    def _send_fn(chat_id: str, text: str) -> None:
+        sent.append((chat_id, text))
+
+    def _edit_fn(_cid: str, _mid: int, _txt: str, _mk: Any) -> None:
+        return None
+
+    def _answer_cb_fn(_cqid: str, _txt: Optional[str], _alert: bool) -> None:
+        return None
+
+    t0 = parse_utc_ms("2026-12-06T00:00:00Z")
+
+    async def _run() -> None:
+        with SOXLArchiveStore(":memory:") as archive:
+            archive.upsert_klines(
+                exchange=BINANCE_EXCHANGE,
+                symbol=BINANCE_SYMBOL,
+                timeframe="1h",
+                rows=_gen_klines(t0, t0 + 2 * HOUR_MS, "1h"),
+                collected_ts=t0 + 2 * HOUR_MS,
+            )
+            calls: List[int] = []
+
+            class _FakeCollector:
+                store = archive
+
+                def collect_once(self) -> Dict[str, Any]:
+                    calls.append(1)
+                    return {
+                        "status": "ok",
+                        "rows_upserted": 12,
+                        "gaps_filled": 0,
+                        "succeeded_streams": 89,
+                        "attempted_streams": 89,
+                        "error_count": 0,
+                    }
+
+            cfg = TelegramConfig(bot_token="123:abc", chat_id="1001")
+            notifier = TelegramNotifier(
+                cfg,
+                send_fn=_send_fn,
+                edit_fn=_edit_fn,
+                answer_cb_fn=_answer_cb_fn,
+            )
+            ctrl = TelegramBotController(cfg, notifier=notifier)
+            intent_store = IntentStore(":memory:")
+            try:
+                runner = ExecutionRunner(
+                    policy=_default_policy(),
+                    store=intent_store,
+                    backend=DryRunBackend(),
+                    config=RunnerConfig(confirm_live=False),
+                    notifier=notifier,
+                )
+                runner._data_collector = _FakeCollector()
+
+                _menu_text, menu_markup = ctrl.build_main_menu(runner)
+                cbs = [
+                    btn["callback_data"]
+                    for row in menu_markup["inline_keyboard"]
+                    for btn in row
+                ]
+                assert "menu:data_status" in cbs
+                assert "action:collect_now" in cbs
+
+                status_reply = await ctrl.handle_command(runner, "1001", "/datastatus")
+                assert status_reply is not None
+                assert "数据集合状态" in status_reply
+                assert "K线" in status_reply
+
+                cb_reply = await ctrl.handle_callback(
+                    runner,
+                    "1001",
+                    1,
+                    "action:collect_now",
+                    callback_query_id="cq1",
+                )
+                assert cb_reply is not None
+                assert "手动数据归集" in cb_reply
+                await asyncio.gather(*list(runner._manual_collect_tasks))
+                assert len(calls) == 1
+                assert any("data_collection" in txt for _cid, txt in sent)
+            finally:
+                intent_store.close()
+
+    asyncio.run(_run())

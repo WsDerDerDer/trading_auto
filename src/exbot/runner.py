@@ -720,10 +720,68 @@ class ExecutionRunner:
         self._paused: bool = bool(paused)
         self._inflight_intents: Set[str] = set()
         self._strategy_scanner: Optional[Any] = None
+        self._data_collector: Optional[Any] = None
+        self._collect_lock: Optional[asyncio.Lock] = None
+        self._manual_collect_tasks: Set[asyncio.Task[Any]] = set()
 
     @property
     def strategy_scanner(self) -> Optional[Any]:
         return self._strategy_scanner
+
+    @property
+    def data_collector(self) -> Optional[Any]:
+        return self._data_collector
+
+    async def _run_collect_and_notify(self, collector: Any) -> Optional[Dict[str, Any]]:
+        collect_fn = getattr(collector, "collect_once", None)
+        if not callable(collect_fn):
+            return None
+        if self._collect_lock is None:
+            self._collect_lock = asyncio.Lock()
+        async with self._collect_lock:
+            try:
+                res = await asyncio.to_thread(collect_fn)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                try:
+                    await self._notify("error", "数据归集失败", {"error": str(exc)})
+                except Exception:
+                    pass
+                return None
+            if isinstance(res, dict):
+                status = str(res.get("status") or "ok")
+                err_cnt = int(res.get("error_count") or 0)
+                details: Dict[str, Any] = {
+                    "status": status,
+                    "rows_upserted": res.get("rows_upserted", 0),
+                    "gaps_filled": res.get("gaps_filled", 0),
+                    "streams": f"{res.get('succeeded_streams', 0)}/{res.get('attempted_streams', 0)}",
+                }
+                if err_cnt > 0:
+                    details["error_count"] = err_cnt
+                try:
+                    await self._notify(
+                        "data_collection" if status == "ok" else "reconcile_issues",
+                        "SOXL/QQQ 数据归集完成" if status == "ok" else "SOXL/QQQ 数据归集部分异常",
+                        details,
+                    )
+                except Exception:
+                    pass
+                return res
+            return None
+
+    def trigger_data_collection(self) -> Tuple[bool, str]:
+        """在后台触发一次手动数据归集，不阻塞事件循环。"""
+        collector = self._data_collector
+        if collector is None or not callable(getattr(collector, "collect_once", None)):
+            return False, "ℹ️ 当前未挂载数据归集器。"
+        if self._collect_lock is not None and self._collect_lock.locked():
+            return False, "⏳ 数据归集正在进行中，请稍候（完成后将推送通知）。"
+        task = asyncio.create_task(self._run_collect_and_notify(collector))
+        self._manual_collect_tasks.add(task)
+        task.add_done_callback(self._manual_collect_tasks.discard)
+        return True, "🔄 已在后台启动手动数据归集（SOXL + QQQ），完成后将通过 Telegram 推送结果。"
 
     @property
     def paused(self) -> bool:
@@ -2606,6 +2664,8 @@ class ExecutionRunner:
         last_issue_notify_ms: int = 0
         if strategy_scanner is not None:
             self._strategy_scanner = strategy_scanner
+        if data_collector is not None:
+            self._data_collector = data_collector
         tg_stop_event = stop_event or asyncio.Event()
         tg_task: Optional[asyncio.Task[Any]] = None
         if telegram_controller is not None:
@@ -2618,38 +2678,6 @@ class ExecutionRunner:
             if callable(collect_fn):
                 daily_hm = _parse_daily_hhmm(collect_daily_time) if collect_daily_time else None
                 interval_s = max(1.0, float(collect_interval_sec))
-
-                async def _run_collect_and_notify() -> None:
-                    try:
-                        res = await asyncio.to_thread(collect_fn)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        # 数据归集异常不得影响主交易/风控循环
-                        try:
-                            await self._notify("error", "数据归集失败", {"error": str(exc)})
-                        except Exception:
-                            pass
-                        return
-                    if isinstance(res, dict):
-                        status = str(res.get("status") or "ok")
-                        err_cnt = int(res.get("error_count") or 0)
-                        details: Dict[str, Any] = {
-                            "status": status,
-                            "rows_upserted": res.get("rows_upserted", 0),
-                            "gaps_filled": res.get("gaps_filled", 0),
-                            "streams": f"{res.get('succeeded_streams', 0)}/{res.get('attempted_streams', 0)}",
-                        }
-                        if err_cnt > 0:
-                            details["error_count"] = err_cnt
-                        try:
-                            await self._notify(
-                                "data_collection" if status == "ok" else "reconcile_issues",
-                                "SOXL/QQQ 数据归集完成" if status == "ok" else "SOXL/QQQ 数据归集部分异常",
-                                details,
-                            )
-                        except Exception:
-                            pass
 
                 async def _collector_loop() -> None:
                     while not tg_stop_event.is_set():
@@ -2666,9 +2694,9 @@ class ExecutionRunner:
                                 pass
                             if tg_stop_event.is_set():
                                 break
-                            await _run_collect_and_notify()
+                            await self._run_collect_and_notify(data_collector)
                         else:
-                            await _run_collect_and_notify()
+                            await self._run_collect_and_notify(data_collector)
                             try:
                                 await asyncio.wait_for(tg_stop_event.wait(), timeout=interval_s)
                                 break
