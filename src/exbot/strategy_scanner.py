@@ -118,6 +118,9 @@ class StrategyScannerConfig:
         if self.strategy_name not in STRATEGY_REGISTRY:
             valid = ", ".join(sorted(STRATEGY_REGISTRY.keys()))
             raise ValueError(f"未知策略 {self.strategy_name!r}，可选: {valid}")
+        factory = STRATEGY_REGISTRY[self.strategy_name]["factory"]
+        if not hasattr(factory, "generate_entry"):
+            raise ValueError(f"策略 {self.strategy_name!r} 未实现 generate_entry 接口，不支持实时扫盘")
         if not self.symbol.strip():
             raise ValueError("symbol 不能为空")
         if self.scan_interval_sec <= 0:
@@ -151,6 +154,7 @@ class _LiveStrategyContext:
         self._symbol = symbol
         self._equity = equity
         self.instrument = SimpleNamespace(symbol=symbol, precision=precision)
+        self.broker = SimpleNamespace(_inst=lambda _sym: self.instrument)
 
     def equity(self) -> Decimal:
         return self._equity
@@ -281,6 +285,37 @@ class StrategyScanner:
             t4 = snap_prev.technicals("4h", groups=["momentum"])
             strategy._prev_rsi_4h = ((t4 or {}).get("momentum") or {}).get("rsi14")
 
+    async def _resolve_maker_entry_price(
+        self,
+        runner: Any,
+        *,
+        direction: TradeDirection,
+        signal_close: Decimal,
+        precision: MarketPrecision,
+    ) -> Decimal:
+        entry_px = quantize_to_step(signal_close, precision.price_tick)
+        fetch_ticker = getattr(getattr(runner, "backend", None), "fetch_ticker", None)
+        if not callable(fetch_ticker):
+            return entry_px
+        try:
+            ticker = await fetch_ticker(self.config.symbol)
+        except Exception:  # noqa: BLE001
+            return entry_px
+        tick = precision.price_tick
+        if direction == TradeDirection.LONG:
+            ask = getattr(ticker, "ask", None)
+            if ask is not None and ask > ZERO:
+                maker_cap = quantize_to_step(ask - tick, tick)
+                if maker_cap > ZERO:
+                    entry_px = min(entry_px, maker_cap)
+        else:
+            bid = getattr(ticker, "bid", None)
+            if bid is not None and bid > ZERO:
+                maker_floor = quantize_to_step(bid + tick, tick)
+                if maker_floor > ZERO:
+                    entry_px = max(entry_px, maker_floor)
+        return entry_px
+
     def _build_intent_from_plan(
         self,
         *,
@@ -291,9 +326,11 @@ class StrategyScanner:
         equity: Decimal,
         runner: Any,
         now_ms: int,
+        entry_price_override: Optional[Decimal] = None,
     ) -> Optional[TradeIntent]:
         direction = TradeDirection.LONG if plan.side is Side.BUY else TradeDirection.SHORT
-        entry_px = quantize_to_step(entry_bar.close, precision.price_tick)
+        raw_entry = entry_price_override if entry_price_override is not None else entry_bar.close
+        entry_px = quantize_to_step(raw_entry, precision.price_tick)
         sl_px = quantize_to_step(plan.hard_sl, precision.price_tick)
         if entry_px <= ZERO or sl_px <= ZERO:
             return None
@@ -449,11 +486,16 @@ class StrategyScanner:
             enable_derivatives=False,
             enable_funding=False,
         )
-        strategy = self._factory(
-            feed,
-            symbol=self.config.symbol,
-            eval_start_ts=0,
-        )
+        factory_kwargs: Dict[str, Any] = {
+            "symbol": self.config.symbol,
+            "eval_start_ts": 0,
+        }
+        try:
+            if "macro_regime" in inspect.signature(self._factory).parameters:
+                factory_kwargs["macro_regime"] = self.config.macro_regime
+        except (TypeError, ValueError):
+            pass
+        strategy = self._factory(feed, **factory_kwargs)
         self._warm_prev_rsi(strategy, feed, prev_bar, self.exec_timeframe)
 
         ctx = _LiveStrategyContext(self.config.symbol, equity, prec)
@@ -464,6 +506,13 @@ class StrategyScanner:
         if plan is None:
             return _finish(ScanResult(status="no_signal", bar_ts=latest_bar.ts, **base_kw))
 
+        direction = TradeDirection.LONG if plan.side is Side.BUY else TradeDirection.SHORT
+        maker_entry = await self._resolve_maker_entry_price(
+            runner,
+            direction=direction,
+            signal_close=latest_bar.close,
+            precision=prec,
+        )
         intent = self._build_intent_from_plan(
             intent_id=intent_id,
             plan=plan,
@@ -472,6 +521,7 @@ class StrategyScanner:
             equity=equity,
             runner=runner,
             now_ms=now_ms,
+            entry_price_override=maker_entry,
         )
         if intent is None:
             return _finish(ScanResult(status="invalid_geometry", bar_ts=latest_bar.ts, **base_kw))

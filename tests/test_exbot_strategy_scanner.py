@@ -88,6 +88,8 @@ def test_bars_from_ohlcv_rows_filters_unclosed_and_dedups() -> None:
 def test_scanner_config_rejects_unknown_strategy() -> None:
     with pytest.raises(ValueError, match="未知策略"):
         StrategyScannerConfig(strategy_name="NonExistentStrategy")
+    with pytest.raises(ValueError, match="generate_entry"):
+        StrategyScannerConfig(strategy_name="Baseline_Range_4h")
 
 
 @pytest.mark.asyncio
@@ -337,3 +339,65 @@ def test_cli_watch_strategy_flags_and_live_gate(
     assert rc_ok == 0
     captured = capsys.readouterr()
     assert '"command": "watch"' in captured.out
+
+
+@pytest.mark.asyncio
+async def test_scanner_unpatched_dual_mode_router_and_maker_clamping(tmp_path: Path) -> None:
+    """Ensure Dual_Mode_Regime_Router runs unpatched (no ctx.broker AttributeError)
+    and clamps maker-safe entry prices + forwards macro_regime."""
+    now_ms = 1_796_436_000_000 + TF_MS["30m"]  # weekday aligned
+
+    # Construct 120 bars per tf where Dual_Mode_Regime_Router runs full technicals + SR logic
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        return _make_ohlcv(tf=tf, count=120, end_closed_ms=now_ms, base_price=35.0)
+
+    store = IntentStore(tmp_path / "unpatched.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    backend.set_price("SOXL/USDT:USDT", Decimal("34.50"))
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False),
+    )
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual_Mode_Regime_Router",
+            symbol="SOXL/USDT:USDT",
+            scan_interval_sec=60.0,
+            macro_regime="liquidity_squeeze",
+        ),
+        ohlcv_fn=ohlcv_fn,
+    )
+    res = await scanner.scan_and_submit(runner, now_ms=now_ms)
+    # Must NOT raise AttributeError on ctx.broker._inst; should cleanly return no_signal or submitted
+    assert res.status in ("no_signal", "submitted", "rejected")
+
+    # Verify maker-safe price clamping for LONG & SHORT
+    prec = MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    )
+    from exbot.intent import TradeDirection
+
+    backend.simulated_prices["SOXL/USDT:USDT"] = Decimal("34.50")
+    clamped_long = await scanner._resolve_maker_entry_price(
+        runner,
+        direction=TradeDirection.LONG,
+        signal_close=Decimal("35.00"),
+        precision=prec,
+    )
+    assert clamped_long == Decimal("34.49")
+
+    clamped_short = await scanner._resolve_maker_entry_price(
+        runner,
+        direction=TradeDirection.SHORT,
+        signal_close=Decimal("34.00"),
+        precision=prec,
+    )
+    assert clamped_short == Decimal("34.51")
+
+    store.close()
