@@ -100,7 +100,7 @@ BINANCE_DERIV_RETENTION_MS = int(29.9 * DAY_MS)
 OKX_DERIV_RETENTION_MS = int(90 * DAY_MS)
 DEFAULT_INITIAL_START_ISO = "2026-06-01T00:00:00Z"
 DEFAULT_ARCHIVE_DB_PATH = (
-    Path(__file__).resolve().parents[2] / "data" / "soxl_archive.sqlite"
+    Path(__file__).resolve().parents[2] / "data" / "market_archive.sqlite"
 )
 
 BINANCE_LS_SERIES: Tuple[str, ...] = (

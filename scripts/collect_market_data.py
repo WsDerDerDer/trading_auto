@@ -16,7 +16,7 @@ SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from strategies.soxl_collector import (  # noqa: E402
+from strategies.market_collector import (  # noqa: E402
     ASSET_PRESETS,
     DEFAULT_ARCHIVE_DB_PATH,
     DEFAULT_ASSETS,
@@ -27,7 +27,7 @@ from strategies.soxl_collector import (  # noqa: E402
     SOXLDataCollector,
     TF_MS,
 )
-from strategies.soxl_backup import (  # noqa: E402
+from strategies.archive_backup import (  # noqa: E402
     DEFAULT_BACKUP_KEEP_DAYS,
     run_backup_pipeline,
 )

@@ -19,8 +19,8 @@ for p in (str(SRC_DIR), str(SCRIPTS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import collect_soxl_data  # noqa: E402
-from strategies.soxl_backup import (  # noqa: E402
+import collect_market_data  # noqa: E402
+from strategies.archive_backup import (  # noqa: E402
     backup_sqlite_file,
     prune_old_backups,
     run_backup_pipeline,
@@ -60,7 +60,7 @@ def test_backup_sqlite_wal_consistency(tmp_path: Path) -> None:
 
 
 def test_run_backup_pipeline_latest_and_safe_prune(tmp_path: Path) -> None:
-    db_path = tmp_path / "soxl_archive.sqlite"
+    db_path = tmp_path / "market_archive.sqlite"
     extra_db = tmp_path / "exbot_state.sqlite"
     snap_json = tmp_path / "soxl_usdt_fut_snapshot.json"
     backup_dir = tmp_path / "backups"
@@ -73,7 +73,7 @@ def test_run_backup_pipeline_latest_and_safe_prune(tmp_path: Path) -> None:
     c2.close()
     snap_json.write_text('{"ok": true}', encoding="utf-8")
 
-    old_file = daily_dir / "soxl_archive_20261001.sqlite.gz"
+    old_file = daily_dir / "market_archive_20261001.sqlite.gz"
     old_file.write_bytes(b"old")
     now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
     old_ts = now.timestamp() - 10 * 86400.0
@@ -103,13 +103,13 @@ def test_run_backup_pipeline_latest_and_safe_prune(tmp_path: Path) -> None:
 
     archived_names = {a["file"] for a in res["archived"]}
     assert archived_names == {
-        "soxl_archive_latest.sqlite.gz",
+        "market_archive_latest.sqlite.gz",
         "exbot_state_latest.sqlite.gz",
         "soxl_usdt_fut_snapshot_latest.json.gz",
     }
     latest_dir = backup_dir / "latest"
-    assert (latest_dir / "soxl_archive_latest.sqlite.gz").exists()
-    assert (daily_dir / "soxl_archive_20261207.sqlite.gz").exists()
+    assert (latest_dir / "market_archive_latest.sqlite.gz").exists()
+    assert (daily_dir / "market_archive_20261207.sqlite.gz").exists()
 
     copy_calls = [c for c in calls if c[0:2] == ["rclone", "copy"]]
     delete_calls = [c for c in calls if c[0:2] == ["rclone", "delete"]]
@@ -119,7 +119,7 @@ def test_run_backup_pipeline_latest_and_safe_prune(tmp_path: Path) -> None:
 
     # Verify gzipped SQLite decompresses cleanly with full rows intact
     extracted = tmp_path / "extracted.sqlite"
-    with gzip.open(latest_dir / "soxl_archive_latest.sqlite.gz", "rb") as f_in:
+    with gzip.open(latest_dir / "market_archive_latest.sqlite.gz", "rb") as f_in:
         extracted.write_bytes(f_in.read())
     chk = sqlite3.connect(str(extracted))
     assert chk.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -129,14 +129,14 @@ def test_run_backup_pipeline_latest_and_safe_prune(tmp_path: Path) -> None:
 
 
 def test_failed_upload_never_prunes_existing_backups(tmp_path: Path) -> None:
-    db_path = tmp_path / "soxl_archive.sqlite"
+    db_path = tmp_path / "market_archive.sqlite"
     backup_dir = tmp_path / "backups"
     daily_dir = backup_dir / "daily"
     daily_dir.mkdir(parents=True)
     c1 = _init_wal_db(db_path)
     c1.close()
 
-    old_file = daily_dir / "soxl_archive_20261001.sqlite.gz"
+    old_file = daily_dir / "market_archive_20261001.sqlite.gz"
     old_file.write_bytes(b"old")
     now = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
     old_ts = now.timestamp() - 10 * 86400.0
@@ -180,7 +180,7 @@ def test_upload_via_rclone_handles_missing_and_error(tmp_path: Path) -> None:
 
 
 def test_prune_old_backups_never_deletes_latest(tmp_path: Path) -> None:
-    latest = tmp_path / "soxl_archive_latest.sqlite.gz"
+    latest = tmp_path / "market_archive_latest.sqlite.gz"
     latest.write_bytes(b"x")
     old_ts = 1000.0
     os.utime(latest, (old_ts, old_ts))
@@ -189,17 +189,17 @@ def test_prune_old_backups_never_deletes_latest(tmp_path: Path) -> None:
 
 
 def test_cli_backup_only_json(tmp_path: Path, capsys) -> None:
-    db_path = tmp_path / "soxl_archive.sqlite"
+    db_path = tmp_path / "market_archive.sqlite"
     c = _init_wal_db(db_path)
     c.close()
     bk_dir = tmp_path / "bk"
 
-    rc = collect_soxl_data.main(
+    rc = collect_market_data.main(
         ["--db", str(db_path), "--backup-only", "--backup-dir", str(bk_dir), "--json"]
     )
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True
     assert len(out["archived"]) == 1
-    assert out["archived"][0]["file"] == "soxl_archive_latest.sqlite.gz"
-    assert (bk_dir / "latest" / "soxl_archive_latest.sqlite.gz").exists()
+    assert out["archived"][0]["file"] == "market_archive_latest.sqlite.gz"
+    assert (bk_dir / "latest" / "market_archive_latest.sqlite.gz").exists()

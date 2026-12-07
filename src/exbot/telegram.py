@@ -1059,7 +1059,7 @@ class TelegramBotController:
                 )
         else:
             try:
-                from strategies.soxl_collector import DEFAULT_ARCHIVE_DB_PATH, SOXLArchiveStore
+                from strategies.market_collector import DEFAULT_ARCHIVE_DB_PATH, SOXLArchiveStore
 
                 if DEFAULT_ARCHIVE_DB_PATH.exists():
                     with SOXLArchiveStore(DEFAULT_ARCHIVE_DB_PATH) as tmp_store:

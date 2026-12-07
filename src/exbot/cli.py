@@ -461,7 +461,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         and (args.max_iterations is None or bool(getattr(args, "collect", False)))
     )
     if enable_collect:
-        from strategies.soxl_collector import (
+        from strategies.market_collector import (
             DEFAULT_ARCHIVE_DB_PATH,
             DEFAULT_HOT_RETENTION_DAYS,
             SOXLArchiveStore,
@@ -779,7 +779,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument("--collect", action="store_true", help="即使指定 --max-iterations 也强制开启 SOXL 后台归集")
     sp_watch.add_argument("--collect-daily-time", default="06:30", help="SOXL 每日定时归集北京时间 HH:MM（默认 06:30；设为空串改用间隔模式）")
     sp_watch.add_argument("--collect-interval", type=float, default=None, help="SOXL 后台数据归集固定间隔秒数（传入后覆盖每日定时模式）")
-    sp_watch.add_argument("--collect-db", default=None, help="SOXL 归档 SQLite 路径（默认 data/soxl_archive.sqlite）")
+    sp_watch.add_argument("--collect-db", default=None, help="行情归档 SQLite 路径（默认 data/market_archive.sqlite）")
     sp_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_watch.set_defaults(func=_cmd_watch)
 

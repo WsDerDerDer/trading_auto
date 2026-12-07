@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Tuple
 import pytest
 
 from exdata import errors as exdata_errors
-from strategies.soxl_collector import (
+from strategies.market_collector import (
     BINANCE_DERIV_RETENTION_MS,
     BINANCE_EXCHANGE,
     BINANCE_LS_SERIES,
@@ -342,7 +342,7 @@ def test_okx_rubik_pagination_and_taker_mapping(monkeypatch: pytest.MonkeyPatch)
         filtered = [r for r in all_raw if int(r[0]) <= end_cur]
         return {"code": "0", "data": filtered[:100]}
 
-    monkeypatch.setattr("strategies.soxl_collector.request_json", _fake_request_json)
+    monkeypatch.setattr("strategies.market_collector.request_json", _fake_request_json)
 
     rows = fetch_okx_ls_series("taker_buy_sell", "1h", t0, t_end)
     assert len(calls) == 2
@@ -362,7 +362,7 @@ def test_partial_failure_resilience_and_daemon_stop() -> None:
         raise exdata_errors.upstream_error("simulated OKX 503")
 
     with SOXLArchiveStore(":memory:") as store:
-        from strategies.soxl_collector import SOXL_ASSET
+        from strategies.market_collector import SOXL_ASSET
 
         collector = SOXLDataCollector(
             store,
@@ -472,7 +472,7 @@ def test_market_snapshots_exception_does_not_abort_run() -> None:
         raise RuntimeError("snapshot boom")
 
     with SOXLArchiveStore(":memory:") as store:
-        from strategies.soxl_collector import SOXL_ASSET
+        from strategies.market_collector import SOXL_ASSET
 
         collector = SOXLDataCollector(
             store,
@@ -541,7 +541,7 @@ def test_okx_ls_historical_400_past_retention_returns_empty(monkeypatch: pytest.
     def _fake_400(*_a: Any, **_kw: Any) -> Any:
         raise exdata_errors.ExDataError("upstream_error", "HTTP 400", detail={"status": 400})
 
-    monkeypatch.setattr("strategies.soxl_collector.request_json", _fake_400)
+    monkeypatch.setattr("strategies.market_collector.request_json", _fake_400)
     old_end = parse_utc_ms("2026-10-01T00:00:00Z")
     old_start = old_end - 2 * HOUR_MS
     # Past retention (>7d ago): gracefully returns []
@@ -553,7 +553,7 @@ def test_daemon_interrupts_promptly_on_long_interval() -> None:
 
     t0 = parse_utc_ms("2026-12-06T00:00:00Z")
     with SOXLArchiveStore(":memory:") as store:
-        from strategies.soxl_collector import SOXL_ASSET
+        from strategies.market_collector import SOXL_ASSET
 
         collector = SOXLDataCollector(
             store,
@@ -582,7 +582,7 @@ def test_daemon_interrupts_promptly_on_long_interval() -> None:
 
 
 def test_default_timeframes_includes_5m() -> None:
-    from strategies.soxl_collector import DEFAULT_TIMEFRAMES
+    from strategies.market_collector import DEFAULT_TIMEFRAMES
 
     assert DEFAULT_TIMEFRAMES == ("5m", "30m", "1h", "4h")
 
@@ -665,7 +665,7 @@ def test_daily_beijing_schedule_calculation() -> None:
 
 
 def test_multi_asset_soxl_and_qqq_collection() -> None:
-    from strategies.soxl_collector import DEFAULT_ASSETS, QQQ_ASSET, SOXL_ASSET
+    from strategies.market_collector import DEFAULT_ASSETS, QQQ_ASSET, SOXL_ASSET
 
     assert DEFAULT_ASSETS == (SOXL_ASSET, QQQ_ASSET)
     t0 = parse_utc_ms("2026-12-06T00:00:00Z")
@@ -973,7 +973,7 @@ def test_cold_chunk_merge_overlap_and_sha256_integrity() -> None:
 
 
 def test_collector_auto_compress_and_cli_compress(tmp_path: Path) -> None:
-    from scripts.collect_soxl_data import main as cli_main
+    from scripts.collect_market_data import main as cli_main
 
     db_path = tmp_path / "cli_archive.sqlite"
     t0 = parse_utc_ms("2026-10-01T00:00:00Z")
