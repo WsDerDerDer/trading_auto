@@ -622,3 +622,16 @@ def test_exbot_run_loop_runs_data_collector_and_handles_errors() -> None:
             store.close()
 
     asyncio.run(_run())
+
+
+def test_daily_beijing_schedule_calculation() -> None:
+    from datetime import datetime, timezone
+    from exbot.runner import _parse_daily_hhmm, _seconds_until_next_daily_time
+
+    assert _parse_daily_hhmm("06:30") == (6, 30)
+    # 06:00 BJT = 22:00 UTC -> 30 minutes (1800s) until 06:30 BJT
+    now_before = datetime(2026, 12, 6, 22, 0, 0, tzinfo=timezone.utc)
+    assert abs(_seconds_until_next_daily_time(6, 30, tz_offset_hours=8, now_utc=now_before) - 1800.0) < 1e-6
+    # 12:00 BJT = 04:00 UTC -> 18.5 hours (66600s) until next day 06:30 BJT
+    now_after = datetime(2026, 12, 7, 4, 0, 0, tzinfo=timezone.utc)
+    assert abs(_seconds_until_next_daily_time(6, 30, tz_offset_hours=8, now_utc=now_after) - 66600.0) < 1e-6

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import inspect
 import time
 from dataclasses import dataclass, replace
@@ -54,6 +55,34 @@ __all__ = [
 ]
 
 ONE = Decimal("1")
+
+
+def _parse_daily_hhmm(value: str) -> Tuple[int, int]:
+    """解析 HH:MM 格式的每日定时时间。"""
+    text = str(value).strip()
+    parts = text.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"每日归集时间格式必须为 HH:MM，当前 {value!r}")
+    hour = int(parts[0])
+    minute = int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"每日归集时间越界，当前 {value!r}")
+    return hour, minute
+
+
+def _seconds_until_next_daily_time(
+    hour: int,
+    minute: int,
+    tz_offset_hours: int = 8,
+    now_utc: Optional[datetime] = None,
+) -> float:
+    """计算距离下一次指定时区 HH:MM 的等待秒数（默认北京时间 UTC+8）。"""
+    tz = timezone(timedelta(hours=tz_offset_hours))
+    now_local = (now_utc or datetime.now(timezone.utc)).astimezone(tz)
+    target = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now_local:
+        target = target + timedelta(days=1)
+    return max(0.001, (target - now_local).total_seconds())
 
 
 @dataclass(frozen=True)
@@ -2562,6 +2591,8 @@ class ExecutionRunner:
         issue_alert_cooldown_ms: int = 300_000,
         data_collector: Optional[Any] = None,
         collect_interval_sec: float = 300.0,
+        collect_daily_time: Optional[str] = None,
+        collect_tz_offset_hours: int = 8,
     ) -> List[ReconcileSummary]:
         """受控轮询循环：对账、过期撤单、失效/超时/宏观冲突/Kill-Switch 自动退出、策略扫盘并支持干净退出。"""
         if poll_interval_sec <= 0:
@@ -2585,22 +2616,43 @@ class ExecutionRunner:
         if data_collector is not None:
             collect_fn = getattr(data_collector, "collect_once", None)
             if callable(collect_fn):
+                daily_hm = _parse_daily_hhmm(collect_daily_time) if collect_daily_time else None
                 interval_s = max(1.0, float(collect_interval_sec))
 
                 async def _collector_loop() -> None:
                     while not tg_stop_event.is_set():
-                        try:
-                            await asyncio.to_thread(collect_fn)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            # 数据归集异常不得影响主交易/风控循环
-                            pass
-                        try:
-                            await asyncio.wait_for(tg_stop_event.wait(), timeout=interval_s)
-                            break
-                        except asyncio.TimeoutError:
-                            continue
+                        if daily_hm is not None:
+                            wait_s = _seconds_until_next_daily_time(
+                                daily_hm[0],
+                                daily_hm[1],
+                                tz_offset_hours=collect_tz_offset_hours,
+                            )
+                            try:
+                                await asyncio.wait_for(tg_stop_event.wait(), timeout=wait_s)
+                                break
+                            except asyncio.TimeoutError:
+                                pass
+                            if tg_stop_event.is_set():
+                                break
+                            try:
+                                await asyncio.to_thread(collect_fn)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                await asyncio.to_thread(collect_fn)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                # 数据归集异常不得影响主交易/风控循环
+                                pass
+                            try:
+                                await asyncio.wait_for(tg_stop_event.wait(), timeout=interval_s)
+                                break
+                            except asyncio.TimeoutError:
+                                continue
 
                 collect_task = asyncio.create_task(_collector_loop())
         try:

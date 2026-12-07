@@ -438,7 +438,14 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     notifier, tg_ctrl = _build_telegram_wiring(getattr(args, "no_telegram", False))
     archive_store: Optional[Any] = None
     data_collector: Optional[Any] = None
-    collect_interval_sec = float(getattr(args, "collect_interval", 300.0))
+    raw_collect_interval = getattr(args, "collect_interval", None)
+    collect_interval_sec = float(raw_collect_interval) if raw_collect_interval is not None else 300.0
+    raw_daily_time = getattr(args, "collect_daily_time", "06:30")
+    collect_daily_time = (
+        None
+        if raw_collect_interval is not None or not str(raw_daily_time).strip()
+        else str(raw_daily_time).strip()
+    )
     enable_collect = (
         not bool(getattr(args, "no_collect", False))
         and (args.max_iterations is None or bool(getattr(args, "collect", False)))
@@ -523,6 +530,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         strategy_scanner=scanner,
                         data_collector=data_collector,
                         collect_interval_sec=collect_interval_sec,
+                        collect_daily_time=collect_daily_time,
                     )
                 finally:
                     await backend.close()
@@ -581,6 +589,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 strategy_scanner=dry_scanner,
                 data_collector=data_collector,
                 collect_interval_sec=collect_interval_sec,
+                collect_daily_time=collect_daily_time,
             )
         )
         has_issues = any(s.has_issues for s in summaries)
@@ -745,7 +754,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令轮询")
     sp_watch.add_argument("--no-collect", action="store_true", help="禁用核心运行时的 SOXL 后台定时数据归集")
     sp_watch.add_argument("--collect", action="store_true", help="即使指定 --max-iterations 也强制开启 SOXL 后台归集")
-    sp_watch.add_argument("--collect-interval", type=float, default=300.0, help="SOXL 后台数据归集间隔秒数（默认 300）")
+    sp_watch.add_argument("--collect-daily-time", default="06:30", help="SOXL 每日定时归集北京时间 HH:MM（默认 06:30；设为空串改用间隔模式）")
+    sp_watch.add_argument("--collect-interval", type=float, default=None, help="SOXL 后台数据归集固定间隔秒数（传入后覆盖每日定时模式）")
     sp_watch.add_argument("--collect-db", default=None, help="SOXL 归档 SQLite 路径（默认 data/soxl_archive.sqlite）")
     sp_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_watch.set_defaults(func=_cmd_watch)
