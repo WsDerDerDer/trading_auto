@@ -690,6 +690,11 @@ class ExecutionRunner:
         self.notifier = notifier
         self._paused: bool = bool(paused)
         self._inflight_intents: Set[str] = set()
+        self._strategy_scanner: Optional[Any] = None
+
+    @property
+    def strategy_scanner(self) -> Optional[Any]:
+        return self._strategy_scanner
 
     @property
     def paused(self) -> bool:
@@ -2553,8 +2558,9 @@ class ExecutionRunner:
         macro_regime_fn: Optional[Callable[[], Any]] = None,
         kill_switch_fn: Optional[Callable[[], Any]] = None,
         telegram_controller: Optional[Any] = None,
+        strategy_scanner: Optional[Any] = None,
     ) -> List[ReconcileSummary]:
-        """受控轮询循环：对账、过期撤单、失效/超时/宏观冲突/Kill-Switch 自动退出并支持干净退出。"""
+        """受控轮询循环：对账、过期撤单、失效/超时/宏观冲突/Kill-Switch 自动退出、策略扫盘并支持干净退出。"""
         if poll_interval_sec <= 0:
             raise ValueError("poll_interval_sec 必须 > 0")
         if max_iterations is not None and max_iterations < 1:
@@ -2562,6 +2568,8 @@ class ExecutionRunner:
 
         summaries: List[ReconcileSummary] = []
         iteration = 0
+        if strategy_scanner is not None:
+            self._strategy_scanner = strategy_scanner
         tg_stop_event = stop_event or asyncio.Event()
         tg_task: Optional[asyncio.Task[Any]] = None
         if telegram_controller is not None:
@@ -2609,7 +2617,25 @@ class ExecutionRunner:
                             price_fn=price_fn,
                             atr_fn=atr_fn,
                         )
-                    all_errors = list(exit_errors) + list(trail_errors)
+                    scan_errors: List[Dict[str, Any]] = []
+                    if strategy_scanner is not None and not kill_active:
+                        try:
+                            await strategy_scanner.scan_and_submit(
+                                self,
+                                now_ms=now_ms,
+                                precision_by_symbol=precision_by_symbol,
+                                default_precision=default_precision,
+                            )
+                        except Exception as exc:
+                            scan_errors.append(
+                                {
+                                    "intent_id": "__scanner__",
+                                    "symbol": getattr(getattr(strategy_scanner, "config", None), "symbol", None),
+                                    "stage": "strategy_scan",
+                                    "error": str(exc),
+                                }
+                            )
+                    all_errors = list(exit_errors) + list(trail_errors) + scan_errors
                     if auto_exited or all_errors:
                         summary = replace(
                             summary,
@@ -2633,7 +2659,12 @@ class ExecutionRunner:
 
                     if kill_active:
                         break
-                    if auto_exited and not exit_errors and not self.store.list_non_terminal_intents():
+                    if (
+                        strategy_scanner is None
+                        and auto_exited
+                        and not exit_errors
+                        and not self.store.list_non_terminal_intents()
+                    ):
                         break
 
                 if max_iterations is not None and iteration >= max_iterations:

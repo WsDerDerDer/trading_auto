@@ -41,6 +41,7 @@ from .runner import (
     default_precision_for_symbol,
 )
 from .store import IntentStore
+from .strategy_scanner import StrategyScanner, StrategyScannerConfig
 from .telegram import TelegramBotController, TelegramNotifier, load_telegram_config
 
 __version__ = "0.1.0"
@@ -428,6 +429,10 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
         atr_fn = _fixed_atr
     kill_switch_fn = (lambda: True) if args.kill_switch else None
+    strategy_name = getattr(args, "strategy", None)
+    if strategy_name and str(strategy_name).lower() == "none":
+        strategy_name = None
+    trailing_mult = to_decimal(getattr(args, "trailing_atr_mult", "2.0"))
 
     store = IntentStore(args.state_db)
     notifier, tg_ctrl = _build_telegram_wiring(getattr(args, "no_telegram", False))
@@ -446,6 +451,20 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             if not target_syms:
                 sys.stderr.write("实盘 watch 需要通过 --symbol 指定至少一个标的或状态库存在在途意图\n")
                 return EXIT_VALIDATION
+
+            scanner: Optional[StrategyScanner] = None
+            if strategy_name:
+                scanner = StrategyScanner(
+                    StrategyScannerConfig(
+                        strategy_name=strategy_name,
+                        symbol=(args.symbol[0] if args.symbol else target_syms[0]),
+                        market_type=MarginMode.from_value(args.margin_mode),
+                        live=True,
+                        scan_interval_sec=float(getattr(args, "scan_interval", 60.0)),
+                        trailing_atr_mult=trailing_mult,
+                        macro_regime=args.macro_regime,
+                    )
+                )
 
             async def _watch_live() -> Any:
                 backend = build_live_binance_backend(
@@ -483,6 +502,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         macro_regime=args.macro_regime,
                         kill_switch_fn=kill_switch_fn,
                         telegram_controller=tg_ctrl,
+                        strategy_scanner=scanner,
                     )
                 finally:
                     await backend.close()
@@ -512,6 +532,20 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             config=RunnerConfig(confirm_live=False),
             notifier=notifier,
         )
+        dry_scanner: Optional[StrategyScanner] = None
+        if strategy_name:
+            dry_sym = args.symbol[0] if args.symbol else "SOXL/USDT:USDT"
+            dry_scanner = StrategyScanner(
+                StrategyScannerConfig(
+                    strategy_name=strategy_name,
+                    symbol=dry_sym,
+                    market_type=MarginMode.from_value(args.margin_mode),
+                    live=False,
+                    scan_interval_sec=float(getattr(args, "scan_interval", 60.0)),
+                    trailing_atr_mult=trailing_mult,
+                    macro_regime=args.macro_regime,
+                )
+            )
         now_ms_fn = (lambda: int(args.ts_ms)) if args.ts_ms is not None else None
         summaries = asyncio.run(
             runner.run_loop(
@@ -524,6 +558,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 macro_regime=args.macro_regime,
                 kill_switch_fn=kill_switch_fn,
                 telegram_controller=tg_ctrl,
+                strategy_scanner=dry_scanner,
             )
         )
         has_issues = any(s.has_issues for s in summaries)
@@ -667,6 +702,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
     sp_watch.add_argument("--margin-mode", default="isolated", help="保证金模式（isolated/cross/spot）")
     sp_watch.add_argument("--atr-timeframe", default="4h", help="实时 ATR 计算周期（默认 4h）")
+    sp_watch.add_argument(
+        "--strategy",
+        default=None,
+        help="可选：自动策略扫描器名称（如 Dual_Mode_Regime_Router / Regime_Breakout_OI_Trend / MTF_SR_Flow_Reversal）",
+    )
+    sp_watch.add_argument(
+        "--scan-interval",
+        type=float,
+        default=60.0,
+        help="自动策略扫盘最小间隔（秒，默认 60）",
+    )
+    sp_watch.add_argument(
+        "--trailing-atr-mult",
+        default="2.0",
+        help="自动策略生成意图的追踪止损 ATR 倍数（默认 2.0）",
+    )
     sp_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令轮询")
     sp_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_watch.set_defaults(func=_cmd_watch)

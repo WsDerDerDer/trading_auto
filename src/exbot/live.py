@@ -162,6 +162,7 @@ async def run_live_daemon(
     enable_telegram: bool = True,
     env_path: Optional[Path] = None,
     backend_override: Optional[AdapterBackend] = None,
+    strategy_scanner: Optional[Any] = None,
 ) -> list[ReconcileSummary]:
     """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram -> 执行 run_loop。"""
     if not confirm_live or not policy.allow_live:
@@ -230,6 +231,7 @@ async def run_live_daemon(
             macro_regime_fn=macro_regime_fn,
             kill_switch_fn=kill_switch_fn,
             telegram_controller=tg_ctrl,
+            strategy_scanner=strategy_scanner,
         )
     finally:
         await backend.close()

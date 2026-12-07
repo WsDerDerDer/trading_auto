@@ -1,0 +1,339 @@
+# -*- coding: utf-8 -*-
+"""Tests for StrategyScanner integration with ExecutionRunner, Telegram, and CLI."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional
+
+import pytest
+
+from exbacktest.models import Bar
+from exbot import (
+    AccountRiskPolicy,
+    DryRunBackend,
+    ExecutionRunner,
+    IntentStore,
+    RunnerConfig,
+    StrategyScanner,
+    StrategyScannerConfig,
+    TelegramBotController,
+    TelegramConfig,
+    TelegramNotifier,
+    bars_from_ohlcv_rows,
+)
+from exbot.cli import main as exbot_cli_main
+from exexec.models import MarginMode, MarketPrecision, Side
+from strategies.soxl_common import SizingDecision, _EntryPlan
+from strategies.soxl_data import TF_MS
+
+
+def _policy_20u(*, allow_live: bool = False, kill_switch: bool = False) -> AccountRiskPolicy:
+    return AccountRiskPolicy(
+        max_single_risk_quote=Decimal("1.00"),
+        max_daily_loss_quote=Decimal("2.00"),
+        max_open_positions=1,
+        max_leverage=Decimal("1.5"),
+        allow_live=allow_live,
+        kill_switch=kill_switch,
+    )
+
+
+def _make_ohlcv(
+    *,
+    tf: str,
+    count: int,
+    end_closed_ms: int,
+    base_price: float = 30.0,
+    include_unclosed: bool = False,
+) -> List[List[Any]]:
+    tf_ms = TF_MS[tf]
+    start_ts = end_closed_ms - count * tf_ms
+    rows: List[List[Any]] = []
+    px = base_price
+    for i in range(count):
+        ts = start_ts + i * tf_ms
+        o = round(px, 2)
+        c = round(px + 0.15 * ((i % 3) - 1), 2)
+        h = round(max(o, c) + 0.30, 2)
+        l = round(min(o, c) - 0.30, 2)
+        rows.append([ts, o, h, l, c, 1000.0 + i * 10.0])
+        px = c
+    if include_unclosed:
+        rows.append([end_closed_ms, px, px + 1.0, px - 1.0, px + 0.5, 500.0])
+    return rows
+
+
+def test_bars_from_ohlcv_rows_filters_unclosed_and_dedups() -> None:
+    tf_ms = TF_MS["30m"]
+    now_ms = 1_700_000_000_000
+    # Align end_closed_ms
+    b1_ts = now_ms - 2 * tf_ms
+    b2_ts = now_ms - tf_ms
+    unclosed_ts = now_ms - tf_ms // 2  # unclosed_ts + tf_ms > now_ms
+
+    rows = [
+        [b2_ts, 31.0, 32.0, 30.5, 31.5, 100.0],
+        [b1_ts, 30.0, 31.0, 29.5, 30.5, 80.0],
+        [b1_ts, 30.0, 31.2, 29.5, 30.8, 90.0],  # duplicate ts
+        [unclosed_ts, 31.5, 33.0, 31.0, 32.5, 50.0],  # unclosed
+    ]
+    bars = bars_from_ohlcv_rows(rows, symbol="SOXL/USDT:USDT", timeframe="30m", now_ms=now_ms)
+    assert [b.ts for b in bars] == [b1_ts, b2_ts]
+    assert bars[0].close == Decimal("30.8")
+    assert all(b.closed for b in bars)
+
+
+def test_scanner_config_rejects_unknown_strategy() -> None:
+    with pytest.raises(ValueError, match="未知策略"):
+        StrategyScannerConfig(strategy_name="NonExistentStrategy")
+
+
+@pytest.mark.asyncio
+async def test_scanner_end_to_end_real_feed_and_signal_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = 1_796_611_200_000  # arbitrary aligned epoch ms
+    fetch_calls: List[str] = []
+
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        fetch_calls.append(tf)
+        return _make_ohlcv(tf=tf, count=min(limit, 80), end_closed_ms=now_ms, include_unclosed=True)
+
+    async def balance_fn(ccy: str) -> Decimal:
+        assert ccy == "USDT"
+        return Decimal("20.00")
+
+    sent_events: List[tuple[str, str, Mapping[str, Any]]] = []
+
+    class _FakeNotifier:
+        async def notify(self, event_type: str, title: str, details: Mapping[str, Any]) -> None:
+            sent_events.append((event_type, title, details))
+
+    store = IntentStore(tmp_path / "scanner.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False),
+        notifier=_FakeNotifier(),
+    )
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual_Mode_Regime_Router",
+            symbol="SOXL/USDT:USDT",
+            market_type=MarginMode.ISOLATED,
+            live=False,
+            scan_interval_sec=60.0,
+        ),
+        ohlcv_fn=ohlcv_fn,
+        balance_fn=balance_fn,
+    )
+
+    # Patch strategy factory output on generate_entry to force a deterministic valid plan
+    # after running real CausalMarketFeed + technicals warmup.
+    orig_factory = scanner._factory
+
+    def _wrapped_factory(feed: Any, **kwargs: Any) -> Any:
+        strat = orig_factory(feed, **kwargs)
+
+        def _fake_generate_entry(ctx: Any, bar: Bar, snap: Any) -> _EntryPlan:
+            # Verify real CausalSnapshot technicals are populated
+            t30 = snap.technicals("30m", groups=["volatility", "momentum"])
+            assert t30 is not None and t30["volatility"]["atr14"] is not None
+            entry = bar.close
+            sl = (entry - Decimal("1.50")).quantize(Decimal("0.01"))
+            tp1 = (entry + Decimal("2.00")).quantize(Decimal("0.01"))
+            tp2 = (entry + Decimal("4.00")).quantize(Decimal("0.01"))
+            sizing = SizingDecision(
+                accepted=True,
+                reject_reason="",
+                side=Side.BUY,
+                ref_entry=entry,
+                hard_sl=sl,
+                stop_dist_pct=Decimal("0.05"),
+                requested_leverage=Decimal("2.85"),
+                target_leverage=Decimal("2.85"),  # Should be capped to policy 1.5x
+                actual_entry_leverage=Decimal("1.5"),
+                qty=Decimal("0.60"),
+                notional=Decimal("18.00"),
+                conviction_score=2.6,
+                conviction_reasons=("test_breakout",),
+            )
+            return _EntryPlan(
+                side=Side.BUY,
+                hard_sl=sl,
+                tp1_price=tp1,
+                tp2_price=tp2,
+                tp1_frac=Decimal("0.5"),
+                sizing=sizing,
+                equity_before=ctx.equity(),
+            )
+
+        monkeypatch.setattr(strat, "generate_entry", _fake_generate_entry)
+        return strat
+
+    monkeypatch.setattr(scanner, "_factory", _wrapped_factory)
+
+    res = await scanner.scan_and_submit(runner, now_ms=now_ms)
+    assert res.status == "submitted"
+    assert res.direction == "long"
+    assert res.intent_id is not None
+    assert set(fetch_calls) == {"30m", "1h", "4h"}
+
+    rec = store.get_intent(res.intent_id)
+    assert rec is not None
+    assert Decimal(rec.effective_leverage) <= Decimal("1.5")
+    assert rec.intent.risk_budget_quote == Decimal("1.00")
+    assert rec.dry_run is True
+
+    ev_types = [e[0] for e in sent_events]
+    assert "entry_filled" in ev_types
+
+    # 1. Throttled on immediate next call
+    res_throttled = await scanner.scan_and_submit(runner, now_ms=now_ms + 5_000)
+    assert res_throttled.status == "throttled"
+
+    # 2. Max positions reached after throttle expires (since 1 active intent exists)
+    res_max = await scanner.scan_and_submit(runner, now_ms=now_ms + 65_000)
+    assert res_max.status == "max_positions"
+
+    # 3. Cancel active intent, then re-scan on same bar -> already_evaluated
+    await runner.cancel_intent(res.intent_id)
+    res_dup = await scanner.scan_and_submit(runner, now_ms=now_ms + 130_000)
+    assert res_dup.status == "already_evaluated"
+
+    # 4. New scanner instance on same store & same bar -> already_submitted
+    scanner2 = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual_Mode_Regime_Router",
+            symbol="SOXL/USDT:USDT",
+            scan_interval_sec=60.0,
+        ),
+        ohlcv_fn=ohlcv_fn,
+        balance_fn=balance_fn,
+    )
+    res_restart = await scanner2.scan_and_submit(runner, now_ms=now_ms + 130_000)
+    assert res_restart.status == "already_submitted"
+
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_stays_alive_with_scanner_and_telegram_controls(tmp_path: Path) -> None:
+    now_ms = 1_796_611_200_000
+
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        return _make_ohlcv(tf=tf, count=80, end_closed_ms=now_ms)
+
+    store = IntentStore(tmp_path / "loop.sqlite")
+    backend = DryRunBackend()
+    runner = ExecutionRunner(
+        policy=_policy_20u(),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False),
+    )
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Regime_Breakout_OI_Trend",
+            symbol="SOXL/USDT:USDT",
+            scan_interval_sec=1.0,
+        ),
+        ohlcv_fn=ohlcv_fn,
+    )
+
+    # Run 2 iterations with no active intents: run_loop should complete cleanly
+    summaries = await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=2,
+        now_ms_fn=lambda: now_ms,
+        strategy_scanner=scanner,
+    )
+    assert len(summaries) == 2
+    assert runner.strategy_scanner is scanner
+
+    # Telegram /autoscan and action:toggle_scan
+    sent: List[str] = []
+
+    async def _send_fn(_cid: str, txt: str) -> None:
+        sent.append(txt)
+
+    tg_cfg = TelegramConfig(bot_token="123:abc", chat_id="1001")
+    notifier = TelegramNotifier(tg_cfg, send_fn=_send_fn)
+    ctrl = TelegramBotController(tg_cfg, notifier=notifier)
+
+    menu_text, menu_markup = ctrl.build_main_menu(runner)
+    assert "自动策略: 🟢 ON" in menu_text
+    flat_cbs = [b["callback_data"] for row in menu_markup["inline_keyboard"] for b in row]
+    assert "action:toggle_scan" in flat_cbs
+
+    out_off = await ctrl.handle_command(runner, "1001", "/autoscan off")
+    assert out_off is not None and "OFF" in out_off
+    assert scanner.enabled is False
+
+    out_cb = await ctrl.handle_callback(runner, "1001", None, "action:toggle_scan")
+    assert out_cb is not None and "🟢 ON" in out_cb
+    assert scanner.enabled is True
+
+    store.close()
+
+
+def test_cli_watch_strategy_flags_and_live_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        'max_single_risk_quote: "1.00"\n'
+        'max_daily_loss_quote: "2.00"\n'
+        "max_open_positions: 1\n"
+        'max_leverage: "1.5"\n'
+        "allow_live: true\n"
+        "kill_switch: false\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "cli_watch.sqlite"
+
+    # Live without --confirm-live must still fail
+    rc_bad = exbot_cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(db_path),
+            "--policy",
+            str(policy_path),
+            "--symbol",
+            "SOXL/USDT:USDT",
+            "--strategy",
+            "Dual_Mode_Regime_Router",
+            "--live",
+        ]
+    )
+    assert rc_bad == 1
+
+    # Dry-run watch with --strategy=none and --max-iterations=1
+    rc_ok = exbot_cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(db_path),
+            "--policy",
+            str(policy_path),
+            "--symbol",
+            "SOXL/USDT:USDT",
+            "--strategy",
+            "none",
+            "--interval",
+            "0.01",
+            "--max-iterations",
+            "1",
+            "--no-telegram",
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    captured = capsys.readouterr()
+    assert '"command": "watch"' in captured.out

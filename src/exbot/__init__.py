@@ -55,6 +55,12 @@ from .runner import (
     default_precision_for_symbol,
 )
 from .store import IntentRecord, IntentStore
+from .strategy_scanner import (
+    ScanResult,
+    StrategyScanner,
+    StrategyScannerConfig,
+    bars_from_ohlcv_rows,
+)
 from .telegram import (
     DEFAULT_BOT_COMMANDS,
     ExecutionNotifier,
@@ -87,6 +93,10 @@ __all__ = [
     "is_us_open_window",
     "IntentRecord",
     "IntentStore",
+    "ScanResult",
+    "StrategyScanner",
+    "StrategyScannerConfig",
+    "bars_from_ohlcv_rows",
     "RunnerConfig",
     "PlannedOrder",
     "ExecutionPlan",

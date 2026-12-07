@@ -43,6 +43,7 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "reconcile", "description": "立即执行一次对账巡检"},
     {"command": "pause", "description": "手动暂停监控与新单提交"},
     {"command": "resume", "description": "手动恢复运行与轮询对账"},
+    {"command": "autoscan", "description": "开关或查看自动策略扫盘"},
     {"command": "help", "description": "显示控制指令说明"},
 )
 
@@ -667,27 +668,43 @@ class TelegramBotController:
             f"- 运行状态: {state_badge}\n"
             f"- 在途/活跃意图: {stats['active_intents']}\n"
             f"- 累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])}\n"
-            "请选择下方操作按钮或直接发送 `/` 指令："
         )
-        markup = {
-            "inline_keyboard": [
+        scanner = getattr(runner, "strategy_scanner", None)
+        if scanner is not None and hasattr(scanner, "status_summary"):
+            s_info = scanner.status_summary()
+            s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
+            text += (
+                f"- 自动策略: {s_badge} ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
+            )
+            if s_info.get("last_status"):
+                text += f"- 最近扫盘: {s_info.get('last_status')} ({s_info.get('last_scan_iso') or '-'})\n"
+        text += "请选择下方操作按钮或直接发送 `/` 指令："
+        rows: List[List[Dict[str, str]]] = [
+            [
+                {"text": "📊 状态概览", "callback_data": "menu:status"},
+                {"text": "📦 在途意图", "callback_data": "menu:positions"},
+            ],
+            [
+                {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
+                {"text": "🔍 立即对账", "callback_data": "menu:reconcile"},
+            ],
+            [
+                toggle_btn,
+                {"text": "❓ 指令帮助", "callback_data": "menu:help"},
+            ],
+        ]
+        if scanner is not None and hasattr(scanner, "status_summary"):
+            s_enabled = bool(scanner.status_summary().get("enabled"))
+            rows.append(
                 [
-                    {"text": "📊 状态概览", "callback_data": "menu:status"},
-                    {"text": "📦 在途意图", "callback_data": "menu:positions"},
-                ],
-                [
-                    {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
-                    {"text": "🔍 立即对账", "callback_data": "menu:reconcile"},
-                ],
-                [
-                    toggle_btn,
-                    {"text": "❓ 指令帮助", "callback_data": "menu:help"},
-                ],
-                [
-                    {"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"},
-                ],
-            ]
-        }
+                    {
+                        "text": "⏸️ 关闭自动策略" if s_enabled else "🤖 开启自动策略",
+                        "callback_data": "action:toggle_scan",
+                    }
+                ]
+            )
+        rows.append([{"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"}])
+        markup = {"inline_keyboard": rows}
         return text, markup
 
     @classmethod
@@ -698,6 +715,14 @@ class TelegramBotController:
             f"📊 exbot 状态: {'PAUSED (已暂停)' if paused else 'RUNNING (运行中)'}",
             f"- 活跃/在途意图数: {len(records)}",
         ]
+        scanner = getattr(runner, "strategy_scanner", None)
+        if scanner is not None and hasattr(scanner, "status_summary"):
+            s_info = scanner.status_summary()
+            s_badge = "ON" if s_info.get("enabled") else "OFF"
+            lines.append(
+                f"- 自动策略扫盘: {s_badge} | {s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')}"
+                f" | 最近={s_info.get('last_status') or '-'}"
+            )
         for rec in records[:10]:
             tps = ", ".join(f"{tp.price}({tp.ratio})" for tp in rec.intent.take_profits) or "-"
             entry_px = rec.avg_entry_price or rec.intent.entry_price or "-"
@@ -883,6 +908,7 @@ class TelegramBotController:
             "/reconcile - 立即执行一次对账巡检\n"
             "/pause - 手动暂停监控与新单\n"
             "/resume - 手动恢复运行\n"
+            "/autoscan [on|off] - 开关或查看自动策略扫盘\n"
             "/cancel <intent_id> - 撤销指定意图挂单\n"
             "/exit <intent_id> - 市价强平指定活跃意图\n"
             "/panic - 暂停并全撤/强平所有在途意图（需二次确认）\n"
@@ -1139,6 +1165,39 @@ class TelegramBotController:
             }
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
+        if cmd == "/autoscan":
+            scanner = getattr(runner, "strategy_scanner", None)
+            if scanner is None or not hasattr(scanner, "status_summary"):
+                reply = "ℹ️ 当前未挂载自动策略扫盘器（请以 --strategy 参数启动 exbot watch）。"
+                markup = {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]}
+                await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+                return reply
+            low_arg = arg.lower()
+            if low_arg in ("on", "enable", "start"):
+                scanner.enable()
+            elif low_arg in ("off", "disable", "stop"):
+                scanner.disable()
+            s_info = scanner.status_summary()
+            s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
+            reply = (
+                f"🤖 自动策略扫盘: {s_badge}\n"
+                f"- 策略: {s_info.get('strategy_name')} ({s_info.get('exec_timeframe')})\n"
+                f"- 标的: {s_info.get('symbol')}\n"
+                f"- 最近扫盘: {s_info.get('last_status') or '-'} ({s_info.get('last_scan_iso') or '-'})"
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": "⏸️ 关闭自动策略" if s_info.get("enabled") else "🤖 开启自动策略",
+                            "callback_data": "action:toggle_scan",
+                        },
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ]
+                ]
+            }
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
         if cmd == "/help":
             reply, markup = self._build_help_view()
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
@@ -1215,6 +1274,18 @@ class TelegramBotController:
             runner.resume(reason="telegram")
             reply, markup = self.build_main_menu(runner)
             cb_notice = "▶️ 已恢复运行"
+        elif data == "action:toggle_scan":
+            scanner = getattr(runner, "strategy_scanner", None)
+            if scanner is not None:
+                if getattr(scanner, "enabled", False):
+                    scanner.disable()
+                    cb_notice = "⏸️ 已关闭自动策略扫盘"
+                else:
+                    scanner.enable()
+                    cb_notice = "🤖 已开启自动策略扫盘"
+            else:
+                cb_notice = "未挂载自动策略"
+            reply, markup = self.build_main_menu(runner)
         elif data == "action:panic_exec":
             reply, markup = await self._execute_panic(runner)
             cb_notice = "🛑 已执行紧急清理"
