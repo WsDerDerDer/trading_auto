@@ -1185,9 +1185,15 @@ class SOXLArchiveStore:
             params.append(int(end_ts))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
+        key_cols_sql = (
+            f", {', '.join(_ARCHIVE_TABLE_SPECS[table]['key_cols'])}"
+            if table in _ARCHIVE_TABLE_SPECS
+            else ""
+        )
+
         def _hot_row_iter() -> Iterator[Dict[str, Any]]:
             cur = self._conn.execute(
-                f"SELECT * FROM {table} {where} ORDER BY ts ASC", params
+                f"SELECT * FROM {table} {where} ORDER BY ts ASC{key_cols_sql}", params
             )
             while True:
                 batch = cur.fetchmany(batch_size)
@@ -1885,6 +1891,7 @@ class SOXLArchiveStore:
                     "count": int(r["cnt"]),
                     "min_ts": int(r["min_ts"]) if r["min_ts"] is not None else None,
                     "max_ts": int(r["max_ts"]) if r["max_ts"] is not None else None,
+                    "overlap": False,
                 }
 
             if table in _ARCHIVE_TABLE_SPECS:
@@ -1905,8 +1912,19 @@ class SOXLArchiveStore:
                     c_max = int(r["max_ts"]) if r["max_ts"] is not None else None
                     cur = merged.get(key)
                     if cur is None:
-                        merged[key] = {"count": c_cnt, "min_ts": c_min, "max_ts": c_max}
+                        merged[key] = {"count": c_cnt, "min_ts": c_min, "max_ts": c_max, "overlap": False}
                     else:
+                        h_min = cur["min_ts"]
+                        h_max = cur["max_ts"]
+                        if (
+                            h_min is not None
+                            and h_max is not None
+                            and c_min is not None
+                            and c_max is not None
+                            and h_min <= c_max
+                            and h_max >= c_min
+                        ):
+                            cur["overlap"] = True
                         cur["count"] += c_cnt
                         if c_min is not None:
                             cur["min_ts"] = c_min if cur["min_ts"] is None else min(cur["min_ts"], c_min)
@@ -1926,8 +1944,26 @@ class SOXLArchiveStore:
                 if step_info and step_info[0]:
                     step_ms, tol_ms = step_info
                     ts_iter = self.iter_timestamps(table, **{c: item[c] for c in group_cols})
-                    item["internal_gap_count"] = self.count_internal_gaps(
-                        ts_iter, step_ms, tolerance_ms=tol_ms
+                    if stats["overlap"]:
+                        dedup_count = 0
+
+                        def _counting_iter() -> Iterator[int]:
+                            nonlocal dedup_count
+                            for t in ts_iter:
+                                dedup_count += 1
+                                yield t
+
+                        item["internal_gap_count"] = self.count_internal_gaps(
+                            _counting_iter(), step_ms, tolerance_ms=tol_ms
+                        )
+                        item["count"] = dedup_count
+                    else:
+                        item["internal_gap_count"] = self.count_internal_gaps(
+                            ts_iter, step_ms, tolerance_ms=tol_ms
+                        )
+                elif stats["overlap"]:
+                    item["count"] = sum(
+                        1 for _ in self.iter_timestamps(table, **{c: item[c] for c in group_cols})
                     )
                 out.append(item)
             return out
@@ -2465,10 +2501,10 @@ class SOXLDataCollector:
         if not self.repair_internal_gaps:
             return 0
         min_ts = (int(now_ms) - int(retention_ms)) if retention_ms is not None else None
-        ts_list = self.store.get_timestamps(
+        ts_iter = self.store.iter_timestamps(
             table, min_ts=min_ts, max_ts=now_ms, **filters
         )
-        gaps = self.store.find_internal_gaps(ts_list, step_ms, tolerance_ms=tolerance_ms)
+        gaps = self.store.find_internal_gaps(ts_iter, step_ms, tolerance_ms=tolerance_ms)
         filled = 0
         for g_start, g_end in gaps:
             gap_id = (*stream_key, g_start, g_end)

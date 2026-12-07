@@ -1004,3 +1004,55 @@ def test_collector_auto_compress_and_cli_compress(tmp_path: Path) -> None:
     assert cli_main(["--db", str(db_path), "--compress", "--hot-days", "7", "--vacuum", "--json"]) == 0
     assert cli_main(["--db", str(db_path), "--status", "--json"]) == 0
     assert cli_main(["--db", str(db_path), "--decompress", "--delete-chunks", "--json"]) == 0
+
+
+def test_multiseries_hot_cold_dedup_and_overlap_coverage() -> None:
+    t0 = parse_utc_ms("2026-10-01T00:00:00Z")
+    t_now = t0 + 30 * DAY_MS
+
+    with SOXLArchiveStore(":memory:") as store:
+        store.upsert_funding_rates(
+            exchange=BINANCE_EXCHANGE,
+            symbol="S",
+            rows=[{"ts": t0, "funding_rate": 0.001}],
+            funding_interval_hours=8.0,
+            collected_ts=t0,
+        )
+        store.upsert_funding_rates(
+            exchange=OKX_EXCHANGE,
+            symbol="S",
+            rows=[{"ts": t0, "funding_rate": 0.002}],
+            funding_interval_hours=8.0,
+            collected_ts=t0,
+        )
+        store.compress_cold_data(hot_days=10, now_ms=t_now)
+
+        # Insert hot rows in reverse key order (okx before binance) at the same ts
+        store.upsert_funding_rates(
+            exchange=OKX_EXCHANGE,
+            symbol="S",
+            rows=[{"ts": t0, "funding_rate": 0.022}],
+            funding_interval_hours=8.0,
+            collected_ts=t_now,
+        )
+        store.upsert_funding_rates(
+            exchange=BINANCE_EXCHANGE,
+            symbol="S",
+            rows=[{"ts": t0, "funding_rate": 0.011}],
+            funding_interval_hours=8.0,
+            collected_ts=t_now,
+        )
+
+        rows = store.query_funding_rates()
+        assert [(r["exchange"], r["funding_rate"]) for r in rows] == [
+            (BINANCE_EXCHANGE, 0.011),
+            (OKX_EXCHANGE, 0.022),
+        ]
+
+        # Decompress without deleting chunks -> coverage count must not double-count
+        store.decompress_cold_data(delete_chunks=False)
+        cov = store.get_coverage_summary()
+        assert [(r["exchange"], r["count"]) for r in cov["funding_rates"]] == [
+            (BINANCE_EXCHANGE, 1),
+            (OKX_EXCHANGE, 1),
+        ]
