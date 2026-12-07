@@ -154,6 +154,11 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="Output JSON summary.",
     )
+    parser.add_argument(
+        "--tg-notify",
+        action="store_true",
+        help="Send a Telegram notification after each collection cycle.",
+    )
     args = parser.parse_args(argv)
 
     tfs = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
@@ -208,6 +213,33 @@ def main(argv: List[str] | None = None) -> int:
             include_market_snapshots=not args.no_snapshots,
         )
 
+        def _maybe_notify(summary: Dict[str, Any]) -> None:
+            if not args.tg_notify:
+                return
+            import asyncio as _asyncio
+            from exbot.telegram import TelegramNotifier, load_telegram_config
+
+            cfg = load_telegram_config()
+            if cfg is None:
+                return
+            notifier = TelegramNotifier(cfg)
+            status = str(summary.get("status") or "ok")
+            details: Dict[str, Any] = {
+                "status": status,
+                "rows_upserted": summary.get("rows_upserted", 0),
+                "gaps_filled": summary.get("gaps_filled", 0),
+                "streams": f"{summary.get('succeeded_streams', 0)}/{summary.get('attempted_streams', 0)}",
+            }
+            if int(summary.get("error_count") or 0) > 0:
+                details["error_count"] = summary.get("error_count")
+            _asyncio.run(
+                notifier.notify(
+                    "data_collection" if status == "ok" else "reconcile_issues",
+                    "SOXL/QQQ 数据归集完成" if status == "ok" else "SOXL/QQQ 数据归集部分异常",
+                    details,
+                )
+            )
+
         if args.daemon and not args.once:
             stop_event = threading.Event()
 
@@ -223,6 +255,7 @@ def main(argv: List[str] | None = None) -> int:
                     print(json.dumps(res, ensure_ascii=False), flush=True)
                 else:
                     _print_summary(res)
+                _maybe_notify(res)
 
             collector.run_daemon(
                 interval_seconds=args.interval_seconds,
@@ -233,6 +266,7 @@ def main(argv: List[str] | None = None) -> int:
             return 0
 
         res = collector.collect_once(mode="once")
+        _maybe_notify(res)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:

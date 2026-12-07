@@ -2619,6 +2619,38 @@ class ExecutionRunner:
                 daily_hm = _parse_daily_hhmm(collect_daily_time) if collect_daily_time else None
                 interval_s = max(1.0, float(collect_interval_sec))
 
+                async def _run_collect_and_notify() -> None:
+                    try:
+                        res = await asyncio.to_thread(collect_fn)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        # 数据归集异常不得影响主交易/风控循环
+                        try:
+                            await self._notify("error", "数据归集失败", {"error": str(exc)})
+                        except Exception:
+                            pass
+                        return
+                    if isinstance(res, dict):
+                        status = str(res.get("status") or "ok")
+                        err_cnt = int(res.get("error_count") or 0)
+                        details: Dict[str, Any] = {
+                            "status": status,
+                            "rows_upserted": res.get("rows_upserted", 0),
+                            "gaps_filled": res.get("gaps_filled", 0),
+                            "streams": f"{res.get('succeeded_streams', 0)}/{res.get('attempted_streams', 0)}",
+                        }
+                        if err_cnt > 0:
+                            details["error_count"] = err_cnt
+                        try:
+                            await self._notify(
+                                "data_collection" if status == "ok" else "reconcile_issues",
+                                "SOXL/QQQ 数据归集完成" if status == "ok" else "SOXL/QQQ 数据归集部分异常",
+                                details,
+                            )
+                        except Exception:
+                            pass
+
                 async def _collector_loop() -> None:
                     while not tg_stop_event.is_set():
                         if daily_hm is not None:
@@ -2634,20 +2666,9 @@ class ExecutionRunner:
                                 pass
                             if tg_stop_event.is_set():
                                 break
-                            try:
-                                await asyncio.to_thread(collect_fn)
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception:
-                                pass
+                            await _run_collect_and_notify()
                         else:
-                            try:
-                                await asyncio.to_thread(collect_fn)
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception:
-                                # 数据归集异常不得影响主交易/风控循环
-                                pass
+                            await _run_collect_and_notify()
                             try:
                                 await asyncio.wait_for(tg_stop_event.wait(), timeout=interval_s)
                                 break

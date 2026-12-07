@@ -187,6 +187,7 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
         "reconcile_issues": "⚠️",
         "runner_paused": "⏸️",
         "runner_resumed": "▶️",
+        "data_collection": "📦",
     }
     icon = icon_map.get(event_type, "ℹ️")
     lines = [f"{icon} [{event_type}] {title}"]

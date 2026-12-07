@@ -594,13 +594,25 @@ def test_exbot_run_loop_runs_data_collector_and_handles_errors() -> None:
     from exbot.store import IntentStore
 
     calls: List[int] = []
+    notified: List[Tuple[str, str, Dict[str, Any]]] = []
+
+    class _FakeNotifier:
+        async def notify(self, event_type: str, title: str, details: Dict[str, Any]) -> None:
+            notified.append((event_type, title, dict(details)))
 
     class _FakeCollector:
         def collect_once(self) -> Dict[str, Any]:
             calls.append(1)
             if len(calls) == 1:
                 raise RuntimeError("transient collector error")
-            return {"status": "ok"}
+            return {
+                "status": "ok",
+                "rows_upserted": 42,
+                "gaps_filled": 0,
+                "succeeded_streams": 89,
+                "attempted_streams": 89,
+                "error_count": 0,
+            }
 
     async def _run() -> None:
         store = IntentStore(":memory:")
@@ -610,11 +622,12 @@ def test_exbot_run_loop_runs_data_collector_and_handles_errors() -> None:
                 store=store,
                 backend=DryRunBackend(),
                 config=RunnerConfig(confirm_live=False),
+                notifier=_FakeNotifier(),
             )
             stop_ev = asyncio.Event()
 
             async def _stop_soon() -> None:
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(1.2)
                 stop_ev.set()
 
             stopper = asyncio.create_task(_stop_soon())
@@ -626,7 +639,12 @@ def test_exbot_run_loop_runs_data_collector_and_handles_errors() -> None:
             )
             await stopper
             assert len(summaries) >= 1
-            assert len(calls) >= 1
+            assert len(calls) >= 2
+            assert any(ev[0] == "error" for ev in notified)
+            assert any(
+                ev[0] == "data_collection" and ev[2].get("rows_upserted") == 42
+                for ev in notified
+            )
         finally:
             store.close()
 
