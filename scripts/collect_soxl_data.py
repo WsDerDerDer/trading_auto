@@ -27,6 +27,10 @@ from strategies.soxl_collector import (  # noqa: E402
     SOXLDataCollector,
     TF_MS,
 )
+from strategies.soxl_backup import (  # noqa: E402
+    DEFAULT_BACKUP_KEEP_DAYS,
+    run_backup_pipeline,
+)
 from strategies.soxl_data import DEFAULT_SNAPSHOT_PATH  # noqa: E402
 
 
@@ -209,12 +213,34 @@ def main(argv: List[str] | None = None) -> int:
         default=None,
         help="Automatically compress rows older than N days after each collection cycle.",
     )
+    parser.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=None,
+        help="Local snapshot backup directory (enabled automatically if --rclone-remote is set).",
+    )
+    parser.add_argument(
+        "--rclone-remote",
+        default=None,
+        help="Optional rclone remote path (e.g. gdrive:trading_auto_backups) to upload snapshots.",
+    )
+    parser.add_argument(
+        "--backup-keep-days",
+        type=int,
+        default=DEFAULT_BACKUP_KEEP_DAYS,
+        help=f"Days to retain local compressed snapshots (default: {DEFAULT_BACKUP_KEEP_DAYS}).",
+    )
+    parser.add_argument(
+        "--backup-only",
+        action="store_true",
+        help="Run hot snapshot backup (and optional rclone upload) once and exit.",
+    )
     args = parser.parse_args(argv)
 
     tfs = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
     asset_names = tuple(a.strip().upper() for a in args.assets.split(",") if a.strip())
     assets = DEFAULT_ASSETS
-    if not args.status and not args.compress and not args.decompress:
+    if not args.status and not args.compress and not args.decompress and not args.backup_only:
         if not asset_names:
             print("ERROR: --assets must specify at least one asset.", file=sys.stderr)
             return 1
@@ -326,6 +352,48 @@ def main(argv: List[str] | None = None) -> int:
                 )
             )
 
+        def _run_backup() -> Dict[str, Any]:
+            extra_dbs = [args.db.parent / "exbot_state.sqlite"]
+            extra_files = [args.db.parent / DEFAULT_SNAPSHOT_PATH.name]
+            return run_backup_pipeline(
+                args.db,
+                backup_dir=args.backup_dir,
+                rclone_remote=args.rclone_remote,
+                extra_sqlite_paths=extra_dbs,
+                extra_files=extra_files,
+                keep_days=args.backup_keep_days,
+            )
+
+        def _maybe_backup(summary: Dict[str, Any]) -> None:
+            if args.backup_dir is None and not args.rclone_remote:
+                return
+            bk = _run_backup()
+            summary["backup"] = bk
+            if not args.json:
+                files = [a["file"] for a in bk.get("archived") or []]
+                remote = (bk.get("upload") or {}).get("remote") or "local-only"
+                print(f"[backup] ok={bk['ok']} files={files} target={remote}", flush=True)
+                for err in bk.get("errors") or []:
+                    print(
+                        f"  BACKUP ERROR {err.get('file', '')}: {err.get('error', '')}",
+                        file=sys.stderr,
+                    )
+
+        if args.backup_only:
+            bk = _run_backup()
+            if args.json:
+                print(json.dumps(bk, ensure_ascii=False, indent=2))
+            else:
+                files = [a["file"] for a in bk.get("archived") or []]
+                remote = (bk.get("upload") or {}).get("remote") or "local-only"
+                print(f"[backup] ok={bk['ok']} files={files} target={remote}")
+                for err in bk.get("errors") or []:
+                    print(
+                        f"  BACKUP ERROR {err.get('file', '')}: {err.get('error', '')}",
+                        file=sys.stderr,
+                    )
+            return 0 if bk["ok"] else 1
+
         if args.daemon and not args.once:
             stop_event = threading.Event()
 
@@ -337,6 +405,7 @@ def main(argv: List[str] | None = None) -> int:
                 signal.signal(signal.SIGTERM, _handle_sig)
 
             def _on_cycle(res: Dict[str, Any]) -> None:
+                _maybe_backup(res)
                 if args.json:
                     print(json.dumps(res, ensure_ascii=False), flush=True)
                 else:
@@ -352,6 +421,7 @@ def main(argv: List[str] | None = None) -> int:
             return 0
 
         res = collector.collect_once(mode="once")
+        _maybe_backup(res)
         _maybe_notify(res)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))

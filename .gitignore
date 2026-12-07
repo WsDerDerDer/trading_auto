@@ -20,6 +20,9 @@ build/
 # Runtime state & logs
 *.sqlite
 *.sqlite3
+*.sqlite.gz
+*.snap
+data/backups/
 *.db
 *.log
 *.pid
