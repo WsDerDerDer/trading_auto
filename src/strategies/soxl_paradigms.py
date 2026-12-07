@@ -31,6 +31,19 @@ def _is_weekend_utc(ts_ms: int) -> bool:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).weekday() >= 5
 
 
+def _is_blocked_session(ts_ms: int) -> bool:
+    """Block weekend thin-liquidity drift and us_after (16:00-20:00 ET) high-volatility lag."""
+    if _is_weekend_utc(ts_ms):
+        return True
+    from exbot.guards import to_et_datetime
+
+    dt_et = to_et_datetime(ts_ms)
+    if dt_et.weekday() >= 5:
+        return True
+    hm = dt_et.hour * 60 + dt_et.minute
+    return 16 * 60 <= hm < 20 * 60
+
+
 def _collect_sr_levels(
     tech_4h: Optional[Dict[str, Any]],
     tech_1h: Optional[Dict[str, Any]],
@@ -680,7 +693,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
     def _eval_breakout(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
-        if _is_weekend_utc(bar.ts):
+        if _is_blocked_session(bar.ts):
             return None
 
         t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume"])
@@ -936,6 +949,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         risk_budget: RiskBudget = RiskBudget(),
         cooldown_bars: int = 6,
         atr_sl_mult: Decimal = Decimal("2.85"),
+        enable_range_fade: bool = False,
         execution_guard: Optional[Any] = None,
         exchange_stop_loss: bool = False,
         macro_regime: Optional[str] = None,
@@ -952,6 +966,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         )
         self.cooldown_bars = cooldown_bars
         self.atr_sl_mult = atr_sl_mult
+        self.enable_range_fade = enable_range_fade
         self.macro_regime = macro_regime.lower().strip() if macro_regime else None
         self._peak_price: Optional[Decimal] = None
         self._trough_price: Optional[Decimal] = None
@@ -985,6 +1000,8 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
     def _eval_router(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
+        if _is_blocked_session(bar.ts):
+            return None
         bars30 = snap.bars("30m", limit=4)
         if len(bars30) < 2:
             return None
@@ -1038,14 +1055,15 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         prec = self._precision(ctx)
         tick = prec.price_tick
         eq = ctx.equity()
-        atr_dec = Decimal(str(atr_30))
+        eff_atr_30 = max(atr_30, 0.35 * atr_4h) if atr_4h > 0 else atr_30
+        atr_dec = Decimal(str(eff_atr_30))
         sl_m = self.atr_sl_mult
 
         allow_long, allow_short, macro_long_cap, macro_short_cap = self._macro_constraints()
 
-        ema_spread_4 = (
-            abs(e20_4 - e50_4) / e50_4
-            if (e20_4 is not None and e50_4 is not None and e50_4 > 0)
+        ema_spread_atr_4 = (
+            abs(e20_4 - e50_4) / atr_4h
+            if (e20_4 is not None and e50_4 is not None and atr_4h > 0)
             else 0.0
         )
 
@@ -1054,13 +1072,18 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
             adx4 is not None
             and adx4 < 24.0
             and (bw_pct4 is None or bw_pct4 < 75.0)
-            and ema_spread_4 < 0.03
+            and ema_spread_atr_4 < 1.2
         )
         is_chop = bw_pct4 is not None and bw_pct4 >= 80.0 and (adx4 is None or adx4 < 23.0)
         self._regime_state = "range" if is_range_regime else ("chop_defensive" if is_chop else "trend")
         chop_cap = Decimal("1.50") if is_chop else None
 
+        if is_chop:
+            return None
+
         if is_range_regime:
+            if not self.enable_range_fade:
+                return None
             # --- RANGE MODE: Clustered 4h/1h S-R & VAH/VAL Fades ---
             if allow_long:
                 sup_zone = select_best_sr_zone(
@@ -1393,9 +1416,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
             and self.hard_sl is not None
         ):
             t30 = snap.technicals("30m", groups=["volatility", "momentum"])
+            t4 = snap.technicals("4h", groups=["volatility"])
             atr_30 = ((t30 or {}).get("volatility") or {}).get("atr14")
+            atr_4h = ((t4 or {}).get("volatility") or {}).get("atr14") or 0.0
             if atr_30 is not None and atr_30 > 0:
-                atr_dec = Decimal(str(atr_30))
+                eff_atr_30 = max(atr_30, 0.35 * atr_4h) if atr_4h > 0 else atr_30
+                atr_dec = Decimal(str(eff_atr_30))
                 if side is Side.BUY and self._peak_price - self.entry_price >= Decimal("1.6") * atr_dec:
                     trail = _q(self._peak_price - Decimal("2.4") * atr_dec, tick)
                     if trail > self.hard_sl:

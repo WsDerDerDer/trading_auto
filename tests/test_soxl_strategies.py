@@ -1622,3 +1622,121 @@ def test_dual_mode_router_macro_regime_and_guard_execution(snapshot: SOXLSnapsho
     _assert_strategy_invariants(res_w4_guard, st_w4_guard, wins["W4"], is_dynamic_paradigm=True)
     assert res_w4_guard.metrics.total_return_pct > res_w4_base.metrics.total_return_pct
     assert res_w4_guard.metrics.max_drawdown_pct < res_w4_base.metrics.max_drawdown_pct
+
+
+def test_dual_mode_router_session_block_chop_stand_aside_and_atr_floor() -> None:
+    """Verify weekend & us_after (16:00-20:00 ET) block, chop_defensive stand-aside,
+    and max(atr_30, 0.35 * atr_4h) floor."""
+    from exbot.guards import et_to_utc_ms
+    from strategies.soxl_paradigms import Dual_Mode_Regime_Router, _is_blocked_session
+
+    # 1. Session blocks: weekend UTC & weekday us_after (16:00-20:00 ET), allow regular 10:30 ET
+    sat_ms = et_to_utc_ms(2026, 12, 5, 12, 0)
+    us_after_ms = et_to_utc_ms(2026, 12, 7, 17, 30)
+    regular_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+    assert _is_blocked_session(sat_ms) is True
+    assert _is_blocked_session(us_after_ms) is True
+    assert _is_blocked_session(regular_ms) is False
+
+    # 2. chop_defensive stands aside (returns None) instead of falling through to trend mode
+    class _FakeSnap:
+        def __init__(self, *, bw_pct4: float, adx4: float, atr_30: float, atr_4h: float) -> None:
+            self._bw_pct4 = bw_pct4
+            self._adx4 = adx4
+            self._atr_30 = atr_30
+            self._atr_4h = atr_4h
+
+        def bars(self, tf: str, limit: int = 10) -> List[Bar]:
+            if tf == "30m":
+                return [
+                    Bar(ts=regular_ms - 1_800_000, open=Decimal("30"), high=Decimal("30.5"), low=Decimal("29.5"), close=Decimal("30.2"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="30m", closed=True),
+                    Bar(ts=regular_ms, open=Decimal("30.0"), high=Decimal("30.6"), low=Decimal("29.8"), close=Decimal("30.5"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="30m", closed=True),
+                ]
+            return [
+                Bar(ts=regular_ms - 14_400_000, open=Decimal("30"), high=Decimal("31"), low=Decimal("29"), close=Decimal("30"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="4h", closed=True),
+            ]
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "30m":
+                return {"volatility": {"atr14": self._atr_30}, "momentum": {"rsi14": 55.0}}
+            if tf == "1h":
+                return {
+                    "trend": {"ema20": 30.2, "ema50": 29.8},
+                    "momentum": {"rsi14": 55.0, "macd": {"hist": 0.2}},
+                    "volume": {"vwap50": 30.0},
+                    "levels": {},
+                }
+            return {
+                "last_ts": regular_ms,
+                "trend": {"ema20": 31.5, "ema50": 29.0, "adx14": {"adx": self._adx4, "di_plus": 25.0, "di_minus": 15.0}},
+                "volatility": {"atr14": self._atr_4h, "bandwidth_pctile": self._bw_pct4},
+                "momentum": {"rsi14": 52.0, "macd": {"hist": 0.3}},
+                "levels": {},
+                "volume": {},
+            }
+
+        def global_account_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def funding_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def oi_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def top_account_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def top_position_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def oi_quote_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def taker_buy_sell_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeCtx:
+        def equity(self) -> Decimal:
+            return Decimal("1000")
+
+        class _Inst:
+            precision = MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        instrument = _Inst()
+        broker = type("_B", (), {"_inst": staticmethod(lambda _s: _FakeCtx.instrument)})()
+
+    strat = Dual_Mode_Regime_Router.__new__(Dual_Mode_Regime_Router)
+    strat.symbol = "SOXL/USDT:USDT"
+    strat.cooldown_bars = 6
+    strat.atr_sl_mult = Decimal("2.85")
+    strat.enable_range_fade = False
+    strat.macro_regime = None
+    strat.risk_budget = RiskBudget()
+    strat._peak_price = None
+    strat._trough_price = None
+    strat._prev_rsi_30m = 44.0
+    strat._regime_state = "range"
+    strat._cached_htf_key = None
+    strat._cached_sr_tuple = None
+    strat._last_exit_bar_ts = None
+    strat._inst_precision = None
+
+    bar_reg = Bar(ts=regular_ms, open=Decimal("30.0"), high=Decimal("30.6"), low=Decimal("29.8"), close=Decimal("30.5"), volume=Decimal("100"), symbol="SOXL/USDT:USDT", timeframe="30m", closed=True)
+    # chop_defensive: bw_pct4=85 >= 80 and adx4=20 < 23 -> must return None
+    res_chop = strat.generate_entry(_FakeCtx(), bar_reg, _FakeSnap(bw_pct4=85.0, adx4=20.0, atr_30=0.4, atr_4h=2.0))
+    assert res_chop is None
+    assert strat._regime_state == "chop_defensive"
+
+    # 3. Trend mode with narrow atr_30=0.2 vs atr_4h=2.0 -> floor 0.35 * 2.0 = 0.70 used for hard_sl
+    strat_trend = Dual_Mode_Regime_Router.__new__(Dual_Mode_Regime_Router)
+    strat_trend.__dict__.update(strat.__dict__)
+    plan = strat_trend.generate_entry(_FakeCtx(), bar_reg, _FakeSnap(bw_pct4=50.0, adx4=28.0, atr_30=0.2, atr_4h=2.0))
+    assert plan is not None
+    # sl = 30.5 - 2.85 * 0.70 = 28.505 -> quantized 28.51 (NOT 30.5 - 2.85 * 0.2 = 29.93)
+    assert plan.hard_sl <= Decimal("28.55")

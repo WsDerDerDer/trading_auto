@@ -27,7 +27,12 @@ from exexec.exchanges.common import quantize_to_step, split_symbol
 from exexec.models import ZERO, MarginMode, MarketPrecision, Side
 
 from strategies.soxl_data import CausalMarketFeed, TF_MS
-from strategies.soxl_paradigms import STRATEGY_REGISTRY
+
+
+def _strategy_registry() -> Dict[str, Dict[str, Any]]:
+    from strategies.soxl_paradigms import STRATEGY_REGISTRY
+
+    return STRATEGY_REGISTRY
 
 from .intent import ExecutionMode, TakeProfitTarget, TradeDirection, TradeIntent
 
@@ -107,7 +112,7 @@ class StrategyScannerConfig:
     live: bool = False
     enabled: bool = True
     scan_interval_sec: float = 60.0
-    kline_limit: int = 250
+    kline_limit: int = 400
     equity_fallback: Decimal = Decimal("20")
     trailing_atr_mult: Optional[Decimal] = Decimal("2.0")
     entry_ttl_ms: Optional[int] = None
@@ -115,10 +120,11 @@ class StrategyScannerConfig:
     macro_regime: Optional[str] = None
 
     def __post_init__(self) -> None:
-        if self.strategy_name not in STRATEGY_REGISTRY:
-            valid = ", ".join(sorted(STRATEGY_REGISTRY.keys()))
+        registry = _strategy_registry()
+        if self.strategy_name not in registry:
+            valid = ", ".join(sorted(registry.keys()))
             raise ValueError(f"未知策略 {self.strategy_name!r}，可选: {valid}")
-        factory = STRATEGY_REGISTRY[self.strategy_name]["factory"]
+        factory = registry[self.strategy_name]["factory"]
         if not hasattr(factory, "generate_entry"):
             raise ValueError(f"策略 {self.strategy_name!r} 未实现 generate_entry 接口，不支持实时扫盘")
         if not self.symbol.strip():
@@ -181,7 +187,7 @@ class StrategyScanner:
         self._last_eval_bar_ts: Optional[int] = None
         self._last_result: Optional[ScanResult] = None
 
-        entry = STRATEGY_REGISTRY[config.strategy_name]
+        entry = _strategy_registry()[config.strategy_name]
         self.exec_timeframe: str = str(entry["exec_timeframe"])
         self._factory = entry["factory"]
         self._timeframes: Tuple[str, ...] = _STRATEGY_TIMEFRAMES.get(
@@ -339,6 +345,20 @@ class StrategyScanner:
         if direction == TradeDirection.SHORT and sl_px <= entry_px:
             return None
 
+        plan_lev = getattr(plan.sizing, "target_leverage", Decimal("1")) or Decimal("1")
+        eff_lev = min(max(plan_lev, Decimal("1")), runner.policy.max_leverage)
+        max_notional = quantize_to_step(equity * eff_lev, Decimal("0.01"))
+        if max_notional <= ZERO:
+            max_notional = Decimal("30.00")
+
+        stop_dist_pct = abs(entry_px - sl_px) / entry_px
+        risk_notional = (
+            runner.policy.max_single_risk_quote / stop_dist_pct
+            if stop_dist_pct > ZERO
+            else max_notional
+        )
+        est_notional = min(max_notional, risk_notional)
+
         tps: List[TakeProfitTarget] = []
         tp1_frac = getattr(plan, "tp1_frac", ZERO) or ZERO
         tp1_raw = getattr(plan, "tp1_price", None)
@@ -349,7 +369,23 @@ class StrategyScanner:
                 return False
             return px > entry_px if direction == TradeDirection.LONG else px < entry_px
 
-        if tp1_raw is not None and ZERO < tp1_frac <= ONE:
+        disable_split = equity < Decimal("50")
+        if not disable_split and ZERO < tp1_frac < ONE:
+            min_leg = precision.min_notional or Decimal("5")
+            if est_notional * tp1_frac < min_leg or est_notional * (ONE - tp1_frac) < min_leg:
+                disable_split = True
+
+        if disable_split:
+            single_raw = tp2_raw if tp2_raw is not None else tp1_raw
+            if single_raw is not None:
+                q_single = quantize_to_step(single_raw, precision.price_tick)
+                if _valid_tp(q_single):
+                    tps.append(TakeProfitTarget(price=q_single, ratio=ONE))
+                elif tp2_raw is not None and tp1_raw is not None:
+                    q_alt = quantize_to_step(tp1_raw, precision.price_tick)
+                    if _valid_tp(q_alt):
+                        tps.append(TakeProfitTarget(price=q_alt, ratio=ONE))
+        elif tp1_raw is not None and ZERO < tp1_frac <= ONE:
             q_tp1 = quantize_to_step(tp1_raw, precision.price_tick)
             if _valid_tp(q_tp1):
                 tps.append(TakeProfitTarget(price=q_tp1, ratio=tp1_frac))
@@ -362,12 +398,6 @@ class StrategyScanner:
             q_tp2 = quantize_to_step(tp2_raw, precision.price_tick)
             if _valid_tp(q_tp2):
                 tps.append(TakeProfitTarget(price=q_tp2, ratio=ONE))
-
-        plan_lev = getattr(plan.sizing, "target_leverage", Decimal("1")) or Decimal("1")
-        eff_lev = min(max(plan_lev, Decimal("1")), runner.policy.max_leverage)
-        max_notional = quantize_to_step(equity * eff_lev, Decimal("0.01"))
-        if max_notional <= ZERO:
-            max_notional = Decimal("30.00")
 
         ttl_ms = self.config.entry_ttl_ms or TF_MS[self.exec_timeframe]
         reasons = ",".join(getattr(plan.sizing, "conviction_reasons", ()) or ())

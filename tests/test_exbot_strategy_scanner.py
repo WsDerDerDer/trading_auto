@@ -441,3 +441,182 @@ async def test_run_loop_deduplicates_identical_scanner_error_alerts(
     # 第 1 次立即告警，第 2/3 次在冷却期内被抑制，第 4 次超过 300s 再次告警
     assert len(error_msgs) == 2
     store.close()
+
+
+def test_scanner_config_kline_limit_and_small_equity_single_tp(tmp_path: Path) -> None:
+    """kline_limit >= 400 and equity < 50 or sub-min_notional leg disables tp1 split."""
+    cfg = StrategyScannerConfig(strategy_name="Regime_Breakout_OI_Trend")
+    assert cfg.kline_limit >= 400
+
+    store = IntentStore(tmp_path / "tp_adapt.sqlite")
+    backend = DryRunBackend()
+    runner_20u = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False),
+    )
+    scanner = StrategyScanner(cfg)
+    prec = MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    )
+    bar = Bar(
+        ts=1_796_436_000_000,
+        open=Decimal("30.00"),
+        high=Decimal("30.50"),
+        low=Decimal("29.80"),
+        close=Decimal("30.00"),
+        volume=Decimal("1000"),
+        symbol="SOXL/USDT:USDT",
+        timeframe="1h",
+        closed=True,
+    )
+    plan = _EntryPlan(
+        side=Side.BUY,
+        hard_sl=Decimal("28.00"),
+        tp1_price=Decimal("32.00"),
+        tp2_price=Decimal("35.00"),
+        tp1_frac=Decimal("0.5"),
+        sizing=SizingDecision(
+            accepted=True,
+            reject_reason="",
+            side=Side.BUY,
+            ref_entry=Decimal("30.00"),
+            hard_sl=Decimal("28.00"),
+            stop_dist_pct=Decimal("0.0667"),
+            requested_leverage=Decimal("1.5"),
+            target_leverage=Decimal("1.5"),
+            actual_entry_leverage=Decimal("1.5"),
+            qty=Decimal("0.50"),
+            notional=Decimal("15.00"),
+            conviction_score=1.5,
+            conviction_reasons=("test",),
+        ),
+        equity_before=Decimal("20"),
+    )
+
+    # 1) equity=20 < 50 -> single TP at tp2 with ratio=1
+    intent_20 = scanner._build_intent_from_plan(
+        intent_id="test-20u",
+        plan=plan,
+        entry_bar=bar,
+        precision=prec,
+        equity=Decimal("20"),
+        runner=runner_20u,
+        now_ms=bar.ts,
+    )
+    assert intent_20 is not None
+    assert len(intent_20.take_profits) == 1
+    assert intent_20.take_profits[0].price == Decimal("35.00")
+    assert intent_20.take_profits[0].ratio == Decimal("1")
+
+    # 2) equity=100 with small risk budget (est_notional ~15 -> split leg 7.5 >= 5, wait: 1.00 / 0.0667 = 15, 0.5*15=7.5 >= 5;
+    #    with tp1_frac=0.25 -> 0.25*15=3.75 < 5 -> single TP; with tp1_frac=0.5 -> 2 TPs)
+    intent_100_split = scanner._build_intent_from_plan(
+        intent_id="test-100u-split",
+        plan=plan,
+        entry_bar=bar,
+        precision=prec,
+        equity=Decimal("100"),
+        runner=runner_20u,
+        now_ms=bar.ts,
+    )
+    assert intent_100_split is not None
+    assert len(intent_100_split.take_profits) == 2
+
+    plan_small_leg = _EntryPlan(
+        side=Side.BUY,
+        hard_sl=Decimal("28.00"),
+        tp1_price=Decimal("32.00"),
+        tp2_price=Decimal("35.00"),
+        tp1_frac=Decimal("0.25"),
+        sizing=plan.sizing,
+        equity_before=Decimal("100"),
+    )
+    intent_100_min = scanner._build_intent_from_plan(
+        intent_id="test-100u-min",
+        plan=plan_small_leg,
+        entry_bar=bar,
+        precision=prec,
+        equity=Decimal("100"),
+        runner=runner_20u,
+        now_ms=bar.ts,
+    )
+    assert intent_100_min is not None
+    assert len(intent_100_min.take_profits) == 1
+    assert intent_100_min.take_profits[0].ratio == Decimal("1")
+    store.close()
+
+
+def test_cli_watch_aligns_atr_timeframe_with_strategy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        'max_single_risk_quote: "1.00"\n'
+        'max_daily_loss_quote: "2.00"\n'
+        "max_open_positions: 1\n"
+        'max_leverage: "1.5"\n'
+        "allow_live: true\n"
+        "kill_switch: false\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "cli_atr_align.sqlite"
+    seen_tf: List[str] = []
+
+    import exbot.cli as cli_mod
+
+    class _FakeBackend:
+        async def load_markets(self) -> None:
+            return None
+
+        async def market_precision(self, _sym: str) -> MarketPrecision:
+            return MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        async def fetch_ohlcv(self, *_a: Any, **_kw: Any) -> List[List[Any]]:
+            return []
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli_mod, "build_live_binance_backend", lambda *_a, **_kw: _FakeBackend())
+    monkeypatch.setattr(cli_mod, "make_live_price_fn", lambda _b: (lambda _s: Decimal("30")))
+
+    def _capture_atr_fn(_b: Any, *, timeframe: str = "4h") -> Any:
+        seen_tf.append(timeframe)
+        return lambda _s: Decimal("1")
+
+    monkeypatch.setattr(cli_mod, "make_live_atr_fn", _capture_atr_fn)
+
+    rc = exbot_cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(db_path),
+            "--policy",
+            str(policy_path),
+            "--symbol",
+            "SOXL/USDT:USDT",
+            "--strategy",
+            "Regime_Breakout_OI_Trend",
+            "--live",
+            "--confirm-live",
+            "--interval",
+            "0.01",
+            "--max-iterations",
+            "1",
+            "--no-telegram",
+            "--no-collect",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert seen_tf == ["1h"]

@@ -432,6 +432,15 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     strategy_name = getattr(args, "strategy", None)
     if strategy_name and str(strategy_name).lower() == "none":
         strategy_name = None
+    atr_timeframe = getattr(args, "atr_timeframe", None)
+    if not atr_timeframe:
+        if strategy_name:
+            from strategies.soxl_paradigms import STRATEGY_REGISTRY
+
+            entry = STRATEGY_REGISTRY.get(strategy_name)
+            atr_timeframe = str(entry["exec_timeframe"]) if entry else "4h"
+        else:
+            atr_timeframe = "4h"
     trailing_mult = to_decimal(getattr(args, "trailing_atr_mult", "2.0"))
 
     store = IntentStore(args.state_db)
@@ -506,7 +515,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     }
                     live_price_fn = price_fn or make_live_price_fn(backend)
                     live_atr_fn = atr_fn or make_live_atr_fn(
-                        backend, timeframe=args.atr_timeframe
+                        backend, timeframe=atr_timeframe
                     )
                     runner = ExecutionRunner(
                         policy=policy,
@@ -734,7 +743,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument("--confirm-live", action="store_true", help="二次确认实盘监控")
     sp_watch.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
     sp_watch.add_argument("--margin-mode", default="isolated", help="保证金模式（isolated/cross/spot）")
-    sp_watch.add_argument("--atr-timeframe", default="4h", help="实时 ATR 计算周期（默认 4h）")
+    sp_watch.add_argument(
+        "--atr-timeframe",
+        default=None,
+        help="实时 ATR 计算周期（默认与 --strategy 执行周期对齐，无策略时为 4h）",
+    )
     sp_watch.add_argument(
         "--strategy",
         default=None,
