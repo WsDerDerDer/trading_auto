@@ -812,3 +812,195 @@ def test_telegram_menu_data_status_and_manual_collect() -> None:
                 intent_store.close()
 
     asyncio.run(_run())
+
+
+def test_cold_compression_lossless_roundtrip_all_tables(tmp_path: Path) -> None:
+    db_path = tmp_path / "archive.sqlite"
+    t0 = parse_utc_ms("2026-10-01T00:00:00Z")
+    t_now = t0 + 30 * DAY_MS
+
+    with SOXLArchiveStore(db_path) as store:
+        store.upsert_klines(
+            exchange=BINANCE_EXCHANGE,
+            symbol=BINANCE_SYMBOL,
+            timeframe="1h",
+            rows=_gen_klines(t0, t_now, "1h"),
+            collected_ts=t_now,
+        )
+        store.upsert_funding_rates(
+            exchange=BINANCE_EXCHANGE,
+            symbol=BINANCE_SYMBOL,
+            rows=_gen_funding(t0, t_now),
+            funding_interval_hours=8.0,
+            collected_ts=t_now,
+        )
+        store.upsert_open_interest(
+            exchange=OKX_EXCHANGE,
+            symbol=OKX_FUT_SYMBOL,
+            timeframe="4h",
+            rows=_gen_oi(t0, t_now, "4h"),
+            collected_ts=t_now,
+        )
+        store.upsert_long_short_ratios(
+            exchange=BINANCE_EXCHANGE,
+            symbol=BINANCE_SYMBOL,
+            timeframe="4h",
+            series="global_account_ratio",
+            rows=_gen_ls(t0, t_now, "4h", with_accounts=True),
+            collected_ts=t_now,
+        )
+        store.upsert_taker_buy_sell(
+            exchange=OKX_EXCHANGE,
+            symbol=OKX_FUT_SYMBOL,
+            timeframe="4h",
+            rows=_gen_taker(t0, t_now, "4h"),
+            collected_ts=t_now,
+        )
+        store.upsert_market_snapshots(
+            [
+                {
+                    "exchange": BINANCE_EXCHANGE,
+                    "market_type": "futures",
+                    "symbol": BINANCE_SYMBOL,
+                    "ts": t0 + HOUR_MS,
+                    "last": 35.1,
+                    "bid": 35.0,
+                    "ask": 35.2,
+                },
+                {
+                    "exchange": BINANCE_EXCHANGE,
+                    "market_type": "futures",
+                    "symbol": BINANCE_SYMBOL,
+                    "ts": t_now - HOUR_MS,
+                    "last": 38.1,
+                    "bid": 38.0,
+                    "ask": 38.2,
+                },
+            ]
+        )
+
+        before_klines = store.query_klines(timeframe="1h")
+        before_funding = store.query_funding_rates(exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL)
+        before_oi = store.query_open_interest(exchange=OKX_EXCHANGE, symbol=OKX_FUT_SYMBOL, timeframe="4h")
+        before_ls = store.query_long_short_ratios(
+            exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, timeframe="4h", series="global_account_ratio"
+        )
+        before_taker = store.query_taker_buy_sell(exchange=OKX_EXCHANGE, symbol=OKX_FUT_SYMBOL, timeframe="4h")
+        before_snaps = store.query_market_snapshots(exchange=BINANCE_EXCHANGE, market_type="futures", symbol=BINANCE_SYMBOL)
+        before_cov = store.get_coverage_summary()
+
+        comp = store.compress_cold_data(hot_days=14, now_ms=t_now, codec="zlib", vacuum=True)
+        assert comp["chunks_written"] > 0
+        assert comp["rows_archived"] == comp["hot_rows_deleted"]
+        assert comp["storage"]["cold_rows"] == comp["rows_archived"]
+        assert comp["storage"]["hot_rows"] > 0
+        assert comp["storage"]["compression_ratio"] > 1.0
+        assert comp["vacuumed"] is True
+
+        # Streaming iterators and query_* must match original data bit-for-bit
+        assert list(store.iter_klines(timeframe="1h")) == before_klines
+        assert store.query_funding_rates(exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL) == before_funding
+        assert store.query_open_interest(exchange=OKX_EXCHANGE, symbol=OKX_FUT_SYMBOL, timeframe="4h") == before_oi
+        assert (
+            store.query_long_short_ratios(
+                exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, timeframe="4h", series="global_account_ratio"
+            )
+            == before_ls
+        )
+        assert store.query_taker_buy_sell(exchange=OKX_EXCHANGE, symbol=OKX_FUT_SYMBOL, timeframe="4h") == before_taker
+        assert store.query_market_snapshots(exchange=BINANCE_EXCHANGE, market_type="futures", symbol=BINANCE_SYMBOL) == before_snaps
+
+        after_cov = store.get_coverage_summary()
+        assert after_cov["klines"] == before_cov["klines"]
+        assert after_cov["funding_rates"] == before_cov["funding_rates"]
+        assert after_cov["open_interest"] == before_cov["open_interest"]
+        assert after_cov["long_short_ratios"] == before_cov["long_short_ratios"]
+        assert after_cov["taker_buy_sell"] == before_cov["taker_buy_sell"]
+        assert after_cov["market_snapshots"] == before_cov["market_snapshots"]
+
+        # Restore back to hot tables and verify cold chunks are removed when delete_chunks=True
+        restored = store.decompress_cold_data(delete_chunks=True, vacuum=True)
+        assert restored["rows_restored"] == comp["rows_archived"]
+        assert restored["storage"]["cold_rows"] == 0
+        assert restored["storage"]["cold_chunks"] == 0
+        assert store.query_klines(timeframe="1h") == before_klines
+
+
+def test_cold_chunk_merge_overlap_and_sha256_integrity() -> None:
+    t0 = parse_utc_ms("2026-10-01T00:00:00Z")
+    t_now = t0 + 20 * DAY_MS
+    bars = _gen_klines(t0, t0 + 5 * DAY_MS, "1h")
+    # Leave a hole in the middle [10..15]
+    bars_with_hole = bars[:10] + bars[15:]
+
+    with SOXLArchiveStore(":memory:") as store:
+        store.upsert_klines(
+            exchange=BINANCE_EXCHANGE,
+            symbol=BINANCE_SYMBOL,
+            timeframe="1h",
+            rows=bars_with_hole,
+            collected_ts=t0 + 5 * DAY_MS,
+        )
+        store.compress_cold_data(hot_days=10, now_ms=t_now, codec="lzma")
+        assert store.get_max_ts("klines", exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, timeframe="1h") == bars[-1]["ts"]
+
+        # Gap detection must still see the hole inside the cold chunk
+        ts_all = store.get_timestamps("klines", exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, timeframe="1h")
+        gaps = store.find_internal_gaps(ts_all, TF_MS["1h"])
+        assert len(gaps) == 1
+
+        # Re-insert missing hole rows into hot table, verify merged query is seamless, then re-compress
+        store.upsert_klines(
+            exchange=BINANCE_EXCHANGE,
+            symbol=BINANCE_SYMBOL,
+            timeframe="1h",
+            rows=bars[10:15],
+            collected_ts=t_now,
+        )
+        merged_q = store.query_klines(timeframe="1h")
+        assert [r["ts"] for r in merged_q] == [b["ts"] for b in bars]
+        assert [r["close"] for r in merged_q] == [b["close"] for b in bars]
+        store.compress_cold_data(hot_days=10, now_ms=t_now, codec="lzma")
+        recomp_q = store.query_klines(timeframe="1h")
+        assert [r["ts"] for r in recomp_q] == [b["ts"] for b in bars]
+        assert [r["close"] for r in recomp_q] == [b["close"] for b in bars]
+        assert store.get_storage_stats()["hot_rows"] == 0
+
+        # Tamper with cold chunk SHA256 -> must fail loudly
+        store._conn.execute("UPDATE cold_archive_chunks SET sha256 = 'deadbeef' WHERE id = 1")
+        with pytest.raises(ValueError, match="SHA256 mismatch"):
+            store.query_klines(timeframe="1h")
+
+
+def test_collector_auto_compress_and_cli_compress(tmp_path: Path) -> None:
+    from scripts.collect_soxl_data import main as cli_main
+
+    db_path = tmp_path / "cli_archive.sqlite"
+    t0 = parse_utc_ms("2026-10-01T00:00:00Z")
+    t_now = t0 + 25 * DAY_MS
+
+    with SOXLArchiveStore(db_path) as store:
+        collector = SOXLDataCollector(
+            store,
+            timeframes=("4h",),
+            initial_start_iso="2026-10-01T00:00:00Z",
+            include_market_snapshots=False,
+            auto_compress_hot_days=14,
+            fetch_bn_klines_fn=lambda tf, s, e: _gen_klines(s, e, tf),
+            fetch_funding_fn=lambda ex, sym, s, e: (8.0, _gen_funding(s, e)),
+            fetch_bn_deriv_fn=lambda sn, tf, s, e, now_ms=None: (
+                _gen_oi(s, e, tf) if sn == "open_interest" else (
+                    _gen_taker(s, e, tf) if sn == "taker_buy_sell" else _gen_ls(s, e, tf, with_accounts=True)
+                )
+            ),
+            fetch_okx_oi_fn=lambda tf, s, e: _gen_oi(s, e, tf),
+            fetch_okx_ls_fn=lambda sn, tf, s, e: _gen_taker(s, e, tf) if sn == "taker_buy_sell" else _gen_ls(s, e, tf, with_accounts=False),
+        )
+        res = collector.collect_once(now_ms=t_now)
+        assert res["status"] == "ok"
+        assert "compression" in res
+        assert res["compression"]["rows_archived"] > 0
+
+    assert cli_main(["--db", str(db_path), "--compress", "--hot-days", "7", "--vacuum", "--json"]) == 0
+    assert cli_main(["--db", str(db_path), "--status", "--json"]) == 0
+    assert cli_main(["--db", str(db_path), "--decompress", "--delete-chunks", "--json"]) == 0

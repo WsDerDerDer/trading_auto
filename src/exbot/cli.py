@@ -462,13 +462,17 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     if enable_collect:
         from strategies.soxl_collector import (
             DEFAULT_ARCHIVE_DB_PATH,
+            DEFAULT_HOT_RETENTION_DAYS,
             SOXLArchiveStore,
             SOXLDataCollector,
         )
 
         collect_db = getattr(args, "collect_db", None) or DEFAULT_ARCHIVE_DB_PATH
         archive_store = SOXLArchiveStore(collect_db)
-        data_collector = SOXLDataCollector(archive_store)
+        data_collector = SOXLDataCollector(
+            archive_store,
+            auto_compress_hot_days=DEFAULT_HOT_RETENTION_DAYS,
+        )
 
     try:
         if getattr(args, "live", False):

@@ -1097,6 +1097,14 @@ class TelegramBotController:
             lines.append(f"- {label}: {len(rows)} 序列 | {sec_rows} 行 | 最新 {last_iso}{gap_tag}")
 
         lines.append(f"- 汇总: {total_series} 序列 | 总内部缺口 {total_gaps}")
+        storage = cov.get("storage") or {}
+        if storage:
+            db_mb = round(int(storage.get("db_size_bytes") or 0) / (1024 * 1024), 2)
+            lines.append(
+                f"- 分层存储: 热 {storage.get('hot_rows', 0)} 行 / 冷 {storage.get('cold_rows', 0)} 行 "
+                f"({storage.get('cold_chunks', 0)} 块, 压缩率 {storage.get('compression_ratio', 0)}x, "
+                f"省 {storage.get('savings_pct', 0)}%, 库 {db_mb}MB)"
+            )
         runs = cov.get("recent_runs") or []
         if runs:
             r0 = runs[0]

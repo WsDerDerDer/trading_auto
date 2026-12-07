@@ -20,6 +20,7 @@ from strategies.soxl_collector import (  # noqa: E402
     ASSET_PRESETS,
     DEFAULT_ARCHIVE_DB_PATH,
     DEFAULT_ASSETS,
+    DEFAULT_HOT_RETENTION_DAYS,
     DEFAULT_INITIAL_START_ISO,
     DEFAULT_TIMEFRAMES,
     SOXLArchiveStore,
@@ -70,6 +71,17 @@ def _print_status(cov: Dict[str, Any]) -> None:
                 f"  {label:<58s} count={r['count']:6d} | "
                 f"{r['first_iso']} -> {r['last_iso']}{gap_str}"
             )
+    storage = cov.get("storage") or {}
+    if storage:
+        db_mb = round(int(storage.get("db_size_bytes") or 0) / (1024 * 1024), 2)
+        print(
+            f"\n[storage] hot_rows={storage.get('hot_rows', 0)} "
+            f"cold_rows={storage.get('cold_rows', 0)} "
+            f"chunks={storage.get('cold_chunks', 0)} "
+            f"ratio={storage.get('compression_ratio', 0)}x "
+            f"savings={storage.get('savings_pct', 0)}% "
+            f"db_size={db_mb}MB"
+        )
     runs = cov.get("recent_runs") or []
     if runs:
         print(f"\n[recent_runs] (last {len(runs)})")
@@ -159,12 +171,50 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="Send a Telegram notification after each collection cycle.",
     )
+    parser.add_argument(
+        "--compress",
+        action="store_true",
+        help="Compress rows older than --hot-days into verified cold chunks and exit.",
+    )
+    parser.add_argument(
+        "--decompress",
+        action="store_true",
+        help="Restore cold chunks back into hot tables with SHA256 verification and exit.",
+    )
+    parser.add_argument(
+        "--hot-days",
+        type=int,
+        default=DEFAULT_HOT_RETENTION_DAYS,
+        help=f"Hot retention window in days for --compress (default: {DEFAULT_HOT_RETENTION_DAYS}).",
+    )
+    parser.add_argument(
+        "--codec",
+        choices=("zlib", "lzma"),
+        default="zlib",
+        help="Compression codec for cold chunks (default: zlib).",
+    )
+    parser.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="Run WAL checkpoint + VACUUM after --compress or --decompress.",
+    )
+    parser.add_argument(
+        "--delete-chunks",
+        action="store_true",
+        help="Delete restored cold chunks during --decompress.",
+    )
+    parser.add_argument(
+        "--auto-compress-days",
+        type=int,
+        default=None,
+        help="Automatically compress rows older than N days after each collection cycle.",
+    )
     args = parser.parse_args(argv)
 
     tfs = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
     asset_names = tuple(a.strip().upper() for a in args.assets.split(",") if a.strip())
     assets = DEFAULT_ASSETS
-    if not args.status:
+    if not args.status and not args.compress and not args.decompress:
         if not asset_names:
             print("ERROR: --assets must specify at least one asset.", file=sys.stderr)
             return 1
@@ -196,6 +246,40 @@ def main(argv: List[str] | None = None) -> int:
             if not args.json:
                 print(f"Seeded {imported} rows from snapshot: {args.seed_snapshot}")
 
+        if args.compress:
+            res = store.compress_cold_data(
+                hot_days=args.hot_days,
+                codec=args.codec,
+                vacuum=args.vacuum,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                st = res["storage"]
+                db_mb = round(int(st.get("db_size_bytes") or 0) / (1024 * 1024), 2)
+                print(
+                    f"Compressed {res['rows_archived']} rows into {res['chunks_written']} chunks "
+                    f"(codec={res['codec']}, cutoff={res['cutoff_iso']}, vacuumed={res['vacuumed']}); "
+                    f"hot={st['hot_rows']} cold={st['cold_rows']} ratio={st['compression_ratio']}x db={db_mb}MB"
+                )
+            return 0
+
+        if args.decompress:
+            res = store.decompress_cold_data(
+                delete_chunks=args.delete_chunks,
+                vacuum=args.vacuum,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                st = res["storage"]
+                print(
+                    f"Restored {res['rows_restored']} rows from {res['chunks_restored']} chunks "
+                    f"(chunks_deleted={res['chunks_deleted']}, vacuumed={res['vacuumed']}); "
+                    f"hot={st['hot_rows']} cold={st['cold_rows']}"
+                )
+            return 0
+
         if args.status:
             cov = store.get_coverage_summary()
             if args.json:
@@ -211,6 +295,8 @@ def main(argv: List[str] | None = None) -> int:
             initial_start_iso=args.initial_start,
             repair_internal_gaps=not args.no_gap_repair,
             include_market_snapshots=not args.no_snapshots,
+            auto_compress_hot_days=args.auto_compress_days,
+            compress_codec=args.codec,
         )
 
         def _maybe_notify(summary: Dict[str, Any]) -> None:

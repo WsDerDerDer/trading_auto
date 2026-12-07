@@ -22,13 +22,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import heapq
 import inspect
 import json
+import lzma
+import os
 from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+import zlib
 
 from exdata import api as exdata_api
 from exdata import errors as exdata_errors
@@ -181,6 +186,218 @@ def _is_http_400_error(exc: Exception) -> bool:
     return False
 
 
+_COLD_CHUNK_SPAN_MS = 7 * DAY_MS
+DEFAULT_HOT_RETENTION_DAYS = 14
+_SUPPORTED_CODECS: Tuple[str, ...] = ("zlib", "lzma")
+
+_ARCHIVE_TABLE_SPECS: Dict[str, Dict[str, Any]] = {
+    "klines": {
+        "key_cols": ("exchange", "symbol", "timeframe"),
+        "all_cols": (
+            "exchange",
+            "symbol",
+            "timeframe",
+            "ts",
+            "datetime",
+            "open",
+            "high",
+            "low",
+            "close",
+            "base_volume",
+            "quote_volume",
+            "closed",
+            "collected_ts",
+        ),
+    },
+    "funding_rates": {
+        "key_cols": ("exchange", "symbol"),
+        "all_cols": (
+            "exchange",
+            "symbol",
+            "ts",
+            "datetime",
+            "funding_rate",
+            "mark_price",
+            "funding_interval_hours",
+            "collected_ts",
+        ),
+    },
+    "open_interest": {
+        "key_cols": ("exchange", "symbol", "timeframe"),
+        "all_cols": (
+            "exchange",
+            "symbol",
+            "timeframe",
+            "ts",
+            "datetime",
+            "oi_base",
+            "oi_quote",
+            "oi_contracts",
+            "collected_ts",
+        ),
+    },
+    "long_short_ratios": {
+        "key_cols": ("exchange", "symbol", "timeframe", "series"),
+        "all_cols": (
+            "exchange",
+            "symbol",
+            "timeframe",
+            "series",
+            "ts",
+            "datetime",
+            "long_short_ratio",
+            "long_account",
+            "short_account",
+            "collected_ts",
+        ),
+    },
+    "taker_buy_sell": {
+        "key_cols": ("exchange", "symbol", "timeframe"),
+        "all_cols": (
+            "exchange",
+            "symbol",
+            "timeframe",
+            "ts",
+            "datetime",
+            "buy_sell_ratio",
+            "buy_volume",
+            "sell_volume",
+            "collected_ts",
+        ),
+    },
+    "market_snapshots": {
+        "key_cols": ("exchange", "market_type", "symbol"),
+        "all_cols": (
+            "exchange",
+            "market_type",
+            "symbol",
+            "ts",
+            "datetime",
+            "last",
+            "mark",
+            "index_price",
+            "bid",
+            "ask",
+            "spread_bp",
+            "funding_rate",
+            "quote_volume_24h",
+            "raw_json",
+        ),
+    },
+}
+
+
+def _chunk_bucket_key(ts: int) -> str:
+    bucket_start_ts = (int(ts) // _COLD_CHUNK_SPAN_MS) * _COLD_CHUNK_SPAN_MS
+    return (ms_to_iso(bucket_start_ts) or str(bucket_start_ts))[:10]
+
+
+def _compress_bytes(raw: bytes, codec: str) -> bytes:
+    if codec == "zlib":
+        return zlib.compress(raw, level=9)
+    if codec == "lzma":
+        return lzma.compress(raw)
+    raise ValueError(f"Unsupported compression codec {codec!r}; expected one of {_SUPPORTED_CODECS}")
+
+
+def _decompress_bytes(blob: bytes, codec: str) -> bytes:
+    if codec == "zlib":
+        return zlib.decompress(blob)
+    if codec == "lzma":
+        return lzma.decompress(blob)
+    raise ValueError(f"Unsupported compression codec {codec!r}; expected one of {_SUPPORTED_CODECS}")
+
+
+def _encode_and_verify_chunk(
+    table_name: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    codec: str = "zlib",
+) -> Tuple[bytes, int, int, str, int, int]:
+    """Serialize, compress, and round-trip verify a non-empty sorted chunk."""
+    if not rows:
+        raise ValueError("Cannot encode an empty chunk")
+    spec = _ARCHIVE_TABLE_SPECS[table_name]
+    all_cols: Tuple[str, ...] = spec["all_cols"]
+    sorted_rows = sorted(rows, key=lambda r: int(r["ts"]))
+    matrix = [[r[c] for c in all_cols] for r in sorted_rows]
+    payload_obj = {
+        "v": 1,
+        "table": table_name,
+        "cols": list(all_cols),
+        "rows": matrix,
+    }
+    raw_bytes = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    compressed = _compress_bytes(raw_bytes, codec)
+
+    # Mandatory round-trip integrity verification before any hot-row deletion.
+    roundtrip_raw = _decompress_bytes(compressed, codec)
+    if hashlib.sha256(roundtrip_raw).hexdigest() != digest:
+        raise RuntimeError(f"Chunk round-trip SHA256 verification failed for {table_name}")
+    roundtrip_obj = json.loads(roundtrip_raw.decode("utf-8"))
+    rt_rows = roundtrip_obj.get("rows") or []
+    rt_cols = roundtrip_obj.get("cols") or []
+    if list(rt_cols) != list(all_cols) or len(rt_rows) != len(sorted_rows):
+        raise RuntimeError(f"Chunk round-trip row/column verification failed for {table_name}")
+    ts_idx = all_cols.index("ts")
+    min_ts = int(sorted_rows[0]["ts"])
+    max_ts = int(sorted_rows[-1]["ts"])
+    if int(rt_rows[0][ts_idx]) != min_ts or int(rt_rows[-1][ts_idx]) != max_ts:
+        raise RuntimeError(f"Chunk round-trip timestamp bounds mismatch for {table_name}")
+
+    return compressed, len(raw_bytes), len(compressed), digest, min_ts, max_ts
+
+
+def _decode_chunk_rows(
+    blob: bytes,
+    *,
+    codec: str,
+    expected_sha256: Optional[str] = None,
+    expected_row_count: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    raw = _decompress_bytes(blob, codec)
+    if expected_sha256 is not None:
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != expected_sha256:
+            raise ValueError(
+                f"Cold chunk SHA256 mismatch: expected={expected_sha256}, actual={actual_sha}"
+            )
+    obj = json.loads(raw.decode("utf-8"))
+    cols = obj["cols"]
+    matrix = obj["rows"]
+    if expected_row_count is not None and len(matrix) != int(expected_row_count):
+        raise ValueError(
+            f"Cold chunk row_count mismatch: expected={expected_row_count}, actual={len(matrix)}"
+        )
+    return [dict(zip(cols, row)) for row in matrix]
+
+
+def _decode_chunk_timestamps(
+    blob: bytes,
+    *,
+    codec: str,
+    expected_sha256: Optional[str] = None,
+    expected_row_count: Optional[int] = None,
+) -> List[int]:
+    raw = _decompress_bytes(blob, codec)
+    if expected_sha256 is not None:
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != expected_sha256:
+            raise ValueError(
+                f"Cold chunk SHA256 mismatch: expected={expected_sha256}, actual={actual_sha}"
+            )
+    obj = json.loads(raw.decode("utf-8"))
+    cols = obj["cols"]
+    matrix = obj["rows"]
+    if expected_row_count is not None and len(matrix) != int(expected_row_count):
+        raise ValueError(
+            f"Cold chunk row_count mismatch: expected={expected_row_count}, actual={len(matrix)}"
+        )
+    ts_idx = cols.index("ts")
+    return [int(row[ts_idx]) for row in matrix]
+
+
 # ---------------------------------------------------------------------------
 # SQLite Archive Store
 # ---------------------------------------------------------------------------
@@ -325,6 +542,29 @@ class SOXLArchiveStore:
                     errors_json TEXT,
                     summary_json TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS cold_archive_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    table_name TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL DEFAULT '',
+                    series TEXT NOT NULL DEFAULT '',
+                    market_type TEXT NOT NULL DEFAULT '',
+                    chunk_key TEXT NOT NULL,
+                    min_ts INTEGER NOT NULL,
+                    max_ts INTEGER NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    raw_bytes INTEGER NOT NULL,
+                    compressed_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    created_ts INTEGER NOT NULL,
+                    UNIQUE (table_name, exchange, symbol, timeframe, series, market_type, chunk_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_cold_chunks_lookup
+                    ON cold_archive_chunks (table_name, exchange, symbol, timeframe, series, market_type, min_ts, max_ts);
                 """
             )
 
@@ -709,23 +949,59 @@ class SOXLArchiveStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, params
 
-    def get_max_ts(self, table: str, **filters: Any) -> Optional[int]:
-        where, params = self._where_clause(filters)
-        row = self._conn.execute(
-            f"SELECT MAX(ts) AS max_ts FROM {table} {where}", params
-        ).fetchone()
-        if row is None or row["max_ts"] is None:
-            return None
-        return int(row["max_ts"])
-
-    def get_timestamps(
+    def _cold_chunk_where(
         self,
         table: str,
         *,
         min_ts: Optional[int] = None,
         max_ts: Optional[int] = None,
+        filters: Mapping[str, Any],
+    ) -> Tuple[str, List[Any]]:
+        clauses: List[str] = ["table_name = ?"]
+        params: List[Any] = [table]
+        for col in ("exchange", "symbol", "timeframe", "series", "market_type"):
+            val = filters.get(col)
+            if val is not None:
+                clauses.append(f"{col} = ?")
+                params.append(val)
+        if min_ts is not None:
+            clauses.append("max_ts >= ?")
+            params.append(int(min_ts))
+        if max_ts is not None:
+            clauses.append("min_ts <= ?")
+            params.append(int(max_ts))
+        return f"WHERE {' AND '.join(clauses)}", params
+
+    def get_max_ts(self, table: str, **filters: Any) -> Optional[int]:
+        where, params = self._where_clause(filters)
+        row = self._conn.execute(
+            f"SELECT MAX(ts) AS max_ts FROM {table} {where}", params
+        ).fetchone()
+        hot_max = int(row["max_ts"]) if (row is not None and row["max_ts"] is not None) else None
+        cold_max: Optional[int] = None
+        if table in _ARCHIVE_TABLE_SPECS:
+            c_where, c_params = self._cold_chunk_where(table, filters=filters)
+            c_row = self._conn.execute(
+                f"SELECT MAX(max_ts) AS max_ts FROM cold_archive_chunks {c_where}",
+                c_params,
+            ).fetchone()
+            if c_row is not None and c_row["max_ts"] is not None:
+                cold_max = int(c_row["max_ts"])
+        if hot_max is None:
+            return cold_max
+        if cold_max is None:
+            return hot_max
+        return max(hot_max, cold_max)
+
+    def iter_timestamps(
+        self,
+        table: str,
+        *,
+        min_ts: Optional[int] = None,
+        max_ts: Optional[int] = None,
+        batch_size: int = 1000,
         **filters: Any,
-    ) -> List[int]:
+    ) -> Iterator[int]:
         clauses: List[str] = []
         params: List[Any] = []
         for col, val in filters.items():
@@ -739,26 +1015,116 @@ class SOXLArchiveStore:
             clauses.append("ts <= ?")
             params.append(int(max_ts))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT ts FROM {table} {where} ORDER BY ts ASC", params
+
+        def _hot_ts_iter() -> Iterator[int]:
+            cur = self._conn.execute(
+                f"SELECT ts FROM {table} {where} ORDER BY ts ASC", params
+            )
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                for r in batch:
+                    yield int(r["ts"])
+
+        if table not in _ARCHIVE_TABLE_SPECS:
+            yield from _hot_ts_iter()
+            return
+
+        c_where, c_params = self._cold_chunk_where(
+            table, min_ts=min_ts, max_ts=max_ts, filters=filters
+        )
+        chunk_meta = self._conn.execute(
+            f"""
+            SELECT id, exchange, symbol, timeframe, series, market_type
+            FROM cold_archive_chunks
+            {c_where}
+            ORDER BY min_ts ASC, id ASC
+            """,
+            c_params,
         ).fetchall()
-        return [int(r["ts"]) for r in rows]
+
+        if not chunk_meta:
+            yield from _hot_ts_iter()
+            return
+
+        by_series: Dict[Tuple[str, str, str, str, str], List[int]] = {}
+        for m in chunk_meta:
+            s_key = (
+                str(m["exchange"]),
+                str(m["symbol"]),
+                str(m["timeframe"]),
+                str(m["series"]),
+                str(m["market_type"]),
+            )
+            by_series.setdefault(s_key, []).append(int(m["id"]))
+
+        def _series_cold_ts_iter(chunk_ids: List[int]) -> Iterator[int]:
+            for cid in chunk_ids:
+                crow = self._conn.execute(
+                    "SELECT codec, sha256, row_count, payload FROM cold_archive_chunks WHERE id = ?",
+                    (cid,),
+                ).fetchone()
+                if crow is None:
+                    continue
+                ts_list = _decode_chunk_timestamps(
+                    bytes(crow["payload"]),
+                    codec=str(crow["codec"]),
+                    expected_sha256=str(crow["sha256"]),
+                    expected_row_count=int(crow["row_count"]),
+                )
+                for ts in ts_list:
+                    if min_ts is not None and ts < int(min_ts):
+                        continue
+                    if max_ts is not None and ts > int(max_ts):
+                        continue
+                    yield ts
+
+        streams: List[Iterator[int]] = [
+            _series_cold_ts_iter(cids) for cids in by_series.values()
+        ]
+        streams.append(_hot_ts_iter())
+
+        prev_ts: Optional[int] = None
+        for ts in heapq.merge(*streams):
+            if prev_ts is not None and ts == prev_ts:
+                continue
+            prev_ts = ts
+            yield ts
+
+    def get_timestamps(
+        self,
+        table: str,
+        *,
+        min_ts: Optional[int] = None,
+        max_ts: Optional[int] = None,
+        **filters: Any,
+    ) -> List[int]:
+        return list(
+            self.iter_timestamps(
+                table, min_ts=min_ts, max_ts=max_ts, **filters
+            )
+        )
 
     @staticmethod
     def find_internal_gaps(
-        timestamps: Sequence[int],
+        timestamps: Iterable[int],
         step_ms: int,
         *,
         tolerance_ms: int = 0,
     ) -> List[Tuple[int, int]]:
         """Return list of missing ``(gap_start_ts, gap_end_ts)`` intervals."""
-        if len(timestamps) < 2 or step_ms <= 0:
+        if step_ms <= 0:
             return []
         tol = max(0, int(tolerance_ms))
         threshold = int(step_ms) + tol
         gaps: List[Tuple[int, int]] = []
-        prev = int(timestamps[0])
-        for cur in timestamps[1:]:
+        it = iter(timestamps)
+        try:
+            prev = int(next(it))
+        except StopIteration:
+            return []
+        for cur in it:
             cur_i = int(cur)
             if cur_i - prev > threshold:
                 g_start = max(prev + 1, prev + int(step_ms) - tol)
@@ -768,14 +1134,43 @@ class SOXLArchiveStore:
             prev = cur_i
         return gaps
 
-    def _query_rows(
+    @staticmethod
+    def count_internal_gaps(
+        timestamps: Iterable[int],
+        step_ms: int,
+        *,
+        tolerance_ms: int = 0,
+    ) -> int:
+        """Count missing intervals in a streaming pass with O(1) memory."""
+        if step_ms <= 0:
+            return 0
+        tol = max(0, int(tolerance_ms))
+        threshold = int(step_ms) + tol
+        count = 0
+        it = iter(timestamps)
+        try:
+            prev = int(next(it))
+        except StopIteration:
+            return 0
+        for cur in it:
+            cur_i = int(cur)
+            if cur_i - prev > threshold:
+                g_start = max(prev + 1, prev + int(step_ms) - tol)
+                g_end = min(cur_i - 1, cur_i - int(step_ms) + tol)
+                if g_start <= g_end:
+                    count += 1
+            prev = cur_i
+        return count
+
+    def iter_rows(
         self,
         table: str,
         *,
         start_ts: Optional[int] = None,
         end_ts: Optional[int] = None,
+        batch_size: int = 500,
         **filters: Any,
-    ) -> List[Dict[str, Any]]:
+    ) -> Iterator[Dict[str, Any]]:
         clauses: List[str] = []
         params: List[Any] = []
         for col, val in filters.items():
@@ -789,10 +1184,129 @@ class SOXLArchiveStore:
             clauses.append("ts <= ?")
             params.append(int(end_ts))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM {table} {where} ORDER BY ts ASC", params
+
+        def _hot_row_iter() -> Iterator[Dict[str, Any]]:
+            cur = self._conn.execute(
+                f"SELECT * FROM {table} {where} ORDER BY ts ASC", params
+            )
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                for r in batch:
+                    yield dict(r)
+
+        if table not in _ARCHIVE_TABLE_SPECS:
+            yield from _hot_row_iter()
+            return
+
+        c_where, c_params = self._cold_chunk_where(
+            table, min_ts=start_ts, max_ts=end_ts, filters=filters
+        )
+        chunk_meta = self._conn.execute(
+            f"""
+            SELECT id, exchange, symbol, timeframe, series, market_type
+            FROM cold_archive_chunks
+            {c_where}
+            ORDER BY min_ts ASC, id ASC
+            """,
+            c_params,
         ).fetchall()
-        return [dict(r) for r in rows]
+
+        if not chunk_meta:
+            yield from _hot_row_iter()
+            return
+
+        key_cols: Tuple[str, ...] = _ARCHIVE_TABLE_SPECS[table]["key_cols"]
+
+        by_series: Dict[Tuple[str, str, str, str, str], List[int]] = {}
+        for m in chunk_meta:
+            s_key = (
+                str(m["exchange"]),
+                str(m["symbol"]),
+                str(m["timeframe"]),
+                str(m["series"]),
+                str(m["market_type"]),
+            )
+            by_series.setdefault(s_key, []).append(int(m["id"]))
+
+        def _row_identity(row: Mapping[str, Any]) -> Tuple[Any, ...]:
+            return (int(row["ts"]), *(row.get(c) for c in key_cols))
+
+        def _series_cold_stream(chunk_ids: List[int]) -> Iterator[Tuple[int, int, Tuple[Any, ...], Dict[str, Any]]]:
+            for cid in chunk_ids:
+                crow = self._conn.execute(
+                    "SELECT codec, sha256, row_count, payload FROM cold_archive_chunks WHERE id = ?",
+                    (cid,),
+                ).fetchone()
+                if crow is None:
+                    continue
+                rows = _decode_chunk_rows(
+                    bytes(crow["payload"]),
+                    codec=str(crow["codec"]),
+                    expected_sha256=str(crow["sha256"]),
+                    expected_row_count=int(crow["row_count"]),
+                )
+                for row in rows:
+                    ts = int(row["ts"])
+                    if start_ts is not None and ts < int(start_ts):
+                        continue
+                    if end_ts is not None and ts > int(end_ts):
+                        continue
+                    yield (ts, 0, _row_identity(row), row)
+
+        def _hot_stream() -> Iterator[Tuple[int, int, Tuple[Any, ...], Dict[str, Any]]]:
+            for row in _hot_row_iter():
+                yield (int(row["ts"]), 1, _row_identity(row), row)
+
+        streams: List[Iterator[Tuple[int, int, Tuple[Any, ...], Dict[str, Any]]]] = [
+            _series_cold_stream(cids) for cids in by_series.values()
+        ]
+        streams.append(_hot_stream())
+
+        # Merge ordered by (ts, series_identity, source_priority).
+        # Because source_priority is 0 for cold and 1 for hot, if both exist for the same
+        # (ts, series_identity), buffering the pending item lets hot overwrite cold.
+        pending_ident: Optional[Tuple[Any, ...]] = None
+        pending_row: Optional[Dict[str, Any]] = None
+        for ts, _prio, ident, row in heapq.merge(*streams, key=lambda item: (item[0], item[2], item[1])):
+            if pending_ident is not None and ident != pending_ident:
+                assert pending_row is not None
+                yield pending_row
+            pending_ident = ident
+            pending_row = row
+        if pending_row is not None:
+            yield pending_row
+
+    def _query_rows(
+        self,
+        table: str,
+        *,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+        **filters: Any,
+    ) -> List[Dict[str, Any]]:
+        return list(
+            self.iter_rows(table, start_ts=start_ts, end_ts=end_ts, **filters)
+        )
+
+    def iter_klines(
+        self,
+        *,
+        exchange: str = BINANCE_EXCHANGE,
+        symbol: str = BINANCE_SYMBOL,
+        timeframe: str = "1h",
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.iter_rows(
+            "klines",
+            exchange=exchange,
+            symbol=symbol,
+            timeframe=timeframe,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
 
     def query_klines(
         self,
@@ -803,11 +1317,28 @@ class SOXLArchiveStore:
         start_ts: Optional[int] = None,
         end_ts: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        return self._query_rows(
-            "klines",
+        return list(
+            self.iter_klines(
+                exchange=exchange,
+                symbol=symbol,
+                timeframe=timeframe,
+                start_ts=start_ts,
+                end_ts=end_ts,
+            )
+        )
+
+    def iter_funding_rates(
+        self,
+        *,
+        exchange: Optional[str] = None,
+        symbol: Optional[str] = None,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.iter_rows(
+            "funding_rates",
             exchange=exchange,
             symbol=symbol,
-            timeframe=timeframe,
             start_ts=start_ts,
             end_ts=end_ts,
         )
@@ -820,10 +1351,29 @@ class SOXLArchiveStore:
         start_ts: Optional[int] = None,
         end_ts: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        return self._query_rows(
-            "funding_rates",
+        return list(
+            self.iter_funding_rates(
+                exchange=exchange,
+                symbol=symbol,
+                start_ts=start_ts,
+                end_ts=end_ts,
+            )
+        )
+
+    def iter_open_interest(
+        self,
+        *,
+        exchange: Optional[str] = None,
+        symbol: Optional[str] = None,
+        timeframe: str = "1h",
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.iter_rows(
+            "open_interest",
             exchange=exchange,
             symbol=symbol,
+            timeframe=timeframe,
             start_ts=start_ts,
             end_ts=end_ts,
         )
@@ -837,11 +1387,32 @@ class SOXLArchiveStore:
         start_ts: Optional[int] = None,
         end_ts: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        return self._query_rows(
-            "open_interest",
+        return list(
+            self.iter_open_interest(
+                exchange=exchange,
+                symbol=symbol,
+                timeframe=timeframe,
+                start_ts=start_ts,
+                end_ts=end_ts,
+            )
+        )
+
+    def iter_long_short_ratios(
+        self,
+        *,
+        exchange: Optional[str] = None,
+        symbol: Optional[str] = None,
+        timeframe: str = "1h",
+        series: Optional[str] = None,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.iter_rows(
+            "long_short_ratios",
             exchange=exchange,
             symbol=symbol,
             timeframe=timeframe,
+            series=series,
             start_ts=start_ts,
             end_ts=end_ts,
         )
@@ -856,12 +1427,31 @@ class SOXLArchiveStore:
         start_ts: Optional[int] = None,
         end_ts: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        return self._query_rows(
-            "long_short_ratios",
+        return list(
+            self.iter_long_short_ratios(
+                exchange=exchange,
+                symbol=symbol,
+                timeframe=timeframe,
+                series=series,
+                start_ts=start_ts,
+                end_ts=end_ts,
+            )
+        )
+
+    def iter_taker_buy_sell(
+        self,
+        *,
+        exchange: Optional[str] = None,
+        symbol: Optional[str] = None,
+        timeframe: str = "1h",
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.iter_rows(
+            "taker_buy_sell",
             exchange=exchange,
             symbol=symbol,
             timeframe=timeframe,
-            series=series,
             start_ts=start_ts,
             end_ts=end_ts,
         )
@@ -875,23 +1465,413 @@ class SOXLArchiveStore:
         start_ts: Optional[int] = None,
         end_ts: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        return self._query_rows(
-            "taker_buy_sell",
+        return list(
+            self.iter_taker_buy_sell(
+                exchange=exchange,
+                symbol=symbol,
+                timeframe=timeframe,
+                start_ts=start_ts,
+                end_ts=end_ts,
+            )
+        )
+
+    def iter_market_snapshots(
+        self,
+        *,
+        exchange: Optional[str] = None,
+        market_type: Optional[str] = None,
+        symbol: Optional[str] = None,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        return self.iter_rows(
+            "market_snapshots",
             exchange=exchange,
+            market_type=market_type,
             symbol=symbol,
-            timeframe=timeframe,
             start_ts=start_ts,
             end_ts=end_ts,
         )
+
+    def query_market_snapshots(
+        self,
+        *,
+        exchange: Optional[str] = None,
+        market_type: Optional[str] = None,
+        symbol: Optional[str] = None,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        return list(
+            self.iter_market_snapshots(
+                exchange=exchange,
+                market_type=market_type,
+                symbol=symbol,
+                start_ts=start_ts,
+                end_ts=end_ts,
+            )
+        )
+
+    def get_storage_stats(self) -> Dict[str, Any]:
+        hot_rows = 0
+        for tbl in _ARCHIVE_TABLE_SPECS:
+            row = self._conn.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}").fetchone()
+            hot_rows += int(row["cnt"]) if row else 0
+
+        cold_row = self._conn.execute(
+            """
+            SELECT
+                COUNT(*) AS chunks,
+                COALESCE(SUM(row_count), 0) AS cold_rows,
+                COALESCE(SUM(raw_bytes), 0) AS raw_bytes,
+                COALESCE(SUM(compressed_bytes), 0) AS compressed_bytes
+            FROM cold_archive_chunks
+            """
+        ).fetchone()
+        cold_chunks = int(cold_row["chunks"]) if cold_row else 0
+        cold_rows = int(cold_row["cold_rows"]) if cold_row else 0
+        raw_bytes = int(cold_row["raw_bytes"]) if cold_row else 0
+        compressed_bytes = int(cold_row["compressed_bytes"]) if cold_row else 0
+        savings_pct = (
+            round((1.0 - (compressed_bytes / raw_bytes)) * 100.0, 2)
+            if raw_bytes > 0
+            else 0.0
+        )
+        compression_ratio = (
+            round(raw_bytes / compressed_bytes, 2)
+            if compressed_bytes > 0
+            else 0.0
+        )
+        db_size_bytes = 0
+        if self.db_path != ":memory:" and Path(self.db_path).exists():
+            db_size_bytes = int(os.path.getsize(self.db_path))
+        return {
+            "hot_rows": hot_rows,
+            "cold_rows": cold_rows,
+            "total_rows": hot_rows + cold_rows,
+            "cold_chunks": cold_chunks,
+            "raw_bytes": raw_bytes,
+            "compressed_bytes": compressed_bytes,
+            "compression_ratio": compression_ratio,
+            "savings_pct": savings_pct,
+            "db_size_bytes": db_size_bytes,
+        }
+
+    def compress_cold_data(
+        self,
+        *,
+        hot_days: int = DEFAULT_HOT_RETENTION_DAYS,
+        now_ms: Optional[int] = None,
+        codec: str = "zlib",
+        tables: Optional[Sequence[str]] = None,
+        vacuum: bool = False,
+    ) -> Dict[str, Any]:
+        """Archive rows older than ``hot_days`` into verified compressed chunks and delete hot rows."""
+        if int(hot_days) < 0:
+            raise ValueError("hot_days must be >= 0")
+        if codec not in _SUPPORTED_CODECS:
+            raise ValueError(f"Unsupported codec {codec!r}; expected one of {_SUPPORTED_CODECS}")
+        target_tables = tuple(tables) if tables is not None else tuple(_ARCHIVE_TABLE_SPECS.keys())
+        for tbl in target_tables:
+            if tbl not in _ARCHIVE_TABLE_SPECS:
+                raise ValueError(f"Unsupported archive table {tbl!r}")
+
+        ref_now = int(now_ms) if now_ms is not None else int(exdata_exchanges._now_ms())
+        cutoff_ts = ref_now - int(hot_days) * DAY_MS
+        created_ts = ref_now
+
+        chunks_written = 0
+        rows_archived = 0
+        hot_rows_deleted = 0
+        total_raw_bytes = 0
+        total_compressed_bytes = 0
+        by_table: Dict[str, Dict[str, int]] = {}
+
+        for tbl in target_tables:
+            spec = _ARCHIVE_TABLE_SPECS[tbl]
+            key_cols: Tuple[str, ...] = spec["key_cols"]
+            key_cols_sql = ", ".join(key_cols)
+            series_rows = self._conn.execute(
+                f"""
+                SELECT DISTINCT {key_cols_sql}
+                FROM {tbl}
+                WHERE ts < ?
+                ORDER BY {key_cols_sql}
+                """,
+                (cutoff_ts,),
+            ).fetchall()
+
+            tbl_chunks = 0
+            tbl_archived = 0
+            tbl_deleted = 0
+
+            for s_row in series_rows:
+                key_vals = {c: s_row[c] for c in key_cols}
+                key_clauses = [f"{c} = ?" for c in key_cols]
+                key_params = [key_vals[c] for c in key_cols]
+                key_where = " AND ".join(key_clauses)
+
+                # Group hot rows for this series by weekly bucket using SQLite integer division.
+                buckets = self._conn.execute(
+                    f"""
+                    SELECT DISTINCT ((ts / ?) * ?) AS bucket_start
+                    FROM {tbl}
+                    WHERE {key_where} AND ts < ?
+                    ORDER BY bucket_start ASC
+                    """,
+                    (_COLD_CHUNK_SPAN_MS, _COLD_CHUNK_SPAN_MS, *key_params, cutoff_ts),
+                ).fetchall()
+
+                for b_row in buckets:
+                    b_start = int(b_row["bucket_start"])
+                    b_end = min(cutoff_ts - 1, b_start + _COLD_CHUNK_SPAN_MS - 1)
+                    if b_start > b_end:
+                        continue
+                    hot_rows = [
+                        dict(r)
+                        for r in self._conn.execute(
+                            f"""
+                            SELECT * FROM {tbl}
+                            WHERE {key_where} AND ts >= ? AND ts <= ?
+                            ORDER BY ts ASC
+                            """,
+                            (*key_params, b_start, b_end),
+                        ).fetchall()
+                    ]
+                    if not hot_rows:
+                        continue
+
+                    chunk_key = _chunk_bucket_key(b_start)
+                    ex_val = str(key_vals.get("exchange", ""))
+                    sym_val = str(key_vals.get("symbol", ""))
+                    tf_val = str(key_vals.get("timeframe", ""))
+                    ser_val = str(key_vals.get("series", ""))
+                    mt_val = str(key_vals.get("market_type", ""))
+
+                    with self._conn:
+                        existing = self._conn.execute(
+                            """
+                            SELECT id, codec, sha256, row_count, payload
+                            FROM cold_archive_chunks
+                            WHERE table_name = ? AND exchange = ? AND symbol = ?
+                              AND timeframe = ? AND series = ? AND market_type = ?
+                              AND chunk_key = ?
+                            """,
+                            (tbl, ex_val, sym_val, tf_val, ser_val, mt_val, chunk_key),
+                        ).fetchone()
+
+                        merged_by_ts: Dict[int, Dict[str, Any]] = {}
+                        if existing is not None:
+                            old_rows = _decode_chunk_rows(
+                                bytes(existing["payload"]),
+                                codec=str(existing["codec"]),
+                                expected_sha256=str(existing["sha256"]),
+                                expected_row_count=int(existing["row_count"]),
+                            )
+                            for r in old_rows:
+                                merged_by_ts[int(r["ts"])] = r
+                        for r in hot_rows:
+                            merged_by_ts[int(r["ts"])] = r
+
+                        merged_rows = [merged_by_ts[t] for t in sorted(merged_by_ts)]
+                        compressed_blob, raw_sz, comp_sz, digest, min_ts, max_ts = (
+                            _encode_and_verify_chunk(tbl, merged_rows, codec=codec)
+                        )
+
+                        self._conn.execute(
+                            """
+                            INSERT INTO cold_archive_chunks (
+                                table_name, exchange, symbol, timeframe, series, market_type,
+                                chunk_key, min_ts, max_ts, row_count, codec,
+                                raw_bytes, compressed_bytes, sha256, payload, created_ts
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(table_name, exchange, symbol, timeframe, series, market_type, chunk_key)
+                            DO UPDATE SET
+                                min_ts = excluded.min_ts,
+                                max_ts = excluded.max_ts,
+                                row_count = excluded.row_count,
+                                codec = excluded.codec,
+                                raw_bytes = excluded.raw_bytes,
+                                compressed_bytes = excluded.compressed_bytes,
+                                sha256 = excluded.sha256,
+                                payload = excluded.payload,
+                                created_ts = excluded.created_ts
+                            """,
+                            (
+                                tbl,
+                                ex_val,
+                                sym_val,
+                                tf_val,
+                                ser_val,
+                                mt_val,
+                                chunk_key,
+                                min_ts,
+                                max_ts,
+                                len(merged_rows),
+                                codec,
+                                raw_sz,
+                                comp_sz,
+                                digest,
+                                sqlite3.Binary(compressed_blob),
+                                created_ts,
+                            ),
+                        )
+
+                        del_cur = self._conn.execute(
+                            f"""
+                            DELETE FROM {tbl}
+                            WHERE {key_where} AND ts >= ? AND ts <= ?
+                            """,
+                            (*key_params, b_start, b_end),
+                        )
+                        if del_cur.rowcount != len(hot_rows):
+                            raise RuntimeError(
+                                f"Hot row delete count mismatch for {tbl} {chunk_key}: "
+                                f"expected={len(hot_rows)}, deleted={del_cur.rowcount}"
+                            )
+
+                    chunks_written += 1
+                    rows_archived += len(hot_rows)
+                    hot_rows_deleted += int(del_cur.rowcount)
+                    total_raw_bytes += raw_sz
+                    total_compressed_bytes += comp_sz
+                    tbl_chunks += 1
+                    tbl_archived += len(hot_rows)
+                    tbl_deleted += int(del_cur.rowcount)
+
+            if tbl_chunks > 0:
+                by_table[tbl] = {
+                    "chunks_written": tbl_chunks,
+                    "rows_archived": tbl_archived,
+                    "hot_rows_deleted": tbl_deleted,
+                }
+
+        vacuumed = False
+        if vacuum and self.db_path != ":memory:":
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            self._conn.execute("VACUUM;")
+            vacuumed = True
+
+        return {
+            "hot_days": int(hot_days),
+            "cutoff_ts": cutoff_ts,
+            "cutoff_iso": ms_to_iso(cutoff_ts),
+            "codec": codec,
+            "chunks_written": chunks_written,
+            "rows_archived": rows_archived,
+            "hot_rows_deleted": hot_rows_deleted,
+            "raw_bytes": total_raw_bytes,
+            "compressed_bytes": total_compressed_bytes,
+            "vacuumed": vacuumed,
+            "by_table": by_table,
+            "storage": self.get_storage_stats(),
+        }
+
+    def decompress_cold_data(
+        self,
+        *,
+        table_name: Optional[str] = None,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+        delete_chunks: bool = False,
+        vacuum: bool = False,
+    ) -> Dict[str, Any]:
+        """Restore compressed cold chunks back into hot tables with SHA256 verification."""
+        if table_name is not None and table_name not in _ARCHIVE_TABLE_SPECS:
+            raise ValueError(f"Unsupported archive table {table_name!r}")
+
+        clauses: List[str] = []
+        params: List[Any] = []
+        if table_name is not None:
+            clauses.append("table_name = ?")
+            params.append(table_name)
+        if start_ts is not None:
+            clauses.append("max_ts >= ?")
+            params.append(int(start_ts))
+        if end_ts is not None:
+            clauses.append("min_ts <= ?")
+            params.append(int(end_ts))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        chunk_ids = [
+            int(r["id"])
+            for r in self._conn.execute(
+                f"SELECT id FROM cold_archive_chunks {where} ORDER BY min_ts ASC, id ASC",
+                params,
+            ).fetchall()
+        ]
+
+        chunks_restored = 0
+        rows_restored = 0
+        chunks_deleted = 0
+
+        for cid in chunk_ids:
+            crow = self._conn.execute(
+                """
+                SELECT id, table_name, codec, sha256, row_count, payload
+                FROM cold_archive_chunks
+                WHERE id = ?
+                """,
+                (cid,),
+            ).fetchone()
+            if crow is None:
+                continue
+            tbl = str(crow["table_name"])
+            all_cols: Tuple[str, ...] = _ARCHIVE_TABLE_SPECS[tbl]["all_cols"]
+            rows = _decode_chunk_rows(
+                bytes(crow["payload"]),
+                codec=str(crow["codec"]),
+                expected_sha256=str(crow["sha256"]),
+                expected_row_count=int(crow["row_count"]),
+            )
+            if start_ts is not None:
+                rows = [r for r in rows if int(r["ts"]) >= int(start_ts)]
+            if end_ts is not None:
+                rows = [r for r in rows if int(r["ts"]) <= int(end_ts)]
+
+            if rows:
+                cols_sql = ", ".join(all_cols)
+                placeholders = ", ".join("?" for _ in all_cols)
+                payload_tuples = [tuple(r[c] for c in all_cols) for r in rows]
+                with self._conn:
+                    self._conn.executemany(
+                        f"INSERT OR IGNORE INTO {tbl} ({cols_sql}) VALUES ({placeholders})",
+                        payload_tuples,
+                    )
+                    if delete_chunks and start_ts is None and end_ts is None:
+                        self._conn.execute("DELETE FROM cold_archive_chunks WHERE id = ?", (cid,))
+                        chunks_deleted += 1
+                rows_restored += len(rows)
+            elif delete_chunks and start_ts is None and end_ts is None:
+                with self._conn:
+                    self._conn.execute("DELETE FROM cold_archive_chunks WHERE id = ?", (cid,))
+                    chunks_deleted += 1
+            chunks_restored += 1
+
+        vacuumed = False
+        if vacuum and self.db_path != ":memory:":
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            self._conn.execute("VACUUM;")
+            vacuumed = True
+
+        return {
+            "chunks_restored": chunks_restored,
+            "rows_restored": rows_restored,
+            "chunks_deleted": chunks_deleted,
+            "vacuumed": vacuumed,
+            "storage": self.get_storage_stats(),
+        }
 
     def get_coverage_summary(self) -> Dict[str, Any]:
         def _agg(
             table: str,
             group_cols: Sequence[str],
-            step_fn: Callable[[sqlite3.Row], Optional[Tuple[int, int]]],
+            step_fn: Callable[[Mapping[str, Any]], Optional[Tuple[int, int]]],
         ) -> List[Dict[str, Any]]:
             cols = ", ".join(group_cols)
-            rows = self._conn.execute(
+            merged: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+
+            hot_rows = self._conn.execute(
                 f"""
                 SELECT {cols}, COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts) AS max_ts
                 FROM {table}
@@ -899,28 +1879,64 @@ class SOXLArchiveStore:
                 ORDER BY {cols}
                 """
             ).fetchall()
+            for r in hot_rows:
+                key = tuple(r[c] for c in group_cols)
+                merged[key] = {
+                    "count": int(r["cnt"]),
+                    "min_ts": int(r["min_ts"]) if r["min_ts"] is not None else None,
+                    "max_ts": int(r["max_ts"]) if r["max_ts"] is not None else None,
+                }
+
+            if table in _ARCHIVE_TABLE_SPECS:
+                cold_rows = self._conn.execute(
+                    f"""
+                    SELECT {cols}, SUM(row_count) AS cnt, MIN(min_ts) AS min_ts, MAX(max_ts) AS max_ts
+                    FROM cold_archive_chunks
+                    WHERE table_name = ?
+                    GROUP BY {cols}
+                    ORDER BY {cols}
+                    """,
+                    (table,),
+                ).fetchall()
+                for r in cold_rows:
+                    key = tuple(r[c] for c in group_cols)
+                    c_cnt = int(r["cnt"] or 0)
+                    c_min = int(r["min_ts"]) if r["min_ts"] is not None else None
+                    c_max = int(r["max_ts"]) if r["max_ts"] is not None else None
+                    cur = merged.get(key)
+                    if cur is None:
+                        merged[key] = {"count": c_cnt, "min_ts": c_min, "max_ts": c_max}
+                    else:
+                        cur["count"] += c_cnt
+                        if c_min is not None:
+                            cur["min_ts"] = c_min if cur["min_ts"] is None else min(cur["min_ts"], c_min)
+                        if c_max is not None:
+                            cur["max_ts"] = c_max if cur["max_ts"] is None else max(cur["max_ts"], c_max)
+
             out: List[Dict[str, Any]] = []
-            for r in rows:
-                item = {c: r[c] for c in group_cols}
-                item["count"] = int(r["cnt"])
-                item["first_ts"] = int(r["min_ts"]) if r["min_ts"] is not None else None
+            for key in sorted(merged):
+                stats = merged[key]
+                item = {c: v for c, v in zip(group_cols, key)}
+                item["count"] = int(stats["count"])
+                item["first_ts"] = stats["min_ts"]
                 item["first_iso"] = ms_to_iso(item["first_ts"])
-                item["last_ts"] = int(r["max_ts"]) if r["max_ts"] is not None else None
+                item["last_ts"] = stats["max_ts"]
                 item["last_iso"] = ms_to_iso(item["last_ts"])
-                step_info = step_fn(r)
+                step_info = step_fn(item)
                 if step_info and step_info[0]:
                     step_ms, tol_ms = step_info
-                    ts_list = self.get_timestamps(table, **{c: r[c] for c in group_cols})
-                    gaps = self.find_internal_gaps(ts_list, step_ms, tolerance_ms=tol_ms)
-                    item["internal_gap_count"] = len(gaps)
+                    ts_iter = self.iter_timestamps(table, **{c: item[c] for c in group_cols})
+                    item["internal_gap_count"] = self.count_internal_gaps(
+                        ts_iter, step_ms, tolerance_ms=tol_ms
+                    )
                 out.append(item)
             return out
 
-        def _tf_step(r: sqlite3.Row) -> Optional[Tuple[int, int]]:
-            ms = TF_MS.get(r["timeframe"])
+        def _tf_step(r: Mapping[str, Any]) -> Optional[Tuple[int, int]]:
+            ms = TF_MS.get(str(r["timeframe"]))
             return (ms, 0) if ms else None
 
-        def _funding_step(r: sqlite3.Row) -> Optional[Tuple[int, int]]:
+        def _funding_step(r: Mapping[str, Any]) -> Optional[Tuple[int, int]]:
             row = self._conn.execute(
                 """
                 SELECT MAX(funding_interval_hours) AS iv_h
@@ -929,7 +1945,34 @@ class SOXLArchiveStore:
                 """,
                 (r["exchange"], r["symbol"]),
             ).fetchone()
-            iv_h = float(row["iv_h"]) if (row and row["iv_h"]) else 8.0
+            iv_h = float(row["iv_h"]) if (row and row["iv_h"]) else None
+            if iv_h is None:
+                crow = self._conn.execute(
+                    """
+                    SELECT codec, sha256, row_count, payload
+                    FROM cold_archive_chunks
+                    WHERE table_name = 'funding_rates' AND exchange = ? AND symbol = ?
+                    ORDER BY max_ts DESC
+                    LIMIT 1
+                    """,
+                    (r["exchange"], r["symbol"]),
+                ).fetchone()
+                if crow is not None:
+                    c_rows = _decode_chunk_rows(
+                        bytes(crow["payload"]),
+                        codec=str(crow["codec"]),
+                        expected_sha256=str(crow["sha256"]),
+                        expected_row_count=int(crow["row_count"]),
+                    )
+                    ivs = [
+                        float(cr["funding_interval_hours"])
+                        for cr in c_rows
+                        if cr.get("funding_interval_hours") is not None
+                    ]
+                    if ivs:
+                        iv_h = max(ivs)
+            if iv_h is None:
+                iv_h = 8.0
             step_ms = int(round(iv_h * HOUR_MS))
             return (step_ms, int(step_ms * 0.25))
 
@@ -953,6 +1996,7 @@ class SOXLArchiveStore:
             "taker_buy_sell": _agg("taker_buy_sell", ("exchange", "symbol", "timeframe"), _tf_step),
             "market_snapshots": _agg("market_snapshots", ("exchange", "market_type", "symbol"), lambda _r: None),
             "recent_runs": recent_runs,
+            "storage": self.get_storage_stats(),
         }
 
     def import_snapshot_file(self, snapshot_path: str | Path) -> int:
@@ -1352,6 +2396,8 @@ class SOXLDataCollector:
         initial_start_iso: str = DEFAULT_INITIAL_START_ISO,
         repair_internal_gaps: bool = True,
         include_market_snapshots: bool = True,
+        auto_compress_hot_days: Optional[int] = None,
+        compress_codec: str = "zlib",
         # Dependency injection hooks for testing
         fetch_bn_klines_fn: Callable[..., List[Dict[str, Any]]] = fetch_binance_klines,
         fetch_funding_fn: Callable[[str, str, int, int], Tuple[Optional[float], List[Dict[str, Any]]]] = fetch_funding_history,
@@ -1372,6 +2418,8 @@ class SOXLDataCollector:
         self.initial_start_ms = parse_utc_ms(initial_start_iso)
         self.repair_internal_gaps = repair_internal_gaps
         self.include_market_snapshots = include_market_snapshots
+        self.auto_compress_hot_days = auto_compress_hot_days
+        self.compress_codec = compress_codec
 
         self._fetch_bn_klines = fetch_bn_klines_fn
         self._fetch_funding = fetch_funding_fn
@@ -1841,6 +2889,18 @@ class SOXLDataCollector:
 
             _run_stream("market_snapshots", _snapshots_task)
 
+        compression_summary: Optional[Dict[str, Any]] = None
+        if self.auto_compress_hot_days is not None:
+            try:
+                compression_summary = self.store.compress_cold_data(
+                    hot_days=int(self.auto_compress_hot_days),
+                    now_ms=started_ts,
+                    codec=self.compress_codec,
+                    vacuum=False,
+                )
+            except Exception as exc:
+                errors.append({"stream": "cold_compression", "error": f"{type(exc).__name__}: {exc}"})
+
         finished_ts = int(self._now_ms()) if now_ms is None else started_ts
         if not errors:
             status = "ok"
@@ -1866,6 +2926,8 @@ class SOXLDataCollector:
             "errors": errors,
             "streams": streams_summary,
         }
+        if compression_summary is not None:
+            summary["compression"] = compression_summary
         self.store.finish_run(
             run_id,
             status=status,
