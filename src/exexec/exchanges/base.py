@@ -38,6 +38,7 @@ from ..models import (
     OrderRequest,
     OrderResult,
     Position,
+    Side,
     Ticker,
 )
 
@@ -294,6 +295,28 @@ class ExchangeAdapter(abc.ABC):
             self.id,
             "create_stop_limit_order",
             f"{self.id} 适配器未实现原生 Stop-Limit 条件单",
+        )
+
+    async def create_market_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        *,
+        reduce_only: bool = True,
+        client_id: Optional[str] = None,
+    ) -> OrderResult:
+        """提交市价单（执行层紧急平仓的标准契约）。
+
+        **所有适配器都必须实现本方法**：``AdapterBackend.close_position_market``
+        直接调用它，回测适配器也必须实现才能端到端验证执行路径。
+        默认抛出 :class:`GridNotSupported`，未实现的适配器会在紧急平仓时明确失败
+        而不是静默留下裸仓。
+        """
+        raise GridNotSupported(
+            self.id,
+            "create_market_order",
+            f"{self.id} 适配器未实现市价单",
         )
 
     @abc.abstractmethod

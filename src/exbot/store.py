@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .intent import IntentStatus, TradeIntent
 
@@ -79,9 +79,23 @@ class IntentStore:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        self._conn = sqlite3.connect(self.db_path, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
+        self._configure_connection()
         self._init_schema()
+
+    def _configure_connection(self) -> None:
+        """启用 WAL 与 busy_timeout，避免 CLI / 只读工具与守护进程并发访问时 ``database is locked``。
+
+        ``busy_timeout`` 与 ``connect(timeout=)`` 语义重叠，PRAGMA 生效后实际
+        锁等待上限以 PRAGMA 为准（5s），因此两边统一成同一个值。
+        """
+        if self.db_path == ":memory:":
+            return
+        with self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
 
     def close(self) -> None:
         self._conn.close()
@@ -127,6 +141,55 @@ class IntentStore:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS macro_events (
+                    name TEXT NOT NULL,
+                    ts_ms INTEGER NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'builtin',
+                    fetched_ts_ms INTEGER NOT NULL,
+                    PRIMARY KEY (name, ts_ms)
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_macro_events_ts ON macro_events (ts_ms)"
+            )
+
+    # -- 宏观事件缓存 ------------------------------------------------------ #
+
+    def replace_macro_events(
+        self,
+        events: Sequence[Tuple[str, int]],
+        *,
+        source: str,
+        fetched_ts_ms: int,
+    ) -> int:
+        """用最新拉取结果整体替换动态宏观事件缓存（同一 ``source`` 维度）。"""
+        with self._conn:
+            self._conn.execute("DELETE FROM macro_events WHERE source = ?", (source,))
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO macro_events (name, ts_ms, source, fetched_ts_ms)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(str(name), int(ts), str(source), int(fetched_ts_ms)) for name, ts in events],
+            )
+        return len(events)
+
+    def list_macro_events(self, source: Optional[str] = None) -> List[Tuple[str, int, int]]:
+        """返回 ``[(name, ts_ms, fetched_ts_ms)]``，按时间升序。"""
+        if source is None:
+            cur = self._conn.execute(
+                "SELECT name, ts_ms, fetched_ts_ms FROM macro_events ORDER BY ts_ms ASC"
+            )
+        else:
+            cur = self._conn.execute(
+                "SELECT name, ts_ms, fetched_ts_ms FROM macro_events "
+                "WHERE source = ? ORDER BY ts_ms ASC",
+                (source,),
+            )
+        return [(str(r["name"]), int(r["ts_ms"]), int(r["fetched_ts_ms"])) for r in cur.fetchall()]
 
     def upsert_intent(self, rec: IntentRecord) -> None:
         now_ms = int(time.time() * 1000)
@@ -276,8 +339,30 @@ class IntentStore:
             )
         return out
 
-    def total_realized_pnl(self) -> Decimal:
-        cur = self._conn.execute("SELECT realized_pnl FROM intents")
+    def total_realized_pnl(
+        self,
+        *,
+        since_ts_ms: Optional[int] = None,
+        dry_run: Optional[bool] = None,
+    ) -> Decimal:
+        """累计已实现盈亏。
+
+        * ``since_ts_ms`` —— 只统计 ``updated_ts_ms >= since_ts_ms`` 的意图。
+          日内亏损熔断必须传当日日界时间戳，否则跨日历史盈亏会永久累加进
+          "日内亏损"（P0-1）。
+        * ``dry_run`` —— 只统计模拟（``True``）或实盘（``False``）意图。
+          同一 SQLite 库里跑过演练时，实盘熔断不能被演练盈亏污染（P0-1）。
+          ``None`` 表示不过滤（累计盈亏展示用）。
+        """
+        sql = "SELECT realized_pnl FROM intents WHERE 1 = 1"
+        params: List[Any] = []
+        if dry_run is not None:
+            sql += " AND dry_run = ?"
+            params.append(1 if dry_run else 0)
+        if since_ts_ms is not None:
+            sql += " AND updated_ts_ms >= ?"
+            params.append(int(since_ts_ms))
+        cur = self._conn.execute(sql, tuple(params))
         total = Decimal("0")
         for row in cur.fetchall():
             total += Decimal(row["realized_pnl"])

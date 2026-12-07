@@ -28,6 +28,7 @@ from exexec.models import (
     OrderRequest,
     OrderResult,
     Position,
+    Side,
     Ticker,
 )
 
@@ -157,6 +158,51 @@ class BacktestExchangeAdapter(ExchangeAdapter):
             side,
             qty,
             stop_price,
+            reduce_only=reduce_only,
+            client_id=client_id,
+        )
+
+    async def create_stop_limit_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        price: Decimal,
+        stop_price: Decimal,
+        *,
+        reduce_only: bool = True,
+        margin: bool = False,
+        client_id: Optional[str] = None,
+    ) -> OrderResult:
+        """Stop-Limit 条件单（触发后按限价委托）。
+
+        ``ExecutionRunner`` 默认用 ``stop_limit`` 挂止损；回测必须实现它才能
+        端到端验证实盘执行路径（审计 P1-3）。
+        """
+        return self._broker.submit_stop_limit_order(
+            symbol,
+            side,
+            qty,
+            price,
+            stop_price,
+            reduce_only=reduce_only,
+            client_id=client_id,
+        )
+
+    async def create_market_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        *,
+        reduce_only: bool = True,
+        client_id: Optional[str] = None,
+    ) -> OrderResult:
+        """市价单（紧急平仓路径）。"""
+        return self._broker.submit_market_order(
+            symbol,
+            side,
+            qty,
             reduce_only=reduce_only,
             client_id=client_id,
         )

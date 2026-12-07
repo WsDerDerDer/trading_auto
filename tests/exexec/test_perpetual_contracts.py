@@ -21,6 +21,7 @@ from exexec.config import (
 )
 from exexec.exchanges import (
     BinanceAdapter,
+    GridExchangeError,
     GridNotSupported,
     GridOrderRejected,
     OkxAdapter,
@@ -76,6 +77,7 @@ class _FakeExchange:
         self.set_margin_mode_exc: Any = None
         self.set_leverage_exc: Any = None
         self.set_position_mode_exc: Any = None
+        self.pos_mode: str = "net_mode"
 
     def market(self, symbol: str) -> Dict[str, Any]:
         return self._markets[symbol]
@@ -125,6 +127,10 @@ class _FakeExchange:
         if self.set_position_mode_exc is not None:
             raise self.set_position_mode_exc
         return {"ok": True}
+
+    async def privateGetAccountConfig(self, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+        self.calls.append(("privateGetAccountConfig", dict(params or {})))
+        return {"code": "0", "data": [{"posMode": self.pos_mode}]}
 
     async def fetch_positions(self, symbols: List[str] | None = None) -> List[Dict[str, Any]]:
         self.calls.append(("fetch_positions", symbols))
@@ -224,6 +230,26 @@ def test_okx_swap_adapter_lifecycle_orders_positions_funding():
 
     _run(adapter.prepare_margin("BTC/USDT:USDT", MarginMode.ISOLATED, 5))
     assert ("set_leverage", 5, "BTC/USDT:USDT", {"marginMode": "isolated", "lever": 5}) in fake.calls
+    # 账户已是 net_mode：只校验，不得静默调用账户级 set_position_mode
+    assert not [c for c in fake.calls if c[0] == "set_position_mode"]
+
+    # 双向持仓模式：默认拒绝启动（不得静默改账户级设置）
+    fake.pos_mode = "long_short_mode"
+    with pytest.raises(GridExchangeError):
+        _run(adapter.prepare_margin("BTC/USDT:USDT", MarginMode.ISOLATED, 5))
+    assert not [c for c in fake.calls if c[0] == "set_position_mode"]
+
+    # 显式授权后才允许切换
+    import os
+
+    os.environ["OKX_ALLOW_POSITION_MODE_SWITCH"] = "1"
+    try:
+        fake.pos_mode = "long_short_mode"
+        _run(adapter.prepare_margin("BTC/USDT:USDT", MarginMode.ISOLATED, 5))
+        assert ("set_position_mode", False, "BTC/USDT:USDT", {}) in fake.calls
+    finally:
+        os.environ.pop("OKX_ALLOW_POSITION_MODE_SWITCH", None)
+    fake.pos_mode = "net_mode"
 
     bal = _run(adapter.fetch_balance())
     assert ("fetch_balance", {"type": "swap"}) in fake.calls

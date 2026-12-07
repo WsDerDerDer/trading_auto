@@ -64,7 +64,7 @@ class _SimOrder:
     client_id: Optional[str]
     symbol: str
     side: Side
-    order_type: str  # "limit" | "market" | "market_capped" | "stop_market"
+    order_type: str  # "limit" | "market" | "market_capped" | "stop_market" | "stop_limit"
     price: Decimal
     amount: Decimal
     filled: Decimal
@@ -79,6 +79,7 @@ class _SimOrder:
     fee_currency: str = "USDT"
     reserved_currency: Optional[str] = None
     reserved_amount: Decimal = ZERO
+    stop_price: Optional[Decimal] = None
 
 
 @dataclass
@@ -232,6 +233,7 @@ class SimulatedBroker:
             filled=o.filled,
             remaining=o.remaining,
             avg_price=o.avg_price,
+            stop_price=o.stop_price,
             fee_cost=o.fee_cost if o.filled > ZERO else None,
             fee_currency=o.fee_currency if o.filled > ZERO else None,
             timestamp=o.updated_ts,
@@ -615,6 +617,126 @@ class SimulatedBroker:
         self.orders[oid] = order
         return self._to_order_result(order)
 
+    def submit_stop_limit_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        price: Decimal,
+        stop_price: Decimal,
+        *,
+        reduce_only: bool = True,
+        client_id: Optional[str] = None,
+    ) -> OrderResult:
+        """提交交易所原生 Stop-Limit 条件单（触发后按限价委托）。
+
+        触发前不参与撮合；触发后转为同价位的普通限价单（``order_type`` 改为
+        ``limit``），后续撮合逻辑与限价单一致。
+        """
+        inst = self._inst(symbol)
+        if client_id:
+            for existing in self.orders.values():
+                if existing.client_id == client_id and existing.status is OrderStatus.OPEN:
+                    raise GridOrderRejected(
+                        inst.exchange,
+                        "create_order",
+                        f"重复的 client_id={client_id}",
+                        payload={"reason": "duplicate_client_id"},
+                    )
+        q_price, q_qty = quantize_order(price, qty, inst.precision)
+        q_stop, _ = quantize_order(stop_price, qty, inst.precision)
+        if q_price <= ZERO:
+            raise GridOrderRejected(
+                inst.exchange,
+                "create_order",
+                f"无效止损限价: {q_price}",
+                payload={"reason": "invalid_price"},
+            )
+        if q_stop <= ZERO:
+            raise GridOrderRejected(
+                inst.exchange,
+                "create_order",
+                f"无效止损触发价: {q_stop}",
+                payload={"reason": "invalid_stop_price"},
+            )
+        if not check_min_amount(q_qty, inst.precision.min_amount):
+            raise GridOrderRejected(
+                inst.exchange,
+                "create_order",
+                f"数量 {q_qty} 低于最小下单量 {inst.precision.min_amount}",
+                payload={"reason": "min_amount"},
+            )
+        if inst.is_futures and reduce_only:
+            pos = self.positions[symbol]
+            if pos.signed_contracts == ZERO or (
+                (pos.signed_contracts > ZERO and side is Side.BUY)
+                or (pos.signed_contracts < ZERO and side is Side.SELL)
+            ):
+                raise GridOrderRejected(
+                    inst.exchange,
+                    "create_order",
+                    "reduce_only 止损单无效",
+                    payload={"reason": "reduce_only"},
+                )
+
+        oid = self._next_order_id()
+        order = _SimOrder(
+            order_id=oid,
+            client_id=client_id,
+            symbol=symbol,
+            side=side,
+            order_type="stop_limit",
+            price=q_price,
+            amount=q_qty,
+            filled=ZERO,
+            remaining=q_qty,
+            post_only=False,
+            reduce_only=reduce_only,
+            status=OrderStatus.OPEN,
+            created_ts=self.now_ts,
+            updated_ts=self.now_ts,
+            stop_price=q_stop,
+            fee_currency=inst.settle_currency or self.config.quote_currency,
+        )
+        self.orders[oid] = order
+        return self._to_order_result(order)
+
+    def _trigger_stop_limits(self, sym: str, p_start: Decimal, p_end: Decimal) -> bool:
+        """把区间 ``[p_start, p_end]`` 内被触发的 Stop-Limit 转为限价单。
+
+        返回是否有订单被触发。判定口径与 :meth:`submit_stop_market_order` 一致：
+
+        * SELL 止损：价格**触及或跌破**触发价即触发（``lo <= stop_px``），
+          含跳空低开；
+        * BUY 止损：价格**触及或涨破**触发价即触发（``hi >= stop_px``），
+          含跳空高开。
+
+        注意不能用无方向的 ``lo <= stop_px <= hi``：SELL 止损会在上行穿越时
+        误触发，止损单挂出后第一根 bar 就会被市价平掉。
+        """
+        triggered_any = False
+        lo, hi = (p_end, p_start) if p_end <= p_start else (p_start, p_end)
+        for o in sorted(
+            (
+                o
+                for o in self.orders.values()
+                if o.symbol == sym
+                and o.status is OrderStatus.OPEN
+                and o.order_type == "stop_limit"
+            ),
+            key=lambda o: o.created_ts,
+        ):
+            stop_px = o.stop_price if o.stop_price is not None else o.price
+            if stop_px is None or stop_px <= ZERO:
+                continue
+            hit = lo <= stop_px if o.side is Side.SELL else hi >= stop_px
+            if not hit:
+                continue
+            o.order_type = "limit"
+            o.updated_ts = self.now_ts
+            triggered_any = True
+        return triggered_any
+
     def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
         """幂等撤单。"""
         order = self.orders.get(order_id)
@@ -710,6 +832,7 @@ class SimulatedBroker:
             vol_cap = bar.volume * self.config.fill_config.volume_participation_cap
 
         # 3a. 先处理开盘跳空已穿过的限价单与 Stop-Market 条件单（按 bar.open 成交）
+        self._trigger_stop_limits(sym, bar.open, bar.open)
         open_stop_orders = [
             o for o in self.orders.values()
             if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "stop_market"
@@ -789,6 +912,8 @@ class SimulatedBroker:
 
         segments = self._bar_segments(bar)
         for p_start, p_end in segments:
+            # Stop-Limit 触发后转为限价单，与本段限价撮合一起处理。
+            self._trigger_stop_limits(sym, p_start, p_end)
             open_orders = [
                 o for o in self.orders.values()
                 if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "limit"
@@ -797,7 +922,15 @@ class SimulatedBroker:
                 o for o in self.orders.values()
                 if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "stop_market"
             ]
-            if not open_orders and not open_stops:
+            has_pending_stop_limits = any(
+                o.symbol == sym
+                and o.status is OrderStatus.OPEN
+                and o.order_type == "stop_limit"
+                for o in self.orders.values()
+            )
+            # 未触发的 Stop-Limit 也必须让循环继续：否则后续段里的触发判定
+            # 永远得不到执行（早期 break 会漏掉止损）。
+            if not open_orders and not open_stops and not has_pending_stop_limits:
                 break
             if p_end <= p_start:
                 # 下行段：先检查卖出 Stop-Market 止损，再撮合高价买单

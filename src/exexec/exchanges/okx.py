@@ -65,6 +65,7 @@ from .common import (
     decimal_str,
     ensure_okx_response_ok,
     first_present,
+    floor_to_step,
     is_contract_symbol,
     is_post_only_rejection,
     parse_fill,
@@ -117,6 +118,22 @@ _ALREADY_SET_HINTS = (
 
 #: OKX 订单不存在错误码（ccxt 映射到 ``OrderNotFound``，这里再用文本兜底）。
 _ORDER_NOT_FOUND_CODES = ("51400", "51401", "51603")
+
+
+def _allow_position_mode_switch() -> bool:
+    """是否允许自动把账户持仓模式切换为 net_mode（默认否）。
+
+    ccxt 的 ``set_position_mode`` 是**账户级**开关，会影响同账户其它策略，
+    因此必须显式授权才允许调用。
+    """
+    import os
+
+    return str(os.environ.get("OKX_ALLOW_POSITION_MODE_SWITCH", "")).strip() in (
+        "1",
+        "true",
+        "TRUE",
+        "yes",
+    )
 
 
 def _is_endpoint_gone_text(text: str) -> bool:
@@ -994,6 +1011,76 @@ class OkxAdapter(ExchangeAdapter):
             and result.filled <= ZERO
         )
 
+    async def create_market_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        *,
+        reduce_only: bool = True,
+        client_id: Optional[str] = None,
+    ) -> OrderResult:
+        """提交市价单（执行层紧急平仓契约）。
+
+        ``AdapterBackend.close_position_market`` 直接调用本方法；缺失时紧急平仓会
+        抛 :class:`GridNotSupported`，留下裸仓。
+        """
+        precision = await self.market_precision(symbol)
+        q_qty = floor_to_step(qty, precision.amount_step)
+        if q_qty <= ZERO:
+            raise GridOrderRejected(
+                self.id,
+                "create_market_order",
+                f"无效市价单数量: {q_qty}",
+                payload={"qty": str(qty), "symbol": symbol},
+            )
+        min_amount = self.min_order_amount(symbol)
+        if min_amount is not None and q_qty < min_amount:
+            raise GridOrderRejected(
+                self.id,
+                "create_market_order",
+                f"数量 {q_qty} 小于交易所最小下单量 {min_amount}",
+                payload={"qty": str(q_qty), "min_amount": str(min_amount), "symbol": symbol},
+            )
+        if self._is_contract_market(symbol):
+            if not self._margin_mode.is_margin:
+                raise GridOrderRejected(
+                    self.id,
+                    "create_market_order",
+                    f"合约标的 {symbol!r} 不支持 spot 模式，请配置 isolated 或 cross",
+                    payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
+                )
+            td_mode = str(self._margin_mode)
+        else:
+            td_mode = "cash"
+        params: Dict[str, Any] = {"tdMode": td_mode}
+        if reduce_only and self._is_contract_market(symbol):
+            # 现货（tdMode=cash）不接受 reduceOnly，ccxt 会把它原样发给 OKX
+            # 并被判定为 51000 参数错误，导致现货紧急平仓必失败。
+            params["reduceOnly"] = True
+        if client_id:
+            params["clientOrderId"] = client_id
+        try:
+            payload = await self._ex.create_order(
+                symbol, "market", str(side), str(q_qty), None, params
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail("create_market_order", exc) from exc
+        if not isinstance(payload, Mapping):
+            raise GridExchangeError(
+                self.id,
+                "create_market_order",
+                f"市价单响应不是对象: {type(payload).__name__}",
+            )
+        result = self._order_from_payload(
+            payload,
+            operation="create_market_order",
+            fallback_symbol=symbol,
+            fallback_side=side,
+            fallback_amount=q_qty,
+        )
+        return self._cache_order(result)
+
     async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
         """撤单；订单已不存在时**幂等成功**。
 
@@ -1017,6 +1104,16 @@ class OkxAdapter(ExchangeAdapter):
                 payload = {}
             else:
                 raise translated from exc
+        if not_found:
+            # 条件单（algoOrder）不在普通订单簿里，必须带 trigger=True 才撤得到。
+            # 现货同样支持条件单，不按市场类型区分。
+            try:
+                payload = await self._ex.cancel_order(order_id, symbol, {"trigger": True})
+                not_found = False
+            except Exception as trigger_exc:  # noqa: BLE001
+                trigger_translated = self._fail("cancel_order", trigger_exc)
+                if not self._is_order_not_found(trigger_exc, trigger_translated):
+                    raise trigger_translated from trigger_exc
         cached = self._order_cache.get(str(order_id))
         if not_found:
             if cached is not None:
@@ -1104,12 +1201,25 @@ class OkxAdapter(ExchangeAdapter):
         )
 
     async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
-        """单笔查询；订单不存在抛 :class:`GridExchangeError`（区别于撤单）。"""
+        """单笔查询；订单不存在抛 :class:`GridExchangeError`（区别于撤单）。
+
+        条件单（algoOrder）不在普通订单簿里，查询必须带 ``trigger=True``。
+        仅在普通查询判定为「订单不存在」时才回退 algo 查询：
+
+        * 限频/网络错误回退没有意义，反而让请求量翻倍形成正反馈；
+        * 回退失败时抛**原始**错误，保留真实判因（见 ``__cause__``）。
+        """
         self._require_markets("fetch_order")
         try:
             payload = await self._ex.fetch_order(order_id, symbol)
         except Exception as exc:  # noqa: BLE001
-            raise self._fail("fetch_order", exc) from exc
+            translated = self._fail("fetch_order", exc)
+            if not self._is_order_not_found(exc, translated):
+                raise translated from exc
+            try:
+                payload = await self._ex.fetch_order(order_id, symbol, {"trigger": True})
+            except Exception as trigger_exc:  # noqa: BLE001
+                raise translated from trigger_exc
         if not isinstance(payload, Mapping):
             raise GridExchangeError(self.id, "fetch_order", "订单查询响应不是对象")
         result = self._order_from_payload(payload, operation="fetch_order",
@@ -1117,26 +1227,40 @@ class OkxAdapter(ExchangeAdapter):
         return self._cache_order(result)
 
     async def fetch_open_orders(self, symbol: str) -> List[OrderResult]:
-        """当前活动挂单（对账三方之一），必须含 ``client_id``。"""
+        """当前活动挂单（对账三方之一），必须含 ``client_id``。
+
+        额外合并 ``trigger=True`` 的条件单列表，否则原生止损单在对账里会被
+        误判为"交易所上已不存在"。现货同样支持条件单，因此**不按市场类型区分**。
+        """
         self._require_markets("fetch_open_orders")
         try:
             payload = await self._ex.fetch_open_orders(symbol)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_open_orders", exc) from exc
         if payload is None:
-            return []
+            payload = []
         if not isinstance(payload, (list, tuple)):
             raise GridExchangeError(self.id, "fetch_open_orders", "挂单列表响应不是数组")
+        entries: List[Any] = list(payload)
+        try:
+            algo_payload = await self._ex.fetch_open_orders(symbol, None, None, {"trigger": True})
+            if isinstance(algo_payload, (list, tuple)):
+                entries.extend(algo_payload)
+        except Exception as exc:  # noqa: BLE001 - algo 列表失败不应掩盖普通挂单
+            _LOG.warning("okx.fetch_open_orders algo 回退失败: %s", exc)
         results: List[OrderResult] = []
-        for entry in payload:
+        for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
-            results.append(
-                self._cache_order(
-                    self._order_from_payload(entry, operation="fetch_open_orders",
+            order = self._order_from_payload(entry, operation="fetch_open_orders",
                                              fallback_symbol=symbol)
-                )
-            )
+            if order.client_id is None:
+                # algo 单的客户端 ID 在 info.algoClOrdId，ccxt parse_order 只读 clOrdId。
+                info = entry.get("info") if isinstance(entry.get("info"), Mapping) else None
+                algo_cid = (info or {}).get("algoClOrdId")
+                if algo_cid:
+                    order.client_id = str(algo_cid)
+            results.append(self._cache_order(order))
         return results
 
     async def fetch_my_trades(self, symbol: str,
@@ -1611,6 +1735,7 @@ class OkxAdapter(ExchangeAdapter):
                     self.id, "prepare_margin",
                     f"合约标的 {symbol!r} 不支持 spot 模式，请配置 isolated 或 cross",
                 )
+            await self._ensure_net_position_mode(symbol)
         elif resolved is MarginMode.SPOT:
             return
         self._require_markets("prepare_margin")
@@ -1622,6 +1747,65 @@ class OkxAdapter(ExchangeAdapter):
             if self._is_already_set(translated):
                 return
             raise translated from exc
+
+    async def _ensure_net_position_mode(self, symbol: str) -> None:
+        """确保合约账户处于单向（net）持仓模式。
+
+        执行层（exbot）只做单向持仓：``reduceOnly`` 平仓与 ``posSide`` 语义都
+        依赖 net 模式。双向（long/short）模式下 ``reduceOnly`` 单会被 OKX 拒绝，
+        紧急平仓会直接失败，因此必须在 ``prepare_margin`` 阶段拦截（审计 P0-4）。
+
+        **默认只校验不切换**：ccxt 4.5.93 的 ``set_position_mode`` 忽略 symbol，
+        是**账户级**开关，静默调用会把用户整个账户从 long_short_mode 改成
+        net_mode，影响同账户的其它策略。因此：
+
+        * 先读当前模式（``privateGetAccountConfig``），已是 ``net_mode`` 直接返回；
+        * 不一致时默认抛错，要求人工切换；
+        * 只有显式设置环境变量 ``OKX_ALLOW_POSITION_MODE_SWITCH=1`` 才自动切换。
+        """
+        self._require_markets("prepare_margin")
+        current = await self._fetch_position_mode()
+        if current == "net_mode":
+            return
+        if not _allow_position_mode_switch():
+            raise GridExchangeError(
+                self.id,
+                "prepare_margin",
+                f"账户持仓模式为 {current!r}，执行层要求 net_mode；"
+                "请在 OKX 手动切换，或设置 OKX_ALLOW_POSITION_MODE_SWITCH=1 允许自动切换",
+                payload={"pos_mode": current},
+            )
+        set_mode = getattr(self._ex, "set_position_mode", None)
+        if not callable(set_mode):
+            raise GridExchangeError(
+                self.id, "prepare_margin", "ccxt 实例不支持 set_position_mode"
+            )
+        try:
+            await set_mode(False, symbol)
+        except Exception as exc:  # noqa: BLE001
+            translated = self._fail("prepare_margin", exc)
+            # 只放行"已是目标状态"语义；"有持仓时不能切换"这类报错必须上抛，
+            # 否则会静默停留在双向模式，导致后续 reduceOnly 平仓被拒。
+            if not self._is_already_set(translated):
+                raise translated from exc
+
+    async def _fetch_position_mode(self) -> Optional[str]:
+        """读取账户当前持仓模式（``net_mode`` / ``long_short_mode``）。"""
+        getter = getattr(self._ex, "privateGetAccountConfig", None)
+        if not callable(getter):
+            return None
+        try:
+            resp = await getter({})
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail("prepare_margin", exc) from exc
+        data = resp.get("data") if isinstance(resp, Mapping) else None
+        if isinstance(data, (list, tuple)) and data:
+            first = data[0]
+            if isinstance(first, Mapping):
+                mode = first.get("posMode")
+                if mode:
+                    return str(mode)
+        return None
 
     @staticmethod
     def _is_already_set(exc: GridExchangeError) -> bool:

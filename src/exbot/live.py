@@ -27,7 +27,7 @@ from exexec.exchanges.base import Secrets
 from exexec.exchanges.binance import BinanceAdapter
 from exexec.models import MarginMode, MarketPrecision, to_decimal
 
-from .guards import ExecutionGuard
+from .guards import ExecutionGuard, ExecutionGuardConfig
 from .risk import AccountRiskPolicy
 from .runner import AdapterBackend, ExecutionRunner, ReconcileSummary, RunnerConfig
 from .store import IntentStore
@@ -35,7 +35,10 @@ from .telegram import TelegramBotController, TelegramNotifier, load_telegram_con
 
 __all__ = [
     "load_binance_secrets",
+    "load_okx_secrets",
     "build_live_binance_backend",
+    "build_live_okx_backend",
+    "build_live_backend",
     "make_live_price_fn",
     "make_live_atr_fn",
     "run_live_daemon",
@@ -91,6 +94,93 @@ def build_live_binance_backend(
     )
     adapter = BinanceAdapter(cfg, resolved_secrets, sandbox=sandbox)  # type: ignore[arg-type]
     return AdapterBackend(adapter)
+
+
+def load_okx_secrets(
+    env_path: Optional[Path] = None,
+    *,
+    sandbox: bool = False,
+) -> Secrets:
+    """从 ``.env`` 或进程环境变量读取 OKX API 密钥（绝不输出密钥明文）。"""
+    path = env_path if env_path is not None else Path(".env")
+    env_map: Dict[str, str] = {}
+    if path.exists():
+        raw = dotenv_values(path)
+        for k, v in raw.items():
+            if v is not None:
+                env_map[str(k)] = str(v)
+    for k in ("OKX_API_KEY", "OKX_API_SECRET", "OKX_API_PASSPHRASE"):
+        val = os.environ.get(k)
+        if val is not None and val != "":
+            env_map[k] = val
+
+    api_key = env_map.get("OKX_API_KEY", "").strip()
+    secret = env_map.get("OKX_API_SECRET", "").strip()
+    password = env_map.get("OKX_API_PASSPHRASE", "").strip() or None
+    if not api_key or not secret:
+        raise ValueError(
+            "缺少 OKX_API_KEY 或 OKX_API_SECRET，请在 .env 或环境变量中配置"
+        )
+    return Secrets(api_key=api_key, secret=secret, password=password, sandbox=sandbox)
+
+
+def build_live_okx_backend(
+    symbol: str,
+    *,
+    margin_mode: MarginMode = MarginMode.CROSS,
+    leverage: int = 3,
+    sandbox: bool = False,
+    secrets: Optional[Secrets] = None,
+    env_path: Optional[Path] = None,
+) -> AdapterBackend:
+    """构造连接 OKX 实盘/模拟盘的 :class:`AdapterBackend`。"""
+    from exexec.exchanges.okx import OkxAdapter
+
+    resolved_secrets = secrets if secrets is not None else load_okx_secrets(
+        env_path=env_path, sandbox=sandbox
+    )
+    cfg = SimpleNamespace(
+        name="okx",
+        sandbox=sandbox,
+        symbol=symbol,
+        margin_mode=margin_mode,
+        leverage=max(1, int(leverage)),
+    )
+    adapter = OkxAdapter(cfg, resolved_secrets, sandbox=sandbox)  # type: ignore[arg-type]
+    return AdapterBackend(adapter)
+
+
+def build_live_backend(
+    exchange: str,
+    symbol: str,
+    *,
+    margin_mode: MarginMode = MarginMode.CROSS,
+    leverage: int = 3,
+    sandbox: bool = False,
+    secrets: Optional[Secrets] = None,
+    env_path: Optional[Path] = None,
+) -> AdapterBackend:
+    """按交易所 id 路由到对应实盘后端工厂（审计 P0-4）。"""
+    ex = str(exchange or "binance").strip().lower()
+    if ex == "binance":
+        return build_live_binance_backend(
+            symbol,
+            margin_mode=margin_mode,
+            leverage=leverage,
+            sandbox=sandbox,
+            secrets=secrets,
+            env_path=env_path,
+        )
+    if ex == "okx":
+        return build_live_okx_backend(
+            symbol,
+            margin_mode=margin_mode,
+            leverage=leverage,
+            sandbox=sandbox,
+            secrets=secrets,
+            env_path=env_path,
+        )
+    raise ValueError(f"不支持的交易所: {exchange!r}（可选 binance / okx）")
 
 
 def make_live_price_fn(
@@ -177,6 +267,13 @@ async def run_live_daemon(
     env_path: Optional[Path] = None,
     backend_override: Optional[AdapterBackend] = None,
     strategy_scanner: Optional[Any] = None,
+    exchange: str = "binance",
+    macro_events_dynamic: bool = True,
+    ws_enabled: bool = False,
+    ws_poll_interval_sec: float = 30.0,
+    ws_stale_ms: int = 5_000,
+    missing_stop_loss_policy: str = "none",
+    api_error_pause_threshold: int = 5,
 ) -> list[ReconcileSummary]:
     """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram -> 执行 run_loop。"""
     if not confirm_live or not policy.allow_live:
@@ -185,7 +282,8 @@ async def run_live_daemon(
         )
 
     eff_lev = int(leverage) if leverage is not None else max(1, math.ceil(policy.max_leverage))
-    backend = backend_override or build_live_binance_backend(
+    backend = backend_override or build_live_backend(
+        exchange,
         symbol,
         margin_mode=margin_mode,
         leverage=eff_lev,
@@ -216,8 +314,17 @@ async def run_live_daemon(
             policy=policy,
             store=store,
             backend=backend,
-            execution_guard=ExecutionGuard(),
-            config=RunnerConfig(confirm_live=True),
+            execution_guard=ExecutionGuard(
+                ExecutionGuardConfig(dynamic_refresh_enabled=bool(macro_events_dynamic))
+            ),
+            config=RunnerConfig(
+                confirm_live=True,
+                ws_enabled=bool(ws_enabled),
+                ws_poll_interval_sec=float(ws_poll_interval_sec),
+                ws_stale_ms=int(ws_stale_ms),
+                missing_stop_loss_policy=missing_stop_loss_policy,
+                api_error_pause_threshold=int(api_error_pause_threshold),
+            ),
             notifier=notifier,
         )
         price_fn = make_live_price_fn(backend)
@@ -249,6 +356,8 @@ async def run_live_daemon(
                     "symbols": target_symbols,
                     "sandbox": sandbox,
                     "poll_interval_sec": poll_interval_sec,
+                    "ws_enabled": bool(ws_enabled),
+                    "ws_poll_interval_sec": float(ws_poll_interval_sec),
                 },
             )
         return await runner.run_loop(

@@ -20,7 +20,7 @@ from exexec.exchanges.common import (
     floor_to_step,
     quantize_to_step,
 )
-from exexec.models import ZERO, MarketPrecision
+from exexec.models import ZERO, MarketPrecision, to_decimal
 
 from .guards import ExecutionGuard
 from .intent import TradeDirection, TradeIntent
@@ -43,6 +43,9 @@ class AccountRiskPolicy:
     max_leverage: Decimal = Decimal("3")
     allow_live: bool = False
     kill_switch: bool = False
+    #: 单笔风险预算占实时权益的百分比（小数口径，0.02 = 2%）。
+    #: 设置后与 ``max_single_risk_quote`` 取较小者生效，实现复利风控。
+    max_single_risk_pct: Optional[Decimal] = None
 
     def __post_init__(self) -> None:
         if self.max_single_risk_quote <= ZERO:
@@ -53,6 +56,24 @@ class AccountRiskPolicy:
             raise ValueError("max_open_positions 必须 >= 1")
         if self.max_leverage < Decimal("1"):
             raise ValueError("max_leverage 必须 >= 1")
+        if self.max_single_risk_pct is not None:
+            pct = to_decimal(self.max_single_risk_pct)
+            if pct is None or pct <= ZERO or pct > Decimal("1"):
+                raise ValueError("max_single_risk_pct 必须在 (0, 1] 内")
+            object.__setattr__(self, "max_single_risk_pct", pct)
+
+    def effective_single_risk_quote(
+        self,
+        equity_quote: Optional[Decimal] = None,
+    ) -> Decimal:
+        """按实时权益百分比与固定上限取较小者，得到本笔可用风险预算。"""
+        cap = self.max_single_risk_quote
+        if self.max_single_risk_pct is None or equity_quote is None:
+            return cap
+        eq = to_decimal(equity_quote)
+        if eq is None or eq <= ZERO:
+            return cap
+        return min(cap, eq * self.max_single_risk_pct)
 
 
 @dataclass(frozen=True)
@@ -65,6 +86,8 @@ class RiskCheckContext:
     reference_price: Decimal
     ts_ms: Optional[int] = None
     available_margin_quote: Optional[Decimal] = None
+    #: 账户实时权益（计价币）。用于 ``max_single_risk_pct`` 复利定损。
+    equity_quote: Optional[Decimal] = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +142,17 @@ class RiskGuard:
             reasons.append(
                 f"单笔风险预算超限: {intent.risk_budget_quote} > {self.policy.max_single_risk_quote}"
             )
+        if self.policy.max_single_risk_pct is not None:
+            if ctx.equity_quote is not None and ctx.equity_quote <= ZERO:
+                # 权益为 0 或负债：复利模型下必须直接拒绝，不能静默退回固定上限。
+                reasons.append(f"账户权益无效 ({ctx.equity_quote})，禁止开仓")
+            elif ctx.equity_quote is not None:
+                pct_cap = self.policy.effective_single_risk_quote(ctx.equity_quote)
+                if intent.risk_budget_quote > pct_cap:
+                    reasons.append(
+                        f"单笔风险预算超过权益百分比上限: {intent.risk_budget_quote} > {pct_cap} "
+                        f"(权益 {ctx.equity_quote} × {self.policy.max_single_risk_pct})"
+                    )
 
         eff_leverage = intent.leverage if intent.leverage is not None else Decimal("1")
         us_open_capped = False
@@ -161,6 +195,7 @@ class RiskGuard:
 
         price_tick = ctx.market_precision.price_tick
         amount_step = ctx.market_precision.amount_step
+        contract_size = ctx.market_precision.contract_size or Decimal("1")
         q_entry = quantize_to_step(raw_entry, price_tick)
         q_sl = quantize_to_step(intent.stop_loss, price_tick)
 
@@ -179,13 +214,21 @@ class RiskGuard:
                 quantized_stop_loss=q_sl,
             )
 
-        # 以风险预算与名义额上限（受可用保证金 × effective_leverage 约束）两者取小，再按 amount_step 向下取整
-        risk_qty = intent.risk_budget_quote / stop_distance
+        # 以风险预算与名义额上限（受可用保证金 × effective_leverage 约束）两者取小，再按 amount_step 向下取整。
+        # 合约标的的下单数量单位是「张」，必须乘合约面值才是币数（审计 P0-4）。
+        # 风险预算还要受「权益百分比上限」约束：权益缩水时自动缩小仓位，而不是只拒单。
+        effective_risk_budget = intent.risk_budget_quote
+        if self.policy.max_single_risk_pct is not None and ctx.equity_quote is not None:
+            effective_risk_budget = min(
+                effective_risk_budget,
+                self.policy.effective_single_risk_quote(ctx.equity_quote),
+            )
+        risk_qty = effective_risk_budget / (stop_distance * contract_size)
         effective_max_notional = intent.max_notional_quote
         if ctx.available_margin_quote is not None:
             margin_notional_cap = max(ZERO, ctx.available_margin_quote) * eff_leverage
             effective_max_notional = min(effective_max_notional, margin_notional_cap)
-        cap_qty = effective_max_notional / q_entry
+        cap_qty = effective_max_notional / (q_entry * contract_size)
         q_qty = floor_to_step(min(risk_qty, cap_qty), amount_step)
 
         if q_qty <= ZERO:
@@ -195,9 +238,12 @@ class RiskGuard:
                 reasons.append(
                     f"数量 {q_qty} 低于交易所最小下单量 {ctx.market_precision.min_amount}"
                 )
-            if not check_min_notional(q_entry, q_qty, ctx.market_precision.min_notional):
+            if not check_min_notional(
+                q_entry * contract_size, q_qty, ctx.market_precision.min_notional
+            ):
                 reasons.append(
-                    f"名义额 {q_entry * q_qty} 低于最小名义额 {ctx.market_precision.min_notional}"
+                    f"名义额 {q_entry * contract_size * q_qty} 低于最小名义额 "
+                    f"{ctx.market_precision.min_notional}"
                 )
 
         if reasons:
@@ -218,8 +264,8 @@ class RiskGuard:
             quantized_entry=q_entry,
             quantized_stop_loss=q_sl,
             suggested_qty=q_qty,
-            estimated_notional=q_entry * q_qty,
-            estimated_max_loss=stop_distance * q_qty,
+            estimated_notional=q_entry * q_qty * contract_size,
+            estimated_max_loss=stop_distance * q_qty * contract_size,
             effective_leverage=eff_leverage,
             us_open_capped=us_open_capped,
             macro_blackout_event=macro_event,

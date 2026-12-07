@@ -55,6 +55,7 @@ from .runner import (
     default_precision_for_symbol,
 )
 from .store import IntentRecord, IntentStore
+from .ws_state import WsStateBridge
 from .strategy_scanner import (
     ScanResult,
     StrategyScanner,
@@ -105,6 +106,7 @@ __all__ = [
     "DryRunBackend",
     "AdapterBackend",
     "ExecutionRunner",
+    "WsStateBridge",
     "build_execution_plan",
     "default_precision_for_symbol",
     "load_binance_secrets",

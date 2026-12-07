@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import inspect
 import time
@@ -48,6 +50,7 @@ from .guards import ExecutionGuard
 from .intent import ExecutionMode, IntentStatus, TradeDirection, TradeIntent
 from .risk import AccountRiskPolicy, RiskCheckContext, RiskCheckResult, RiskGuard
 from .store import IntentRecord, IntentStore
+from .ws_state import WsStateBridge
 
 __all__ = [
     "RunnerConfig",
@@ -58,12 +61,16 @@ __all__ = [
     "DryRunBackend",
     "AdapterBackend",
     "ExecutionRunner",
+    "WsStateBridge",
     "build_execution_plan",
     "default_precision_for_symbol",
+    "day_start_utc_ms",
 ]
 
 ONE = Decimal("1")
 DEFAULT_STOP_LIMIT_SLIPPAGE_PCT = Decimal("0.002")
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_daily_hhmm(value: str) -> Tuple[int, int]:
@@ -94,6 +101,16 @@ def _seconds_until_next_daily_time(
     return max(0.001, (target - now_local).total_seconds())
 
 
+def day_start_utc_ms(ts_ms: int) -> int:
+    """返回 ``ts_ms`` 所在 UTC 自然日的 00:00:00 毫秒时间戳。
+
+    日内亏损熔断必须按交易日过滤，否则跨日历史盈亏会永久累加进「日内亏损」
+    （审计 P0-1）。
+    """
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+    return int(dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     """执行器配置（默认强制 dry_run）。"""
@@ -109,6 +126,25 @@ class RunnerConfig:
     chase_min_step_ticks: int = 1
     chase_fallback_to_taker: bool = False
     stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT
+    #: 连续 API 异常达到该阈值时自动暂停并告警（0 表示关闭）。
+    api_error_pause_threshold: int = 5
+    #: 同一订单连续「查不到」多少次后视为已终态（撤单/过期被交易所清理）。
+    #: 0 表示永不视为终态（保持每轮重试）。
+    order_not_found_terminal_threshold: int = 3
+    #: ``missing_stop_loss_detected`` 自愈策略：
+    #: ``"none"`` 只告警（历史行为）；``"replace"`` 自动补挂止损；
+    #: ``"close"`` 强制市价平仓。补挂/平仓失败时降级为告警。
+    missing_stop_loss_policy: str = "none"
+    #: 是否启用 WebSocket 增量状态（阶段三第 10 项）。
+    #: 开启后私有订单流 + 公开 ticker 流常驻，REST 轮询退化为低频兜底对账。
+    ws_enabled: bool = False
+    #: WS 健康时的兜底 REST 对账间隔（秒）。必须 >= poll_interval_sec 才算「降频」。
+    ws_poll_interval_sec: float = 30.0
+    #: WS ticker 缓存有效期（毫秒）；超期视为陈旧，读价自动回退 REST。
+    ws_stale_ms: int = 5_000
+    #: 启动后等待首个 ticker 推送的宽限期（毫秒）。宽限期内不做健康判定，
+    #: 统一走 REST，避免"刚启动还没数据"被误判为降级并把桥停掉。
+    ws_warmup_ms: int = 3_000
 
     def __post_init__(self) -> None:
         if self.twap_slices < 1:
@@ -125,6 +161,21 @@ class RunnerConfig:
             raise ValueError("chase_min_step_ticks 必须 >= 1")
         if self.stop_limit_slippage_pct < ZERO:
             raise ValueError("stop_limit_slippage_pct 必须 >= 0")
+        if self.api_error_pause_threshold < 0:
+            raise ValueError("api_error_pause_threshold 必须 >= 0")
+        if self.order_not_found_terminal_threshold < 0:
+            raise ValueError("order_not_found_terminal_threshold 必须 >= 0")
+        if self.missing_stop_loss_policy not in ("none", "replace", "close"):
+            raise ValueError(
+                "missing_stop_loss_policy 必须是 'none' / 'replace' / 'close'，"
+                f"当前 {self.missing_stop_loss_policy!r}"
+            )
+        if self.ws_poll_interval_sec <= 0:
+            raise ValueError("ws_poll_interval_sec 必须 > 0")
+        if self.ws_stale_ms < 1:
+            raise ValueError("ws_stale_ms 必须 >= 1")
+        if self.ws_warmup_ms < 0:
+            raise ValueError("ws_warmup_ms 必须 >= 0")
 
 
 @dataclass(frozen=True)
@@ -473,6 +524,23 @@ class AdapterBackend:
         if callable(ex_fetch):
             return list(await ex_fetch(symbol, timeframe=timeframe, limit=limit))
         raise GridNotSupported(getattr(self._adapter, "id", "adapter"), "fetch_ohlcv")
+
+    # -- WebSocket 增量状态 ------------------------------------------------ #
+
+    def supports_ws(self) -> bool:
+        fn = getattr(self._adapter, "supports_ws", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:  # noqa: BLE001
+                return False
+        return bool(getattr(self._adapter, "supports_ws_flag", False))
+
+    async def watch_ticker(self, symbol: str) -> Ticker:
+        return await self._adapter.watch_ticker(symbol)
+
+    async def watch_orders(self, symbol: str) -> List[OrderResult]:
+        return await self._adapter.watch_orders(symbol)
 
 
 def default_precision_for_symbol(symbol: str) -> MarketPrecision:
@@ -837,6 +905,243 @@ class ExecutionRunner:
         self._data_collector: Optional[Any] = None
         self._collect_lock: Optional[asyncio.Lock] = None
         self._manual_collect_tasks: Set[asyncio.Task[Any]] = set()
+        #: 全局操作锁（P1-1）：reconcile_all / 追踪止损调单 / Telegram /panic / /reconcile 互斥串行。
+        self._op_lock: Optional[asyncio.Lock] = None
+        self._op_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._op_lock_owner: Optional[asyncio.Task[Any]] = None
+        self._op_lock_depth: int = 0
+        #: 连续 API 异常计数（P1-2）。
+        self._consecutive_api_errors: int = 0
+        self._api_error_paused: bool = False
+        #: 同一订单连续「查不到」计数：``intent_id:role:order_id`` -> 次数。
+        self._not_found_counts: Dict[str, int] = {}
+        #: 宏观事件表枯竭告警的最近一次时间（6 小时冷却）。
+        self._macro_exhausted_notified_ms: Optional[int] = None
+        #: WebSocket 增量状态桥（阶段三第 10 项），由 ``run_loop`` 启停。
+        self._ws_bridge: Optional[WsStateBridge] = None
+        #: 本轮是否允许读 WS 缓存（每轮 ``run_loop`` 统一判定，保证价源一致）。
+        self._ws_price_gate: bool = False
+
+    # -- WebSocket 增量状态 ------------------------------------------------ #
+
+    @property
+    def ws_bridge(self) -> Optional[WsStateBridge]:
+        return self._ws_bridge
+
+    def ws_status(self, now_ms: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """返回 WS 桥运行状态；未启用或未启动时为 ``None``。"""
+        if self._ws_bridge is None:
+            return None
+        return self._ws_bridge.status(now_ms)
+
+    def ws_healthy(self, now_ms: Optional[int] = None) -> bool:
+        bridge = self._ws_bridge
+        return bool(bridge is not None and bridge.healthy(now_ms))
+
+    def _ws_price(self, symbol: str, now_ms: Optional[int] = None) -> Optional[Decimal]:
+        """从 WS 缓存读最新价；未启用/本轮未启用/过期时返回 ``None``（回退 REST）。
+
+        读取受 :attr:`_ws_price_gate` 控制：该标志在每轮 ``run_loop`` 开始时
+        统一判定一次，保证同一轮内所有标的用同一价源（要么全 WS、要么全 REST），
+        避免退出判定与追踪止损参考价基准不一致。
+        """
+        if not self._ws_price_gate:
+            return None
+        bridge = self._ws_bridge
+        if bridge is None:
+            return None
+        try:
+            return bridge.latest_price(symbol, now_ms)
+        except Exception:  # noqa: BLE001 - 缓存读失败等价于未命中
+            return None
+
+    def _ws_cached_order(
+        self, order_id: str, now_ms: Optional[int] = None
+    ) -> Optional[OrderResult]:
+        """从 WS 私有订单流缓存读订单快照；未命中/过期返回 ``None``（回退 REST）。
+
+        缓存时间戳是墙钟时间，因此过期判定也用墙钟，不受调用方传入的
+        逻辑时间戳影响。
+        """
+        if not self._ws_price_gate:
+            return None
+        bridge = self._ws_bridge
+        if bridge is None:
+            return None
+        try:
+            return bridge.cached_order(order_id)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _collect_ws_symbols(
+        self,
+        symbols: Optional[Sequence[str]],
+        strategy_scanner: Optional[Any],
+    ) -> List[str]:
+        """汇总需要订阅 WS 的标的：显式 symbols + 持仓意图 + 策略扫盘标的。
+
+        持仓意图读取失败时记事件告警：静默漏订阅持仓标的会让它的止损/退出
+        判定只能靠被降频的 REST 兜底。
+        """
+        out: Set[str] = set(str(s) for s in (symbols or []) if s)
+        try:
+            for rec in self.store.list_non_terminal_intents():
+                sym = getattr(getattr(rec, "intent", None), "symbol", None)
+                if sym:
+                    out.add(str(sym))
+        except Exception as exc:  # noqa: BLE001 - 订阅集合不完整必须可见
+            logger.warning("WS 订阅集合不完整: %s", exc)
+            try:
+                self.store.record_event(
+                    "__runner__",
+                    "ws_bridge_symbols_incomplete",
+                    {"error": str(exc)},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        scanner_symbol = getattr(getattr(strategy_scanner, "config", None), "symbol", None)
+        if scanner_symbol:
+            out.add(str(scanner_symbol))
+        return sorted(out)
+
+    async def _start_ws_bridge(
+        self,
+        symbols: Optional[Sequence[str]],
+        strategy_scanner: Optional[Any],
+    ) -> bool:
+        """按配置启动 WS 桥；不支持或未启用时返回 ``False``（全程走 REST）。"""
+        if not self.config.ws_enabled:
+            return False
+        if isinstance(self.backend, DryRunBackend):
+            # 模拟后端没有真实订单流，WS 无意义。
+            return False
+        syms = self._collect_ws_symbols(symbols, strategy_scanner)
+        if not syms:
+            self.store.record_event(
+                "__runner__", "ws_bridge_start_skipped", {"reason": "no_symbols"}
+            )
+            return False
+        bridge = WsStateBridge(self.backend, syms, stale_ms=self.config.ws_stale_ms)
+        try:
+            started = await bridge.start()
+        except Exception as exc:  # noqa: BLE001 - 启动失败即降级 REST
+            logger.warning("WS 桥启动失败，降级 REST 轮询: %s", exc)
+            self.store.record_event(
+                "__runner__", "ws_bridge_start_failed", {"error": str(exc)}
+            )
+            return False
+        if not started:
+            self.store.record_event(
+                "__runner__", "ws_bridge_start_skipped", {"reason": "backend_unsupported"}
+            )
+            return False
+        self._ws_bridge = bridge
+        try:
+            self.store.record_event(
+                "__runner__", "ws_bridge_started", {"symbols": syms}
+            )
+        except Exception as exc:  # noqa: BLE001 - 记事件失败必须停桥，避免任务泄漏
+            logger.warning("WS 桥启动事件写入失败，停止桥: %s", exc)
+            await self._stop_ws_bridge()
+            return False
+        return True
+
+    async def _stop_ws_bridge(self) -> None:
+        """停止 WS 桥。先成功停止再清引用，避免悬挂任务失去句柄。"""
+        bridge = self._ws_bridge
+        if bridge is None:
+            return
+        try:
+            await bridge.stop()
+        except Exception as exc:  # noqa: BLE001 - 停止失败只记事件
+            logger.warning("WS 桥停止异常: %s", exc)
+        finally:
+            self._ws_bridge = None
+            self._ws_price_gate = False
+
+    # -- 全局操作锁 -------------------------------------------------------- #
+
+    def _get_op_lock(self) -> asyncio.Lock:
+        # asyncio.Lock 在首次竞争等待时绑定 event loop；同一 runner 跨 loop 复用
+        # （CLI 多次 asyncio.run / 测试复用）会抛 "bound to a different event loop"。
+        try:
+            loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._op_lock is None or (loop is not None and self._op_lock_loop is not loop):
+            self._op_lock = asyncio.Lock()
+            self._op_lock_loop = loop
+        return self._op_lock
+
+    @asynccontextmanager
+    async def _exclusive(self) -> Any:
+        """可重入的全局操作锁（同一 task 重入不阻塞，跨 task 互斥）。
+
+        审计 P1-1：``_inflight_intents`` 只保护提交与追价，未覆盖 ``reconcile_all``、
+        追踪止损调单与 Telegram ``/panic``，在 ``await`` 让出控制权期间可能交叉执行，
+        导致撤单后又补挂或状态覆盖。
+        """
+        task = asyncio.current_task()
+        if task is not None and self._op_lock_owner is task:
+            self._op_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._op_lock_depth -= 1
+            return
+        lock = self._get_op_lock()
+        await lock.acquire()
+        self._op_lock_owner = task
+        self._op_lock_depth = 1
+        try:
+            yield
+        finally:
+            self._op_lock_owner = None
+            self._op_lock_depth = 0
+            lock.release()
+
+    # -- API 异常计数与熔断 ----------------------------------------------- #
+
+    def _record_api_ok(self) -> None:
+        self._consecutive_api_errors = 0
+
+    def _record_api_error(self, stage: str, error: str) -> None:
+        """记录一次 API 异常；超过阈值时自动暂停并推送告警。"""
+        self._consecutive_api_errors += 1
+        threshold = self.config.api_error_pause_threshold
+        if threshold <= 0 or self._consecutive_api_errors < threshold:
+            return
+        if self._api_error_paused:
+            return
+        self._api_error_paused = True
+        self.pause(reason=f"api_error_circuit_breaker:{stage}")
+        self.store.record_event(
+            "__runner__",
+            "api_error_circuit_breaker",
+            {
+                "stage": stage,
+                "error": error,
+                "consecutive_errors": self._consecutive_api_errors,
+                "threshold": threshold,
+            },
+        )
+
+    @property
+    def consecutive_api_errors(self) -> int:
+        return self._consecutive_api_errors
+
+    def daily_realized_pnl(
+        self,
+        now_ms: Optional[int] = None,
+        *,
+        dry_run: Optional[bool] = None,
+    ) -> Decimal:
+        """当日（UTC 日界）已实现盈亏，可按模拟/实盘隔离（审计 P0-1）。"""
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        return self.store.total_realized_pnl(
+            since_ts_ms=day_start_utc_ms(ts),
+            dry_run=dry_run,
+        )
 
     @property
     def strategy_scanner(self) -> Optional[Any]:
@@ -907,6 +1212,10 @@ class ExecutionRunner:
             self.store.record_event("__runner__", "runner_paused", {"reason": reason})
 
     def resume(self, *, reason: str = "manual") -> None:
+        # 审计复核：API 异常熔断标志必须随 resume 复位，否则熔断器永久失效
+        # （`_record_api_error` 在 `_api_error_paused` 为真时直接 return）。
+        self._api_error_paused = False
+        self._consecutive_api_errors = 0
         if self._paused:
             self._paused = False
             self.store.record_event("__runner__", "runner_resumed", {"reason": reason})
@@ -951,6 +1260,7 @@ class ExecutionRunner:
         daily_realized_pnl: Optional[Decimal] = None,
         open_positions_count: Optional[int] = None,
         available_margin_quote: Optional[Decimal] = None,
+        equity_quote: Optional[Decimal] = None,
     ) -> IntentRecord:
         now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
 
@@ -970,15 +1280,17 @@ class ExecutionRunner:
 
         self._inflight_intents.add(intent.intent_id)
         try:
-            return await self._submit_intent_impl(
-                intent,
-                precision=precision,
-                reference_price=reference_price,
-                now_ms=now_ms,
-                daily_realized_pnl=daily_realized_pnl,
-                open_positions_count=open_positions_count,
-                available_margin_quote=available_margin_quote,
-            )
+            async with self._exclusive():
+                return await self._submit_intent_impl(
+                    intent,
+                    precision=precision,
+                    reference_price=reference_price,
+                    now_ms=now_ms,
+                    daily_realized_pnl=daily_realized_pnl,
+                    open_positions_count=open_positions_count,
+                    available_margin_quote=available_margin_quote,
+                    equity_quote=equity_quote,
+                )
         finally:
             self._inflight_intents.discard(intent.intent_id)
 
@@ -992,6 +1304,7 @@ class ExecutionRunner:
         daily_realized_pnl: Optional[Decimal],
         open_positions_count: Optional[int],
         available_margin_quote: Optional[Decimal],
+        equity_quote: Optional[Decimal] = None,
     ) -> IntentRecord:
         # 0.5 手动暂停门控
         if self._paused:
@@ -1086,7 +1399,12 @@ class ExecutionRunner:
                             pass
 
         # 3. 风控与宏观/开盘护栏预检
-        pnl = daily_realized_pnl if daily_realized_pnl is not None else self.store.total_realized_pnl()
+        # 日内亏损必须按当日 UTC 日界 + 模拟/实盘隔离统计（审计 P0-1）。
+        pnl = (
+            daily_realized_pnl
+            if daily_realized_pnl is not None
+            else self.daily_realized_pnl(now_ms, dry_run=intent.dry_run)
+        )
         open_cnt = open_positions_count if open_positions_count is not None else self.store.active_count()
         ctx = RiskCheckContext(
             daily_realized_pnl=pnl,
@@ -1095,6 +1413,7 @@ class ExecutionRunner:
             reference_price=reference_price,
             ts_ms=now_ms,
             available_margin_quote=avail_margin,
+            equity_quote=equity_quote if equity_quote is not None else avail_margin,
         )
         risk_res = self.risk_guard.validate(intent, ctx)
         if not risk_res.approved:
@@ -1301,13 +1620,25 @@ class ExecutionRunner:
                             filled_qty,
                             client_id=make_client_id("exem", intent.symbol, 0, extra=intent.intent_id[:8]),
                         )
+                        rec.realized_pnl = str(
+                            self._calc_realized_pnl(
+                                intent.direction,
+                                rec.avg_entry_price,
+                                [close_res],
+                                precision.contract_size or ONE,
+                            )
+                        )
                         rec.status = IntentStatus.CLOSED
                         rec.updated_ts_ms = now_ms
                         self.store.upsert_intent(rec)
                         self.store.record_event(
                             intent.intent_id,
                             "emergency_close_executed",
-                            {"order_id": close_res.id, "qty": str(filled_qty)},
+                            {
+                                "order_id": close_res.id,
+                                "qty": str(filled_qty),
+                                "realized_pnl": rec.realized_pnl,
+                            },
                             ts_ms=now_ms,
                         )
                     except Exception as close_exc:
@@ -1390,7 +1721,13 @@ class ExecutionRunner:
         direction: TradeDirection,
         avg_entry_price: Optional[str],
         exit_orders: List[OrderResult],
+        contract_size: Decimal = ONE,
     ) -> Decimal:
+        """按成交明细计算已实现盈亏。
+
+        ``contract_size`` —— 合约标的的数量单位是「张」，必须乘面值才是币数
+        （审计 P0-4）。现货/线性合约面值为 1。
+        """
         if avg_entry_price is None:
             return ZERO
         entry_px = Decimal(avg_entry_price)
@@ -1400,8 +1737,267 @@ class ExecutionRunner:
             if ord_res.filled > ZERO:
                 exit_px = ord_res.avg_price or ord_res.price
                 if exit_px is not None:
-                    pnl += (exit_px - entry_px) * ord_res.filled * sign
+                    pnl += (exit_px - entry_px) * ord_res.filled * sign * contract_size
         return pnl
+
+    async def _emergency_close_unprotected(
+        self,
+        rec: IntentRecord,
+        *,
+        qty: Decimal,
+        reason: str,
+        error: Optional[str],
+        now_ms: int,
+        contract_size: Decimal = ONE,
+        prior_exit_orders: Optional[Sequence[OrderResult]] = None,
+    ) -> Optional[IntentRecord]:
+        """对无止损保护的持仓执行紧急市价平仓并回写已实现盈亏。
+
+        ``prior_exit_orders`` —— 本次平仓之前已经成交的退出单（止盈）。
+        必须一并计入已实现盈亏，否则会覆盖掉已落袋的止盈盈亏，导致日内亏损
+        熔断少计亏损（审计复核高危项）。
+
+        返回关闭后的记录；后端不支持市价平仓或平仓失败时返回 ``None``，
+        由调用方继续上抛/告警。
+        """
+        if qty <= ZERO:
+            return None
+        close_fn = getattr(self.backend, "close_position_market", None)
+        if not callable(close_fn):
+            self.store.record_event(
+                rec.intent_id,
+                "critical_unprotected_position",
+                {
+                    "filled_qty": str(qty),
+                    "reason": f"{reason}:no_market_close_backend",
+                    "error": error,
+                },
+                ts_ms=now_ms,
+            )
+            await self._notify(
+                "error",
+                "裸仓保护失败：后端不支持市价平仓",
+                {
+                    "intent_id": rec.intent_id,
+                    "symbol": rec.intent.symbol,
+                    "qty": str(qty),
+                    "reason": reason,
+                },
+            )
+            return None
+
+        exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
+        try:
+            close_res = await close_fn(
+                rec.intent.symbol,
+                exit_side,
+                qty,
+                client_id=make_client_id("exem", rec.intent.symbol, 0, extra=rec.intent_id[:8]),
+            )
+        except Exception as close_exc:
+            self._record_api_error("emergency_close_market", str(close_exc))
+            self.store.record_event(
+                rec.intent_id,
+                "critical_unprotected_position",
+                {
+                    "filled_qty": str(qty),
+                    "reason": f"{reason}:emergency_close_failed",
+                    "error": str(close_exc),
+                    "trigger_error": error,
+                },
+                ts_ms=now_ms,
+            )
+            await self._notify(
+                "error",
+                "裸仓保护失败：紧急市价平仓被拒",
+                {
+                    "intent_id": rec.intent_id,
+                    "symbol": rec.intent.symbol,
+                    "qty": str(qty),
+                    "reason": reason,
+                    "error": str(close_exc),
+                },
+            )
+            return None
+
+        rec.realized_pnl = str(
+            self._calc_realized_pnl(
+                rec.intent.direction,
+                rec.avg_entry_price,
+                [*(prior_exit_orders or ()), close_res],
+                contract_size,
+            )
+        )
+        rec.status = IntentStatus.CLOSED
+        rec.reject_reason = reason
+        rec.updated_ts_ms = now_ms
+        self.store.upsert_intent(rec)
+        await self._cancel_leftover_orders(rec, now_ms=now_ms, reason=reason)
+        self.store.record_event(
+            rec.intent_id,
+            "emergency_close_executed",
+            {
+                "order_id": close_res.id,
+                "qty": str(qty),
+                "reason": reason,
+                "trigger_error": error,
+                "realized_pnl": rec.realized_pnl,
+            },
+            ts_ms=now_ms,
+        )
+        await self._notify(
+            "intent_closed",
+            "无止损保护，已执行紧急市价平仓",
+            {
+                "intent_id": rec.intent_id,
+                "symbol": rec.intent.symbol,
+                "direction": str(rec.intent.direction),
+                "qty": str(qty),
+                "realized_pnl": rec.realized_pnl,
+                "reason": reason,
+            },
+        )
+        return rec
+
+    async def _cancel_leftover_orders(
+        self,
+        rec: IntentRecord,
+        *,
+        now_ms: int,
+        reason: str,
+    ) -> None:
+        """紧急平仓后撤销残留挂单（止盈 / 未成交入场）。
+
+        不撤会留下 reduce_only 挂单，同标的新开仓时可能成交到新仓位，
+        造成跨意图污染（审计复核高危项）。撤单失败只记事件，不影响已平仓结果。
+        """
+        order_ids: List[Tuple[str, str]] = [
+            (tp_id, "take_profit") for tp_id in rec.tp_order_ids if tp_id
+        ]
+        for oid in (rec.entry_order_id or "").split(","):
+            if oid:
+                order_ids.append((oid, "entry"))
+        for oid, role in order_ids:
+            try:
+                await self.backend.cancel_order(oid, rec.intent.symbol)
+            except Exception as exc:  # noqa: BLE001 - 撤单失败只告警
+                self.store.record_event(
+                    rec.intent_id,
+                    "rollback_cancel_failed",
+                    {"order_id": oid, "role": role, "reason": reason, "error": str(exc)},
+                    ts_ms=now_ms,
+                )
+
+    async def _safe_fetch_order(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        intent_id: str,
+        role: str,
+        now_ms: int,
+    ) -> Optional[OrderResult]:
+        """单笔查单，失败只记事件，不中断整条意图对账（审计 P1-2）。
+
+        优先读 WS 私有订单流缓存（阶段三第 10 项）：命中且未过期时跳过 REST，
+        降低对账延迟与限频压力；未命中则回退 ``backend.fetch_order``。
+
+        REST 失败分两类，处理方式不同：
+
+        * **订单不存在**（交易所已撤单/清理）：属于确定性业务结果，**不计入**
+          API 异常熔断。连续达到 ``order_not_found_terminal_threshold`` 次后
+          返回一张合成的 CANCELED 快照，让对账继续走到终态，避免意图永久停在
+          ACTIVE（审计复核发现：原实现把 not-found 当成"状态不全"永久跳过，
+          既漏算盈亏又会触发对已平仓意图反复发起市价平仓）。
+        * **其它异常**（网络/超时/限频/5xx）：计入连续 API 异常并可能熔断，
+          本轮返回 ``None``（下一轮重试）。
+        """
+        cached = self._ws_cached_order(order_id, now_ms)
+        if cached is not None:
+            self._record_api_ok()
+            self._not_found_counts.pop(f"{intent_id}:{role}:{order_id}", None)
+            return cached
+        try:
+            res = await self.backend.fetch_order(order_id, symbol)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_order_not_found_error(exc):
+                return self._handle_order_not_found(
+                    order_id, symbol, intent_id=intent_id, role=role, now_ms=now_ms
+                )
+            self._record_api_error(f"reconcile_fetch_{role}", str(exc))
+            self.store.record_event(
+                intent_id,
+                "reconcile_fetch_failed",
+                {"order_id": order_id, "role": role, "error": str(exc)},
+                ts_ms=now_ms,
+            )
+            return None
+        self._record_api_ok()
+        self._not_found_counts.pop(f"{intent_id}:{role}:{order_id}", None)
+        return res
+
+    @staticmethod
+    def _is_order_not_found_error(exc: BaseException) -> bool:
+        """判定异常是否表示"订单不存在"（与适配器侧判定口径一致）。"""
+        try:
+            import ccxt
+
+            if isinstance(exc, ccxt.OrderNotFound):
+                return True
+        except Exception:  # pragma: no cover - ccxt 必然可导入
+            pass
+        text = str(exc).lower()
+        if any(code in text for code in ("-2011", "51400", "51401", "51603")):
+            return True
+        return (
+            "does not exist" in text
+            or "unknown order" in text
+            or "order not found" in text
+        )
+
+    def _handle_order_not_found(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        intent_id: str,
+        role: str,
+        now_ms: int,
+    ) -> Optional[OrderResult]:
+        """订单查不到：计数并在达到阈值后返回合成终态。"""
+        key = f"{intent_id}:{role}:{order_id}"
+        count = self._not_found_counts.get(key, 0) + 1
+        self._not_found_counts[key] = count
+        threshold = self.config.order_not_found_terminal_threshold
+        if threshold <= 0 or count < threshold:
+            self.store.record_event(
+                intent_id,
+                "reconcile_fetch_not_found",
+                {"order_id": order_id, "role": role, "consecutive": count},
+                ts_ms=now_ms,
+            )
+            return None
+        self.store.record_event(
+            intent_id,
+            "order_assumed_terminal",
+            {
+                "order_id": order_id,
+                "role": role,
+                "consecutive": count,
+                "assumed_status": "canceled",
+            },
+            ts_ms=now_ms,
+        )
+        return OrderResult(
+            id=order_id,
+            client_id=None,
+            status=OrderStatus.CANCELED,
+            side=Side.BUY,
+            price=None,
+            amount=ZERO,
+            filled=ZERO,
+            remaining=ZERO,
+        )
 
     async def reconcile_intent(
         self,
@@ -1411,6 +2007,18 @@ class ExecutionRunner:
         ts_ms: Optional[int] = None,
     ) -> IntentRecord:
         """同步订单状态；支持入场成交同步、Stop-Market 触发平仓、TP1 保本止损与盈亏归集。"""
+        async with self._exclusive():
+            return await self._reconcile_intent_impl(
+                intent_id, precision=precision, ts_ms=ts_ms
+            )
+
+    async def _reconcile_intent_impl(
+        self,
+        intent_id: str,
+        *,
+        precision: MarketPrecision,
+        ts_ms: Optional[int] = None,
+    ) -> IntentRecord:
         rec = self.store.get_intent(intent_id)
         if rec is None:
             raise KeyError(f"未找到意图: {intent_id}")
@@ -1421,6 +2029,7 @@ class ExecutionRunner:
 
         # 0. 同步入场单成交进度（ENTERING -> ACTIVE，计算加权均价，并按实际成交量补挂/调整止损与止盈）
         entry_ords: List[Tuple[str, OrderResult]] = []
+        entry_fetch_incomplete = False
         prev_status = rec.status
         prev_filled_dec = Decimal(rec.filled_qty)
         total_filled = ZERO
@@ -1428,7 +2037,13 @@ class ExecutionRunner:
             entry_ids = [oid for oid in rec.entry_order_id.split(",") if oid]
             total_notional = ZERO
             for oid in entry_ids:
-                e_ord = await self.backend.fetch_order(oid, rec.intent.symbol)
+                e_ord = await self._safe_fetch_order(
+                    oid, rec.intent.symbol, intent_id=intent_id, role="entry", now_ms=now_ms
+                )
+                if e_ord is None:
+                    # 单笔查单失败：不把该单当作终态，本轮跳过（下一轮重试）。
+                    entry_fetch_incomplete = True
+                    continue
                 entry_ords.append((oid, e_ord))
                 if e_ord.filled > ZERO:
                     px = e_ord.avg_price or e_ord.price
@@ -1462,7 +2077,12 @@ class ExecutionRunner:
                         {"filled_qty": rec.filled_qty, "avg_entry_price": rec.avg_entry_price},
                         ts_ms=now_ms,
                     )
-            elif rec.status == IntentStatus.ENTERING and entry_ords and all(o.is_terminal for _, o in entry_ords):
+            elif (
+                rec.status == IntentStatus.ENTERING
+                and not entry_fetch_incomplete
+                and entry_ords
+                and all(o.is_terminal for _, o in entry_ords)
+            ):
                 rec.status = IntentStatus.CLOSED
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
@@ -1476,8 +2096,15 @@ class ExecutionRunner:
 
         # 1. 拉取止盈单最新状态（供后续盈亏、剩余仓位与补单计算）
         tp_ords: List[OrderResult] = []
+        tp_fetch_incomplete = False
         for tp_id in rec.tp_order_ids:
-            tp_ords.append(await self.backend.fetch_order(tp_id, rec.intent.symbol))
+            tp_ord = await self._safe_fetch_order(
+                tp_id, rec.intent.symbol, intent_id=intent_id, role="take_profit", now_ms=now_ms
+            )
+            if tp_ord is None:
+                tp_fetch_incomplete = True
+                continue
+            tp_ords.append(tp_ord)
 
         # 1.5 成交驱动的止损/止盈挂载与扩容（仅在 filled_qty > 0 时下发 reduce_only）
         # 注意：若意图原本已是 ACTIVE 但 stop_order_id 为空（如提交中途崩溃），保留给 reconcile_all 报 missing_stop_loss_detected
@@ -1494,7 +2121,25 @@ class ExecutionRunner:
                     stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                 )
                 if sl_req.qty > ZERO:
-                    sl_res = await self.backend.place_order(sl_req)
+                    try:
+                        sl_res = await self.backend.place_order(sl_req)
+                    except Exception as sl_exc:
+                        # 审计 P0-3：异步限价/TWAP 路径挂止损失败时数据库已是 ACTIVE，
+                        # 下一轮 just_activated=False 不再补挂，reconcile_all 也只告警不平仓，
+                        # 会留下实盘裸仓。这里立即紧急市价平仓。
+                        self._record_api_error("reconcile_place_stop_loss", str(sl_exc))
+                        closed = await self._emergency_close_unprotected(
+                            rec,
+                            qty=sl_req.qty,
+                            reason="stop_loss_placement_failed",
+                            error=str(sl_exc),
+                            now_ms=now_ms,
+                            contract_size=precision.contract_size or ONE,
+                            prior_exit_orders=tp_ords,
+                        )
+                        if closed is not None:
+                            return closed
+                        raise
                     rec.stop_order_id = sl_res.id
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent(rec)
@@ -1504,7 +2149,12 @@ class ExecutionRunner:
                         {"stop_order_id": sl_res.id, "qty": str(sl_req.qty)},
                         ts_ms=now_ms,
                     )
-            elif rec.stop_order_id is not None and total_filled > prev_filled_dec:
+            elif (
+                rec.stop_order_id is not None
+                and total_filled > prev_filled_dec
+                and not tp_fetch_incomplete
+            ):
+                # 止盈单状态未拉全时 rem_qty 会被高估，本轮不扩容止损（下一轮重试）。
                 total_tp_filled = sum((o.filled for o in tp_ords), ZERO)
                 rem_qty = floor_to_step(max(ZERO, total_filled - total_tp_filled), precision.amount_step)
                 if rem_qty > ZERO:
@@ -1614,8 +2264,14 @@ class ExecutionRunner:
         # 2. 检查原生 Stop-Market 是否已触发
         sl_ord: Optional[OrderResult] = None
         if rec.stop_order_id:
-            sl_ord = await self.backend.fetch_order(rec.stop_order_id, rec.intent.symbol)
-            if sl_ord.status == OrderStatus.CLOSED:
+            sl_ord = await self._safe_fetch_order(
+                rec.stop_order_id,
+                rec.intent.symbol,
+                intent_id=intent_id,
+                role="stop_loss",
+                now_ms=now_ms,
+            )
+            if sl_ord is not None and sl_ord.status == OrderStatus.CLOSED:
                 for tp_id, tp_ord in zip(rec.tp_order_ids, tp_ords):
                     if tp_ord.status == OrderStatus.OPEN:
                         try:
@@ -1642,6 +2298,7 @@ class ExecutionRunner:
                     rec.intent.direction,
                     rec.avg_entry_price,
                     [*tp_ords, sl_ord],
+                    precision.contract_size or ONE,
                 )
                 rec.realized_pnl = str(realized)
                 rec.status = IntentStatus.CLOSED
@@ -1673,7 +2330,7 @@ class ExecutionRunner:
                 return rec
 
         # 3. 检查止盈单是否成交
-        if tp_ords:
+        if tp_ords and not tp_fetch_incomplete:
             if all(o.status == OrderStatus.CLOSED for o in tp_ords):
                 if rec.stop_order_id:
                     try:
@@ -1700,6 +2357,7 @@ class ExecutionRunner:
                     rec.intent.direction,
                     rec.avg_entry_price,
                     tp_ords,
+                    precision.contract_size or ONE,
                 )
                 rec.realized_pnl = str(realized)
                 rec.status = IntentStatus.CLOSED
@@ -1878,6 +2536,24 @@ class ExecutionRunner:
         ts_ms: Optional[int] = None,
     ) -> IntentRecord:
         """按 intent.trailing_atr_mult 推进交易所原生 Stop-Market（只向有利方向移动，零空窗替换）。"""
+        async with self._exclusive():
+            return await self._update_trailing_stop_impl(
+                intent_id,
+                reference_price=reference_price,
+                atr=atr,
+                precision=precision,
+                ts_ms=ts_ms,
+            )
+
+    async def _update_trailing_stop_impl(
+        self,
+        intent_id: str,
+        *,
+        reference_price: Decimal,
+        atr: Decimal,
+        precision: Optional[MarketPrecision] = None,
+        ts_ms: Optional[int] = None,
+    ) -> IntentRecord:
         rec = self.store.get_intent(intent_id)
         if rec is None:
             raise KeyError(f"未找到意图: {intent_id}")
@@ -2013,6 +2689,10 @@ class ExecutionRunner:
 
     async def cancel_intent(self, intent_id: str) -> IntentRecord:
         """撤销指定意图的所有挂单并将状态置为 CLOSED。"""
+        async with self._exclusive():
+            return await self._cancel_intent_impl(intent_id)
+
+    async def _cancel_intent_impl(self, intent_id: str) -> IntentRecord:
         rec = self.store.get_intent(intent_id)
         if rec is None:
             raise KeyError(f"未找到意图: {intent_id}")
@@ -2050,6 +2730,22 @@ class ExecutionRunner:
         ts_ms: Optional[int] = None,
     ) -> ReconcileSummary:
         """启动/全局对账：扫描全部非终态意图并交叉校验交易所持仓与活动挂单。"""
+        async with self._exclusive():
+            return await self._reconcile_all_impl(
+                precision_by_symbol=precision_by_symbol,
+                default_precision=default_precision,
+                symbols=symbols,
+                ts_ms=ts_ms,
+            )
+
+    async def _reconcile_all_impl(
+        self,
+        *,
+        precision_by_symbol: Optional[Mapping[str, MarketPrecision]] = None,
+        default_precision: Optional[MarketPrecision] = None,
+        symbols: Optional[Sequence[str]] = None,
+        ts_ms: Optional[int] = None,
+    ) -> ReconcileSummary:
         non_terminal = self.store.list_non_terminal_intents()
         reconciled_intents = 0
         closed_intents = 0
@@ -2263,6 +2959,26 @@ class ExecutionRunner:
                             }
                         )
 
+        # 审计 P0-3 续：检测到裸仓后按配置自愈（补挂止损 / 强制平仓）。
+        if missing_sl_intent_ids and self.config.missing_stop_loss_policy != "none":
+            heal_now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
+            for intent_id in sorted(missing_sl_intent_ids):
+                rec = updated_records.get(intent_id) or self.store.get_intent(intent_id)
+                if rec is None:
+                    continue
+                if rec.status in (IntentStatus.CLOSED, IntentStatus.REJECTED, IntentStatus.EXPIRED):
+                    continue
+                prec = (
+                    (precision_by_symbol or {}).get(rec.intent.symbol)
+                    or default_precision
+                    or default_precision_for_symbol(rec.intent.symbol)
+                )
+                healed = await self._heal_missing_stop_loss(rec, prec, heal_now_ms)
+                if healed is not None:
+                    updated_records[intent_id] = healed
+                    if healed.status == IntentStatus.CLOSED:
+                        closed_intents += 1
+
         return ReconcileSummary(
             checked_intents=len(non_terminal),
             reconciled_intents=reconciled_intents,
@@ -2271,6 +2987,92 @@ class ExecutionRunner:
             orphan_positions=tuple(orphan_positions),
             orphan_orders=tuple(orphan_orders),
             errors=tuple(errors),
+        )
+
+    async def _heal_missing_stop_loss(
+        self,
+        rec: IntentRecord,
+        precision: MarketPrecision,
+        now_ms: int,
+    ) -> Optional[IntentRecord]:
+        """按 ``RunnerConfig.missing_stop_loss_policy`` 自愈裸仓。
+
+        * ``replace`` —— 补挂原生止损单；失败降级为紧急市价平仓。
+        * ``close`` —— 直接紧急市价平仓。
+        返回自愈后的记录；未执行任何动作时返回 ``None``。
+        """
+        policy = self.config.missing_stop_loss_policy
+        filled = Decimal(rec.filled_qty)
+        tp_filled = ZERO
+        tp_ords: List[OrderResult] = []
+        tp_fetch_incomplete = False
+        for tp_id in rec.tp_order_ids:
+            tp_ord = await self._safe_fetch_order(
+                tp_id, rec.intent.symbol, intent_id=rec.intent_id, role="take_profit", now_ms=now_ms
+            )
+            if tp_ord is None:
+                # 止盈状态未拉全时 rem_qty 会被高估；本轮不自愈，下轮重试。
+                # 否则可能以偏大数量市价平仓，在不校验持仓的后端上反向开仓。
+                tp_fetch_incomplete = True
+                continue
+            tp_ords.append(tp_ord)
+            tp_filled += tp_ord.filled
+        if tp_fetch_incomplete:
+            return None
+        rem_qty = floor_to_step(max(ZERO, filled - tp_filled), precision.amount_step)
+        if rem_qty <= ZERO:
+            return None
+
+        if policy == "replace":
+            sl_req = _build_sl_order(
+                rec.intent,
+                rem_qty,
+                rec.intent.stop_loss,
+                precision,
+                suffix=f"h{len(self.store.list_events(rec.intent_id))}",
+                stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+            )
+            if sl_req.qty > ZERO:
+                try:
+                    sl_res = await self.backend.place_order(sl_req)
+                    rec.stop_order_id = sl_res.id
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
+                    self.store.record_event(
+                        rec.intent_id,
+                        "missing_stop_loss_healed",
+                        {"policy": "replace", "stop_order_id": sl_res.id, "qty": str(sl_req.qty)},
+                        ts_ms=now_ms,
+                    )
+                    await self._notify(
+                        "stop_loss_updated",
+                        "检测到缺失止损，已自动补挂",
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "stop_order_id": sl_res.id,
+                            "qty": str(sl_req.qty),
+                        },
+                    )
+                    return rec
+                except Exception as exc:  # noqa: BLE001
+                    self._record_api_error("heal_place_stop_loss", str(exc))
+                    self.store.record_event(
+                        rec.intent_id,
+                        "missing_stop_loss_heal_failed",
+                        {"policy": "replace", "error": str(exc)},
+                        ts_ms=now_ms,
+                    )
+                    # 补挂失败必须降级为平仓，不能留着裸仓。
+
+        return await self._emergency_close_unprotected(
+            rec,
+            qty=rem_qty,
+            reason=f"missing_stop_loss_{policy}",
+            error=None,
+            now_ms=now_ms,
+            contract_size=precision.contract_size or ONE,
+            prior_exit_orders=tp_ords,
         )
 
     @staticmethod
@@ -3223,6 +4025,32 @@ class ExecutionRunner:
         reference_price: Optional[Decimal] = None,
     ) -> IntentRecord:
         """退出意图：撤销活动入场/止盈挂单；紧急平仓用市价，非紧急退出用限价单。"""
+        async with self._exclusive():
+            return await self._force_exit_intent_impl(
+                intent_id,
+                reason=reason,
+                event_type=event_type,
+                details=details,
+                precision=precision,
+                ts_ms=ts_ms,
+                emergency=emergency,
+                limit_price=limit_price,
+                reference_price=reference_price,
+            )
+
+    async def _force_exit_intent_impl(
+        self,
+        intent_id: str,
+        *,
+        reason: str,
+        event_type: str = "auto_exit_executed",
+        details: Optional[Dict[str, Any]] = None,
+        precision: Optional[MarketPrecision] = None,
+        ts_ms: Optional[int] = None,
+        emergency: bool = False,
+        limit_price: Optional[Decimal] = None,
+        reference_price: Optional[Decimal] = None,
+    ) -> IntentRecord:
         rec = self.store.get_intent(intent_id)
         if rec is None:
             raise KeyError(f"未找到意图: {intent_id}")
@@ -3391,7 +4219,12 @@ class ExecutionRunner:
                     ts_ms=now_ms,
                 )
 
-        realized = self._calc_realized_pnl(rec.intent.direction, rec.avg_entry_price, exit_orders)
+        realized = self._calc_realized_pnl(
+            rec.intent.direction,
+            rec.avg_entry_price,
+            exit_orders,
+            prec.contract_size or ONE,
+        )
         rec.realized_pnl = str(realized)
         rec.updated_ts_ms = now_ms
         if entry_cancel_failed:
@@ -3454,6 +4287,73 @@ class ExecutionRunner:
         )
         return rec
 
+    async def _maybe_refresh_macro_events(self, now_ms: int) -> None:
+        """按配置定时刷新动态宏观事件（P0-2）。
+
+        拉取失败时保留内置兜底表并告警——黑窗静默失效比报错更危险。
+        """
+        guard = self.execution_guard
+        if guard is None:
+            return
+        if guard.events_exhausted(now_ms):
+            # 内置表已无未来事件且动态刷新也没补上：黑窗会静默失效，必须告警。
+            # 按 6 小时冷却，避免每轮刷屏。
+            cooldown_ms = 6 * 3_600_000
+            if (
+                self._macro_exhausted_notified_ms is None
+                or (now_ms - self._macro_exhausted_notified_ms) >= cooldown_ms
+            ):
+                self._macro_exhausted_notified_ms = now_ms
+                self.store.record_event(
+                    "__runner__",
+                    "macro_events_exhausted",
+                    {"last_dynamic_error": guard.last_dynamic_error},
+                    ts_ms=now_ms,
+                )
+                await self._notify(
+                    "reconcile_issues",
+                    "宏观事件表已无未来事件，黑窗保护可能失效",
+                    {"last_dynamic_error": guard.last_dynamic_error},
+                )
+        if not guard.needs_dynamic_refresh(now_ms):
+            return
+        try:
+            ok, err = await asyncio.to_thread(guard.refresh_dynamic_events, now_ms)
+        except Exception as exc:  # noqa: BLE001
+            ok, err = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            dynamic = guard.dynamic_events
+            try:
+                self.store.replace_macro_events(
+                    [(ev.name, ev.ts_ms) for ev in dynamic],
+                    source="econ_calendar",
+                    fetched_ts_ms=now_ms,
+                )
+            except Exception:  # noqa: BLE001 - 缓存失败不影响护栏生效
+                pass
+            self.store.record_event(
+                "__runner__",
+                "macro_events_refreshed",
+                {"count": len(dynamic), "next_event": (
+                    (lambda ev: f"{ev.name}@{ev.ts_ms}")(guard.next_macro_event(now_ms))
+                    if guard.next_macro_event(now_ms) is not None else None
+                )},
+                ts_ms=now_ms,
+            )
+            return
+
+        self.store.record_event(
+            "__runner__",
+            "macro_events_refresh_failed",
+            {"error": err, "builtin_fallback_active": True},
+            ts_ms=now_ms,
+        )
+        await self._notify(
+            "reconcile_issues",
+            "宏观事件日历刷新失败，已回退内置事件表",
+            {"error": err},
+        )
+
     async def _resolve_symbol_price(
         self,
         symbol: str,
@@ -3464,6 +4364,14 @@ class ExecutionRunner:
             return cache[symbol]
         px: Optional[Decimal] = None
         err: Optional[str] = None
+        ws_px = self._ws_price(symbol)
+        if ws_px is not None:
+            # WS 缓存新鲜：直接用增量价，跳过一次 REST 行情请求（阶段三第 10 项）。
+            px = ws_px
+            if isinstance(self.backend, DryRunBackend):
+                self.backend.set_price(symbol, px)
+            cache[symbol] = (px, err)
+            return px, err
         if price_fn is not None:
             try:
                 raw = await self._maybe_await(price_fn, symbol)
@@ -3829,12 +4737,50 @@ class ExecutionRunner:
                                 continue
 
                 collect_task = asyncio.create_task(_collector_loop())
+        ws_started = False
+        ws_was_healthy: Optional[bool] = None
+        ws_started_ms = int(time.time() * 1000)
+        last_reconcile_ms: Optional[int] = None
         try:
+            ws_started = await self._start_ws_bridge(symbols, strategy_scanner)
+            ws_started_ms = int(time.time() * 1000)
             while True:
                 if stop_event is not None and stop_event.is_set():
                     break
                 iteration += 1
                 now_ms = now_ms_fn() if now_ms_fn is not None else int(time.time() * 1000)
+
+                if ws_started:
+                    bridge = self._ws_bridge
+                    warming = bridge is not None and bridge.warming_up()
+                    within_warmup = (now_ms - ws_started_ms) < self.config.ws_warmup_ms
+                    if warming and within_warmup:
+                        # 预热期：还没有任何推送，本轮统一走 REST，不做健康判定。
+                        self._ws_price_gate = False
+                    else:
+                        # 桥内时间戳是墙钟时间，健康判定必须用墙钟，不能用
+                        # 调用方传入的逻辑时间戳。
+                        healthy = self.ws_healthy()
+                        self._ws_price_gate = healthy
+                        if healthy != ws_was_healthy:
+                            ws_was_healthy = healthy
+                            self.store.record_event(
+                                "__runner__",
+                                "ws_bridge_healthy" if healthy else "ws_bridge_degraded",
+                                {"fallback": "rest_poll" if not healthy else "ws_cache"},
+                                ts_ms=now_ms,
+                            )
+                            if not healthy:
+                                await self._notify(
+                                    "reconcile_issues",
+                                    "WebSocket 状态流不可用，已回退 REST 轮询",
+                                    {"status": self.ws_status()},
+                                )
+                                # 订阅已部分失效：停掉残留任务，避免占用连接与事件循环。
+                                await self._stop_ws_bridge()
+                                ws_started = False
+                else:
+                    self._ws_price_gate = False
 
                 if self._paused:
                     summary = ReconcileSummary(
@@ -3844,37 +4790,64 @@ class ExecutionRunner:
                     )
                     summaries.append(summary)
                 else:
-                    await self._expire_stale_entering_intents(now_ms)
-                    summary = await self.reconcile_all(
-                        precision_by_symbol=precision_by_symbol,
-                        default_precision=default_precision,
-                        symbols=symbols,
-                        ts_ms=now_ms,
-                    )
-                    chase_errors = await self._chase_entering_intents(
-                        now_ms,
-                        precision_by_symbol=precision_by_symbol,
-                        default_precision=default_precision,
-                    )
-                    auto_exited, exit_errors, kill_active = await self._evaluate_and_execute_exits(
-                        now_ms,
-                        precision_by_symbol=precision_by_symbol,
-                        default_precision=default_precision,
-                        price_fn=price_fn,
-                        atr_fn=atr_fn,
-                        macro_regime=macro_regime,
-                        macro_regime_fn=macro_regime_fn,
-                        kill_switch_fn=kill_switch_fn,
-                    )
-                    trail_errors: List[Dict[str, Any]] = []
-                    if atr_fn is not None and not kill_active:
-                        trail_errors = await self._evaluate_trailing_stops(
+                    await self._maybe_refresh_macro_events(now_ms)
+                    # WS 健康时只把 REST 全量对账降频；追价/退出/追踪止损仍按
+                    # poll_interval_sec 执行——原生 stop-limit 只覆盖硬止损，
+                    # 追踪止损上移与失效/超时退出没有原生单保护（审计复核阻断项）。
+                    reconcile_due = True
+                    if self._ws_price_gate:
+                        interval_ms = int(
+                            max(poll_interval_sec, float(self.config.ws_poll_interval_sec))
+                            * 1000
+                        )
+                        reconcile_due = (
+                            last_reconcile_ms is None
+                            or (now_ms - last_reconcile_ms) >= interval_ms
+                        )
+                    if reconcile_due:
+                        last_reconcile_ms = now_ms
+                        # 每个阶段都持全局操作锁，避免与 Telegram /panic、/reconcile 交叉执行（P1-1）。
+                        async with self._exclusive():
+                            await self._expire_stale_entering_intents(now_ms)
+                            summary = await self.reconcile_all(
+                                precision_by_symbol=precision_by_symbol,
+                                default_precision=default_precision,
+                                symbols=symbols,
+                                ts_ms=now_ms,
+                            )
+                    else:
+                        summary = ReconcileSummary(
+                            checked_intents=0,
+                            reconciled_intents=0,
+                            closed_intents=0,
+                        )
+                    async with self._exclusive():
+                        chase_errors = await self._chase_entering_intents(
+                            now_ms,
+                            precision_by_symbol=precision_by_symbol,
+                            default_precision=default_precision,
+                        )
+                    async with self._exclusive():
+                        auto_exited, exit_errors, kill_active = await self._evaluate_and_execute_exits(
                             now_ms,
                             precision_by_symbol=precision_by_symbol,
                             default_precision=default_precision,
                             price_fn=price_fn,
                             atr_fn=atr_fn,
+                            macro_regime=macro_regime,
+                            macro_regime_fn=macro_regime_fn,
+                            kill_switch_fn=kill_switch_fn,
                         )
+                    trail_errors: List[Dict[str, Any]] = []
+                    if atr_fn is not None and not kill_active:
+                        async with self._exclusive():
+                            trail_errors = await self._evaluate_trailing_stops(
+                                now_ms,
+                                precision_by_symbol=precision_by_symbol,
+                                default_precision=default_precision,
+                                price_fn=price_fn,
+                                atr_fn=atr_fn,
+                            )
                     scan_errors: List[Dict[str, Any]] = []
                     if strategy_scanner is not None and not kill_active:
                         try:
@@ -3950,6 +4923,8 @@ class ExecutionRunner:
 
                 if max_iterations is not None and iteration >= max_iterations:
                     break
+                # 主循环节奏始终是 poll_interval_sec：WS 只让 REST 全量对账降频，
+                # 追价/退出/追踪止损的判定周期不受影响。
                 if stop_event is not None:
                     if stop_event.is_set():
                         break
@@ -3972,6 +4947,7 @@ class ExecutionRunner:
         finally:
             if tg_task is not None or collect_task is not None:
                 tg_stop_event.set()
+            await self._stop_ws_bridge()
             if collect_task is not None:
                 collect_task.cancel()
                 try:

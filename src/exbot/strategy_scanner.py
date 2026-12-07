@@ -117,12 +117,19 @@ class StrategyScannerConfig:
     scan_interval_sec: float = 60.0
     kline_limit: int = 400
     equity_fallback: Decimal = Decimal("20")
+    #: 固定最大分配资金封顶（计价币）。设置后扫盘权益取「账户权益」与该值的较小者，
+    #: 避免策略按账户全部余额下单（审计 P2-1）。
+    max_capital_quote: Optional[Decimal] = None
     trailing_atr_mult: Optional[Decimal] = Decimal("2.0")
     trailing_activation_atr_mult: Optional[Decimal] = None
     entry_ttl_ms: Optional[int] = None
     max_hold_ms: Optional[int] = None
     macro_regime: Optional[str] = None
     enable_derivatives: bool = False
+    cooldown_bars: Optional[int] = None
+    atr_sl_mult: Optional[Decimal] = None
+    enable_enhanced_factors: Optional[bool] = None
+    smooth_leverage: Optional[bool] = None
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -140,6 +147,11 @@ class StrategyScannerConfig:
             raise ValueError("kline_limit 必须 >= 60")
         if self.equity_fallback <= ZERO:
             raise ValueError("equity_fallback 必须 > 0")
+        if self.max_capital_quote is not None:
+            cap = Decimal(str(self.max_capital_quote))
+            if cap <= ZERO:
+                raise ValueError("max_capital_quote 必须 > 0")
+            object.__setattr__(self, "max_capital_quote", cap)
         if self.trailing_atr_mult is not None and self.trailing_atr_mult <= ZERO:
             raise ValueError("trailing_atr_mult 必须 > 0")
         if (
@@ -685,8 +697,10 @@ class StrategyScanner:
         )
 
     async def _resolve_equity(self, runner: Any) -> Decimal:
+        """解析扫盘可用权益，并按 ``max_capital_quote`` 做资金隔离封顶（审计 P2-1）。"""
         _, quote_ccy = split_symbol(self.config.symbol)
         ccy = quote_ccy or "USDT"
+        equity: Optional[Decimal] = None
         try:
             if self._balance_fn is not None:
                 res = self._balance_fn(ccy)
@@ -695,21 +709,27 @@ class StrategyScanner:
                 if res is not None:
                     val = Decimal(str(res))
                     if val > ZERO:
-                        return val
-            fetch_bal = getattr(runner.backend, "fetch_balance", None)
-            if callable(fetch_bal):
-                balances = await fetch_bal(ccy)
-                if isinstance(balances, Mapping):
-                    bal = balances.get(ccy) or balances.get(ccy.upper())
-                    if bal is not None:
-                        tot = getattr(bal, "total", None)
-                        free = getattr(bal, "free", None)
-                        chosen = tot if (tot is not None and tot > ZERO) else free
-                        if chosen is not None and chosen > ZERO:
-                            return Decimal(str(chosen))
+                        equity = val
+            if equity is None:
+                fetch_bal = getattr(runner.backend, "fetch_balance", None)
+                if callable(fetch_bal):
+                    balances = await fetch_bal(ccy)
+                    if isinstance(balances, Mapping):
+                        bal = balances.get(ccy) or balances.get(ccy.upper())
+                        if bal is not None:
+                            tot = getattr(bal, "total", None)
+                            free = getattr(bal, "free", None)
+                            chosen = tot if (tot is not None and tot > ZERO) else free
+                            if chosen is not None and chosen > ZERO:
+                                equity = Decimal(str(chosen))
         except Exception as exc:  # noqa: BLE001
             logger.debug("获取实时余额失败，回退默认值: %s", exc)
-        return self.config.equity_fallback
+        if equity is None:
+            equity = self.config.equity_fallback
+        cap = self.config.max_capital_quote
+        if cap is not None and equity > cap:
+            return cap
+        return equity
 
     @staticmethod
     def _warm_prev_rsi(strategy: Any, feed: CausalMarketFeed, prev_bar: Bar, exec_tf: str) -> None:
@@ -785,8 +805,13 @@ class StrategyScanner:
             max_notional = Decimal("30.00")
 
         stop_dist_pct = abs(entry_px - sl_px) / entry_px
+        risk_budget = (
+            runner.policy.effective_single_risk_quote(equity)
+            if callable(getattr(runner.policy, "effective_single_risk_quote", None))
+            else runner.policy.max_single_risk_quote
+        )
         risk_notional = (
-            runner.policy.max_single_risk_quote / stop_dist_pct
+            risk_budget / stop_dist_pct
             if stop_dist_pct > ZERO
             else max_notional
         )
@@ -805,7 +830,10 @@ class StrategyScanner:
         disable_split = equity < Decimal("50")
         if not disable_split and ZERO < tp1_frac < ONE:
             min_leg = precision.min_notional or Decimal("5")
-            est_qty = floor_to_step(est_notional / entry_px, precision.amount_step)
+            est_qty = floor_to_step(
+                est_notional / (entry_px * (precision.contract_size or Decimal("1"))),
+                precision.amount_step,
+            )
             leg1_qty = floor_to_step(est_qty * tp1_frac, precision.amount_step)
             leg2_qty = est_qty - leg1_qty
             if (
@@ -865,7 +893,7 @@ class StrategyScanner:
             entry_price=entry_px,
             stop_loss=sl_px,
             take_profits=tuple(tps),
-            risk_budget_quote=runner.policy.max_single_risk_quote,
+            risk_budget_quote=risk_budget,
             max_notional_quote=max_notional,
             leverage=eff_lev,
             trailing_atr_mult=self.config.trailing_atr_mult,
@@ -935,7 +963,12 @@ class StrategyScanner:
             self._last_scan_ts_ms = now_ms
             return _finish(ScanResult(status="max_positions", **base_kw))
 
-        if runner.store.total_realized_pnl() <= -runner.policy.max_daily_loss_quote:
+        daily_pnl = (
+            runner.daily_realized_pnl(now_ms, dry_run=not self.config.live)
+            if callable(getattr(runner, "daily_realized_pnl", None))
+            else runner.store.total_realized_pnl()
+        )
+        if daily_pnl <= -runner.policy.max_daily_loss_quote:
             self._last_scan_ts_ms = now_ms
             return _finish(ScanResult(status="daily_loss_limit", **base_kw))
 
@@ -1001,6 +1034,16 @@ class StrategyScanner:
                 factory_kwargs["execution_guard"] = getattr(runner, "execution_guard", None)
             if "enable_derivatives" in sig_params:
                 factory_kwargs["enable_derivatives"] = self.config.enable_derivatives
+            if self.config.cooldown_bars is not None and "cooldown_bars" in sig_params:
+                factory_kwargs["cooldown_bars"] = int(self.config.cooldown_bars)
+            if self.config.atr_sl_mult is not None and "atr_sl_mult" in sig_params:
+                factory_kwargs["atr_sl_mult"] = self.config.atr_sl_mult
+            if self.config.enable_enhanced_factors is not None and "enable_enhanced_factors" in sig_params:
+                factory_kwargs["enable_enhanced_factors"] = bool(self.config.enable_enhanced_factors)
+            if self.config.smooth_leverage is not None and "risk_budget" in sig_params:
+                from strategies.soxl_common import RiskBudget
+
+                factory_kwargs["risk_budget"] = RiskBudget(smooth_leverage=bool(self.config.smooth_leverage))
         except (TypeError, ValueError):
             pass
         strategy = self._factory(feed, **factory_kwargs)
@@ -1043,6 +1086,8 @@ class StrategyScanner:
             precision=prec,
             reference_price=intent.entry_price,
             ts_ms=now_ms,
+            available_margin_quote=None,
+            equity_quote=equity,
         )
         status = "rejected" if str(rec.status) == "rejected" else "submitted"
         return _finish(
