@@ -989,17 +989,8 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
                     equity_before=eq,
                 )
 
-        # --- Long Breakout ---
-        bull_1h = (
-            e20_1 is not None
-            and e50_1 is not None
-            and e20_1 > e50_1
-            and adx1 is not None
-            and adx1 >= 18.0
-            and dip1 is not None
-            and dim1 is not None
-            and dip1 > dim1
-        )
+        # --- Long Breakout (symmetric 1h EMA alignment with bear_1h) ---
+        bull_1h = e20_1 is not None and e50_1 is not None and e20_1 > e50_1
         bull_4h = (
             (e20_4 is not None and e50_4 is not None and e20_4 > e50_4)
             or (macd4_hist is not None and macd4_hist > 0)
@@ -1144,6 +1135,10 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
 
     exec_timeframe = "30m"
     macro_regime: Optional[str] = None
+    atr_sl_mult: Decimal = Decimal("2.20")
+    tp1_frac_trend: Decimal = Decimal("0.30")
+    enable_trend_bo: bool = True
+    bo_channel_bars: int = 32
 
     def __init__(
         self,
@@ -1155,7 +1150,10 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         pessimistic_sl_first: bool = False,
         risk_budget: RiskBudget = RiskBudget(),
         cooldown_bars: int = 6,
-        atr_sl_mult: Decimal = Decimal("2.40"),
+        atr_sl_mult: Decimal = Decimal("2.20"),
+        tp1_frac: Decimal = Decimal("0.30"),
+        enable_trend_bo: bool = True,
+        bo_channel_bars: int = 32,
         enable_range_fade: bool = False,
         enable_enhanced_factors: bool = False,
         execution_guard: Optional[Any] = None,
@@ -1174,6 +1172,9 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         )
         self.cooldown_bars = cooldown_bars
         self.atr_sl_mult = atr_sl_mult
+        self.tp1_frac_trend = tp1_frac
+        self.enable_trend_bo = enable_trend_bo
+        self.bo_channel_bars = int(bo_channel_bars)
         self.enable_range_fade = enable_range_fade
         self.enable_enhanced_factors = enable_enhanced_factors
         self.macro_regime = macro_regime.lower().strip() if macro_regime else None
@@ -1204,7 +1205,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
     ) -> Optional[_EntryPlan]:
         if _is_blocked_session(bar.ts):
             return None
-        bars30 = snap.bars("30m", limit=34)
+        bars30 = snap.bars("30m", limit=max(34, self.bo_channel_bars + 2))
         if len(bars30) < 2:
             return None
         t30 = snap.technicals("30m", groups=["trend", "volatility", "momentum", "volume"])
@@ -1535,9 +1536,9 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                         return _EntryPlan(
                             side=Side.SELL,
                             hard_sl=hard_sl,
-                            tp1_price=_q(Decimal(str(tp1_f)), tick),
+                            tp1_price=_q(Decimal(str(tp1_f)), tick) if self.tp1_frac_trend > ZERO else None,
                             tp2_price=_q(Decimal(str(tp2_f)), tick),
-                            tp1_frac=Decimal("0.5"),
+                            tp1_frac=self.tp1_frac_trend,
                             sizing=sizing,
                             equity_before=eq,
                             meta={"regime": self._regime_state, "sr_score": zone.score},
@@ -1626,13 +1627,118 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                         return _EntryPlan(
                             side=Side.BUY,
                             hard_sl=hard_sl,
-                            tp1_price=_q(Decimal(str(tp1_f)), tick),
+                            tp1_price=_q(Decimal(str(tp1_f)), tick) if self.tp1_frac_trend > ZERO else None,
                             tp2_price=_q(Decimal(str(tp2_f)), tick),
-                            tp1_frac=Decimal("0.5"),
+                            tp1_frac=self.tp1_frac_trend,
                             sizing=sizing,
                             equity_before=eq,
                             meta={"regime": self._regime_state, "sr_score": zone.score},
                         )
+
+        # --- TREND MODE FALLBACK: 30m Channel Breakout (when no S/R-Flip triggered) ---
+        if (
+            self.enable_trend_bo
+            and self._regime_state == "trend"
+            and len(bars30) >= self.bo_channel_bars + 1
+            and e20_30 is not None
+            and e50_30 is not None
+            and e20_1 is not None
+            and e50_1 is not None
+        ):
+            prior_bo = bars30[-(self.bo_channel_bars + 1) : -1]
+            chan_hi = max(b.high for b in prior_bo)
+            chan_lo = min(b.low for b in prior_bo)
+            bo_side: Optional[Side] = None
+            if (
+                allow_long
+                and e20_30 > e50_30
+                and e20_1 > e50_1
+                and ((e20_4 is not None and e50_4 is not None and e20_4 > e50_4) or macd4_hist > 0)
+                and bar.close > chan_hi
+                and bar.close > bar.open
+                and vol_ratio_30 >= 1.15
+                and rsi_4h < 59.0
+            ):
+                bo_side = Side.BUY
+            elif (
+                allow_short
+                and e20_30 < e50_30
+                and e20_1 < e50_1
+                and ((e20_4 is not None and e50_4 is not None and e20_4 < e50_4) or macd4_hist < 0)
+                and bar.close < chan_lo
+                and bar.close < bar.open
+                and vol_ratio_30 >= 1.15
+                and rsi_4h > 35.0
+            ):
+                bo_side = Side.SELL
+
+            if bo_side is not None:
+                d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, bo_side, tf="1h")
+                score = 1.2 + d_bonus
+                reasons = [
+                    "trend_bo30_long" if bo_side is Side.BUY else "trend_bo30_short",
+                    "30m_ema_align",
+                    "1h_ema_align",
+                ] + d_reasons
+                if bo_side is Side.BUY:
+                    if e20_4 is not None and e50_4 is not None and e20_4 > e50_4:
+                        score += 0.45
+                        reasons.append("4h_ema_bull")
+                    if macd4_hist > 0:
+                        score += 0.25
+                        reasons.append("4h_macd_bull")
+                    bo_cap = macro_long_cap
+                else:
+                    if e20_4 is not None and e50_4 is not None and e20_4 < e50_4:
+                        score += 0.45
+                        reasons.append("4h_ema_bear")
+                    if macd4_hist < 0:
+                        score += 0.25
+                        reasons.append("4h_macd_bear")
+                    bo_cap = macro_short_cap
+                if vol_ratio_30 >= 1.35:
+                    score += 0.30
+                    reasons.append("volume_expansion")
+
+                target_lev = None
+                for cap in (bo_cap, chop_cap):
+                    if cap is not None:
+                        target_lev = cap if target_lev is None else min(target_lev, cap)
+
+                if bo_side is Side.BUY:
+                    hard_sl = _q(bar.close - sl_m * atr_dec, tick)
+                    risk_f = float(bar.close - hard_sl)
+                    tp1_p = _q(Decimal(str(close_f + 1.0 * risk_f)), tick) if self.tp1_frac_trend > ZERO else None
+                    tp2_p = _q(Decimal(str(close_f + 3.6 * risk_f)), tick)
+                else:
+                    hard_sl = _q(bar.close + sl_m * atr_dec, tick)
+                    risk_f = float(hard_sl - bar.close)
+                    tp1_p = _q(Decimal(str(max(close_f - 1.0 * risk_f, 0.05))), tick) if self.tp1_frac_trend > ZERO else None
+                    tp2_p = _q(Decimal(str(max(close_f - 3.6 * risk_f, 0.05))), tick)
+
+                sizing = compute_dynamic_sizing(
+                    side=bo_side,
+                    ref_entry=bar.close,
+                    hard_sl=hard_sl,
+                    equity=eq,
+                    precision=prec,
+                    target_leverage=target_lev,
+                    conviction_score=score,
+                    conviction_reasons=reasons,
+                    global_account_ratio=g_ratio,
+                    budget=self.risk_budget,
+                )
+                if sizing.accepted:
+                    return _EntryPlan(
+                        side=bo_side,
+                        hard_sl=hard_sl,
+                        tp1_price=tp1_p,
+                        tp2_price=tp2_p,
+                        tp1_frac=self.tp1_frac_trend,
+                        sizing=sizing,
+                        equity_before=eq,
+                        meta={"regime": self._regime_state, "engine": "trend_bo30"},
+                    )
 
         return None
 

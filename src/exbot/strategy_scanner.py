@@ -485,22 +485,13 @@ class StrategyScanner:
             stop_width_ok = stop_width_pct is not None and stop_width_pct <= 8.5
             vr = vol_ratio if vol_ratio is not None else 1.0
 
-            bull_1h = (
-                e20_1 is not None
-                and e50_1 is not None
-                and e20_1 > e50_1
-                and adx1 is not None
-                and adx1 >= 18.0
-                and dip1 is not None
-                and dim1 is not None
-                and dip1 > dim1
-            )
+            bull_1h = e20_1 is not None and e50_1 is not None and e20_1 > e50_1
             bull_4h = (
                 (e20_4 is not None and e50_4 is not None and e20_4 > e50_4)
                 or (macd4_hist is not None and macd4_hist > 0)
             )
             long_breakout = chan_hi is not None and close_px > chan_hi and close_px > open_px
-            long_rsi_ok = rsi4 is not None and rsi1 is not None and rsi4 < 59.0 and rsi1 < 68.0
+            long_rsi_ok = rsi4 is not None and rsi1 is not None and rsi4 < 62.0 and rsi1 < 72.0
 
             long_conds = [
                 {
@@ -522,10 +513,10 @@ class StrategyScanner:
                     "target": ">= 1.15x",
                 },
                 {
-                    "label": "1h多头排列+ADX",
+                    "label": "1h多头排列",
                     "met": bool(bull_1h),
-                    "current": f"E20={self._fmt_num(e20_1)}/E50={self._fmt_num(e50_1)} ADX={self._fmt_num(adx1, 1)}",
-                    "target": "E20>E50 & ADX>=18 & +DI>-DI",
+                    "current": f"E20={self._fmt_num(e20_1)}/E50={self._fmt_num(e50_1)}",
+                    "target": "E20>E50",
                 },
                 {
                     "label": "4h多头共振",
@@ -836,11 +827,21 @@ class StrategyScanner:
             )
             leg1_qty = floor_to_step(est_qty * tp1_frac, precision.amount_step)
             leg2_qty = est_qty - leg1_qty
+            tp1_ref_px = (
+                min(entry_px, tp1_raw)
+                if (direction == TradeDirection.SHORT and tp1_raw is not None and tp1_raw > ZERO)
+                else entry_px
+            )
+            tp2_ref_px = (
+                min(entry_px, tp2_raw)
+                if (direction == TradeDirection.SHORT and tp2_raw is not None and tp2_raw > ZERO)
+                else entry_px
+            )
             if (
                 est_notional * tp1_frac < min_leg
                 or est_notional * (ONE - tp1_frac) < min_leg
-                or leg1_qty * entry_px < min_leg
-                or leg2_qty * entry_px < min_leg
+                or leg1_qty * tp1_ref_px < min_leg
+                or leg2_qty * tp2_ref_px < min_leg
                 or leg1_qty < precision.min_amount
                 or leg2_qty < precision.min_amount
             ):

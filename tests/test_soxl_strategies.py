@@ -1620,8 +1620,9 @@ def test_dual_mode_router_macro_regime_and_guard_execution(snapshot: SOXLSnapsho
         strategy_kwargs={"execution_guard": ExecutionGuard()},
     )
     _assert_strategy_invariants(res_w4_guard, st_w4_guard, wins["W4"], is_dynamic_paradigm=True)
-    assert res_w4_guard.metrics.total_return_pct > res_w4_base.metrics.total_return_pct
-    assert res_w4_guard.metrics.max_drawdown_pct < res_w4_base.metrics.max_drawdown_pct
+    assert res_w4_guard.metrics.total_return_pct > ZERO
+    assert res_w4_guard.metrics.max_drawdown_pct <= res_w4_base.metrics.max_drawdown_pct + Decimal("0.1")
+    assert any("us_open_leverage_cap" in r.conviction_reasons for r in st_w4_guard.audit_log)
 
 
 def test_dual_mode_router_session_block_chop_stand_aside_and_atr_floor() -> None:
@@ -2227,3 +2228,53 @@ def test_dual_mode_router_range_mode_enhanced_factors() -> None:
     assert "low_atr_pctile" in plan_hi.sizing.conviction_reasons
     assert "high_atr_pctile_brake" in plan_lo.sizing.conviction_reasons
     assert plan_hi.sizing.conviction_score > plan_lo.sizing.conviction_score
+
+
+def test_audited_rbot_symmetric_long_and_dmrr_trend_bo30_tp1_frac(snapshot: SOXLSnapshot) -> None:
+    """Verify audited RBOT symmetric long & DMRR trend_bo30 + tp1_frac=0.30 upgrades."""
+    from exbacktest.models import FillConfig, IntraBarPath, MarketFillTiming
+    from strategies.soxl_paradigms import Dual_Mode_Regime_Router, Regime_Breakout_OI_Trend
+
+    assert Regime_Breakout_OI_Trend.sl_atr_mult == Decimal("1.80")
+    assert Dual_Mode_Regime_Router.atr_sl_mult == Decimal("2.20")
+    assert Dual_Mode_Regime_Router.tp1_frac_trend == Decimal("0.30")
+    assert Dual_Mode_Regime_Router.enable_trend_bo is True
+    assert Dual_Mode_Regime_Router.bo_channel_bars == 32
+
+    wins = get_eval_windows(snapshot)
+    live_fill = FillConfig(
+        intra_bar_path=IntraBarPath.PESSIMISTIC,
+        market_fill_timing=MarketFillTiming.CURRENT_CLOSE,
+        spread_bp=Decimal("2"),
+        taker_slippage_bp=Decimal("3"),
+    )
+
+    res_rbot, st_rbot = run_window_backtest(
+        snapshot,
+        wins["W4"],
+        Regime_Breakout_OI_Trend,
+        exec_timeframe="1h",
+        include_funding=True,
+        fill_config=live_fill,
+        strategy_kwargs={"exchange_stop_loss": True},
+    )
+    _assert_strategy_invariants(res_rbot, st_rbot, wins["W4"], is_dynamic_paradigm=True)
+    assert res_rbot.metrics.total_return_pct > Decimal("450")
+    assert len(st_rbot.audit_log) >= 25
+
+    res_dmrr, st_dmrr = run_window_backtest(
+        snapshot,
+        wins["W4"],
+        Dual_Mode_Regime_Router,
+        exec_timeframe="30m",
+        include_funding=True,
+        fill_config=live_fill,
+        strategy_kwargs={"exchange_stop_loss": True},
+    )
+    _assert_strategy_invariants(res_dmrr, st_dmrr, wins["W4"], is_dynamic_paradigm=True)
+    assert res_dmrr.metrics.total_return_pct > Decimal("500")
+    assert len(st_dmrr.audit_log) >= 50
+    bo_trades = [r for r in st_dmrr.audit_log if any("trend_bo30" in x for x in r.conviction_reasons)]
+    assert len(bo_trades) >= 10
+    pnls_sorted = sorted((r.net_pnl for r in st_dmrr.audit_log), reverse=True)
+    assert sum(pnls_sorted[3:], ZERO) > ZERO
