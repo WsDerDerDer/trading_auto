@@ -5,7 +5,7 @@
 1. 三重实盘安全门控：``intent.dry_run == False`` 且 ``policy.allow_live == True``
    且 ``runner_cfg.confirm_live == True`` 三者同时满足才允许进入真实适配器；
    任一条件不满足时，要么被风控拒绝，要么强制在 ``DryRunBackend`` 中执行；
-2. 强制挂载**交易所原生 Stop-Market 止损单**（不依赖收盘 bar 轮询止损）；
+2. 强制挂载**交易所原生 Stop-Limit 条件止损单**（触发后按限价委托，不依赖收盘 bar 轮询止损；仅紧急平仓使用市价）；
 3. 支持 ``bracket`` / ``twap_chase`` / ``dca`` 三种执行模式的分批与限价规划；
 4. 持久化状态机与审计事件到 :class:`IntentStore`，支持对账与撤单。
 """
@@ -21,7 +21,15 @@ from decimal import Decimal, ROUND_CEILING
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
 
 from exexec.exchanges.base import GridNotSupported
-from exexec.exchanges.common import floor_to_step, make_client_id, quantize_to_step, split_symbol
+from exexec.exchanges.common import (
+    check_min_amount,
+    check_min_notional,
+    floor_to_step,
+    is_post_only_rejection,
+    make_client_id,
+    quantize_to_step,
+    split_symbol,
+)
 from exexec.models import (
     ZERO,
     Balance,
@@ -55,6 +63,7 @@ __all__ = [
 ]
 
 ONE = Decimal("1")
+DEFAULT_STOP_LIMIT_SLIPPAGE_PCT = Decimal("0.002")
 
 
 def _parse_daily_hhmm(value: str) -> Tuple[int, int]:
@@ -93,22 +102,39 @@ class RunnerConfig:
     twap_slices: int = 3
     dca_slices: int = 3
     breakeven_fee_buffer: Decimal = Decimal("0.0012")
+    chase_enabled: bool = True
+    chase_interval_sec: float = 5.0
+    chase_max_slippage_pct: Decimal = Decimal("0.006")
+    chase_max_reprices: int = 12
+    chase_min_step_ticks: int = 1
+    chase_fallback_to_taker: bool = False
+    stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT
 
     def __post_init__(self) -> None:
         if self.twap_slices < 1:
             raise ValueError("twap_slices 必须 >= 1")
         if self.dca_slices < 1:
             raise ValueError("dca_slices 必须 >= 1")
+        if self.chase_interval_sec < 0:
+            raise ValueError("chase_interval_sec 必须 >= 0")
+        if self.chase_max_slippage_pct < ZERO:
+            raise ValueError("chase_max_slippage_pct 必须 >= 0")
+        if self.chase_max_reprices < 0:
+            raise ValueError("chase_max_reprices 必须 >= 0")
+        if self.chase_min_step_ticks < 1:
+            raise ValueError("chase_min_step_ticks 必须 >= 1")
+        if self.stop_limit_slippage_pct < ZERO:
+            raise ValueError("stop_limit_slippage_pct 必须 >= 0")
 
 
 @dataclass(frozen=True)
 class PlannedOrder:
     """待执行的单笔结构化订单。"""
 
-    role: str  # "entry" | "stop_loss" | "take_profit"
+    role: str  # "entry" | "stop_loss" | "take_profit" | "force_exit" | "emergency_close"
     symbol: str
     side: Side
-    order_type: str  # "limit" | "market" | "stop_market"
+    order_type: str  # "limit" | "market" | "stop_limit" | "stop_market"
     qty: Decimal
     price: Optional[Decimal]
     stop_price: Optional[Decimal] = None
@@ -202,11 +228,13 @@ class DryRunBackend:
         self.placed_log.append(order)
         self._order_symbols[oid] = order.symbol
         is_filled = (
-            order.role == "emergency_close" and order.order_type == "market"
-        ) or (
-            self.fill_entries_immediately
-            and order.role == "entry"
-            and order.order_type in ("limit", "market")
+            (order.role == "emergency_close" and order.order_type == "market")
+            or (order.role == "force_exit" and order.order_type == "limit")
+            or (
+                self.fill_entries_immediately
+                and order.role == "entry"
+                and order.order_type in ("limit", "market")
+            )
         )
         px = order.price if order.price is not None else order.stop_price
         if px is None and order.order_type == "market":
@@ -333,6 +361,21 @@ class AdapterBackend:
         self._adapter = adapter
 
     async def place_order(self, order: PlannedOrder) -> OrderResult:
+        if order.order_type == "stop_limit":
+            if order.stop_price is None or order.stop_price <= ZERO:
+                raise ValueError(f"stop_limit 订单必须提供有效的 stop_price: {order}")
+            if order.price is None or order.price <= ZERO:
+                raise ValueError(f"stop_limit 订单必须提供有效的 price: {order}")
+            return await self._adapter.create_stop_limit_order(
+                order.symbol,
+                order.side,
+                order.qty,
+                order.price,
+                order.stop_price,
+                reduce_only=order.reduce_only,
+                margin=order.margin,
+                client_id=order.client_id,
+            )
         if order.order_type == "stop_market":
             if order.stop_price is None or order.stop_price <= ZERO:
                 raise ValueError(f"stop_market 订单必须提供有效的 stop_price: {order}")
@@ -500,6 +543,26 @@ def _split_qty(total_qty: Decimal, n: int, step: Decimal) -> List[Decimal]:
     return slices
 
 
+def _stop_limit_price(
+    direction: TradeDirection,
+    stop_price: Decimal,
+    tick: Decimal,
+    slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
+) -> Decimal:
+    """根据触发价与允许滑点比例计算 Stop-Limit 的限价委托价格。"""
+    q_stop = quantize_to_step(stop_price, tick)
+    if slippage_pct <= ZERO or q_stop <= ZERO:
+        return q_stop
+    if direction == TradeDirection.LONG:
+        q_lim = floor_to_step(q_stop * (ONE - slippage_pct), tick)
+        return q_lim if q_lim > ZERO else q_stop
+    raw_lim = q_stop * (ONE + slippage_pct)
+    q_lim = quantize_to_step(raw_lim, tick)
+    if q_lim < raw_lim:
+        q_lim = q_lim + tick
+    return q_lim
+
+
 def _build_sl_order(
     intent: TradeIntent,
     qty: Decimal,
@@ -507,18 +570,22 @@ def _build_sl_order(
     precision: MarketPrecision,
     *,
     suffix: Optional[str] = None,
+    stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
 ) -> PlannedOrder:
     exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
     q_qty = floor_to_step(qty, precision.amount_step)
     q_stop = quantize_to_step(stop_price, precision.price_tick)
+    q_limit = _stop_limit_price(
+        intent.direction, q_stop, precision.price_tick, stop_limit_slippage_pct
+    )
     extra = f"{intent.intent_id[:5]}{suffix}" if suffix else intent.intent_id[:8]
     return PlannedOrder(
         role="stop_loss",
         symbol=intent.symbol,
         side=exit_side,
-        order_type="stop_market",
+        order_type="stop_limit",
         qty=q_qty,
-        price=None,
+        price=q_limit,
         stop_price=q_stop,
         post_only=False,
         reduce_only=True,
@@ -576,8 +643,11 @@ def build_execution_plan(
     precision: MarketPrecision,
     *,
     slices: int = 3,
+    stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
 ) -> ExecutionPlan:
     """根据通过风控预检的 :class:`RiskCheckResult` 构建确定性执行计划。"""
+    if stop_limit_slippage_pct < ZERO:
+        raise ValueError("stop_limit_slippage_pct 必须 >= 0")
     if not risk_res.approved or risk_res.suggested_qty <= ZERO:
         raise ValueError("风控预检未通过，无法生成 ExecutionPlan")
 
@@ -677,13 +747,19 @@ def build_execution_plan(
                 )
             )
 
+    sl_limit = _stop_limit_price(
+        intent.direction,
+        risk_res.quantized_stop_loss,
+        tick,
+        stop_limit_slippage_pct,
+    )
     sl_order = PlannedOrder(
         role="stop_loss",
         symbol=intent.symbol,
         side=exit_side,
-        order_type="stop_market",
+        order_type="stop_limit",
         qty=total_qty,
-        price=None,
+        price=sl_limit,
         stop_price=risk_res.quantized_stop_loss,
         post_only=False,
         reduce_only=True,
@@ -755,6 +831,8 @@ class ExecutionRunner:
         self.notifier = notifier
         self._paused: bool = bool(paused)
         self._inflight_intents: Set[str] = set()
+        self._chase_counts: Dict[str, int] = {}
+        self._last_chase_ts_ms: Dict[str, int] = {}
         self._strategy_scanner: Optional[Any] = None
         self._data_collector: Optional[Any] = None
         self._collect_lock: Optional[asyncio.Lock] = None
@@ -1066,7 +1144,13 @@ class ExecutionRunner:
             if intent.execution_mode == ExecutionMode.DCA
             else self.config.twap_slices
         )
-        plan = build_execution_plan(intent, risk_res, precision, slices=slices)
+        plan = build_execution_plan(
+            intent,
+            risk_res,
+            precision,
+            slices=slices,
+            stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+        )
 
         rec = IntentRecord(
             intent_id=intent.intent_id,
@@ -1104,7 +1188,12 @@ class ExecutionRunner:
 
         try:
             for ord_req in plan.entry_orders:
-                res = await self.backend.place_order(ord_req)
+                res = await self._place_entry_with_post_only_retry(
+                    ord_req,
+                    intent=intent,
+                    precision=precision,
+                    now_ms=now_ms,
+                )
                 if res.id:
                     entry_ids.append(res.id)
                     if res.status == OrderStatus.OPEN or not res.is_terminal:
@@ -1131,7 +1220,13 @@ class ExecutionRunner:
             # 仅在已有实际成交持仓 (filled_qty > 0) 时挂载 reduce_only 止损/止盈单，
             # 避免 0 持仓下发 reduceOnly=True 被 Binance -2022 拒绝。
             if filled_qty > ZERO:
-                sl_req = _build_sl_order(intent, filled_qty, risk_res.quantized_stop_loss, precision)
+                sl_req = _build_sl_order(
+                    intent,
+                    filled_qty,
+                    risk_res.quantized_stop_loss,
+                    precision,
+                    stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                )
                 if sl_req.qty > ZERO:
                     sl_res = await self.backend.place_order(sl_req)
                     sl_order_id = sl_res.id
@@ -1396,6 +1491,7 @@ class ExecutionRunner:
                     rec.intent.stop_loss,
                     precision,
                     suffix="a",
+                    stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                 )
                 if sl_req.qty > ZERO:
                     sl_res = await self.backend.place_order(sl_req)
@@ -1420,6 +1516,7 @@ class ExecutionRunner:
                         rec.intent.stop_loss,
                         precision,
                         suffix=f"s{ev_seq}",
+                        stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                     )
                     new_sl = await self.backend.place_order(sl_req)
                     rec.stop_order_id = new_sl.id
@@ -1608,28 +1705,68 @@ class ExecutionRunner:
                 rec.status = IntentStatus.CLOSED
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
+                if prev_status == IntentStatus.CLOSING:
+                    self.store.record_event(
+                        intent_id,
+                        "force_exit_filled",
+                        {"realized_pnl": rec.realized_pnl},
+                        ts_ms=now_ms,
+                    )
+                    await self._notify(
+                        "intent_closed",
+                        "限价平仓/自动退出完成",
+                        {
+                            "intent_id": intent_id,
+                            "symbol": rec.intent.symbol,
+                            "direction": str(rec.intent.direction),
+                            "avg_entry_price": rec.avg_entry_price,
+                            "realized_pnl": rec.realized_pnl,
+                            "reason": rec.reject_reason or "force_exit_filled",
+                        },
+                    )
+                else:
+                    self.store.record_event(
+                        intent_id,
+                        "all_take_profits_filled",
+                        {"realized_pnl": rec.realized_pnl},
+                        ts_ms=now_ms,
+                    )
+                    await self._notify(
+                        "intent_closed",
+                        "全部止盈目标达成平仓",
+                        {
+                            "intent_id": intent_id,
+                            "symbol": rec.intent.symbol,
+                            "direction": str(rec.intent.direction),
+                            "avg_entry_price": rec.avg_entry_price,
+                            "realized_pnl": rec.realized_pnl,
+                            "reason": "all_take_profits_filled",
+                        },
+                    )
+                return rec
+
+            if prev_status == IntentStatus.CLOSING and any(
+                o.is_terminal and o.status != OrderStatus.CLOSED for o in tp_ords
+            ):
+                rec.status = IntentStatus.ACTIVE
+                rec.tp_order_ids = [o.id for o in tp_ords if o.status == OrderStatus.CLOSED and o.id]
+                rec.updated_ts_ms = now_ms
+                self.store.upsert_intent(rec)
                 self.store.record_event(
                     intent_id,
-                    "all_take_profits_filled",
-                    {"realized_pnl": rec.realized_pnl},
+                    "force_exit_canceled",
+                    {"tp_order_ids": list(rec.tp_order_ids)},
                     ts_ms=now_ms,
-                )
-                await self._notify(
-                    "intent_closed",
-                    "全部止盈目标达成平仓",
-                    {
-                        "intent_id": intent_id,
-                        "symbol": rec.intent.symbol,
-                        "direction": str(rec.intent.direction),
-                        "avg_entry_price": rec.avg_entry_price,
-                        "realized_pnl": rec.realized_pnl,
-                        "reason": "all_take_profits_filled",
-                    },
                 )
                 return rec
 
-            # 若 TP1 已成交且仍有剩余仓位，将 Stop-Market 移动至手续费保本位（幂等：已处于保本位与同数量则不重复替换）
-            if tp_ords[0].status == OrderStatus.CLOSED and rec.avg_entry_price is not None and rec.stop_order_id:
+            # 若 TP1 已成交且仍有剩余仓位，将 Stop-Limit 移动至手续费保本位（幂等：已处于保本位与同数量则不重复替换）
+            if (
+                rec.status != IntentStatus.CLOSING
+                and tp_ords[0].status == OrderStatus.CLOSED
+                and rec.avg_entry_price is not None
+                and rec.stop_order_id
+            ):
                 entry_px = Decimal(rec.avg_entry_price)
                 buf = self.config.breakeven_fee_buffer
                 be_px = (
@@ -1664,14 +1801,20 @@ class ExecutionRunner:
                 if rem_qty > ZERO and not already_at_be:
                     old_sl_id = rec.stop_order_id
                     exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
+                    q_be_lim = _stop_limit_price(
+                        rec.intent.direction,
+                        q_be,
+                        precision.price_tick,
+                        self.config.stop_limit_slippage_pct,
+                    )
                     new_sl = await self.backend.place_order(
                         PlannedOrder(
                             role="stop_loss",
                             symbol=rec.intent.symbol,
                             side=exit_side,
-                            order_type="stop_market",
+                            order_type="stop_limit",
                             qty=rem_qty,
-                            price=None,
+                            price=q_be_lim,
                             stop_price=q_be,
                             reduce_only=True,
                             margin=rec.intent.market_type.is_margin,
@@ -1800,14 +1943,20 @@ class ExecutionRunner:
             trail_seq,
             extra=intent_id[:6],
         )
+        q_trail_lim = _stop_limit_price(
+            rec.intent.direction,
+            q_trail,
+            prec.price_tick,
+            self.config.stop_limit_slippage_pct,
+        )
         new_sl = await self.backend.place_order(
             PlannedOrder(
                 role="stop_loss",
                 symbol=rec.intent.symbol,
                 side=exit_side,
-                order_type="stop_market",
+                order_type="stop_limit",
                 qty=rem_qty,
-                price=None,
+                price=q_trail_lim,
                 stop_price=q_trail,
                 reduce_only=True,
                 margin=rec.intent.market_type.is_margin,
@@ -2124,6 +2273,821 @@ class ExecutionRunner:
             errors=tuple(errors),
         )
 
+    @staticmethod
+    def _maker_chase_target_price(
+        direction: TradeDirection,
+        ticker: Any,
+        tick: Decimal,
+    ) -> Optional[Decimal]:
+        """根据最新盘口计算贴近盘口、且满足 Post-Only 的 Maker 追价目标价。"""
+        bid_raw = getattr(ticker, "bid", None)
+        ask_raw = getattr(ticker, "ask", None)
+        last_raw = getattr(ticker, "last", None)
+        bid = to_decimal(bid_raw) if bid_raw is not None else None
+        ask = to_decimal(ask_raw) if ask_raw is not None else None
+        last = to_decimal(last_raw) if last_raw is not None else None
+
+        raw_target: Optional[Decimal] = None
+        if direction == TradeDirection.LONG:
+            if bid is not None and bid > ZERO and ask is not None and ask > ZERO:
+                raw_target = min(bid + tick, ask - tick)
+            elif ask is not None and ask > ZERO:
+                raw_target = ask - tick
+            elif bid is not None and bid > ZERO:
+                raw_target = bid
+            elif last is not None and last > ZERO:
+                raw_target = last - tick
+        else:
+            if bid is not None and bid > ZERO and ask is not None and ask > ZERO:
+                raw_target = max(ask - tick, bid + tick)
+            elif bid is not None and bid > ZERO:
+                raw_target = bid + tick
+            elif ask is not None and ask > ZERO:
+                raw_target = ask
+            elif last is not None and last > ZERO:
+                raw_target = last + tick
+
+        if raw_target is None or raw_target <= ZERO:
+            return None
+        q_px = quantize_to_step(raw_target, tick)
+        return q_px if q_px > ZERO else None
+
+    @staticmethod
+    def _taker_chase_target_price(
+        direction: TradeDirection,
+        ticker: Any,
+        tick: Decimal,
+    ) -> Optional[Decimal]:
+        """根据最新盘口计算退化 Taker（跨盘口普通限价）目标价。"""
+        bid_raw = getattr(ticker, "bid", None)
+        ask_raw = getattr(ticker, "ask", None)
+        last_raw = getattr(ticker, "last", None)
+        bid = to_decimal(bid_raw) if bid_raw is not None else None
+        ask = to_decimal(ask_raw) if ask_raw is not None else None
+        last = to_decimal(last_raw) if last_raw is not None else None
+
+        raw_target: Optional[Decimal] = None
+        if direction == TradeDirection.LONG:
+            if ask is not None and ask > ZERO:
+                raw_target = ask
+            elif last is not None and last > ZERO:
+                raw_target = last
+            elif bid is not None and bid > ZERO:
+                raw_target = bid + tick
+        else:
+            if bid is not None and bid > ZERO:
+                raw_target = bid
+            elif last is not None and last > ZERO:
+                raw_target = last
+            elif ask is not None and ask > ZERO:
+                raw_target = ask - tick
+
+        if raw_target is None or raw_target <= ZERO:
+            return None
+        q_px = quantize_to_step(raw_target, tick)
+        return q_px if q_px > ZERO else None
+
+    def _clamp_chase_price(
+        self,
+        intent: TradeIntent,
+        target_px: Decimal,
+        base_px: Decimal,
+        tick: Decimal,
+    ) -> Optional[Decimal]:
+        """将追价目标限制在最大滑点、止损与止盈几何安全边界内。"""
+        px = target_px
+        max_pct = self.config.chase_max_slippage_pct
+        if max_pct > ZERO and base_px > ZERO:
+            if intent.direction == TradeDirection.LONG:
+                ceil_px = floor_to_step(base_px * (ONE + max_pct), tick)
+                if ceil_px <= ZERO:
+                    return None
+                px = min(px, ceil_px)
+            else:
+                raw_floor = base_px * (ONE - max_pct)
+                floor_px = quantize_to_step(raw_floor, tick)
+                if floor_px < raw_floor:
+                    floor_px = floor_px + tick
+                if floor_px <= ZERO:
+                    return None
+                px = max(px, floor_px)
+
+        if intent.direction == TradeDirection.LONG:
+            if px <= intent.stop_loss:
+                return None
+            if any(px >= tp.price for tp in intent.take_profits):
+                return None
+        else:
+            if px >= intent.stop_loss:
+                return None
+            if any(px <= tp.price for tp in intent.take_profits):
+                return None
+        return px
+
+    async def _place_entry_with_post_only_retry(
+        self,
+        ord_req: PlannedOrder,
+        *,
+        intent: TradeIntent,
+        precision: MarketPrecision,
+        now_ms: int,
+    ) -> OrderResult:
+        """下单并在 post_only 被拒时按最新盘口重算 Maker 价格重试。"""
+        try:
+            return await self.backend.place_order(ord_req)
+        except Exception as exc:
+            if not (ord_req.post_only and is_post_only_rejection(exc)):
+                raise
+            fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
+            retry_req = ord_req
+            if callable(fetch_ticker_fn):
+                try:
+                    ticker = await fetch_ticker_fn(intent.symbol)
+                    target_px = self._maker_chase_target_price(
+                        intent.direction, ticker, precision.price_tick
+                    )
+                    if target_px is not None:
+                        base_px = intent.entry_price or ord_req.price or target_px
+                        clamped_px = self._clamp_chase_price(
+                            intent, target_px, base_px, precision.price_tick
+                        )
+                        if clamped_px is not None:
+                            retry_req = replace(
+                                ord_req,
+                                price=clamped_px,
+                                client_id=make_client_id(
+                                    "exbot",
+                                    intent.symbol,
+                                    0,
+                                    extra=f"{intent.intent_id[:5]}r",
+                                ),
+                            )
+                except Exception:
+                    pass
+            try:
+                res = await self.backend.place_order(retry_req)
+                self.store.record_event(
+                    intent.intent_id,
+                    "entry_post_only_repriced",
+                    {
+                        "old_price": str(ord_req.price),
+                        "new_price": str(retry_req.price),
+                        "order_id": res.id,
+                    },
+                    ts_ms=now_ms,
+                )
+                return res
+            except Exception as retry_exc:
+                if not (self.config.chase_fallback_to_taker and is_post_only_rejection(retry_exc)):
+                    raise
+                fallback_req = replace(
+                    retry_req,
+                    post_only=False,
+                    client_id=make_client_id(
+                        "exbot",
+                        intent.symbol,
+                        0,
+                        extra=f"{intent.intent_id[:5]}t",
+                    ),
+                )
+                res = await self.backend.place_order(fallback_req)
+                self.store.record_event(
+                    intent.intent_id,
+                    "entry_post_only_fallback_taker",
+                    {"price": str(fallback_req.price), "order_id": res.id},
+                    ts_ms=now_ms,
+                )
+                return res
+
+    async def _chase_entering_intents(
+        self,
+        now_ms: int,
+        *,
+        precision_by_symbol: Optional[Mapping[str, MarketPrecision]] = None,
+        default_precision: Optional[MarketPrecision] = None,
+    ) -> List[Dict[str, Any]]:
+        """对未成交的 ENTERING Maker 限价单执行有界追价（cancel-and-replace）。"""
+        errors: List[Dict[str, Any]] = []
+        if not self.config.chase_enabled:
+            return errors
+        fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
+        if not callable(fetch_ticker_fn):
+            return errors
+
+        interval_ms = int(self.config.chase_interval_sec * 1000)
+        for rec in self.store.list_non_terminal_intents():
+            if rec.intent_id in self._inflight_intents:
+                continue
+            if rec.status != IntentStatus.ENTERING:
+                continue
+            if rec.intent.execution_mode not in (ExecutionMode.BRACKET, ExecutionMode.TWAP_CHASE):
+                continue
+            if isinstance(self.backend, DryRunBackend) and not rec.dry_run:
+                continue
+
+            if rec.intent_id not in self._chase_counts:
+                self._chase_counts[rec.intent_id] = sum(
+                    1
+                    for ev in self.store.list_events(rec.intent_id)
+                    if ev.get("event_type") == "entry_chased"
+                )
+            chase_count = self._chase_counts[rec.intent_id]
+            entry_ids = [oid for oid in (rec.entry_order_id or "").split(",") if oid]
+
+            if not entry_ids:
+                if Decimal(rec.filled_qty) > ZERO:
+                    continue
+                if chase_count >= self.config.chase_max_reprices:
+                    rec.status = IntentStatus.CLOSED
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
+                    self.store.record_event(
+                        rec.intent_id,
+                        "entries_terminated_unfilled",
+                        {"entry_order_ids": []},
+                        ts_ms=now_ms,
+                    )
+                    continue
+
+            if chase_count >= self.config.chase_max_reprices:
+                continue
+
+            last_ts = self._last_chase_ts_ms.get(rec.intent_id)
+            if last_ts is not None and (now_ms - last_ts) < interval_ms:
+                continue
+
+            prec = (
+                (precision_by_symbol or {}).get(rec.intent.symbol)
+                or default_precision
+                or default_precision_for_symbol(rec.intent.symbol)
+            )
+            tick = prec.price_tick
+            min_step = tick * Decimal(self.config.chase_min_step_ticks)
+
+            try:
+                ticker = await fetch_ticker_fn(rec.intent.symbol)
+            except (KeyError, NotImplementedError, GridNotSupported):
+                continue
+            except Exception as exc:
+                errors.append(
+                    {
+                        "intent_id": rec.intent_id,
+                        "symbol": rec.intent.symbol,
+                        "stage": "chase_fetch_ticker",
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            chase_seq = chase_count + 1
+            is_taker_fallback = bool(
+                self.config.chase_fallback_to_taker
+                and chase_seq >= self.config.chase_max_reprices
+            )
+            raw_target = (
+                self._taker_chase_target_price(rec.intent.direction, ticker, tick)
+                if is_taker_fallback
+                else self._maker_chase_target_price(rec.intent.direction, ticker, tick)
+            )
+            if raw_target is None:
+                continue
+
+            entry_side = Side.BUY if rec.intent.direction == TradeDirection.LONG else Side.SELL
+            prev_status = rec.status
+            sl_covered_qty = Decimal(rec.filled_qty) if rec.stop_order_id else ZERO
+
+            # 若上次追价撤单后下单失败导致 entry_order_id 为空，尝试按原计划数量恢复挂单
+            if not entry_ids:
+                base_px = rec.intent.entry_price or raw_target
+                target_px = self._clamp_chase_price(rec.intent, raw_target, base_px, tick)
+                if target_px is None:
+                    continue
+                stop_dist = abs(target_px - rec.intent.stop_loss)
+                if stop_dist <= ZERO:
+                    continue
+                risk_qty = rec.intent.risk_budget_quote / stop_dist
+                cap_qty = rec.intent.max_notional_quote / target_px
+                max_allowed = floor_to_step(min(risk_qty, cap_qty), prec.amount_step)
+                order_qty = min(Decimal(rec.suggested_qty), max_allowed)
+                if (
+                    order_qty <= ZERO
+                    or not check_min_amount(order_qty, prec.min_amount)
+                    or not check_min_notional(target_px, order_qty, prec.min_notional)
+                ):
+                    continue
+                use_post_only = (
+                    rec.intent.execution_mode == ExecutionMode.BRACKET
+                    and not is_taker_fallback
+                )
+                new_ord = PlannedOrder(
+                    role="entry",
+                    symbol=rec.intent.symbol,
+                    side=entry_side,
+                    order_type="limit",
+                    qty=order_qty,
+                    price=target_px,
+                    post_only=use_post_only,
+                    reduce_only=False,
+                    margin=rec.intent.market_type.is_margin,
+                    client_id=make_client_id(
+                        "exbot",
+                        rec.intent.symbol,
+                        chase_seq,
+                        extra=rec.intent.intent_id[:6],
+                    ),
+                )
+                try:
+                    placed = await self.backend.place_order(new_ord)
+                except Exception as exc:
+                    errors.append(
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "stage": "chase_place_order",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                rec.entry_order_id = placed.id
+                self._chase_counts[rec.intent_id] = chase_seq
+                self._last_chase_ts_ms[rec.intent_id] = now_ms
+                self.store.record_event(
+                    rec.intent_id,
+                    "entry_chased",
+                    {
+                        "old_order_id": None,
+                        "new_order_id": placed.id,
+                        "old_price": None,
+                        "new_price": str(target_px),
+                        "qty": str(order_qty),
+                        "chase_seq": chase_seq,
+                        "post_only": use_post_only,
+                    },
+                    ts_ms=now_ms,
+                )
+                if placed.filled > ZERO:
+                    p_px = placed.avg_price or placed.price or target_px
+                    rec.filled_qty = str(placed.filled)
+                    rec.avg_entry_price = str(p_px)
+                    rec.status = IntentStatus.ACTIVE
+                    if rec.activated_ts_ms is None:
+                        rec.activated_ts_ms = now_ms
+                    sl_req = _build_sl_order(
+                        rec.intent,
+                        placed.filled,
+                        rec.intent.stop_loss,
+                        prec,
+                        suffix=f"c{chase_seq}",
+                        stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                    )
+                    if sl_req.qty > ZERO:
+                        sl_res = await self.backend.place_order(sl_req)
+                        rec.stop_order_id = sl_res.id
+                        sl_covered_qty = placed.filled
+                rec.updated_ts_ms = now_ms
+                self.store.upsert_intent(rec)
+                if rec.status == IntentStatus.ACTIVE:
+                    if not rec.tp_order_ids and rec.intent.take_profits:
+                        tp_ids: List[str] = []
+                        for tp_req in _build_tp_orders(
+                            rec.intent, Decimal(rec.filled_qty), prec, suffix=f"c{chase_seq}"
+                        ):
+                            tp_res = await self.backend.place_order(tp_req)
+                            if tp_res.id:
+                                tp_ids.append(tp_res.id)
+                        if tp_ids:
+                            rec.tp_order_ids = tp_ids
+                            rec.updated_ts_ms = now_ms
+                            self.store.upsert_intent(rec)
+                    self.store.record_event(
+                        rec.intent_id,
+                        "entry_filled",
+                        {"filled_qty": rec.filled_qty, "avg_entry_price": rec.avg_entry_price},
+                        ts_ms=now_ms,
+                    )
+                    await self._notify(
+                        "entry_filled",
+                        "限价入场已成交并挂载止盈止损",
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "direction": str(rec.intent.direction),
+                            "status": str(rec.status),
+                            "avg_entry_price": rec.avg_entry_price,
+                            "filled_qty": rec.filled_qty,
+                            "stop_loss": str(rec.intent.stop_loss),
+                            "take_profits": [
+                                {"price": str(tp.price), "ratio": str(tp.ratio)}
+                                for tp in rec.intent.take_profits
+                            ],
+                            "stop_order_id": rec.stop_order_id,
+                            "tp_order_ids": list(rec.tp_order_ids),
+                        },
+                    )
+                continue
+
+            fetched: List[Tuple[str, Optional[OrderResult]]] = []
+            for oid in entry_ids:
+                try:
+                    e_ord = await self.backend.fetch_order(oid, rec.intent.symbol)
+                    fetched.append((oid, e_ord))
+                except Exception as exc:
+                    fetched.append((oid, None))
+                    errors.append(
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "stage": "chase_fetch_order",
+                            "error": str(exc),
+                        }
+                    )
+
+            already_filled = max(
+                Decimal(rec.filled_qty),
+                sum((o.filled for _, o in fetched if o is not None), ZERO),
+            )
+            total_open_qty = sum(
+                (
+                    (o.remaining if o.remaining > ZERO else o.amount)
+                    for _, o in fetched
+                    if o is not None and not o.is_terminal and o.filled <= ZERO
+                ),
+                ZERO,
+            )
+
+            updated_ids: List[str] = []
+            ids_changed = False
+            chased_any = False
+
+            for oid, e_ord in fetched:
+                if e_ord is None:
+                    updated_ids.append(oid)
+                    continue
+
+                if e_ord.is_terminal or e_ord.filled > ZERO:
+                    updated_ids.append(oid)
+                    continue
+
+                cur_px = e_ord.price
+                if cur_px is None or cur_px <= ZERO:
+                    updated_ids.append(oid)
+                    continue
+
+                base_px = rec.intent.entry_price or cur_px
+                target_px = self._clamp_chase_price(rec.intent, raw_target, base_px, tick)
+                if target_px is None:
+                    updated_ids.append(oid)
+                    continue
+
+                should_chase = (
+                    (target_px >= cur_px + min_step)
+                    if rec.intent.direction == TradeDirection.LONG
+                    else (target_px <= cur_px - min_step)
+                )
+                if not should_chase:
+                    updated_ids.append(oid)
+                    continue
+
+                stop_dist = abs(target_px - rec.intent.stop_loss)
+                if stop_dist <= ZERO:
+                    updated_ids.append(oid)
+                    continue
+
+                orig_qty = e_ord.remaining if e_ord.remaining > ZERO else e_ord.amount
+                risk_qty = rec.intent.risk_budget_quote / stop_dist
+                cap_qty = rec.intent.max_notional_quote / target_px
+                max_total_allowed = floor_to_step(min(risk_qty, cap_qty), prec.amount_step)
+                remaining_total_budget = max(ZERO, max_total_allowed - already_filled)
+                if len(entry_ids) == 1 or total_open_qty <= ZERO:
+                    new_qty = min(orig_qty, remaining_total_budget)
+                else:
+                    slice_cap = floor_to_step(
+                        remaining_total_budget * orig_qty / total_open_qty,
+                        prec.amount_step,
+                    )
+                    new_qty = min(orig_qty, slice_cap)
+
+                if (
+                    new_qty <= ZERO
+                    or not check_min_amount(new_qty, prec.min_amount)
+                    or not check_min_notional(target_px, new_qty, prec.min_notional)
+                ):
+                    updated_ids.append(oid)
+                    continue
+
+                try:
+                    cancel_res = await self.backend.cancel_order(oid, rec.intent.symbol)
+                except Exception as exc:
+                    updated_ids.append(oid)
+                    errors.append(
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "stage": "chase_cancel_order",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+
+                if cancel_res.filled > ZERO:
+                    updated_ids.append(oid)
+                    ids_changed = True
+                    prev_filled = Decimal(rec.filled_qty)
+                    new_filled = prev_filled + cancel_res.filled
+                    already_filled = max(already_filled, new_filled)
+                    fill_px = cancel_res.avg_price or cancel_res.price or cur_px
+                    if prev_filled > ZERO and rec.avg_entry_price is not None and fill_px is not None:
+                        tot_n = prev_filled * Decimal(rec.avg_entry_price) + cancel_res.filled * fill_px
+                        rec.avg_entry_price = str(tot_n / new_filled)
+                    elif fill_px is not None:
+                        rec.avg_entry_price = str(fill_px)
+                    rec.filled_qty = str(new_filled)
+                    rec.status = IntentStatus.ACTIVE
+                    if rec.activated_ts_ms is None:
+                        rec.activated_ts_ms = now_ms
+                    rec.updated_ts_ms = now_ms
+                    if rec.stop_order_id is None:
+                        sl_req = _build_sl_order(
+                            rec.intent,
+                            new_filled,
+                            rec.intent.stop_loss,
+                            prec,
+                            suffix=f"c{chase_seq}",
+                            stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                        )
+                        if sl_req.qty > ZERO:
+                            sl_res = await self.backend.place_order(sl_req)
+                            rec.stop_order_id = sl_res.id
+                            sl_covered_qty = new_filled
+                    rem_qty = floor_to_step(new_qty - cancel_res.filled, prec.amount_step)
+                    if (
+                        rem_qty <= ZERO
+                        or not check_min_amount(rem_qty, prec.min_amount)
+                        or not check_min_notional(target_px, rem_qty, prec.min_notional)
+                    ):
+                        continue
+                    order_qty = rem_qty
+                else:
+                    ids_changed = True
+                    order_qty = new_qty
+
+                use_post_only = (
+                    rec.intent.execution_mode == ExecutionMode.BRACKET
+                    and not is_taker_fallback
+                )
+
+                new_ord = PlannedOrder(
+                    role="entry",
+                    symbol=rec.intent.symbol,
+                    side=entry_side,
+                    order_type="limit",
+                    qty=order_qty,
+                    price=target_px,
+                    post_only=use_post_only,
+                    reduce_only=False,
+                    margin=rec.intent.market_type.is_margin,
+                    client_id=make_client_id(
+                        "exbot",
+                        rec.intent.symbol,
+                        chase_seq,
+                        extra=rec.intent.intent_id[:6],
+                    ),
+                )
+
+                placed: Optional[OrderResult] = None
+                try:
+                    placed = await self.backend.place_order(new_ord)
+                except Exception as exc:
+                    if new_ord.post_only and is_post_only_rejection(exc):
+                        try:
+                            fresh_ticker = await fetch_ticker_fn(rec.intent.symbol)
+                            fresh_raw = self._maker_chase_target_price(
+                                rec.intent.direction, fresh_ticker, tick
+                            )
+                            fresh_px = (
+                                self._clamp_chase_price(rec.intent, fresh_raw, base_px, tick)
+                                if fresh_raw is not None
+                                else None
+                            )
+                            if fresh_px is not None:
+                                retry_ord = replace(
+                                    new_ord,
+                                    price=fresh_px,
+                                    client_id=make_client_id(
+                                        "exbot",
+                                        rec.intent.symbol,
+                                        chase_seq,
+                                        extra=f"{rec.intent.intent_id[:4]}r",
+                                    ),
+                                )
+                                target_px = fresh_px
+                                placed = await self.backend.place_order(retry_ord)
+                        except Exception as retry_exc:
+                            if self.config.chase_fallback_to_taker and is_post_only_rejection(retry_exc):
+                                try:
+                                    fb_ord = replace(
+                                        new_ord,
+                                        post_only=False,
+                                        client_id=make_client_id(
+                                            "exbot",
+                                            rec.intent.symbol,
+                                            chase_seq,
+                                            extra=f"{rec.intent.intent_id[:4]}t",
+                                        ),
+                                    )
+                                    placed = await self.backend.place_order(fb_ord)
+                                except Exception as fb_exc:
+                                    errors.append(
+                                        {
+                                            "intent_id": rec.intent_id,
+                                            "symbol": rec.intent.symbol,
+                                            "stage": "chase_place_order",
+                                            "error": str(fb_exc),
+                                        }
+                                    )
+                            else:
+                                errors.append(
+                                    {
+                                        "intent_id": rec.intent_id,
+                                        "symbol": rec.intent.symbol,
+                                        "stage": "chase_place_order",
+                                        "error": str(retry_exc),
+                                    }
+                                )
+                    else:
+                        errors.append(
+                            {
+                                "intent_id": rec.intent_id,
+                                "symbol": rec.intent.symbol,
+                                "stage": "chase_place_order",
+                                "error": str(exc),
+                            }
+                        )
+
+                if placed is None:
+                    self.store.record_event(
+                        rec.intent_id,
+                        "entry_chase_failed",
+                        {"old_order_id": oid, "old_price": str(cur_px), "target_price": str(target_px)},
+                        ts_ms=now_ms,
+                    )
+                    continue
+
+                if placed.id:
+                    updated_ids.append(placed.id)
+                if placed.filled > ZERO:
+                    already_filled += placed.filled
+                chased_any = True
+
+                self.store.record_event(
+                    rec.intent_id,
+                    "entry_chased",
+                    {
+                        "old_order_id": oid,
+                        "new_order_id": placed.id,
+                        "old_price": str(cur_px),
+                        "new_price": str(target_px),
+                        "qty": str(order_qty),
+                        "chase_seq": chase_seq,
+                        "post_only": use_post_only,
+                    },
+                    ts_ms=now_ms,
+                )
+
+                if placed.filled > ZERO:
+                    prev_f = Decimal(rec.filled_qty)
+                    tot_f = prev_f + placed.filled
+                    p_px = placed.avg_price or placed.price or target_px
+                    if prev_f > ZERO and rec.avg_entry_price is not None:
+                        tot_notional = prev_f * Decimal(rec.avg_entry_price) + placed.filled * p_px
+                        rec.avg_entry_price = str(tot_notional / tot_f)
+                    else:
+                        rec.avg_entry_price = str(p_px)
+                    rec.filled_qty = str(tot_f)
+                    rec.status = IntentStatus.ACTIVE
+                    if rec.activated_ts_ms is None:
+                        rec.activated_ts_ms = now_ms
+
+            if chased_any:
+                self._chase_counts[rec.intent_id] = chase_seq
+                self._last_chase_ts_ms[rec.intent_id] = now_ms
+
+            if ids_changed or chased_any:
+                rec.entry_order_id = ",".join(updated_ids) if updated_ids else None
+                rec.updated_ts_ms = now_ms
+                self.store.upsert_intent(rec)
+
+            if rec.status == IntentStatus.ACTIVE:
+                tot_f = Decimal(rec.filled_qty)
+                if tot_f > ZERO:
+                    if rec.stop_order_id is None:
+                        sl_req = _build_sl_order(
+                            rec.intent,
+                            tot_f,
+                            rec.intent.stop_loss,
+                            prec,
+                            suffix=f"c{chase_seq}",
+                            stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                        )
+                        if sl_req.qty > ZERO:
+                            sl_res = await self.backend.place_order(sl_req)
+                            rec.stop_order_id = sl_res.id
+                            rec.updated_ts_ms = now_ms
+                            self.store.upsert_intent(rec)
+                            self.store.record_event(
+                                rec.intent_id,
+                                "stop_loss_placed",
+                                {"stop_order_id": sl_res.id, "qty": str(sl_req.qty)},
+                                ts_ms=now_ms,
+                            )
+                    elif tot_f > sl_covered_qty:
+                        old_sl_id = rec.stop_order_id
+                        ev_seq = len(self.store.list_events(rec.intent_id))
+                        sl_req = _build_sl_order(
+                            rec.intent,
+                            tot_f,
+                            rec.intent.stop_loss,
+                            prec,
+                            suffix=f"s{ev_seq}",
+                            stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                        )
+                        if sl_req.qty > ZERO:
+                            new_sl = await self.backend.place_order(sl_req)
+                            rec.stop_order_id = new_sl.id
+                            rec.updated_ts_ms = now_ms
+                            self.store.upsert_intent(rec)
+                            try:
+                                await self.backend.cancel_order(old_sl_id, rec.intent.symbol)
+                            except Exception as exc:
+                                self.store.record_event(
+                                    rec.intent_id,
+                                    "old_stop_cancel_failed",
+                                    {
+                                        "old_stop_order_id": old_sl_id,
+                                        "new_stop_order_id": new_sl.id,
+                                        "error": str(exc),
+                                    },
+                                    ts_ms=now_ms,
+                                )
+                            self.store.record_event(
+                                rec.intent_id,
+                                "stop_loss_resized",
+                                {
+                                    "old_stop_order_id": old_sl_id,
+                                    "new_stop_order_id": new_sl.id,
+                                    "qty": str(tot_f),
+                                },
+                                ts_ms=now_ms,
+                            )
+
+                    if not rec.tp_order_ids and rec.intent.take_profits:
+                        tp_ids = []
+                        for tp_req in _build_tp_orders(
+                            rec.intent, tot_f, prec, suffix=f"c{chase_seq}"
+                        ):
+                            tp_res = await self.backend.place_order(tp_req)
+                            if tp_res.id:
+                                tp_ids.append(tp_res.id)
+                        if tp_ids:
+                            rec.tp_order_ids = tp_ids
+                            rec.updated_ts_ms = now_ms
+                            self.store.upsert_intent(rec)
+                            self.store.record_event(
+                                rec.intent_id,
+                                "take_profits_placed",
+                                {"tp_order_ids": tp_ids, "qty": str(tot_f)},
+                                ts_ms=now_ms,
+                            )
+
+                if prev_status == IntentStatus.ENTERING:
+                    self.store.record_event(
+                        rec.intent_id,
+                        "entry_filled",
+                        {"filled_qty": rec.filled_qty, "avg_entry_price": rec.avg_entry_price},
+                        ts_ms=now_ms,
+                    )
+                    await self._notify(
+                        "entry_filled",
+                        "限价入场已成交并挂载止盈止损",
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "direction": str(rec.intent.direction),
+                            "status": str(rec.status),
+                            "avg_entry_price": rec.avg_entry_price,
+                            "filled_qty": rec.filled_qty,
+                            "stop_loss": str(rec.intent.stop_loss),
+                            "take_profits": [
+                                {"price": str(tp.price), "ratio": str(tp.ratio)}
+                                for tp in rec.intent.take_profits
+                            ],
+                            "stop_order_id": rec.stop_order_id,
+                            "tp_order_ids": list(rec.tp_order_ids),
+                        },
+                    )
+
+        return errors
+
     async def _expire_stale_entering_intents(self, now_ms: int) -> None:
         """检查已过 expires_at_ms 的未终态挂单，自动撤单并标记 EXPIRED（有成交则仅撤剩余入场单）。"""
         for rec in self.store.list_non_terminal_intents():
@@ -2205,6 +3169,46 @@ class ExecutionRunner:
             return await res
         return res
 
+    async def _resolve_exit_limit_price(
+        self,
+        rec: IntentRecord,
+        exit_side: Side,
+        tick: Decimal,
+        *,
+        limit_price: Optional[Decimal] = None,
+        reference_price: Optional[Decimal] = None,
+    ) -> Decimal:
+        """为非紧急平仓解析限价委托价格：显式限价 -> 实时盘口 -> 参考价/持仓均价兜底。"""
+        if limit_price is not None and limit_price > ZERO:
+            q_px = quantize_to_step(limit_price, tick)
+            if q_px > ZERO:
+                return q_px
+
+        fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
+        if callable(fetch_ticker_fn):
+            try:
+                ticker = await fetch_ticker_fn(rec.intent.symbol)
+                close_dir = (
+                    TradeDirection.SHORT if exit_side == Side.SELL else TradeDirection.LONG
+                )
+                target = self._taker_chase_target_price(close_dir, ticker, tick)
+                if target is not None and target > ZERO:
+                    return target
+            except Exception:
+                pass
+
+        for cand in (
+            reference_price,
+            to_decimal(rec.avg_entry_price) if rec.avg_entry_price is not None else None,
+            rec.intent.entry_price,
+            rec.intent.stop_loss,
+        ):
+            if cand is not None and cand > ZERO:
+                q_px = quantize_to_step(cand, tick)
+                if q_px > ZERO:
+                    return q_px
+        raise ValueError(f"无法为意图 {rec.intent_id} 解析有效的限价平仓价格")
+
     async def force_exit_intent(
         self,
         intent_id: str,
@@ -2214,8 +3218,11 @@ class ExecutionRunner:
         details: Optional[Dict[str, Any]] = None,
         precision: Optional[MarketPrecision] = None,
         ts_ms: Optional[int] = None,
+        emergency: bool = False,
+        limit_price: Optional[Decimal] = None,
+        reference_price: Optional[Decimal] = None,
     ) -> IntentRecord:
-        """强制退出意图：撤销活动入场/止盈挂单，市价平掉剩余持仓，并撤销原止损单。"""
+        """退出意图：撤销活动入场/止盈挂单；紧急平仓用市价，非紧急退出用限价单。"""
         rec = self.store.get_intent(intent_id)
         if rec is None:
             raise KeyError(f"未找到意图: {intent_id}")
@@ -2286,7 +3293,8 @@ class ExecutionRunner:
         total_tp_filled = sum((o.filled for o in tp_ords), ZERO)
         rem_qty = floor_to_step(max(ZERO, effective_filled - total_tp_filled), prec.amount_step)
 
-        # 3. 若止损单已在交易所触发成交，则直接归集盈亏并关闭；否则先市价平仓再撤止损（零空窗）
+        # 3. 若止损单已在交易所触发成交，则直接归集盈亏并关闭；
+        #    否则紧急平仓用市价、非紧急退出用限价（限价未立即成交时保留止损单并将状态置为 CLOSING）。
         exit_orders: List[OrderResult] = list(tp_ords)
         sl_already_filled = False
         if rec.stop_order_id:
@@ -2299,32 +3307,58 @@ class ExecutionRunner:
                 pass
 
         close_order_id: Optional[str] = None
+        close_pending = False
         if rem_qty > ZERO and not sl_already_filled:
             exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
             close_cid = make_client_id("exex", rec.intent.symbol, 0, extra=intent_id[:8])
-            close_fn = getattr(self.backend, "close_position_market", None)
             try:
-                if callable(close_fn):
-                    close_res = await close_fn(
-                        rec.intent.symbol,
-                        exit_side,
-                        rem_qty,
-                        client_id=close_cid,
-                    )
+                if emergency:
+                    close_fn = getattr(self.backend, "close_position_market", None)
+                    if callable(close_fn):
+                        close_res = await close_fn(
+                            rec.intent.symbol,
+                            exit_side,
+                            rem_qty,
+                            client_id=close_cid,
+                        )
+                    else:
+                        close_res = await self.backend.place_order(
+                            PlannedOrder(
+                                role="emergency_close",
+                                symbol=rec.intent.symbol,
+                                side=exit_side,
+                                order_type="market",
+                                qty=rem_qty,
+                                price=None,
+                                reduce_only=True,
+                                margin=rec.intent.market_type.is_margin,
+                                client_id=close_cid,
+                            )
+                        )
                 else:
+                    exit_limit_px = await self._resolve_exit_limit_price(
+                        rec,
+                        exit_side,
+                        prec.price_tick,
+                        limit_price=limit_price,
+                        reference_price=reference_price,
+                    )
                     close_res = await self.backend.place_order(
                         PlannedOrder(
-                            role="emergency_close",
+                            role="force_exit",
                             symbol=rec.intent.symbol,
                             side=exit_side,
-                            order_type="market",
+                            order_type="limit",
                             qty=rem_qty,
-                            price=None,
+                            price=exit_limit_px,
+                            post_only=False,
                             reduce_only=True,
                             margin=rec.intent.market_type.is_margin,
                             client_id=close_cid,
                         )
                     )
+                    if close_res.status != OrderStatus.CLOSED and close_res.filled < rem_qty:
+                        close_pending = True
                 close_order_id = close_res.id
                 exit_orders.append(close_res)
             except Exception as close_exc:
@@ -2333,6 +3367,7 @@ class ExecutionRunner:
                     "auto_exit_close_failed",
                     {
                         "reason": reason,
+                        "emergency": emergency,
                         "remaining_qty": str(rem_qty),
                         "error": str(close_exc),
                     },
@@ -2340,7 +3375,12 @@ class ExecutionRunner:
                 )
                 raise
 
-        if rec.stop_order_id and not sl_already_filled and not entry_cancel_failed:
+        if (
+            rec.stop_order_id
+            and not sl_already_filled
+            and not entry_cancel_failed
+            and not close_pending
+        ):
             try:
                 await self.backend.cancel_order(rec.stop_order_id, rec.intent.symbol)
             except Exception as cancel_exc:
@@ -2358,6 +3398,32 @@ class ExecutionRunner:
             self.store.upsert_intent(rec)
             raise RuntimeError(f"入场挂单撤销失败，无法安全关闭意图 {intent_id}: {entry_cancel_err}")
 
+        if close_pending:
+            closed_tp_ids = [
+                o.id for o in tp_ords if o.status == OrderStatus.CLOSED and o.id
+            ]
+            if close_order_id:
+                closed_tp_ids.append(close_order_id)
+            rec.status = IntentStatus.CLOSING
+            rec.tp_order_ids = closed_tp_ids
+            rec.reject_reason = reason
+            self.store.upsert_intent(rec)
+            self.store.record_event(
+                intent_id,
+                event_type,
+                {
+                    "reason": reason,
+                    "emergency": False,
+                    "closing_pending": True,
+                    "closed_qty": str(rem_qty),
+                    "close_order_id": close_order_id,
+                    "realized_pnl": rec.realized_pnl,
+                    **(details or {}),
+                },
+                ts_ms=now_ms,
+            )
+            return rec
+
         rec.status = IntentStatus.CLOSED
         rec.reject_reason = reason
         self.store.upsert_intent(rec)
@@ -2366,6 +3432,7 @@ class ExecutionRunner:
             event_type,
             {
                 "reason": reason,
+                "emergency": emergency,
                 "closed_qty": str(rem_qty),
                 "close_order_id": close_order_id,
                 "realized_pnl": rec.realized_pnl,
@@ -2375,7 +3442,7 @@ class ExecutionRunner:
         )
         await self._notify(
             "intent_closed",
-            "强制平仓/自动退出完成",
+            "紧急市价平仓完成" if emergency else "限价平仓/自动退出完成",
             {
                 "intent_id": intent_id,
                 "symbol": rec.intent.symbol,
@@ -2484,6 +3551,8 @@ class ExecutionRunner:
             if kill_active:
                 trigger_reason = "kill_switch_triggered"
                 trigger_event = "kill_switch_exit"
+            elif rec.status == IntentStatus.CLOSING:
+                continue
             elif cur_regime is not None and rec.intent.macro_regime is not None:
                 intent_regime = rec.intent.macro_regime.lower().strip()
                 if intent_regime and cur_regime != intent_regime:
@@ -2572,6 +3641,15 @@ class ExecutionRunner:
                 or default_precision
                 or default_precision_for_symbol(rec.intent.symbol)
             )
+            is_emergency = trigger_event == "kill_switch_exit"
+            ref_px_for_exit: Optional[Decimal] = None
+            if not is_emergency:
+                if rec.intent.symbol in price_cache:
+                    ref_px_for_exit = price_cache[rec.intent.symbol][0]
+                elif price_fn is not None:
+                    ref_px_for_exit, _ = await self._resolve_symbol_price(
+                        rec.intent.symbol, price_fn, price_cache
+                    )
             try:
                 closed_rec = await self.force_exit_intent(
                     rec.intent_id,
@@ -2580,6 +3658,8 @@ class ExecutionRunner:
                     details=trigger_details,
                     precision=prec,
                     ts_ms=now_ms,
+                    emergency=is_emergency,
+                    reference_price=ref_px_for_exit,
                 )
                 auto_exited.append(
                     {
@@ -2771,6 +3851,11 @@ class ExecutionRunner:
                         symbols=symbols,
                         ts_ms=now_ms,
                     )
+                    chase_errors = await self._chase_entering_intents(
+                        now_ms,
+                        precision_by_symbol=precision_by_symbol,
+                        default_precision=default_precision,
+                    )
                     auto_exited, exit_errors, kill_active = await self._evaluate_and_execute_exits(
                         now_ms,
                         precision_by_symbol=precision_by_symbol,
@@ -2808,7 +3893,7 @@ class ExecutionRunner:
                                     "error": str(exc),
                                 }
                             )
-                    all_errors = list(exit_errors) + list(trail_errors) + scan_errors
+                    all_errors = list(chase_errors) + list(exit_errors) + list(trail_errors) + scan_errors
                     if auto_exited or all_errors:
                         summary = replace(
                             summary,

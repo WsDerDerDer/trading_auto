@@ -274,6 +274,28 @@ class ExchangeAdapter(abc.ABC):
             f"{self.id} 适配器未实现原生 Stop-Market 条件单",
         )
 
+    async def create_stop_limit_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        price: Decimal,
+        stop_price: Decimal,
+        *,
+        reduce_only: bool = True,
+        margin: bool = False,
+        client_id: Optional[str] = None,
+    ) -> OrderResult:
+        """提交交易所原生 Stop-Limit 条件止损限价单（触发后按限价委托）。
+
+        默认抛出 :class:`GridNotSupported`，由支持原生条件限价单的适配器覆写实现。
+        """
+        raise GridNotSupported(
+            self.id,
+            "create_stop_limit_order",
+            f"{self.id} 适配器未实现原生 Stop-Limit 条件单",
+        )
+
     @abc.abstractmethod
     async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
         """撤单。订单已不存在时必须**幂等成功**（返回 ``status=canceled`` 或

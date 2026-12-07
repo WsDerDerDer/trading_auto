@@ -577,6 +577,82 @@ class BinanceAdapter(ExchangeAdapter):
         )
         return self._cache_order(result)
 
+    async def create_stop_limit_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        price: Decimal,
+        stop_price: Decimal,
+        *,
+        reduce_only: bool = True,
+        margin: bool = False,
+        client_id: Optional[str] = None,
+    ) -> OrderResult:
+        """提交 Binance 原生 Stop-Limit 条件止损限价单（合约 ``STOP`` / 现货 ``STOP_LOSS_LIMIT`` + ``stopPrice``）。"""
+        precision = await self.market_precision(symbol)
+        q_price, q_qty = quantize_order(price, qty, precision)
+        q_stop, _ = quantize_order(stop_price, qty, precision)
+        if q_price <= ZERO:
+            raise GridOrderRejected(
+                self.id,
+                "create_stop_limit_order",
+                f"无效止损限价: {q_price}",
+                payload={"price": str(q_price), "symbol": symbol},
+            )
+        if q_stop <= ZERO:
+            raise GridOrderRejected(
+                self.id,
+                "create_stop_limit_order",
+                f"无效止损触发价: {q_stop}",
+                payload={"stop_price": str(q_stop), "symbol": symbol},
+            )
+        min_amount = self.min_order_amount(symbol)
+        if min_amount is not None and q_qty < min_amount:
+            raise GridOrderRejected(
+                self.id,
+                "create_stop_limit_order",
+                f"数量 {q_qty} 小于交易所最小下单量 {min_amount}",
+                payload={"qty": str(q_qty), "min_amount": str(min_amount), "symbol": symbol},
+            )
+        is_contract = self._is_contract_market(symbol)
+        if is_contract and not self._margin_mode.is_margin:
+            raise GridOrderRejected(
+                self.id,
+                "create_stop_limit_order",
+                f"合约标的 {symbol!r} 不支持 spot 模式，请配置 isolated 或 cross",
+                payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
+            )
+        params = self._margin_params(symbol=symbol)
+        params["stopPrice"] = str(q_stop)
+        params["timeInForce"] = "GTC"
+        if reduce_only:
+            params["reduceOnly"] = True
+        if client_id:
+            params["clientOrderId"] = client_id
+        ccxt_type = "STOP" if is_contract else "STOP_LOSS_LIMIT"
+        try:
+            payload = await self._ex.create_order(
+                symbol, ccxt_type, str(side), str(q_qty), str(q_price), params
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail("create_stop_limit_order", exc) from exc
+        if not isinstance(payload, Mapping):
+            raise GridExchangeError(
+                self.id,
+                "create_stop_limit_order",
+                f"条件限价单响应不是对象: {type(payload).__name__}",
+            )
+        result = self._order_from_payload(
+            payload,
+            operation="create_stop_limit_order",
+            fallback_symbol=symbol,
+            fallback_side=side,
+            fallback_price=q_price,
+            fallback_amount=q_qty,
+        )
+        return self._cache_order(result)
+
     async def create_market_order(
         self,
         symbol: str,

@@ -37,9 +37,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "menu", "description": "打开主控菜单与快捷按钮"},
+    {"command": "livepos", "description": "查看实时持仓、浮动损益与目标损益"},
     {"command": "status", "description": "查看运行状态与止盈止损点位"},
     {"command": "positions", "description": "查看并管理在途/持仓意图"},
-    {"command": "pnl", "description": "查看已实现盈亏与风控配额"},
+    {"command": "pnl", "description": "查看已实现与浮动盈亏及风控配额"},
     {"command": "reconcile", "description": "立即执行一次对账巡检"},
     {"command": "pause", "description": "手动暂停监控与新单提交"},
     {"command": "resume", "description": "手动恢复运行与轮询对账"},
@@ -168,11 +169,123 @@ def _format_pnl_value(raw: Any) -> str:
         dec = Decimal(str(raw))
     except (InvalidOperation, ValueError, TypeError):
         return str(raw)
+    if abs(dec) >= Decimal("0.01") or dec == Decimal("0"):
+        txt = f"{dec.quantize(Decimal('0.01'))}"
+    else:
+        txt = f"{dec.quantize(Decimal('0.0001'))}"
     if dec > 0:
-        return f"🟢 +{dec}"
+        return f"🟢 +{txt}"
     if dec < 0:
-        return f"🔴 {dec}"
-    return f"⚪ {dec}"
+        return f"🔴 {txt}"
+    return f"⚪ {txt}"
+
+
+def _signed_pnl(
+    direction: str,
+    entry_px: Decimal,
+    target_px: Decimal,
+    qty: Decimal,
+    contract_size: Decimal = Decimal("1"),
+) -> Decimal:
+    sign = Decimal("-1") if str(direction).strip().lower() == "short" else Decimal("1")
+    return (target_px - entry_px) * qty * contract_size * sign
+
+
+def _fmt_pct(val: Optional[Decimal]) -> str:
+    if val is None:
+        return "-"
+    q = val.quantize(Decimal("0.01"))
+    return f"+{q}%" if q > 0 else f"{q}%"
+
+
+def _fmt_price(val: Optional[Decimal]) -> str:
+    if val is None or val <= Decimal("0"):
+        return "-"
+    if val >= Decimal("1"):
+        return f"${val.quantize(Decimal('0.01'))}"
+    return f"${val.normalize()}"
+
+
+def _compute_intent_target_pnl(
+    rec: Any,
+    *,
+    qty: Optional[Decimal] = None,
+    entry_px: Optional[Decimal] = None,
+    cur_px: Optional[Decimal] = None,
+    contract_size: Decimal = Decimal("1"),
+) -> Dict[str, Any]:
+    filled_qty = _safe_decimal(getattr(rec, "filled_qty", 0))
+    suggested_qty = _safe_decimal(getattr(rec, "suggested_qty", 0))
+    eff_qty = qty if (qty is not None and qty > Decimal("0")) else (
+        filled_qty if filled_qty > Decimal("0") else suggested_qty
+    )
+    is_planned = filled_qty <= Decimal("0") and (qty is None or qty <= Decimal("0"))
+    eff_entry = (
+        entry_px
+        if (entry_px is not None and entry_px > Decimal("0"))
+        else _safe_decimal(getattr(rec, "avg_entry_price", None) or getattr(rec.intent, "entry_price", None))
+    )
+    direction = str(getattr(rec.intent, "direction", "long"))
+    sl_px = _safe_decimal(getattr(rec.intent, "stop_loss", None))
+    sl_pnl: Optional[Decimal] = None
+    sl_dist_pct: Optional[Decimal] = None
+    if eff_entry > Decimal("0") and eff_qty > Decimal("0") and sl_px > Decimal("0"):
+        sl_pnl = _signed_pnl(direction, eff_entry, sl_px, eff_qty, contract_size)
+    if cur_px is not None and cur_px > Decimal("0") and sl_px > Decimal("0"):
+        sl_dist_pct = ((sl_px - cur_px) / cur_px) * Decimal("100")
+
+    tp_items: List[Dict[str, Any]] = []
+    total_tp_pnl = Decimal("0")
+    has_tp_pnl = False
+    for idx, tp in enumerate(getattr(rec.intent, "take_profits", ()) or (), 1):
+        tp_px = _safe_decimal(getattr(tp, "price", None))
+        tp_ratio = _safe_decimal(getattr(tp, "ratio", None))
+        tp_qty = eff_qty * tp_ratio
+        tp_pnl: Optional[Decimal] = None
+        tp_dist_pct: Optional[Decimal] = None
+        if eff_entry > Decimal("0") and tp_qty > Decimal("0") and tp_px > Decimal("0"):
+            tp_pnl = _signed_pnl(direction, eff_entry, tp_px, tp_qty, contract_size)
+            total_tp_pnl += tp_pnl
+            has_tp_pnl = True
+        if cur_px is not None and cur_px > Decimal("0") and tp_px > Decimal("0"):
+            tp_dist_pct = ((tp_px - cur_px) / cur_px) * Decimal("100")
+        tp_items.append(
+            {
+                "index": idx,
+                "price": tp_px,
+                "ratio": tp_ratio,
+                "qty": tp_qty,
+                "pnl": tp_pnl,
+                "dist_pct": tp_dist_pct,
+            }
+        )
+
+    rr_ratio: Optional[Decimal] = None
+    if has_tp_pnl and sl_pnl is not None and sl_pnl < Decimal("0"):
+        rr_ratio = (total_tp_pnl / abs(sl_pnl)).quantize(Decimal("0.01"))
+
+    unrealized_pnl: Optional[Decimal] = None
+    if (
+        not is_planned
+        and cur_px is not None
+        and cur_px > Decimal("0")
+        and eff_entry > Decimal("0")
+        and eff_qty > Decimal("0")
+    ):
+        unrealized_pnl = _signed_pnl(direction, eff_entry, cur_px, eff_qty, contract_size)
+
+    return {
+        "is_planned": is_planned,
+        "qty": eff_qty,
+        "entry_price": eff_entry,
+        "sl_price": sl_px,
+        "sl_pnl": sl_pnl,
+        "sl_dist_pct": sl_dist_pct,
+        "tp_items": tp_items,
+        "total_tp_pnl": total_tp_pnl if has_tp_pnl else None,
+        "rr_ratio": rr_ratio,
+        "unrealized_pnl": unrealized_pnl,
+    }
 
 
 def format_notification_message(event_type: str, title: str, details: Mapping[str, Any]) -> str:
@@ -687,19 +800,22 @@ class TelegramBotController:
         text += "请选择下方操作按钮或直接发送 `/` 指令："
         rows: List[List[Dict[str, str]]] = [
             [
+                {"text": "📈 实时仓位", "callback_data": "menu:live_positions"},
                 {"text": "📊 状态概览", "callback_data": "menu:status"},
+            ],
+            [
                 {"text": "📦 在途意图", "callback_data": "menu:positions"},
-            ],
-            [
                 {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
+            ],
+            [
                 {"text": "🔍 立即对账", "callback_data": "menu:reconcile"},
-            ],
-            [
                 {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
-                {"text": "🔄 手动收集", "callback_data": "action:collect_now"},
             ],
             [
+                {"text": "🔄 手动收集", "callback_data": "action:collect_now"},
                 toggle_btn,
+            ],
+            [
                 {"text": "❓ 指令帮助", "callback_data": "menu:help"},
             ],
         ]
@@ -964,7 +1080,297 @@ class TelegramBotController:
                 rows.append(nav_row)
         rows.append(
             [
+                {"text": "📈 实时仓位", "callback_data": "menu:live_positions"},
                 {"text": "🔄 刷新列表", "callback_data": f"menu:positions:{cur_page}"},
+                {"text": "📱 主菜单", "callback_data": "menu:home"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": rows}
+
+    @staticmethod
+    def _position_matches_intent(pos: Any, rec: Any) -> bool:
+        if str(getattr(pos, "symbol", "")) != str(getattr(rec.intent, "symbol", "")):
+            return False
+        pos_side = str(getattr(pos, "side", "")).strip().lower()
+        intent_dir = str(getattr(rec.intent, "direction", "")).strip().lower()
+        if pos_side == "net":
+            return True
+        return pos_side == intent_dir
+
+    async def _fetch_live_positions_and_prices(
+        self,
+        runner: Any,
+        extra_symbols: Sequence[str] = (),
+    ) -> Tuple[List[Any], Dict[str, Decimal], Optional[str]]:
+        backend = getattr(runner, "backend", None)
+        positions: List[Any] = []
+        prices: Dict[str, Decimal] = {}
+        fetch_error: Optional[str] = None
+        if backend is None:
+            return positions, prices, fetch_error
+
+        fetch_pos_fn = getattr(backend, "fetch_positions", None)
+        if callable(fetch_pos_fn):
+            try:
+                raw_positions = await fetch_pos_fn()
+                for pos in raw_positions or ():
+                    if _safe_decimal(getattr(pos, "contracts", 0)) > Decimal("0"):
+                        positions.append(pos)
+                        sym = str(getattr(pos, "symbol", "") or "")
+                        mp = _safe_decimal(getattr(pos, "mark_price", 0))
+                        if sym and mp > Decimal("0"):
+                            prices[sym] = mp
+            except Exception as exc:  # noqa: BLE001
+                fetch_error = _redact_token(str(exc), self.config.bot_token)
+
+        needed_symbols = list(dict.fromkeys(
+            [str(getattr(p, "symbol", "")) for p in positions if getattr(p, "symbol", None)]
+            + [s for s in extra_symbols if s]
+        ))
+        fetch_ticker_fn = getattr(backend, "fetch_ticker", None)
+        if callable(fetch_ticker_fn):
+            for sym in needed_symbols:
+                if sym in prices and prices[sym] > Decimal("0"):
+                    continue
+                try:
+                    t = await fetch_ticker_fn(sym)
+                    px = _safe_decimal(getattr(t, "last", None) or getattr(t, "bid", None) or getattr(t, "ask", None))
+                    if px > Decimal("0"):
+                        prices[sym] = px
+                except Exception:  # noqa: BLE001
+                    continue
+        return positions, prices, fetch_error
+
+    @staticmethod
+    def _append_target_pnl_lines(lines: List[str], tgt: Mapping[str, Any], *, prefix: str = "") -> None:
+        sl_px = tgt.get("sl_price") or Decimal("0")
+        sl_pnl = tgt.get("sl_pnl")
+        sl_dist = tgt.get("sl_dist_pct")
+        if sl_px > Decimal("0"):
+            sl_pnl_txt = f"{_format_pnl_value(sl_pnl)} USDT" if sl_pnl is not None else "-"
+            sl_dist_txt = f" (距现价 {_fmt_pct(sl_dist)})" if sl_dist is not None else ""
+            lines.append(f"{prefix}- 止损目标 SL: {_fmt_price(sl_px)}{sl_dist_txt} → 预计损益: {sl_pnl_txt}")
+        tp_items = tgt.get("tp_items") or []
+        for item in tp_items:
+            tp_px = item.get("price") or Decimal("0")
+            tp_ratio = item.get("ratio") or Decimal("0")
+            tp_pnl = item.get("pnl")
+            tp_dist = item.get("dist_pct")
+            ratio_pct = (tp_ratio * Decimal("100")).quantize(Decimal("0"))
+            tp_pnl_txt = f"{_format_pnl_value(tp_pnl)} USDT" if tp_pnl is not None else "-"
+            tp_dist_txt = f" (距现价 {_fmt_pct(tp_dist)})" if tp_dist is not None else ""
+            lines.append(
+                f"{prefix}- 止盈 TP{item['index']} ({ratio_pct}%): {_fmt_price(tp_px)}{tp_dist_txt} → 预计: {tp_pnl_txt}"
+            )
+        total_tp_pnl = tgt.get("total_tp_pnl")
+        rr_ratio = tgt.get("rr_ratio")
+        if total_tp_pnl is not None:
+            rr_txt = f" | 盈亏比: {rr_ratio}R" if rr_ratio is not None else ""
+            lines.append(f"{prefix}- 全部TP合计目标: {_format_pnl_value(total_tp_pnl)} USDT{rr_txt}")
+
+    async def _build_live_positions_view_async(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        records = self._safe_list_non_terminal(runner)
+        active_intents = [
+            r
+            for r in records
+            if str(r.status) in ("active", "closing")
+            or (str(r.status) == "entering" and _safe_decimal(r.filled_qty) > Decimal("0"))
+        ]
+        pending_intents = [
+            r
+            for r in records
+            if str(r.status) == "entering" and _safe_decimal(r.filled_qty) <= Decimal("0")
+        ]
+        extra_symbols = [str(r.intent.symbol) for r in records]
+        scanner = getattr(runner, "strategy_scanner", None)
+        if scanner is not None and hasattr(scanner, "status_summary"):
+            s_sym = scanner.status_summary().get("symbol")
+            if s_sym:
+                extra_symbols.append(str(s_sym))
+
+        positions, prices, fetch_error = await self._fetch_live_positions_and_prices(
+            runner,
+            extra_symbols=extra_symbols,
+        )
+
+        lines = ["📈 实时持仓与目标损益"]
+        if fetch_error:
+            lines.append(f"⚠️ 交易所持仓拉取失败: {fetch_error}")
+
+        matched_intent_ids: set[str] = set()
+        total_unrealized = Decimal("0")
+        has_unrealized = False
+        rows: List[List[Dict[str, str]]] = []
+
+        for pos in positions:
+            sym = str(getattr(pos, "symbol", ""))
+            side = str(getattr(pos, "side", "net")).upper()
+            qty = _safe_decimal(getattr(pos, "contracts", 0))
+            csize = _safe_decimal(getattr(pos, "contract_size", 1)) or Decimal("1")
+            entry_px = _safe_decimal(getattr(pos, "entry_price", 0))
+            mark_px = _safe_decimal(getattr(pos, "mark_price", 0)) or prices.get(sym, Decimal("0"))
+            notional = _safe_decimal(getattr(pos, "notional", 0))
+            if notional <= Decimal("0") and mark_px > Decimal("0"):
+                notional = qty * csize * mark_px
+            lev = _safe_decimal(getattr(pos, "leverage", 0))
+            liq_px = _safe_decimal(getattr(pos, "liquidation_price", 0))
+            mmode = getattr(pos, "margin_mode", None)
+            mmode_txt = f" {mmode}" if mmode else ""
+
+            matched_rec = None
+            for r in active_intents:
+                if r.intent_id not in matched_intent_ids and self._position_matches_intent(pos, r):
+                    matched_rec = r
+                    matched_intent_ids.add(r.intent_id)
+                    break
+
+            if entry_px <= Decimal("0") and matched_rec is not None:
+                entry_px = _safe_decimal(matched_rec.avg_entry_price or matched_rec.intent.entry_price)
+            if lev <= Decimal("0") and matched_rec is not None:
+                lev = _safe_decimal(matched_rec.effective_leverage)
+
+            raw_upnl = getattr(pos, "unrealized_pnl", None)
+            upnl: Optional[Decimal] = None
+            if raw_upnl is not None:
+                upnl = _safe_decimal(raw_upnl)
+            elif entry_px > Decimal("0") and mark_px > Decimal("0"):
+                upnl = _signed_pnl(side.lower(), entry_px, mark_px, qty, csize)
+
+            if upnl is not None:
+                total_unrealized += upnl
+                has_unrealized = True
+
+            price_ret_pct: Optional[Decimal] = None
+            if entry_px > Decimal("0") and mark_px > Decimal("0"):
+                sign = Decimal("-1") if side.lower() == "short" else Decimal("1")
+                price_ret_pct = ((mark_px - entry_px) / entry_px) * Decimal("100") * sign
+
+            roe_pct: Optional[Decimal] = None
+            if upnl is not None and notional > Decimal("0") and lev > Decimal("0"):
+                init_margin = notional / lev
+                if init_margin > Decimal("0"):
+                    roe_pct = (upnl / init_margin) * Decimal("100")
+
+            mode_tag = (
+                ("DRY" if matched_rec.dry_run else "LIVE")
+                if matched_rec is not None
+                else "EXCHANGE"
+            )
+            lev_txt = f" · {lev.normalize()}x{mmode_txt}" if lev > Decimal("0") else mmode_txt
+            lines.append(f"\n• [{mode_tag}] {sym} · {side}{lev_txt}")
+            lines.append(
+                f"  - 数量: {qty.normalize()} | 名义价值: {_fmt_price(notional) if notional > 0 else '-'}"
+            )
+            lines.append(
+                f"  - 均价: {_fmt_price(entry_px)} → 现价: {_fmt_price(mark_px)} ({_fmt_pct(price_ret_pct)})"
+            )
+            if upnl is not None:
+                roe_txt = f" (ROE {_fmt_pct(roe_pct)})" if roe_pct is not None else ""
+                lines.append(f"  - 实时浮动损益: {_format_pnl_value(upnl)} USDT{roe_txt}")
+            if liq_px > Decimal("0") and mark_px > Decimal("0"):
+                liq_dist = ((liq_px - mark_px) / mark_px) * Decimal("100")
+                lines.append(f"  - 强平参考价: {_fmt_price(liq_px)} (距强平 {_fmt_pct(liq_dist)})")
+
+            if matched_rec is not None:
+                realized = _safe_decimal(matched_rec.realized_pnl)
+                lines.append(
+                    f"  - 关联意图: {matched_rec.intent_id} ({matched_rec.status}) | 已实现: {_format_pnl_value(realized)} USDT"
+                )
+                tgt = _compute_intent_target_pnl(
+                    matched_rec,
+                    qty=qty,
+                    entry_px=entry_px if entry_px > Decimal("0") else None,
+                    cur_px=mark_px if mark_px > Decimal("0") else None,
+                    contract_size=csize,
+                )
+                self._append_target_pnl_lines(lines, tgt, prefix="  ")
+                if getattr(matched_rec.intent, "trailing_atr_mult", None):
+                    lines.append(
+                        f"  - 追踪止损: {matched_rec.intent.trailing_atr_mult}x ATR "
+                        f"(激活 {matched_rec.intent.trailing_activation_atr_mult or '-'}x)"
+                    )
+                rows.append(
+                    [
+                        {
+                            "text": f"🔎 详情/平仓 {sym.split('/')[0]} ({matched_rec.intent_id[:12]})",
+                            "callback_data": self._encode_intent_cb("iv", matched_rec.intent_id),
+                        }
+                    ]
+                )
+            else:
+                lines.append("  - 关联意图: ⚠️ 无本地关联意图（孤儿持仓，建议对账）")
+
+        # Fallback: active local intents that didn't match an exchange position (e.g. DryRun without simulated_positions)
+        for rec in active_intents:
+            if rec.intent_id in matched_intent_ids:
+                continue
+            sym = str(rec.intent.symbol)
+            cur_px = prices.get(sym, Decimal("0"))
+            qty = _safe_decimal(rec.filled_qty)
+            entry_px = _safe_decimal(rec.avg_entry_price or rec.intent.entry_price)
+            tgt = _compute_intent_target_pnl(
+                rec,
+                qty=qty,
+                entry_px=entry_px if entry_px > Decimal("0") else None,
+                cur_px=cur_px if cur_px > Decimal("0") else None,
+            )
+            upnl = tgt.get("unrealized_pnl")
+            if upnl is not None:
+                total_unrealized += upnl
+                has_unrealized = True
+            mode_tag = "DRY" if rec.dry_run else "LIVE"
+            lines.append(f"\n• [{mode_tag}] {sym} · {str(rec.intent.direction).upper()} · {rec.effective_leverage}x ({rec.status})")
+            lines.append(f"  - 意图: {rec.intent_id} | 数量: {qty.normalize()} / {rec.suggested_qty}")
+            lines.append(f"  - 均价: {_fmt_price(entry_px)} → 现价: {_fmt_price(cur_px)}")
+            if upnl is not None:
+                lines.append(f"  - 估算浮动损益: {_format_pnl_value(upnl)} USDT")
+            lines.append(f"  - 已实现损益: {_format_pnl_value(rec.realized_pnl)} USDT")
+            self._append_target_pnl_lines(lines, tgt, prefix="  ")
+            rows.append(
+                [
+                    {
+                        "text": f"🔎 详情/平仓 {sym.split('/')[0]} ({rec.intent_id[:12]})",
+                        "callback_data": self._encode_intent_cb("iv", rec.intent_id),
+                    }
+                ]
+            )
+
+        if not positions and not active_intents:
+            lines.append("当前无实时持仓。")
+            if prices:
+                px_parts = [f"{s}: {_fmt_price(p)}" for s, p in prices.items()]
+                lines.append("- 最新行情: " + " | ".join(px_parts))
+
+        if pending_intents:
+            lines.append(f"\n⏳ 挂单等待入场 ({len(pending_intents)} 笔):")
+            for rec in pending_intents[:5]:
+                sym = str(rec.intent.symbol)
+                cur_px = prices.get(sym, Decimal("0"))
+                tgt = _compute_intent_target_pnl(rec, cur_px=cur_px if cur_px > Decimal("0") else None)
+                sl_pnl_txt = _format_pnl_value(tgt["sl_pnl"]) if tgt["sl_pnl"] is not None else "-"
+                tp_pnl_txt = _format_pnl_value(tgt["total_tp_pnl"]) if tgt["total_tp_pnl"] is not None else "-"
+                lines.append(
+                    f"  • {rec.intent_id} | {sym} {rec.intent.direction} | "
+                    f"入场={_fmt_price(_safe_decimal(rec.intent.entry_price))} 现价={_fmt_price(cur_px)} | "
+                    f"预计SL={sl_pnl_txt} / TP={tp_pnl_txt}"
+                )
+
+        stats = self._calc_pnl_stats(runner)
+        realized_total = stats["total_realized_pnl"]
+        summary_line = f"\n📊 损益汇总: 累计已实现 {_format_pnl_value(realized_total)} USDT"
+        if has_unrealized:
+            summary_line += f" | 当前浮动 {_format_pnl_value(total_unrealized)} USDT"
+        lines.append(summary_line)
+
+        rows.append(
+            [
+                {"text": "🔄 实时刷新", "callback_data": "menu:live_positions"},
+                {"text": "📦 在途意图", "callback_data": "menu:positions"},
+            ]
+        )
+        rows.append(
+            [
+                {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
                 {"text": "📱 主菜单", "callback_data": "menu:home"},
             ]
         )
@@ -1003,7 +1409,7 @@ class TelegramBotController:
             ):
                 action_row.append(
                     {
-                        "text": "🏁 市价强平",
+                        "text": "🏁 限价平仓",
                         "callback_data": self._encode_intent_cb("iea", rec.intent_id),
                     }
                 )
@@ -1016,6 +1422,54 @@ class TelegramBotController:
             ]
         )
         return "\n".join(lines), {"inline_keyboard": rows}
+
+    async def _build_intent_detail_view_async(
+        self,
+        runner: Any,
+        intent_id: str,
+    ) -> Tuple[str, Dict[str, Any]]:
+        store = getattr(runner, "store", None)
+        rec = store.get_intent(intent_id) if store is not None else None
+        if rec is None:
+            return self._build_intent_detail_view(runner, intent_id)
+
+        positions, prices, _ = await self._fetch_live_positions_and_prices(
+            runner,
+            extra_symbols=[str(rec.intent.symbol)],
+        )
+        cur_px = prices.get(str(rec.intent.symbol), Decimal("0"))
+        matched_pos = None
+        for pos in positions:
+            if self._position_matches_intent(pos, rec):
+                matched_pos = pos
+                break
+        csize = _safe_decimal(getattr(matched_pos, "contract_size", 1)) if matched_pos else Decimal("1")
+        if matched_pos is not None and _safe_decimal(getattr(matched_pos, "mark_price", 0)) > Decimal("0"):
+            cur_px = _safe_decimal(matched_pos.mark_price)
+
+        tgt = _compute_intent_target_pnl(
+            rec,
+            qty=_safe_decimal(getattr(matched_pos, "contracts", 0)) if matched_pos is not None else None,
+            entry_px=_safe_decimal(getattr(matched_pos, "entry_price", 0)) if matched_pos is not None else None,
+            cur_px=cur_px if cur_px > Decimal("0") else None,
+            contract_size=csize,
+        )
+        upnl = tgt.get("unrealized_pnl")
+        if matched_pos is not None and getattr(matched_pos, "unrealized_pnl", None) is not None:
+            upnl = _safe_decimal(matched_pos.unrealized_pnl)
+
+        base_text, markup = self._build_intent_detail_view(runner, intent_id)
+        extra_lines: List[str] = []
+        if cur_px > Decimal("0"):
+            extra_lines.append(f"- 当前标记/最新价: {_fmt_price(cur_px)}")
+        if upnl is not None:
+            extra_lines.append(f"- 实时浮动损益: {_format_pnl_value(upnl)} USDT")
+        if tgt["is_planned"]:
+            extra_lines.append("- 目标损益预览 (按计划数量):")
+        else:
+            extra_lines.append("- 目标损益测算:")
+        self._append_target_pnl_lines(extra_lines, tgt, prefix="  ")
+        return base_text + "\n" + "\n".join(extra_lines), markup
 
     def _build_pnl_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
         stats = self._calc_pnl_stats(runner)
@@ -1038,12 +1492,63 @@ class TelegramBotController:
         markup = {
             "inline_keyboard": [
                 [
+                    {"text": "📈 实时仓位", "callback_data": "menu:live_positions"},
                     {"text": "🔄 刷新", "callback_data": "menu:pnl"},
                     {"text": "📱 主菜单", "callback_data": "menu:home"},
                 ]
             ]
         }
         return "\n".join(lines), markup
+
+    async def _build_pnl_view_async(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        base_text, markup = self._build_pnl_view(runner)
+        records = self._safe_list_non_terminal(runner)
+        active_intents = [
+            r
+            for r in records
+            if str(r.status) in ("active", "closing")
+            or (str(r.status) == "entering" and _safe_decimal(r.filled_qty) > Decimal("0"))
+        ]
+        positions, prices, _ = await self._fetch_live_positions_and_prices(
+            runner,
+            extra_symbols=[str(r.intent.symbol) for r in active_intents],
+        )
+        total_upnl = Decimal("0")
+        has_upnl = False
+        matched_ids: set[str] = set()
+        for pos in positions:
+            raw_upnl = getattr(pos, "unrealized_pnl", None)
+            if raw_upnl is not None:
+                total_upnl += _safe_decimal(raw_upnl)
+                has_upnl = True
+            else:
+                sym = str(getattr(pos, "symbol", ""))
+                mp = _safe_decimal(getattr(pos, "mark_price", 0)) or prices.get(sym, Decimal("0"))
+                ep = _safe_decimal(getattr(pos, "entry_price", 0))
+                qty = _safe_decimal(getattr(pos, "contracts", 0))
+                csize = _safe_decimal(getattr(pos, "contract_size", 1)) or Decimal("1")
+                if mp > Decimal("0") and ep > Decimal("0") and qty > Decimal("0"):
+                    total_upnl += _signed_pnl(str(getattr(pos, "side", "net")), ep, mp, qty, csize)
+                    has_upnl = True
+            for r in active_intents:
+                if r.intent_id not in matched_ids and self._position_matches_intent(pos, r):
+                    matched_ids.add(r.intent_id)
+                    break
+        for r in active_intents:
+            if r.intent_id in matched_ids:
+                continue
+            cur_px = prices.get(str(r.intent.symbol), Decimal("0"))
+            ep = _safe_decimal(r.avg_entry_price or r.intent.entry_price)
+            qty = _safe_decimal(r.filled_qty)
+            if cur_px > Decimal("0") and ep > Decimal("0") and qty > Decimal("0"):
+                total_upnl += _signed_pnl(str(r.intent.direction), ep, cur_px, qty)
+                has_upnl = True
+
+        if has_upnl:
+            lines = base_text.splitlines()
+            lines.insert(2, f"- 当前未实现(浮动)盈亏: {_format_pnl_value(total_upnl)} USDT (持仓数 {max(len(positions), len(active_intents))})")
+            return "\n".join(lines), markup
+        return base_text, markup
 
     @classmethod
     def _build_data_status_view(cls, runner: Any) -> Tuple[str, Dict[str, Any]]:
@@ -1128,9 +1633,10 @@ class TelegramBotController:
         text = (
             "🤖 exbot 控制指令与菜单说明:\n"
             "/menu - 打开交互式主控菜单\n"
+            "/livepos - 查看实时持仓、浮动损益与目标损益\n"
             "/status - 查看运行状态与止盈止损点位\n"
             "/positions - 查看与管理在途/持仓意图\n"
-            "/pnl - 查看已实现盈亏与风控配额\n"
+            "/pnl - 查看已实现与浮动盈亏及风控配额\n"
             "/reconcile - 立即执行一次对账巡检\n"
             "/pause - 手动暂停监控与新单\n"
             "/resume - 手动恢复运行\n"
@@ -1139,7 +1645,7 @@ class TelegramBotController:
             "/datastatus - 查看 SOXL/QQQ 数据归档状态\n"
             "/collect - 立即手动执行一次数据归集\n"
             "/cancel <intent_id> - 撤销指定意图挂单\n"
-            "/exit <intent_id> - 市价强平指定活跃意图\n"
+            "/exit <intent_id> - 限价平仓指定活跃意图\n"
             "/panic - 暂停并全撤/强平所有在途意图（需二次确认）\n"
             "/help - 显示帮助"
         )
@@ -1194,7 +1700,11 @@ class TelegramBotController:
                 if status_val in ("active", "closing") or (
                     status_val == "entering" and _safe_decimal(rec.filled_qty) > Decimal("0")
                 ):
-                    await runner.force_exit_intent(rec.intent_id, reason="telegram_panic")
+                    await runner.force_exit_intent(
+                        rec.intent_id,
+                        reason="telegram_panic",
+                        emergency=True,
+                    )
                     exited += 1
                 else:
                     await runner.cancel_intent(rec.intent_id)
@@ -1288,12 +1798,12 @@ class TelegramBotController:
                     ]
                 },
             )
-        reply = f"⚠️ 确认市价强平意图 {intent_id} 并关闭吗？"
+        reply = f"⚠️ 确认限价平仓意图 {intent_id} 并关闭吗？"
         markup = {
             "inline_keyboard": [
                 [
                     {
-                        "text": "🏁 确认市价强平",
+                        "text": "🏁 确认限价平仓",
                         "callback_data": self._encode_intent_cb("ied", intent_id),
                     },
                     {
@@ -1348,12 +1858,16 @@ class TelegramBotController:
             reply, markup = self._build_status_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
+        if cmd in ("/livepos", "/pos"):
+            reply, markup = await self._build_live_positions_view_async(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
         if cmd in ("/positions", "/intents"):
             reply, markup = self._build_positions_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/pnl":
-            reply, markup = self._build_pnl_view(runner)
+            reply, markup = await self._build_pnl_view_async(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/reconcile":
@@ -1485,6 +1999,9 @@ class TelegramBotController:
         elif data == "menu:status":
             reply, markup = self._build_status_view(runner)
             cb_notice = "状态已刷新"
+        elif data == "menu:live_positions":
+            reply, markup = await self._build_live_positions_view_async(runner)
+            cb_notice = "实时仓位已刷新"
         elif data == "menu:positions":
             reply, markup = self._build_positions_view(runner, page=0)
             cb_notice = "列表已刷新"
@@ -1496,7 +2013,7 @@ class TelegramBotController:
             reply, markup = self._build_positions_view(runner, page=page)
             cb_notice = f"第 {page + 1} 页"
         elif data == "menu:pnl":
-            reply, markup = self._build_pnl_view(runner)
+            reply, markup = await self._build_pnl_view_async(runner)
             cb_notice = "盈亏统计已刷新"
         elif data == "menu:reconcile":
             reply, markup = await self._run_reconcile_view(runner)
@@ -1569,7 +2086,7 @@ class TelegramBotController:
             cb_notice = "🛑 已执行紧急清理"
         elif data.startswith("iv:"):
             intent_id = self._resolve_intent_cb(data[3:], runner)
-            reply, markup = self._build_intent_detail_view(runner, intent_id)
+            reply, markup = await self._build_intent_detail_view_async(runner, intent_id)
             cb_notice = "意图详情"
         elif data.startswith("ica:"):
             intent_id = self._resolve_intent_cb(data[4:], runner)
@@ -1599,9 +2116,13 @@ class TelegramBotController:
         elif data.startswith("ied:"):
             intent_id = self._resolve_intent_cb(data[4:], runner)
             try:
-                rec = await runner.force_exit_intent(intent_id, reason="telegram_manual_exit")
+                rec = await runner.force_exit_intent(
+                    intent_id,
+                    reason="telegram_manual_exit",
+                    emergency=False,
+                )
                 reply = (
-                    f"🏁 已市价强平意图: {rec.intent_id} "
+                    f"🏁 已限价平仓意图: {rec.intent_id} "
                     f"(status={rec.status}, pnl={_format_pnl_value(rec.realized_pnl)})"
                 )
                 cb_notice = "强平完成"

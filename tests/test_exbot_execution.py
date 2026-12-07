@@ -177,7 +177,8 @@ async def test_runner_bracket_reconcile_tp1_breakeven_and_stop_fill(tmp_path: Pa
     assert rec2.stop_order_id is not None
     assert rec2.stop_order_id != old_sl_id
     new_sl_ord = await backend.fetch_order(rec2.stop_order_id, intent.symbol)
-    assert new_sl_ord.price == Decimal("30.04")  # 30.00 * 1.0012 = 30.036 -> 30.04
+    assert new_sl_ord.stop_price == Decimal("30.04")  # 30.00 * 1.0012 = 30.036 -> 30.04
+    assert new_sl_ord.price == Decimal("29.97")  # floor(30.04 * (1 - 0.002), 0.01)
     assert new_sl_ord.amount == Decimal("50.00")
 
     # Simulate Stop-Market fill -> cancels TP2 and closes intent
@@ -236,7 +237,7 @@ def test_cli_check_plan_run_status_and_safety(tmp_path: Path, capsys: pytest.Cap
     rc = cli_main(["plan", "--intent", str(intent_path), "--ts-ms", ts_mid, "--json"])
     assert rc == 0
     out_plan = json.loads(capsys.readouterr().out)
-    assert out_plan["stop_loss_order"]["order_type"] == "stop_market"
+    assert out_plan["stop_loss_order"]["order_type"] == "stop_limit"
 
     # 3. run --json (dry-run)
     rc = cli_main([
@@ -1052,7 +1053,7 @@ async def test_submit_intent_rollback_on_mid_submit_failure(tmp_path: Path) -> N
             avg_price=Decimal("30.00"),
         )
     )
-    mock_adapter.create_stop_market_order = AsyncMock(side_effect=RuntimeError("SL rejected"))
+    mock_adapter.create_stop_limit_order = AsyncMock(side_effect=RuntimeError("SL rejected"))
     mock_adapter.create_market_order = AsyncMock(
         return_value=OrderResult(
             id="ex-emg-1",
@@ -1643,7 +1644,7 @@ async def test_runner_update_trailing_stop_short_and_failure_safety(tmp_path: Pa
     )
     mock_adapter = MagicMock()
     mock_adapter.fetch_order = AsyncMock(return_value=old_sl_ord)
-    mock_adapter.create_stop_market_order = AsyncMock(side_effect=RuntimeError("binance 503"))
+    mock_adapter.create_stop_limit_order = AsyncMock(side_effect=RuntimeError("binance 503"))
     mock_adapter.cancel_order = AsyncMock()
     live_runner = ExecutionRunner(
         policy=_policy(allow_live=True),
@@ -1671,7 +1672,7 @@ async def test_runner_update_trailing_stop_short_and_failure_safety(tmp_path: Pa
         filled=Decimal("0"),
         remaining=Decimal("5.00"),
     )
-    mock_adapter.create_stop_market_order = AsyncMock(return_value=new_sl_ord)
+    mock_adapter.create_stop_limit_order = AsyncMock(return_value=new_sl_ord)
     mock_adapter.cancel_order = AsyncMock(side_effect=RuntimeError("cancel timeout"))
     rec_after = await live_runner.update_trailing_stop(
         "trail-fail-001", reference_price=Decimal("33.00"), atr=Decimal("1.00"), precision=_soxl_precision(), ts_ms=ts_mid
@@ -2326,3 +2327,1155 @@ async def test_adapter_backend_ioc_propagates_time_in_force_to_binance_params() 
     )
     params_gtc = adapter._order_params(req_gtc, post_only=False)
     assert params_gtc["timeInForce"] == "GTC"
+
+
+@pytest.mark.asyncio
+async def test_maker_limit_chase_forward_and_clamped_by_slippage_and_risk(tmp_path: Path) -> None:
+    """Maker 挂单在价格单边加速远离时向前追价，且受最大滑点、几何与风险预算约束，不反向追价。"""
+    from exexec.models import OrderResult, OrderStatus, Ticker
+
+    class _BidAskDryBackend(DryRunBackend):
+        def __init__(self) -> None:
+            super().__init__(fill_entries_immediately=False)
+            self.bid_ask: dict[str, tuple[Decimal, Decimal]] = {}
+
+        def set_bid_ask(self, symbol: str, bid: Decimal, ask: Decimal) -> None:
+            self.bid_ask[symbol] = (bid, ask)
+            self.simulated_prices[symbol] = (bid + ask) / Decimal("2")
+
+        async def fetch_ticker(self, symbol: str) -> Ticker:
+            bid, ask = self.bid_ask[symbol]
+            return Ticker(
+                symbol=symbol,
+                last=(bid + ask) / Decimal("2"),
+                bid=bid,
+                ask=ask,
+                timestamp=1_700_000_000_000,
+            )
+
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("2.00"),
+        max_daily_loss_quote=Decimal("5.00"),
+        max_open_positions=2,
+        max_leverage=Decimal("2.0"),
+        allow_live=False,
+    )
+    prec = _soxl_precision()
+    store = IntentStore(tmp_path / "chase_forward.sqlite")
+    backend = _BidAskDryBackend()
+    cfg = RunnerConfig(
+        chase_enabled=True,
+        chase_interval_sec=5.0,
+        chase_max_slippage_pct=Decimal("0.01"),  # 1% max chase above 40.00 -> 40.40
+        chase_max_reprices=5,
+        chase_min_step_ticks=1,
+    )
+    runner = ExecutionRunner(policy=policy, store=store, backend=backend, config=cfg)
+
+    intent = TradeIntent(
+        intent_id="chase-long-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("40.00"),
+        stop_loss=Decimal("38.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("44.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("1.00"),
+        max_notional_quote=Decimal("30.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    rec = await runner.submit_intent(
+        intent,
+        precision=prec,
+        reference_price=Decimal("40.00"),
+        ts_ms=1_700_000_000_000,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    orig_oid = rec.entry_order_id
+    assert orig_oid is not None
+
+    # 1) 盘口下跌（39.80 / 39.81）：绝不反向追价
+    backend.set_bid_ask("SOXL/USDT:USDT", Decimal("39.80"), Decimal("39.81"))
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_010_000,
+    )
+    rec1 = store.get_intent("chase-long-001")
+    assert rec1 is not None
+    assert rec1.entry_order_id == orig_oid
+
+    # 2) 盘口上涨至 40.20 / 40.25（spread > 1 tick）：应追价至 min(bid+tick, ask-tick) = 40.21，保持 post_only=True
+    backend.set_bid_ask("SOXL/USDT:USDT", Decimal("40.20"), Decimal("40.25"))
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_020_000,
+    )
+    rec2 = store.get_intent("chase-long-001")
+    assert rec2 is not None
+    assert rec2.entry_order_id != orig_oid
+    assert "," not in (rec2.entry_order_id or "")
+    old_ord = await backend.fetch_order(orig_oid, "SOXL/USDT:USDT")
+    assert old_ord.status == OrderStatus.CANCELED
+    chased_ord = await backend.fetch_order(rec2.entry_order_id, "SOXL/USDT:USDT")
+    assert chased_ord.price == Decimal("40.21")
+    assert backend.placed_log[-1].post_only is True
+    # 止损距离变宽 (40.21 - 38.00 = 2.21)，数量按 risk_budget=1.00 重算缩减至 floor(1/2.21, 0.01) = 0.45
+    assert chased_ord.amount == Decimal("0.45")
+
+    # 3) 盘口继续暴涨至 41.00 / 41.01（超过 1% 最大追价上限 40.40）：应封顶追到 40.40 后停止
+    backend.set_bid_ask("SOXL/USDT:USDT", Decimal("41.00"), Decimal("41.01"))
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_030_000,
+    )
+    rec3 = store.get_intent("chase-long-001")
+    assert rec3 is not None
+    capped_ord = await backend.fetch_order(rec3.entry_order_id, "SOXL/USDT:USDT")
+    assert capped_ord.price == Decimal("40.40")
+
+    # 下一轮不再继续追价
+    oid_at_cap = rec3.entry_order_id
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_040_000,
+    )
+    assert store.get_intent("chase-long-001").entry_order_id == oid_at_cap
+    events = store.list_events("chase-long-001")
+    chased_events = [e for e in events if e["event_type"] == "entry_chased"]
+    assert len(chased_events) == 2
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_maker_limit_chase_short_interval_max_reprices_and_partial_race(tmp_path: Path) -> None:
+    """做空追价、间隔节流、最大改单次数与撤单瞬间部分成交竞态保护。"""
+    from exexec.models import OrderResult, OrderStatus, Ticker
+
+    class _RaceDryBackend(DryRunBackend):
+        def __init__(self) -> None:
+            super().__init__(fill_entries_immediately=False)
+            self.bid_ask: dict[str, tuple[Decimal, Decimal]] = {}
+            self.partial_fill_on_cancel_id: Optional[str] = None
+            self.partial_fill_qty: Decimal = Decimal("0")
+
+        def set_bid_ask(self, symbol: str, bid: Decimal, ask: Decimal) -> None:
+            self.bid_ask[symbol] = (bid, ask)
+            self.simulated_prices[symbol] = (bid + ask) / Decimal("2")
+
+        async def fetch_ticker(self, symbol: str) -> Ticker:
+            bid, ask = self.bid_ask[symbol]
+            return Ticker(symbol=symbol, last=bid, bid=bid, ask=ask, timestamp=1_700_000_000_000)
+
+        async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
+            if self.partial_fill_on_cancel_id == order_id:
+                cur = self.orders[order_id]
+                pf = self.partial_fill_qty
+                res = OrderResult(
+                    id=cur.id,
+                    client_id=cur.client_id,
+                    status=OrderStatus.CANCELED,
+                    side=cur.side,
+                    price=cur.price,
+                    amount=cur.amount,
+                    filled=pf,
+                    remaining=Decimal("0"),
+                    avg_price=cur.price,
+                    timestamp=cur.timestamp,
+                )
+                self.orders[order_id] = res
+                self.partial_fill_on_cancel_id = None
+                return res
+            return await super().cancel_order(order_id, symbol)
+
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("2.00"),
+        max_daily_loss_quote=Decimal("5.00"),
+        max_open_positions=2,
+        max_leverage=Decimal("2.0"),
+        allow_live=False,
+    )
+    prec = _soxl_precision()
+    store = IntentStore(tmp_path / "chase_short_race.sqlite")
+    backend = _RaceDryBackend()
+    cfg = RunnerConfig(
+        chase_enabled=True,
+        chase_interval_sec=10.0,
+        chase_max_slippage_pct=Decimal("0.02"),
+        chase_max_reprices=2,
+    )
+    runner = ExecutionRunner(policy=policy, store=store, backend=backend, config=cfg)
+
+    intent = TradeIntent(
+        intent_id="chase-short-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.SHORT,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("40.00"),
+        stop_loss=Decimal("42.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("36.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("1.00"),
+        max_notional_quote=Decimal("30.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    rec = await runner.submit_intent(
+        intent,
+        precision=prec,
+        reference_price=Decimal("40.00"),
+        ts_ms=1_700_000_000_000,
+    )
+    oid0 = rec.entry_order_id
+    assert oid0 is not None
+
+    # 1) 盘口跌至 39.80 / 39.81 -> 做空追价至 39.81
+    backend.set_bid_ask("SOXL/USDT:USDT", Decimal("39.80"), Decimal("39.81"))
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_010_000,
+    )
+    oid1 = store.get_intent("chase-short-001").entry_order_id
+    assert oid1 != oid0
+    assert (await backend.fetch_order(oid1, "SOXL/USDT:USDT")).price == Decimal("39.81")
+
+    # 2) 间隔不足 10s（+5s）-> 节流不追价
+    backend.set_bid_ask("SOXL/USDT:USDT", Decimal("39.60"), Decimal("39.61"))
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_015_000,
+    )
+    assert store.get_intent("chase-short-001").entry_order_id == oid1
+
+    # 3) 间隔满足（+10s），且模拟撤单瞬间成交 0.20 股
+    backend.partial_fill_on_cancel_id = oid1
+    backend.partial_fill_qty = Decimal("0.20")
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_020_000,
+    )
+    rec_after = store.get_intent("chase-short-001")
+    assert rec_after is not None
+    assert rec_after.status == IntentStatus.ACTIVE
+    assert rec_after.stop_order_id is not None
+    assert len(rec_after.tp_order_ids) == 1
+    assert Decimal(rec_after.filled_qty) == Decimal("0.20")
+    # 保留部分成交的 oid1 + 新追价挂单 oid2
+    ids_after = rec_after.entry_order_id.split(",")
+    assert len(ids_after) == 2 and ids_after[0] == oid1
+    rem_ord = await backend.fetch_order(ids_after[1], "SOXL/USDT:USDT")
+    assert rem_ord.price == Decimal("39.61")
+    assert rem_ord.amount < Decimal("0.50")
+    events = store.list_events("chase-short-001")
+    assert any(e["event_type"] == "entry_filled" for e in events)
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_maker_limit_chase_taker_fallback_and_twap_risk_cap(tmp_path: Path) -> None:
+    """达到 chase_max_reprices 时 fallback_to_taker 跨盘口成交并挂载止盈止损；TWAP_CHASE 多分片受总风险预算约束。"""
+    from exexec.models import OrderResult, OrderStatus, Ticker
+
+    class _TakerFallbackDryBackend(DryRunBackend):
+        def __init__(self) -> None:
+            super().__init__(fill_entries_immediately=False)
+            self.bid_ask: dict[str, tuple[Decimal, Decimal]] = {}
+
+        def set_bid_ask(self, symbol: str, bid: Decimal, ask: Decimal) -> None:
+            self.bid_ask[symbol] = (bid, ask)
+            self.simulated_prices[symbol] = (bid + ask) / Decimal("2")
+
+        async def fetch_ticker(self, symbol: str) -> Ticker:
+            bid, ask = self.bid_ask[symbol]
+            return Ticker(symbol=symbol, last=ask, bid=bid, ask=ask, timestamp=1_700_000_000_000)
+
+        async def place_order(self, order: PlannedOrder) -> OrderResult:
+            res = await super().place_order(order)
+            if order.role == "entry" and not order.post_only:
+                _, ask = self.bid_ask[order.symbol]
+                if order.price is not None and order.price >= ask:
+                    return self.simulate_fill(res.id, fill_price=ask)
+            return res
+
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("2.00"),
+        max_daily_loss_quote=Decimal("5.00"),
+        max_open_positions=2,
+        max_leverage=Decimal("2.0"),
+        allow_live=False,
+    )
+    prec = _soxl_precision()
+    store = IntentStore(tmp_path / "chase_taker_twap.sqlite")
+    backend = _TakerFallbackDryBackend()
+    cfg = RunnerConfig(
+        twap_slices=3,
+        chase_enabled=True,
+        chase_interval_sec=5.0,
+        chase_max_slippage_pct=Decimal("0.02"),
+        chase_max_reprices=2,
+        chase_fallback_to_taker=True,
+    )
+    runner = ExecutionRunner(policy=policy, store=store, backend=backend, config=cfg)
+
+    # 1) BRACKET 到达 chase_max_reprices=2 时应跨盘口以 ask 价 post_only=False 成交并挂载 SL+TP
+    intent_b = TradeIntent(
+        intent_id="chase-fb-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("40.00"),
+        stop_loss=Decimal("38.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("44.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("1.00"),
+        max_notional_quote=Decimal("30.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    await runner.submit_intent(
+        intent_b, precision=prec, reference_price=Decimal("40.00"), ts_ms=1_700_000_000_000
+    )
+    backend.set_bid_ask("SOXL/USDT:USDT", Decimal("40.20"), Decimal("40.21"))
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_010_000,
+    )
+    rec_1 = store.get_intent("chase-fb-001")
+    assert rec_1 is not None and rec_1.status == IntentStatus.ENTERING
+
+    # 第 2 次追价达到 chase_max_reprices=2，退化为 taker 价 40.21 (ask) 且 post_only=False
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_020_000,
+    )
+    rec_2 = store.get_intent("chase-fb-001")
+    assert rec_2 is not None
+    assert rec_2.status == IntentStatus.ACTIVE
+    assert rec_2.stop_order_id is not None
+    assert len(rec_2.tp_order_ids) == 1
+    assert Decimal(rec_2.avg_entry_price) == Decimal("40.21")
+
+    # 2) TWAP_CHASE 多分片（3 笔）在 1 轮追价中仅消耗 1 次 chase_count，且总仓位受 risk_budget 约束
+    intent_t = TradeIntent(
+        intent_id="chase-twap-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.TWAP_CHASE,
+        entry_price=Decimal("40.00"),
+        stop_loss=Decimal("38.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("44.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("2.00"),
+        max_notional_quote=Decimal("50.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    rec_t0 = await runner.submit_intent(
+        intent_t, precision=prec, reference_price=Decimal("40.00"), ts_ms=1_700_000_030_000
+    )
+    assert len((rec_t0.entry_order_id or "").split(",")) == 3
+
+    backend.set_bid_ask("SOXL/USDT:USDT", Decimal("40.50"), Decimal("40.55"))
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_040_000,
+    )
+    rec_t1 = store.get_intent("chase-twap-001")
+    assert rec_t1 is not None
+    t1_ids = (rec_t1.entry_order_id or "").split(",")
+    total_qty = Decimal("0")
+    for oid in t1_ids:
+        o = await backend.fetch_order(oid, "SOXL/USDT:USDT")
+        assert o.price == Decimal("40.51")
+        total_qty += o.amount
+    # target_px=40.51, stop_loss=38.00 -> stop_dist=2.51 -> max_total_allowed = floor(2/2.51, 0.01) = 0.79
+    assert total_qty <= Decimal("0.79")
+    assert runner._chase_counts["chase-twap-001"] == 1
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_maker_limit_chase_recovers_from_cancel_then_place_failure(tmp_path: Path) -> None:
+    """撤单成功但新挂单短暂失败时，下一轮自动恢复挂单，不留下无挂单僵尸 ENTERING 意图。"""
+    from exexec.exchanges.base import GridOrderRejected
+    from exexec.models import OrderResult, Ticker
+
+    class _FailOncePlaceBackend(DryRunBackend):
+        def __init__(self) -> None:
+            super().__init__(fill_entries_immediately=False)
+            self.fail_next_chase_place = False
+            self.bid_ask: dict[str, tuple[Decimal, Decimal]] = {
+                "SOXL/USDT:USDT": (Decimal("40.00"), Decimal("40.01"))
+            }
+
+        async def fetch_ticker(self, symbol: str) -> Ticker:
+            bid, ask = self.bid_ask[symbol]
+            return Ticker(symbol=symbol, last=bid, bid=bid, ask=ask, timestamp=1_700_000_000_000)
+
+        async def place_order(self, order: PlannedOrder) -> OrderResult:
+            if self.fail_next_chase_place and order.role == "entry":
+                self.fail_next_chase_place = False
+                raise RuntimeError("transient network error")
+            return await super().place_order(order)
+
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("2.00"),
+        max_daily_loss_quote=Decimal("5.00"),
+        max_open_positions=2,
+        max_leverage=Decimal("2.0"),
+        allow_live=False,
+    )
+    prec = _soxl_precision()
+    store = IntentStore(tmp_path / "chase_recover.sqlite")
+    backend = _FailOncePlaceBackend()
+    runner = ExecutionRunner(
+        policy=policy,
+        store=store,
+        backend=backend,
+        config=RunnerConfig(chase_enabled=True, chase_interval_sec=5.0, chase_max_reprices=3),
+    )
+    intent = TradeIntent(
+        intent_id="chase-rec-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("40.00"),
+        stop_loss=Decimal("38.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("44.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("1.00"),
+        max_notional_quote=Decimal("30.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    await runner.submit_intent(
+        intent, precision=prec, reference_price=Decimal("40.00"), ts_ms=1_700_000_000_000
+    )
+
+    backend.bid_ask["SOXL/USDT:USDT"] = (Decimal("40.15"), Decimal("40.16"))
+    backend.fail_next_chase_place = True
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_010_000,
+    )
+    rec_failed = store.get_intent("chase-rec-001")
+    assert rec_failed is not None
+    assert rec_failed.status == IntentStatus.ENTERING
+    assert rec_failed.entry_order_id is None
+
+    # 下一轮应自动恢复挂单
+    await runner.run_loop(
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+        now_ms_fn=lambda: 1_700_000_020_000,
+    )
+    rec_recovered = store.get_intent("chase-rec-001")
+    assert rec_recovered is not None
+    assert rec_recovered.entry_order_id is not None
+    ord_rec = await backend.fetch_order(rec_recovered.entry_order_id, "SOXL/USDT:USDT")
+    assert ord_rec.price == Decimal("40.15")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_post_only_rejection_retry_in_submit_intent(tmp_path: Path) -> None:
+    """submit_intent 首次 Post-Only 被拒时，按最新盘口重算 Maker 价重试成功。"""
+    from exexec.exchanges.base import GridOrderRejected
+    from exexec.models import OrderResult, OrderStatus, Ticker
+
+    class _PostOnlyRejectOnceBackend(DryRunBackend):
+        def __init__(self) -> None:
+            super().__init__(fill_entries_immediately=False)
+            self.attempts = 0
+
+        async def fetch_ticker(self, symbol: str) -> Ticker:
+            return Ticker(
+                symbol=symbol,
+                last=Decimal("39.95"),
+                bid=Decimal("39.94"),
+                ask=Decimal("39.95"),
+                timestamp=1_700_000_000_000,
+            )
+
+        async def place_order(self, order: PlannedOrder) -> OrderResult:
+            self.attempts += 1
+            if self.attempts == 1 and order.post_only:
+                raise GridOrderRejected(
+                    "binance",
+                    "create_order",
+                    "GTX post-only rejected",
+                    payload={"reason": "post_only"},
+                )
+            return await super().place_order(order)
+
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("2.00"),
+        max_daily_loss_quote=Decimal("5.00"),
+        max_open_positions=2,
+        max_leverage=Decimal("2.0"),
+        allow_live=False,
+    )
+    prec = _soxl_precision()
+    store = IntentStore(tmp_path / "post_only_retry.sqlite")
+    backend = _PostOnlyRejectOnceBackend()
+    runner = ExecutionRunner(policy=policy, store=store, backend=backend)
+
+    intent = TradeIntent(
+        intent_id="po-retry-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("40.00"),
+        stop_loss=Decimal("38.00"),
+        take_profits=(TakeProfitTarget(price=Decimal("44.00"), ratio=Decimal("1.0")),),
+        risk_budget_quote=Decimal("1.00"),
+        max_notional_quote=Decimal("30.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    rec = await runner.submit_intent(
+        intent,
+        precision=prec,
+        reference_price=Decimal("40.00"),
+        ts_ms=1_700_000_000_000,
+    )
+    assert rec.status == IntentStatus.ENTERING
+    assert backend.attempts == 2
+    placed = await backend.fetch_order(rec.entry_order_id, "SOXL/USDT:USDT")
+    assert placed.price == Decimal("39.94")
+    events = store.list_events("po-retry-001")
+    assert any(e["event_type"] == "entry_post_only_repriced" for e in events)
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from exbot.runner import AdapterBackend, PlannedOrder
+    from exexec.config import ExchangeConfig
+    from exexec.exchanges.base import Secrets
+    from exexec.exchanges.binance import BinanceAdapter
+    from exexec.exchanges.okx import OkxAdapter
+    from exexec.models import MarginMode, OrderResult, OrderStatus, Side
+
+    with pytest.raises(ValueError, match="stop_limit_slippage_pct"):
+        RunnerConfig(stop_limit_slippage_pct=Decimal("-0.001"))
+
+    # 1. BinanceAdapter.create_stop_limit_order (contract -> STOP, spot/margin -> STOP_LOSS_LIMIT)
+    bn_cfg = ExchangeConfig(name="binance", sandbox=True)
+    bn = BinanceAdapter(bn_cfg, Secrets("k", "s"), sandbox=True)
+    bn._margin_mode = MarginMode.CROSS
+    bn._markets_loaded = True
+    bn._precision_cache["SOXL/USDT:USDT"] = _soxl_precision()
+    bn._precision_cache["BTC/USDT"] = _soxl_precision()
+    bn._ex = MagicMock()
+    bn._ex.market = MagicMock(
+        side_effect=lambda sym: (
+            {"id": "SOXLUSDT", "swap": True, "contract": True}
+            if ":" in sym
+            else {"id": "BTCUSDT", "spot": True, "contract": False}
+        )
+    )
+    bn._ex.create_order = AsyncMock(
+        return_value={
+            "id": "bn-sl-lim-1",
+            "clientOrderId": "cid-sl-1",
+            "status": "open",
+            "side": "sell",
+            "price": "27.44",
+            "stopPrice": "27.50",
+            "amount": "10.00",
+            "filled": "0",
+            "remaining": "10.00",
+            "timestamp": 1_700_000_000_000,
+        }
+    )
+    backend_bn = AdapterBackend(bn)
+    sl_res = await backend_bn.place_order(
+        PlannedOrder(
+            role="stop_loss",
+            symbol="SOXL/USDT:USDT",
+            side=Side.SELL,
+            order_type="stop_limit",
+            qty=Decimal("10.00"),
+            price=Decimal("27.44"),
+            stop_price=Decimal("27.50"),
+            reduce_only=True,
+            margin=True,
+            client_id="cid-sl-1",
+        )
+    )
+    assert sl_res.id == "bn-sl-lim-1"
+    bn_args = bn._ex.create_order.call_args[0]
+    assert bn_args[1] == "STOP"
+    assert bn_args[4] == "27.44"
+    assert bn_args[5]["stopPrice"] == "27.50"
+    assert bn_args[5]["timeInForce"] == "GTC"
+    assert bn_args[5]["reduceOnly"] is True
+
+    await bn.create_stop_limit_order(
+        "BTC/USDT",
+        Side.SELL,
+        Decimal("1.00"),
+        Decimal("27.44"),
+        Decimal("27.50"),
+        reduce_only=False,
+        margin=False,
+    )
+    bn_spot_args = bn._ex.create_order.call_args[0]
+    assert bn_spot_args[1] == "STOP_LOSS_LIMIT"
+    assert bn_spot_args[4] == "27.44"
+    assert bn_spot_args[5]["stopPrice"] == "27.50"
+
+    # 2. OkxAdapter.create_stop_limit_order (limit + triggerPrice)
+    okx_cfg = ExchangeConfig(name="okx", sandbox=True)
+    okx = OkxAdapter(okx_cfg, Secrets("k", "s", "p"), sandbox=True)
+    okx._margin_mode = MarginMode.CROSS
+    okx._markets_loaded = True
+    okx._precision_cache["SOXL/USDT:USDT"] = _soxl_precision()
+    okx._ex = MagicMock()
+    okx._ex.market = MagicMock(return_value={"id": "SOXL-USDT-SWAP", "swap": True, "contract": True})
+    okx._ex.create_order = AsyncMock(
+        return_value={
+            "id": "okx-sl-lim-1",
+            "clientOrderId": "cid-okx-1",
+            "status": "open",
+            "side": "sell",
+            "price": "27.44",
+            "triggerPrice": "27.50",
+            "amount": "10.00",
+            "filled": "0",
+            "remaining": "10.00",
+            "timestamp": 1_700_000_000_000,
+        }
+    )
+    okx_res = await okx.create_stop_limit_order(
+        "SOXL/USDT:USDT",
+        Side.SELL,
+        Decimal("10.00"),
+        Decimal("27.44"),
+        Decimal("27.50"),
+        reduce_only=True,
+        margin=True,
+        client_id="cid-okx-1",
+    )
+    assert okx_res.id == "okx-sl-lim-1"
+    okx_args = okx._ex.create_order.call_args[0]
+    assert okx_args[1] == "limit"
+    assert okx_args[4] == "27.44"
+    assert okx_args[5]["triggerPrice"] == "27.50"
+
+    # 3. Non-emergency force_exit_intent uses limit order; if OPEN in live, keeps SL intact & enters CLOSING
+    store = IntentStore(tmp_path / "exit_limit_vs_market.sqlite")
+    from exbot.store import IntentRecord
+    from exexec.models import Ticker
+
+    live_intent = _sample_soxl_intent(intent_id="exit-lim-001", dry_run=False)
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="exit-lim-001",
+            status=IntentStatus.ACTIVE,
+            intent=live_intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.85",
+            entry_order_id="e-1",
+            stop_order_id="sl-1",
+            tp_order_ids=[],
+            filled_qty="10.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    e_closed = OrderResult(
+        id="e-1",
+        client_id="c-e1",
+        status=OrderStatus.CLOSED,
+        side=Side.BUY,
+        price=Decimal("30.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.00"),
+    )
+    sl_open = OrderResult(
+        id="sl-1",
+        client_id="c-sl",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=Decimal("27.44"),
+        stop_price=Decimal("27.50"),
+        amount=Decimal("10.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("10.00"),
+    )
+    exit_lim_open = OrderResult(
+        id="lim-exit-1",
+        client_id="c-lim-exit",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=Decimal("31.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("10.00"),
+    )
+    exit_lim_closed = OrderResult(
+        id="lim-exit-1",
+        client_id="c-lim-exit",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=Decimal("31.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("31.00"),
+    )
+
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_ticker = AsyncMock(
+        return_value=Ticker(symbol="SOXL/USDT:USDT", last=Decimal("31.00"), bid=Decimal("31.00"), ask=Decimal("31.01"))
+    )
+    mock_adapter.fetch_order = AsyncMock(
+        side_effect=lambda oid, _sym: e_closed if oid == "e-1" else (sl_open if oid == "sl-1" else exit_lim_open)
+    )
+    mock_adapter.create_order = AsyncMock(return_value=exit_lim_open)
+    mock_adapter.create_market_order = AsyncMock()
+    mock_adapter.cancel_order = AsyncMock()
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+    rec_closing = await runner.force_exit_intent("exit-lim-001", reason="max_hold_exceeded", emergency=False)
+    assert rec_closing.status == IntentStatus.CLOSING
+    assert rec_closing.tp_order_ids == ["lim-exit-1"]
+    mock_adapter.create_order.assert_awaited_once()
+    req_sent = mock_adapter.create_order.call_args[0][0]
+    assert req_sent.reduce_only is True
+    assert req_sent.price == Decimal("31.00")
+    mock_adapter.create_market_order.assert_not_called()
+    mock_adapter.cancel_order.assert_not_called()
+
+    # Once the limit exit order fills, reconcile_intent cancels SL and closes intent
+    mock_adapter.fetch_order = AsyncMock(
+        side_effect=lambda oid, _sym: e_closed if oid == "e-1" else (sl_open if oid == "sl-1" else exit_lim_closed)
+    )
+    rec_closed = await runner.reconcile_intent("exit-lim-001", precision=_soxl_precision())
+    assert rec_closed.status == IntentStatus.CLOSED
+    assert Decimal(rec_closed.realized_pnl) == Decimal("10.0000")
+    mock_adapter.cancel_order.assert_awaited_once_with("sl-1", "SOXL/USDT:USDT")
+
+    # 4. Emergency force_exit_intent uses market order
+    emg_intent = _sample_soxl_intent(intent_id="exit-emg-001", dry_run=False)
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="exit-emg-001",
+            status=IntentStatus.ACTIVE,
+            intent=emg_intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.85",
+            entry_order_id="e-1",
+            stop_order_id="sl-1",
+            tp_order_ids=[],
+            filled_qty="10.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    mock_adapter.create_order.reset_mock()
+    mock_adapter.cancel_order.reset_mock()
+    mock_adapter.fetch_order = AsyncMock(
+        side_effect=lambda oid, _sym: e_closed if oid == "e-1" else sl_open
+    )
+    mock_adapter.create_market_order = AsyncMock(
+        return_value=OrderResult(
+            id="mkt-emg-1",
+            client_id="c-mkt",
+            status=OrderStatus.CLOSED,
+            side=Side.SELL,
+            price=Decimal("30.50"),
+            amount=Decimal("10.00"),
+            filled=Decimal("10.00"),
+            remaining=Decimal("0"),
+            avg_price=Decimal("30.50"),
+        )
+    )
+    rec_emg = await runner.force_exit_intent("exit-emg-001", reason="kill_switch_triggered", emergency=True)
+    assert rec_emg.status == IntentStatus.CLOSED
+    mock_adapter.create_market_order.assert_awaited_once()
+    mock_adapter.create_order.assert_not_called()
+    mock_adapter.cancel_order.assert_awaited_once_with("sl-1", "SOXL/USDT:USDT")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_preserves_partial_tp_pnl_and_skips_retrigger_until_kill_switch(tmp_path: Path) -> None:
+    """部分 TP 已成交后再非紧急限价退出进入 CLOSING：保留已成交 TP 盈亏、不重复撤挂、kill_switch 可打断。"""
+    from dataclasses import replace as dc_replace
+    from unittest.mock import AsyncMock, MagicMock
+    from exbot.runner import AdapterBackend
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, OrderStatus, Side, Ticker
+
+    store = IntentStore(tmp_path / "closing_partial_tp.sqlite")
+    intent = dc_replace(
+        _sample_soxl_intent(intent_id="closing-tp-001", dry_run=False),
+        macro_regime="risk_on",
+    )
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="closing-tp-001",
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.85",
+            entry_order_id="e-1",
+            stop_order_id="sl-1",
+            tp_order_ids=["tp-1", "tp-2"],
+            filled_qty="10.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+
+    e_closed = OrderResult(
+        id="e-1",
+        client_id="c-e1",
+        status=OrderStatus.CLOSED,
+        side=Side.BUY,
+        price=Decimal("30.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.00"),
+    )
+    sl_open = OrderResult(
+        id="sl-1",
+        client_id="c-sl",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=Decimal("27.44"),
+        stop_price=Decimal("27.50"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("5.00"),
+    )
+    tp1_closed = OrderResult(
+        id="tp-1",
+        client_id="c-tp1",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=Decimal("32.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("5.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("32.00"),
+    )
+    tp2_open = OrderResult(
+        id="tp-2",
+        client_id="c-tp2",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=Decimal("35.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("5.00"),
+    )
+    tp2_canceled = OrderResult(
+        id="tp-2",
+        client_id="c-tp2",
+        status=OrderStatus.CANCELED,
+        side=Side.SELL,
+        price=Decimal("35.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("0"),
+    )
+    lim_exit_open = OrderResult(
+        id="lim-exit-2",
+        client_id="c-lim2",
+        status=OrderStatus.OPEN,
+        side=Side.SELL,
+        price=Decimal("31.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("5.00"),
+    )
+    lim_exit_closed = OrderResult(
+        id="lim-exit-2",
+        client_id="c-lim2",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=Decimal("31.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("5.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("31.00"),
+    )
+
+    order_map = {
+        "e-1": e_closed,
+        "sl-1": sl_open,
+        "tp-1": tp1_closed,
+        "tp-2": tp2_open,
+        "lim-exit-2": lim_exit_open,
+    }
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_ticker = AsyncMock(
+        return_value=Ticker(symbol="SOXL/USDT:USDT", last=Decimal("31.00"), bid=Decimal("31.00"), ask=Decimal("31.01"))
+    )
+    mock_adapter.fetch_order = AsyncMock(side_effect=lambda oid, _sym: order_map[oid])
+    mock_adapter.cancel_order = AsyncMock(
+        side_effect=lambda oid, _sym: tp2_canceled if oid == "tp-2" else lim_exit_open
+    )
+    mock_adapter.create_order = AsyncMock(return_value=lim_exit_open)
+    mock_adapter.create_market_order = AsyncMock()
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True),
+    )
+
+    # First tick: macro_regime flips -> enters CLOSING with preserved tp-1 + lim-exit-2
+    exited, errs, _ = await runner._evaluate_and_execute_exits(
+        2000,
+        precision_by_symbol={"SOXL/USDT:USDT": _soxl_precision()},
+        macro_regime="risk_off",
+    )
+    assert errs == []
+    assert len(exited) == 1
+    rec = store.get_intent("closing-tp-001")
+    assert rec is not None
+    assert rec.status == IntentStatus.CLOSING
+    assert rec.tp_order_ids == ["tp-1", "lim-exit-2"]
+    assert mock_adapter.create_order.await_count == 1
+    assert mock_adapter.create_order.call_args[0][0].qty == Decimal("5.00")
+
+    # Second tick: still CLOSING, non-emergency macro_regime_exit must NOT cancel/replace lim-exit-2
+    exited2, errs2, _ = await runner._evaluate_and_execute_exits(
+        3000,
+        precision_by_symbol={"SOXL/USDT:USDT": _soxl_precision()},
+        macro_regime="risk_off",
+    )
+    assert errs2 == []
+    assert exited2 == []
+    assert mock_adapter.create_order.await_count == 1
+
+    # Once lim-exit-2 fills, reconcile_intent must preserve tp-1 (+10) + lim-exit-2 (+5) = +15
+    order_map["lim-exit-2"] = lim_exit_closed
+    rec_closed = await runner.reconcile_intent("closing-tp-001", precision=_soxl_precision(), ts_ms=4000)
+    assert rec_closed.status == IntentStatus.CLOSED
+    assert Decimal(rec_closed.realized_pnl) == Decimal("15.0000")
+    evs = [ev["event_type"] for ev in store.list_events("closing-tp-001")]
+    assert "force_exit_filled" in evs
+
+    # Also verify kill_switch_exit CAN interrupt CLOSING and market-close remaining qty
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="closing-kill-002",
+            status=IntentStatus.CLOSING,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.85",
+            entry_order_id="e-1",
+            stop_order_id="sl-1",
+            tp_order_ids=["tp-1", "lim-exit-2"],
+            filled_qty="10.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    order_map["lim-exit-2"] = lim_exit_open
+    mock_adapter.create_market_order = AsyncMock(
+        return_value=OrderResult(
+            id="mkt-kill-2",
+            client_id="c-mkt2",
+            status=OrderStatus.CLOSED,
+            side=Side.SELL,
+            price=Decimal("30.50"),
+            amount=Decimal("5.00"),
+            filled=Decimal("5.00"),
+            remaining=Decimal("0"),
+            avg_price=Decimal("30.50"),
+        )
+    )
+    exited_k, errs_k, kill_active = await runner._evaluate_and_execute_exits(
+        5000,
+        precision_by_symbol={"SOXL/USDT:USDT": _soxl_precision()},
+        kill_switch_fn=lambda: True,
+    )
+    assert kill_active is True
+    assert errs_k == []
+    assert len(exited_k) == 1
+    rec_k = store.get_intent("closing-kill-002")
+    assert rec_k is not None and rec_k.status == IntentStatus.CLOSED
+    assert Decimal(rec_k.realized_pnl) == Decimal("12.5000")
+    mock_adapter.create_market_order.assert_awaited_once()
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_unwedges_if_force_exit_canceled_and_short_zero_slippage(tmp_path: Path) -> None:
+    """CLOSING 限价平仓单被外部撤单时应回退 ACTIVE 不卡死；SHORT 零滑点止损与限价平仓使用 ask。"""
+    from dataclasses import replace as dc_replace
+    from unittest.mock import AsyncMock, MagicMock
+    from exbot.risk import RiskCheckResult
+    from exbot.runner import AdapterBackend, build_execution_plan
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, OrderStatus, Side, Ticker
+
+    short_intent = dc_replace(
+        _sample_soxl_intent(intent_id="short-zero-slip-001", dry_run=False),
+        direction=TradeDirection.SHORT,
+        entry_price=Decimal("30.00"),
+        stop_loss=Decimal("32.00"),
+        take_profits=[TakeProfitTarget(price=Decimal("26.00"), ratio=Decimal("1.0"))],
+    )
+    risk_res = RiskCheckResult(
+        approved=True,
+        suggested_qty=Decimal("5.00"),
+        effective_leverage=Decimal("2.50"),
+        quantized_stop_loss=Decimal("32.00"),
+    )
+    with pytest.raises(ValueError, match="stop_limit_slippage_pct"):
+        build_execution_plan(short_intent, risk_res, _soxl_precision(), stop_limit_slippage_pct=Decimal("-0.01"))
+
+    plan = build_execution_plan(short_intent, risk_res, _soxl_precision(), stop_limit_slippage_pct=Decimal("0"))
+    assert plan.stop_loss_order.order_type == "stop_limit"
+    assert plan.stop_loss_order.side == Side.BUY
+    assert plan.stop_loss_order.stop_price == Decimal("32.00")
+    assert plan.stop_loss_order.price == Decimal("32.00")
+
+    store = IntentStore(tmp_path / "closing_cancel_unwedge.sqlite")
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="short-zero-slip-001",
+            status=IntentStatus.CLOSING,
+            intent=short_intent,
+            dry_run=False,
+            suggested_qty="5.00",
+            effective_leverage="2.50",
+            entry_order_id="e-s1",
+            stop_order_id="sl-s1",
+            tp_order_ids=["lim-exit-s1"],
+            filled_qty="5.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    e_s1 = OrderResult(
+        id="e-s1",
+        client_id="c-es1",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=Decimal("30.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("5.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.00"),
+    )
+    sl_s1 = OrderResult(
+        id="sl-s1",
+        client_id="c-sls1",
+        status=OrderStatus.OPEN,
+        side=Side.BUY,
+        price=Decimal("32.00"),
+        stop_price=Decimal("32.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("5.00"),
+    )
+    lim_exit_canceled = OrderResult(
+        id="lim-exit-s1",
+        client_id="c-lims1",
+        status=OrderStatus.CANCELED,
+        side=Side.BUY,
+        price=Decimal("29.00"),
+        amount=Decimal("5.00"),
+        filled=Decimal("0"),
+        remaining=Decimal("0"),
+    )
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(
+        side_effect=lambda oid, _sym: e_s1 if oid == "e-s1" else (sl_s1 if oid == "sl-s1" else lim_exit_canceled)
+    )
+    mock_adapter.fetch_ticker = AsyncMock(
+        return_value=Ticker(symbol="SOXL/USDT:USDT", last=Decimal("29.05"), bid=Decimal("29.04"), ask=Decimal("29.06"))
+    )
+    mock_adapter.create_order = AsyncMock(
+        return_value=OrderResult(
+            id="lim-exit-s2",
+            client_id="c-lims2",
+            status=OrderStatus.CLOSED,
+            side=Side.BUY,
+            price=Decimal("29.06"),
+            amount=Decimal("5.00"),
+            filled=Decimal("5.00"),
+            remaining=Decimal("0"),
+            avg_price=Decimal("29.06"),
+        )
+    )
+    mock_adapter.cancel_order = AsyncMock()
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True, stop_limit_slippage_pct=Decimal("0")),
+    )
+    rec_unwedged = await runner.reconcile_intent("short-zero-slip-001", precision=_soxl_precision(), ts_ms=2000)
+    assert rec_unwedged.status == IntentStatus.ACTIVE
+    assert rec_unwedged.tp_order_ids == []
+    assert any(ev["event_type"] == "force_exit_canceled" for ev in store.list_events("short-zero-slip-001"))
+
+    # Now SHORT non-emergency force_exit_intent places BUY limit at ticker.ask (29.06)
+    rec_done = await runner.force_exit_intent("short-zero-slip-001", reason="manual_exit", emergency=False)
+    assert rec_done.status == IntentStatus.CLOSED
+    req_sent = mock_adapter.create_order.call_args[0][0]
+    assert req_sent.side == Side.BUY
+    assert req_sent.price == Decimal("29.06")
+    assert req_sent.reduce_only is True
+    store.close()

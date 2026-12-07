@@ -173,7 +173,15 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     if not res.approved:
         sys.stderr.write("风控预检未通过: " + "; ".join(res.reasons) + "\n")
         return EXIT_VALIDATION
-    plan = build_execution_plan(intent, res, prec)
+    stop_limit_slippage_pct = to_decimal(getattr(args, "stop_limit_slippage_pct", None))
+    if stop_limit_slippage_pct is None:
+        stop_limit_slippage_pct = Decimal("0.002")
+    plan = build_execution_plan(
+        intent,
+        res,
+        prec,
+        stop_limit_slippage_pct=stop_limit_slippage_pct,
+    )
     _emit({"command": "plan", **plan.to_dict()}, args.json)
     return EXIT_OK
 
@@ -192,6 +200,10 @@ def _build_telegram_wiring(no_telegram: bool) -> tuple[Optional[TelegramNotifier
 def _cmd_run(args: argparse.Namespace) -> int:
     intent = TradeIntent.from_yaml(args.intent)
     policy = _load_policy(args.policy)
+    stop_limit_slippage_pct = to_decimal(getattr(args, "stop_limit_slippage_pct", None))
+    if stop_limit_slippage_pct is None:
+        stop_limit_slippage_pct = Decimal("0.002")
+
     if args.live:
         if not args.confirm_live or not policy.allow_live or intent.dry_run:
             sys.stderr.write(
@@ -230,7 +242,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     store=store,
                     backend=backend,
                     execution_guard=guard,
-                    config=RunnerConfig(confirm_live=True),
+                    config=RunnerConfig(
+                        confirm_live=True,
+                        stop_limit_slippage_pct=stop_limit_slippage_pct,
+                    ),
                     notifier=notifier,
                 )
                 return await runner.submit_intent(
@@ -255,7 +270,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             store=store,
             backend=DryRunBackend(),
             execution_guard=guard,
-            config=RunnerConfig(confirm_live=False),
+            config=RunnerConfig(
+                confirm_live=False,
+                stop_limit_slippage_pct=stop_limit_slippage_pct,
+            ),
             notifier=notifier,
         )
         ref_px = _resolve_ref_price(intent, args.ref_price)
@@ -475,6 +493,17 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             auto_compress_hot_days=DEFAULT_HOT_RETENTION_DAYS,
         )
 
+    chase_enabled = not bool(getattr(args, "no_chase", False))
+    chase_interval = float(getattr(args, "chase_interval", 5.0))
+    chase_max_slippage_pct = to_decimal(getattr(args, "chase_max_slippage_pct", None))
+    if chase_max_slippage_pct is None:
+        chase_max_slippage_pct = Decimal("0.006")
+    chase_max_reprices = int(getattr(args, "chase_max_reprices", 12))
+    chase_fallback_taker = bool(getattr(args, "chase_fallback_taker", False))
+    stop_limit_slippage_pct = to_decimal(getattr(args, "stop_limit_slippage_pct", None))
+    if stop_limit_slippage_pct is None:
+        stop_limit_slippage_pct = Decimal("0.002")
+
     try:
         if getattr(args, "live", False):
             if not getattr(args, "confirm_live", False) or not policy.allow_live:
@@ -531,7 +560,15 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         policy=policy,
                         store=store,
                         backend=backend,
-                        config=RunnerConfig(confirm_live=True),
+                        config=RunnerConfig(
+                            confirm_live=True,
+                            chase_enabled=chase_enabled,
+                            chase_interval_sec=chase_interval,
+                            chase_max_slippage_pct=chase_max_slippage_pct,
+                            chase_max_reprices=chase_max_reprices,
+                            chase_fallback_to_taker=chase_fallback_taker,
+                            stop_limit_slippage_pct=stop_limit_slippage_pct,
+                        ),
                         notifier=notifier,
                     )
                     now_ms_fn = (lambda: int(args.ts_ms)) if args.ts_ms is not None else None
@@ -576,7 +613,15 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             policy=policy,
             store=store,
             backend=backend,
-            config=RunnerConfig(confirm_live=False),
+            config=RunnerConfig(
+                confirm_live=False,
+                chase_enabled=chase_enabled,
+                chase_interval_sec=chase_interval,
+                chase_max_slippage_pct=chase_max_slippage_pct,
+                chase_max_reprices=chase_max_reprices,
+                chase_fallback_to_taker=chase_fallback_taker,
+                stop_limit_slippage_pct=stop_limit_slippage_pct,
+            ),
             notifier=notifier,
         )
         dry_scanner: Optional[StrategyScanner] = None
@@ -689,8 +734,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(sp_check)
     sp_check.set_defaults(func=_cmd_check)
 
-    sp_plan = sub.add_parser("plan", help="生成含原生 Stop-Market 的执行计划")
+    sp_plan = sub.add_parser("plan", help="生成含原生 Stop-Limit 的执行计划")
     _add_common(sp_plan)
+    sp_plan.add_argument(
+        "--stop-limit-slippage-pct",
+        default="0.002",
+        help="Stop-Limit 止损单相对触发价的限价滑点比例（默认 0.002 即 0.2%%）",
+    )
     sp_plan.set_defaults(func=_cmd_plan)
 
     sp_run = sub.add_parser("run", help="执行交易意图（默认 Dry-Run）")
@@ -700,6 +750,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--confirm-live", action="store_true", help="二次确认实盘执行")
     sp_run.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
     sp_run.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
+    sp_run.add_argument(
+        "--stop-limit-slippage-pct",
+        default="0.002",
+        help="Stop-Limit 止损单相对触发价的限价滑点比例（默认 0.002 即 0.2%%）",
+    )
     sp_run.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知")
     sp_run.set_defaults(func=_cmd_run)
 
@@ -773,6 +828,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--trailing-atr-mult",
         default="2.0",
         help="自动策略生成意图的追踪止损 ATR 倍数（默认 2.0）",
+    )
+    sp_watch.add_argument("--no-chase", action="store_true", help="禁用未成交 Maker 入场挂单的自动追价")
+    sp_watch.add_argument(
+        "--chase-interval",
+        type=float,
+        default=5.0,
+        help="Maker 追价最小间隔秒数（默认 5.0）",
+    )
+    sp_watch.add_argument(
+        "--chase-max-slippage-pct",
+        default="0.006",
+        help="Maker 追价相对原入场价的最大滑点比例（默认 0.006 即 0.6%%）",
+    )
+    sp_watch.add_argument(
+        "--chase-max-reprices",
+        type=int,
+        default=12,
+        help="单笔意图最大追价改单次数（默认 12）",
+    )
+    sp_watch.add_argument(
+        "--chase-fallback-taker",
+        action="store_true",
+        help="达到最大追价次数或 Post-Only 连续被拒时允许退化为普通限价成交",
+    )
+    sp_watch.add_argument(
+        "--stop-limit-slippage-pct",
+        default="0.002",
+        help="Stop-Limit 止损单相对触发价的限价滑点比例（默认 0.002 即 0.2%%）",
     )
     sp_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令轮询")
     sp_watch.add_argument("--no-collect", action="store_true", help="禁用核心运行时的 SOXL 后台定时数据归集")

@@ -382,13 +382,13 @@ def test_cli_live_run_and_watch_with_mocked_backend(
         )
 
     mock_adapter.create_order = AsyncMock(side_effect=_create_order)
-    mock_adapter.create_stop_market_order = AsyncMock(
+    mock_adapter.create_stop_limit_order = AsyncMock(
         return_value=OrderResult(
             id="live-sl-1",
             client_id=None,
             status=OrderStatus.OPEN,
             side=Side.SELL,
-            price=Decimal("27.00"),
+            price=Decimal("26.94"),
             amount=Decimal("33.33"),
             filled=Decimal("0"),
             remaining=Decimal("33.33"),
@@ -1086,7 +1086,7 @@ async def test_telegram_positions_pagination_and_active_force_exit_flow(
     )
     await ctrl.poll_once(runner)
     assert "未找到意图: missing-id" in sent_markups[-2][1]
-    assert "确认市价强平意图 page-int-00" in sent_markups[-1][1]
+    assert "确认限价平仓意图 page-int-00" in sent_markups[-1][1]
     assert store.get_intent("page-int-00").status == IntentStatus.ACTIVE
     ied_cb = sent_markups[-1][2]["inline_keyboard"][0][0]["callback_data"]
     assert ied_cb == "ied:page-int-00"
@@ -1106,7 +1106,7 @@ async def test_telegram_positions_pagination_and_active_force_exit_flow(
     )
     await ctrl.poll_once(runner)
     assert store.get_intent("page-int-00").status == IntentStatus.CLOSED
-    assert "已市价强平意图: page-int-00" in edited_markups[-1][2]
+    assert "已限价平仓意图: page-int-00" in edited_markups[-1][2]
 
     # 5. Panic on remaining ACTIVE intents triggers force_exit_intent on all of them
     updates_queue.append(
@@ -1257,4 +1257,182 @@ async def test_telegram_menu_and_signal_command_show_current_vs_target_condition
     await ctrl.handle_callback(runner, "1001", 99, "action:refresh_signal", callback_query_id="cb-ref")
     assert scanner.refreshed == 1
     assert "$36.95" in edited_markups[-1][2]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_telegram_live_positions_unrealized_and_target_pnl(tmp_path: Path) -> None:
+    sent_markups: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+    edited_markups: List[Tuple[str, int, str, Optional[Dict[str, Any]]]] = []
+
+    class _MockNotifier:
+        async def send_text(
+            self,
+            text: str,
+            chat_id: Optional[str] = None,
+            reply_markup: Optional[Dict[str, Any]] = None,
+        ) -> Optional[int]:
+            sent_markups.append((str(chat_id or ""), text, reply_markup))
+            return len(sent_markups)
+
+        async def edit_message_text(
+            self,
+            chat_id: str | int,
+            message_id: int,
+            text: str,
+            reply_markup: Optional[Dict[str, Any]] = None,
+        ) -> bool:
+            edited_markups.append((str(chat_id), message_id, text, reply_markup))
+            return True
+
+        async def answer_callback_query(
+            self,
+            callback_query_id: str,
+            text: Optional[str] = None,
+            show_alert: bool = False,
+        ) -> None:
+            return None
+
+    store = IntentStore(tmp_path / "livepos.sqlite")
+    backend = DryRunBackend()
+    backend.simulated_prices["SOXL/USDT:USDT"] = Decimal("36.50")
+    backend.simulated_positions = [
+        Position(
+            symbol="SOXL/USDT:USDT",
+            side="long",
+            contracts=Decimal("2.0"),
+            contract_size=Decimal("1"),
+            notional=Decimal("73.00"),
+            entry_price=Decimal("35.00"),
+            mark_price=Decimal("36.50"),
+            liquidation_price=Decimal("24.00"),
+            unrealized_pnl=Decimal("3.00"),
+            leverage=Decimal("3"),
+            margin_mode=MarginMode.ISOLATED,
+        )
+    ]
+
+    intent = TradeIntent(
+        intent_id="livepos-001",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.ISOLATED,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("35.00"),
+        stop_loss=Decimal("33.50"),
+        take_profits=(
+            TakeProfitTarget(price=Decimal("38.00"), ratio=Decimal("0.5")),
+            TakeProfitTarget(price=Decimal("40.00"), ratio=Decimal("0.5")),
+        ),
+        risk_budget_quote=Decimal("5"),
+        max_notional_quote=Decimal("100"),
+        leverage=Decimal("3"),
+        dry_run=True,
+    )
+    store.upsert_intent(
+        IntentRecord(
+            intent_id=intent.intent_id,
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=True,
+            suggested_qty="2.0",
+            effective_leverage="3",
+            filled_qty="2.0",
+            avg_entry_price="35.00",
+            realized_pnl="0.50",
+        )
+    )
+
+    runner = ExecutionRunner(
+        policy=AccountRiskPolicy(
+            max_single_risk_quote=Decimal("10.00"),
+            max_daily_loss_quote=Decimal("20.00"),
+            max_open_positions=3,
+            max_leverage=Decimal("5"),
+            allow_live=False,
+        ),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False),
+    )
+    ctrl = TelegramBotController(
+        TelegramConfig(bot_token="123:ABC", chat_id="1001"),
+        notifier=_MockNotifier(),  # type: ignore[arg-type]
+    )
+
+    # 1. Main menu has live_positions button
+    await ctrl.handle_command(runner, "1001", "/menu")
+    menu_mk = sent_markups[-1][2]
+    assert menu_mk is not None
+    flat_cbs = [btn["callback_data"] for row in menu_mk["inline_keyboard"] for btn in row]
+    assert "menu:live_positions" in flat_cbs
+
+    # 2. /livepos shows live position, unrealized PnL, ROE, SL/TP target PnL & R:R
+    await ctrl.handle_command(runner, "1001", "/livepos")
+    lp_txt, lp_mk = sent_markups[-1][1], sent_markups[-1][2]
+    assert "📈 实时持仓与目标损益" in lp_txt
+    assert "SOXL/USDT:USDT · LONG" in lp_txt
+    assert "实时浮动损益: 🟢 +3.00 USDT" in lp_txt
+    assert "ROE" in lp_txt
+    assert "强平参考价: $24.00" in lp_txt
+    assert "止损目标 SL: $33.50" in lp_txt
+    assert "🔴 -3.00 USDT" in lp_txt
+    assert "止盈 TP1 (50%): $38.00" in lp_txt
+    assert "止盈 TP2 (50%): $40.00" in lp_txt
+    assert "全部TP合计目标: 🟢 +8.00 USDT | 盈亏比: 2.67R" in lp_txt
+    assert lp_mk is not None
+    lp_cbs = [btn["callback_data"] for row in lp_mk["inline_keyboard"] for btn in row]
+    assert "iv:livepos-001" in lp_cbs
+
+    # 3. Intent detail (iv:) also includes live price, unrealized PnL, and target PnL
+    await ctrl.handle_callback(runner, "1001", 88, "iv:livepos-001", callback_query_id="cb-iv")
+    iv_txt = edited_markups[-1][2]
+    assert "当前标记/最新价: $36.50" in iv_txt
+    assert "实时浮动损益: 🟢 +3.00 USDT" in iv_txt
+    assert "目标损益测算:" in iv_txt
+    assert "全部TP合计目标: 🟢 +8.00 USDT" in iv_txt
+
+    # 4. /pnl includes unrealized PnL alongside realized PnL
+    await ctrl.handle_command(runner, "1001", "/pnl")
+    pnl_txt = sent_markups[-1][1]
+    assert "当前未实现(浮动)盈亏: 🟢 +3.00 USDT" in pnl_txt
+    assert "累计已实现盈亏: 🟢 +0.50" in pnl_txt
+
+    # 5. Orphan position is flagged when no local intent matches
+    backend.simulated_positions.append(
+        Position(
+            symbol="QQQ/USDT:USDT",
+            side="short",
+            contracts=Decimal("1.0"),
+            entry_price=Decimal("500.00"),
+            mark_price=Decimal("495.00"),
+            unrealized_pnl=Decimal("5.00"),
+            leverage=Decimal("2"),
+        )
+    )
+    await ctrl.handle_callback(runner, "1001", 89, "menu:live_positions", callback_query_id="cb-lp")
+    lp2_txt = edited_markups[-1][2]
+    assert "QQQ/USDT:USDT · SHORT" in lp2_txt
+    assert "孤儿持仓" in lp2_txt
+
+    # 6. Flat state without positions renders cleanly
+    backend.simulated_positions = []
+    store.upsert_intent(
+        IntentRecord(
+            intent_id=intent.intent_id,
+            status=IntentStatus.CLOSED,
+            intent=intent,
+            dry_run=True,
+            suggested_qty="2.0",
+            effective_leverage="3",
+            filled_qty="2.0",
+            avg_entry_price="35.00",
+            realized_pnl="3.50",
+        )
+    )
+    await ctrl.handle_command(runner, "1001", "/pos")
+    flat_txt = sent_markups[-1][1]
+    assert "当前无实时持仓。" in flat_txt
+    assert "累计已实现 🟢 +3.50 USDT" in flat_txt
     store.close()
