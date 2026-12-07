@@ -1745,3 +1745,155 @@ def test_dual_mode_router_session_block_chop_stand_aside_and_atr_floor() -> None
     assert plan is not None
     # sl = 30.5 - 2.85 * 0.70 = 28.505 -> quantized 28.51 (NOT 30.5 - 2.85 * 0.2 = 29.93)
     assert plan.hard_sl <= Decimal("28.55")
+
+
+def test_regime_breakout_clean_o1_stop_width_gate_and_short_rsi_floor() -> None:
+    """Verify CleanO1 guards on Regime_Breakout_OI_Trend:
+    1. Volatility-Spike Stop-Width Gate: reject when 2.1 * atr_1h / close > 0.085 (Long & Short).
+    2. Short oversold floor raised from rsi4 > 31.0 to rsi4 > 35.0.
+    """
+    from exbot.guards import et_to_utc_ms
+    from strategies.soxl_paradigms import Regime_Breakout_OI_Trend
+
+    regular_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+
+    class _BreakoutFakeSnap:
+        def __init__(self, *, direction: str, atr_1h: float, rsi4: float) -> None:
+            self._direction = direction
+            self._atr_1h = atr_1h
+            self._rsi4 = rsi4
+
+        def bars(self, tf: str, limit: int = 25) -> List[Bar]:
+            # 20 prior bars in [29.0, 29.8], then current breakout/breakdown bar
+            prior = [
+                Bar(
+                    ts=regular_ms - (21 - i) * 3_600_000,
+                    open=Decimal("29.40"),
+                    high=Decimal("29.80"),
+                    low=Decimal("29.00"),
+                    close=Decimal("29.50"),
+                    volume=Decimal("100"),
+                    symbol="SOXL/USDT:USDT",
+                    timeframe="1h",
+                    closed=True,
+                )
+                for i in range(20)
+            ]
+            if self._direction == "long":
+                cur = Bar(
+                    ts=regular_ms,
+                    open=Decimal("29.60"),
+                    high=Decimal("30.20"),
+                    low=Decimal("29.50"),
+                    close=Decimal("30.00"),
+                    volume=Decimal("200"),
+                    symbol="SOXL/USDT:USDT",
+                    timeframe="1h",
+                    closed=True,
+                )
+            else:
+                cur = Bar(
+                    ts=regular_ms,
+                    open=Decimal("29.30"),
+                    high=Decimal("29.40"),
+                    low=Decimal("28.70"),
+                    close=Decimal("28.80"),
+                    volume=Decimal("200"),
+                    symbol="SOXL/USDT:USDT",
+                    timeframe="1h",
+                    closed=True,
+                )
+            return prior + [cur]
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "1h":
+                if self._direction == "long":
+                    return {
+                        "volatility": {"atr14": self._atr_1h},
+                        "volume": {"vol20": {"ratio": 1.40}},
+                        "trend": {
+                            "ema20": 29.6,
+                            "ema50": 29.1,
+                            "adx14": {"adx": 24.0, "di_plus": 28.0, "di_minus": 14.0},
+                        },
+                        "momentum": {"rsi14": 55.0},
+                    }
+                return {
+                    "volatility": {"atr14": self._atr_1h},
+                    "volume": {"vol20": {"ratio": 1.40}},
+                    "trend": {
+                        "ema20": 29.1,
+                        "ema50": 29.6,
+                        "adx14": {"adx": 24.0, "di_plus": 14.0, "di_minus": 28.0},
+                    },
+                    "momentum": {"rsi14": 42.0},
+                }
+            if self._direction == "long":
+                return {
+                    "trend": {"ema20": 29.8, "ema50": 29.0, "adx14": {"adx": 25.0, "di_plus": 26.0, "di_minus": 15.0}},
+                    "momentum": {"rsi14": self._rsi4, "macd": {"hist": 0.2}},
+                }
+            return {
+                "trend": {"ema20": 29.0, "ema50": 29.8, "adx14": {"adx": 25.0, "di_plus": 15.0, "di_minus": 26.0}},
+                "momentum": {"rsi14": self._rsi4, "macd": {"hist": -0.2}},
+            }
+
+        def taker_buy_sell_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def global_account_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def funding_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def top_position_ratio_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def oi_quote_stats(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeCtx:
+        def equity(self) -> Decimal:
+            return Decimal("20")
+
+        class _Inst:
+            precision = MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        instrument = _Inst()
+        broker = type("_B", (), {"_inst": staticmethod(lambda _s: _FakeCtx.instrument)})()
+
+    strat = Regime_Breakout_OI_Trend.__new__(Regime_Breakout_OI_Trend)
+    strat.symbol = "SOXL/USDT:USDT"
+    strat.channel_bars = 20
+    strat.cooldown_bars = 4
+    strat.risk_budget = RiskBudget()
+    strat._peak_price = None
+    strat._trough_price = None
+    strat._last_exit_bar_ts = None
+    strat._inst_precision = None
+
+    # 1. Long stop-width gate: close=30.0 -> 2.1*1.23/30.0 = 0.0861 > 0.085 (reject); 2.1*1.20/30.0 = 0.084 (accept)
+    snap_long_wide = _BreakoutFakeSnap(direction="long", atr_1h=1.23, rsi4=50.0)
+    bar_long = snap_long_wide.bars("1h")[-1]
+    assert strat.generate_entry(_FakeCtx(), bar_long, snap_long_wide) is None
+
+    snap_long_ok = _BreakoutFakeSnap(direction="long", atr_1h=1.20, rsi4=50.0)
+    plan_long = strat.generate_entry(_FakeCtx(), bar_long, snap_long_ok)
+    assert plan_long is not None and plan_long.side is Side.BUY
+
+    # 2. Short stop-width gate: close=28.8 -> 2.1*1.18/28.8 = 0.0860 > 0.085 (reject)
+    snap_short_wide = _BreakoutFakeSnap(direction="short", atr_1h=1.18, rsi4=40.0)
+    bar_short = snap_short_wide.bars("1h")[-1]
+    assert strat.generate_entry(_FakeCtx(), bar_short, snap_short_wide) is None
+
+    # 3. Short oversold floor: rsi4=33.0 and boundary rsi4=35.0 rejected; rsi4=36.0 accepted
+    assert strat.generate_entry(_FakeCtx(), bar_short, _BreakoutFakeSnap(direction="short", atr_1h=0.80, rsi4=33.0)) is None
+    assert strat.generate_entry(_FakeCtx(), bar_short, _BreakoutFakeSnap(direction="short", atr_1h=0.80, rsi4=35.0)) is None
+    plan_short = strat.generate_entry(_FakeCtx(), bar_short, _BreakoutFakeSnap(direction="short", atr_1h=0.80, rsi4=36.0))
+    assert plan_short is not None and plan_short.side is Side.SELL

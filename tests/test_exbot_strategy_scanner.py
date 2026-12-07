@@ -727,8 +727,20 @@ async def test_signal_snapshot_populated_and_refreshable_for_breakout_strategy(
     assert snap is not None
     assert snap["strategy_name"] == "Regime_Breakout_OI_Trend"
     assert snap["blocked_session"] is False
-    assert len(snap["long_conditions"]) == 6
-    assert len(snap["short_conditions"]) == 6
+    assert len(snap["long_conditions"]) == 7
+    assert len(snap["short_conditions"]) == 7
+    assert any(
+        c["label"] == "止损宽度门控" and c["target"] == "2.1*ATR_1h/close <= 8.5%"
+        for c in snap["long_conditions"]
+    )
+    assert any(
+        c["label"] == "止损宽度门控" and c["target"] == "2.1*ATR_1h/close <= 8.5%"
+        for c in snap["short_conditions"]
+    )
+    assert any(
+        c["label"] == "非多头反抽&未超卖" and "4hRSI>35" in c["target"]
+        for c in snap["short_conditions"]
+    )
     assert "20h通道" in snap["summary_line"]
 
     summary = scanner.status_summary()
@@ -743,3 +755,64 @@ async def test_signal_snapshot_populated_and_refreshable_for_breakout_strategy(
     assert refreshed["bar_ts"] > prev_eval_ts
     assert scanner.last_eval_bar_ts == prev_eval_ts
     store.close()
+
+
+def test_breakout_signal_snapshot_clean_o1_checklist_gates() -> None:
+    from exbot.guards import et_to_utc_ms
+
+    ts_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+    bar = Bar(
+        ts=ts_ms,
+        open=Decimal("29.80"),
+        high=Decimal("30.20"),
+        low=Decimal("29.60"),
+        close=Decimal("30.00"),
+        volume=Decimal("200"),
+        symbol="SOXL/USDT:USDT",
+        timeframe="1h",
+        closed=True,
+    )
+
+    class _FakeSnap:
+        def __init__(self, *, atr_1h: float, rsi4: float) -> None:
+            self._atr_1h = atr_1h
+            self._rsi4 = rsi4
+
+        def bars(self, tf: str, limit: int = 22) -> List[Bar]:
+            return [bar] * 21
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "1h":
+                return {
+                    "volatility": {"atr14": self._atr_1h},
+                    "trend": {"ema20": 29.5, "ema50": 29.0, "adx14": {"adx": 22.0, "di_plus": 25.0, "di_minus": 15.0}},
+                    "momentum": {"rsi14": 50.0},
+                    "volume": {"vol20": {"ratio": 1.2}},
+                }
+            return {
+                "trend": {"ema20": 29.0, "ema50": 29.8, "adx14": {"adx": 22.0, "di_plus": 15.0, "di_minus": 25.0}},
+                "momentum": {"rsi14": self._rsi4, "macd": {"hist": -0.2}},
+                "volatility": {"atr14": 1.5},
+            }
+
+    scanner = StrategyScanner(StrategyScannerConfig(strategy_name="Regime_Breakout_OI_Trend"))
+
+    # Wide stop-width (2.1 * 1.25 / 30.0 = 8.75% > 8.5%) and rsi4=33.0 <= 35.0
+    snap_fail = scanner._compute_signal_snapshot(bar, _FakeSnap(atr_1h=1.25, rsi4=33.0))
+    long_sw_fail = next(c for c in snap_fail["long_conditions"] if c["label"] == "止损宽度门控")
+    short_sw_fail = next(c for c in snap_fail["short_conditions"] if c["label"] == "止损宽度门控")
+    short_rsi_fail = next(c for c in snap_fail["short_conditions"] if c["label"] == "非多头反抽&未超卖")
+    assert long_sw_fail["met"] is False
+    assert short_sw_fail["met"] is False
+    assert long_sw_fail["current"] == "8.75%"
+    assert short_rsi_fail["met"] is False
+
+    # Passing stop-width (2.1 * 1.00 / 30.0 = 7.00% <= 8.5%) and rsi4=36.0 > 35.0
+    snap_ok = scanner._compute_signal_snapshot(bar, _FakeSnap(atr_1h=1.00, rsi4=36.0))
+    long_sw_ok = next(c for c in snap_ok["long_conditions"] if c["label"] == "止损宽度门控")
+    short_sw_ok = next(c for c in snap_ok["short_conditions"] if c["label"] == "止损宽度门控")
+    short_rsi_ok = next(c for c in snap_ok["short_conditions"] if c["label"] == "非多头反抽&未超卖")
+    assert long_sw_ok["met"] is True
+    assert short_sw_ok["met"] is True
+    assert long_sw_ok["current"] == "7.00%"
+    assert short_rsi_ok["met"] is True

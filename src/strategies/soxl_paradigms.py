@@ -741,6 +741,9 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
 
         if abs(float(bar.close) - float(bar.open)) > 2.6 * atr_1h:
             return None
+        close_f = float(bar.close)
+        if close_f <= 0 or (2.1 * atr_1h / close_f) > 0.085:
+            return None
 
         vol_ratio = vol20_1h.get("ratio") or 1.0
         atr_dec = Decimal(str(atr_1h))
@@ -763,7 +766,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             and bear_1h
             and bear_4h
             and not_bull_surge
-            and rsi4 > 31.0
+            and rsi4 > 35.0
         ):
             tk = snap.taker_buy_sell_stats("1h", ma_n=4, lookback=48, min_samples=12)
             if tk and (tk.get("count") or 0) >= 12 and (tk.get("ma") or 1.0) > 1.08:

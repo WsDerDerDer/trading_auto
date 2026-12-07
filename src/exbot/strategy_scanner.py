@@ -353,6 +353,12 @@ class StrategyScanner:
 
             body = abs(close_px - open_px)
             body_ok = atr_1h is not None and atr_1h > 0 and body <= 2.6 * atr_1h
+            stop_width_pct = (
+                (2.1 * atr_1h / close_px * 100.0)
+                if (atr_1h is not None and atr_1h > 0 and close_px > 0)
+                else None
+            )
+            stop_width_ok = stop_width_pct is not None and stop_width_pct <= 8.5
             vr = vol_ratio if vol_ratio is not None else 1.0
 
             bull_1h = (
@@ -409,6 +415,12 @@ class StrategyScanner:
                     "current": f"4hRSI={self._fmt_num(rsi4, 1)} 1hRSI={self._fmt_num(rsi1, 1)}",
                     "target": "4h<59 & 1h<68 & 实体<=2.6ATR",
                 },
+                {
+                    "label": "止损宽度门控",
+                    "met": bool(stop_width_ok),
+                    "current": f"{stop_width_pct:.2f}%" if stop_width_pct is not None else "-",
+                    "target": "2.1*ATR_1h/close <= 8.5%",
+                },
             ]
 
             bear_1h = e20_1 is not None and e50_1 is not None and e20_1 < e50_1
@@ -419,7 +431,7 @@ class StrategyScanner:
             )
             not_bull_surge = not (macd4_hist is not None and macd4_hist > 0 and rsi4 is not None and rsi4 > 40.0)
             short_breakdown = chan_lo is not None and close_px < chan_lo and close_px < open_px
-            short_rsi_ok = rsi4 is not None and rsi4 > 31.0
+            short_rsi_ok = rsi4 is not None and rsi4 > 35.0
 
             short_conds = [
                 {
@@ -456,7 +468,13 @@ class StrategyScanner:
                     "label": "非多头反抽&未超卖",
                     "met": bool(not_bull_surge and short_rsi_ok and body_ok),
                     "current": f"4hRSI={self._fmt_num(rsi4, 1)} MACD={self._fmt_num(macd4_hist, 3)}",
-                    "target": "4hRSI>31 & 非反抽 & 实体<=2.6ATR",
+                    "target": "4hRSI>35 & 非反抽 & 实体<=2.6ATR",
+                },
+                {
+                    "label": "止损宽度门控",
+                    "met": bool(stop_width_ok),
+                    "current": f"{stop_width_pct:.2f}%" if stop_width_pct is not None else "-",
+                    "target": "2.1*ATR_1h/close <= 8.5%",
                 },
             ]
 
