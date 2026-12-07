@@ -32,15 +32,21 @@ def _is_weekend_utc(ts_ms: int) -> bool:
 
 
 def _is_blocked_session(ts_ms: int) -> bool:
-    """Block weekend thin-liquidity drift and us_after (16:00-20:00 ET) high-volatility lag."""
+    """Block weekend thin-liquidity drift and us_after (16:00-20:00 ET) high-volatility lag.
+
+    Monday Asian / US overnight open begins at Sunday 20:00 ET (Monday 09:00 BJ in winter,
+    08:00 BJ in summer), so Sunday >= 20:00 ET is allowed once UTC has entered Monday.
+    """
     if _is_weekend_utc(ts_ms):
         return True
     from exbot.guards import to_et_datetime
 
     dt_et = to_et_datetime(ts_ms)
-    if dt_et.weekday() >= 5:
-        return True
     hm = dt_et.hour * 60 + dt_et.minute
+    if dt_et.weekday() == 5:
+        return True
+    if dt_et.weekday() == 6 and hm < 20 * 60:
+        return True
     return 16 * 60 <= hm < 20 * 60
 
 

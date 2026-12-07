@@ -1630,11 +1630,16 @@ def test_dual_mode_router_session_block_chop_stand_aside_and_atr_floor() -> None
     from exbot.guards import et_to_utc_ms
     from strategies.soxl_paradigms import Dual_Mode_Regime_Router, _is_blocked_session
 
-    # 1. Session blocks: weekend UTC & weekday us_after (16:00-20:00 ET), allow regular 10:30 ET
+    # 1. Session blocks: weekend UTC & weekday us_after (16:00-20:00 ET),
+    # allow Monday Asian/overnight open (Sunday >= 20:00 ET = Monday >= 09:00 BJ winter)
     sat_ms = et_to_utc_ms(2026, 12, 5, 12, 0)
+    mon_pre_asia_ms = et_to_utc_ms(2026, 12, 6, 19, 30)  # Monday 08:30 BJ (winter)
+    mon_asia_ms = et_to_utc_ms(2026, 12, 6, 20, 0)       # Monday 09:00 BJ (winter)
     us_after_ms = et_to_utc_ms(2026, 12, 7, 17, 30)
     regular_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
     assert _is_blocked_session(sat_ms) is True
+    assert _is_blocked_session(mon_pre_asia_ms) is True
+    assert _is_blocked_session(mon_asia_ms) is False
     assert _is_blocked_session(us_after_ms) is True
     assert _is_blocked_session(regular_ms) is False
 

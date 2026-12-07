@@ -249,7 +249,9 @@ class StrategyScanner:
 
         if not _is_blocked_session(ts_ms):
             return False, "允许交易时段"
-        if _is_weekend_utc(ts_ms) or to_et_datetime(ts_ms).weekday() >= 5:
+        dt_et = to_et_datetime(ts_ms)
+        hm = dt_et.hour * 60 + dt_et.minute
+        if _is_weekend_utc(ts_ms) or dt_et.weekday() == 5 or (dt_et.weekday() == 6 and hm < 20 * 60):
             return True, "周末休市过滤 (流动性稀疏)"
         return True, "美股盘后过滤 (16:00-20:00 ET)"
 
