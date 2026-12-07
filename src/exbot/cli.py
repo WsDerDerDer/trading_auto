@@ -436,6 +436,24 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
     store = IntentStore(args.state_db)
     notifier, tg_ctrl = _build_telegram_wiring(getattr(args, "no_telegram", False))
+    archive_store: Optional[Any] = None
+    data_collector: Optional[Any] = None
+    collect_interval_sec = float(getattr(args, "collect_interval", 300.0))
+    enable_collect = (
+        not bool(getattr(args, "no_collect", False))
+        and (args.max_iterations is None or bool(getattr(args, "collect", False)))
+    )
+    if enable_collect:
+        from strategies.soxl_collector import (
+            DEFAULT_ARCHIVE_DB_PATH,
+            SOXLArchiveStore,
+            SOXLDataCollector,
+        )
+
+        collect_db = getattr(args, "collect_db", None) or DEFAULT_ARCHIVE_DB_PATH
+        archive_store = SOXLArchiveStore(collect_db)
+        data_collector = SOXLDataCollector(archive_store)
+
     try:
         if getattr(args, "live", False):
             if not getattr(args, "confirm_live", False) or not policy.allow_live:
@@ -503,6 +521,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         kill_switch_fn=kill_switch_fn,
                         telegram_controller=tg_ctrl,
                         strategy_scanner=scanner,
+                        data_collector=data_collector,
+                        collect_interval_sec=collect_interval_sec,
                     )
                 finally:
                     await backend.close()
@@ -559,6 +579,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 kill_switch_fn=kill_switch_fn,
                 telegram_controller=tg_ctrl,
                 strategy_scanner=dry_scanner,
+                data_collector=data_collector,
+                collect_interval_sec=collect_interval_sec,
             )
         )
         has_issues = any(s.has_issues for s in summaries)
@@ -573,6 +595,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         )
         return EXIT_OK if not has_issues else EXIT_VALIDATION
     finally:
+        if archive_store is not None:
+            archive_store.close()
         store.close()
 
 
@@ -719,6 +743,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="自动策略生成意图的追踪止损 ATR 倍数（默认 2.0）",
     )
     sp_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令轮询")
+    sp_watch.add_argument("--no-collect", action="store_true", help="禁用核心运行时的 SOXL 后台定时数据归集")
+    sp_watch.add_argument("--collect", action="store_true", help="即使指定 --max-iterations 也强制开启 SOXL 后台归集")
+    sp_watch.add_argument("--collect-interval", type=float, default=300.0, help="SOXL 后台数据归集间隔秒数（默认 300）")
+    sp_watch.add_argument("--collect-db", default=None, help="SOXL 归档 SQLite 路径（默认 data/soxl_archive.sqlite）")
     sp_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_watch.set_defaults(func=_cmd_watch)
 

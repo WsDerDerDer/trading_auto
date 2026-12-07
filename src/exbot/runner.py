@@ -2560,6 +2560,8 @@ class ExecutionRunner:
         telegram_controller: Optional[Any] = None,
         strategy_scanner: Optional[Any] = None,
         issue_alert_cooldown_ms: int = 300_000,
+        data_collector: Optional[Any] = None,
+        collect_interval_sec: float = 300.0,
     ) -> List[ReconcileSummary]:
         """受控轮询循环：对账、过期撤单、失效/超时/宏观冲突/Kill-Switch 自动退出、策略扫盘并支持干净退出。"""
         if poll_interval_sec <= 0:
@@ -2579,6 +2581,28 @@ class ExecutionRunner:
             run_polling_fn = getattr(telegram_controller, "run_polling", None)
             if callable(run_polling_fn):
                 tg_task = asyncio.create_task(run_polling_fn(self, tg_stop_event))
+        collect_task: Optional[asyncio.Task[Any]] = None
+        if data_collector is not None:
+            collect_fn = getattr(data_collector, "collect_once", None)
+            if callable(collect_fn):
+                interval_s = max(1.0, float(collect_interval_sec))
+
+                async def _collector_loop() -> None:
+                    while not tg_stop_event.is_set():
+                        try:
+                            await asyncio.to_thread(collect_fn)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            # 数据归集异常不得影响主交易/风控循环
+                            pass
+                        try:
+                            await asyncio.wait_for(tg_stop_event.wait(), timeout=interval_s)
+                            break
+                        except asyncio.TimeoutError:
+                            continue
+
+                collect_task = asyncio.create_task(_collector_loop())
         try:
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -2715,8 +2739,15 @@ class ExecutionRunner:
             )
             raise
         finally:
-            if tg_task is not None:
+            if tg_task is not None or collect_task is not None:
                 tg_stop_event.set()
+            if collect_task is not None:
+                collect_task.cancel()
+                try:
+                    await collect_task
+                except asyncio.CancelledError:
+                    pass
+            if tg_task is not None:
                 tg_task.cancel()
                 try:
                     await tg_task

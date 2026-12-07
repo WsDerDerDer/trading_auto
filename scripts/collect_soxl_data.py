@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""SOXL 定时数据归集器 CLI（K 线：Binance；特色数据：Binance + OKX；支持断档自动补全）。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import signal
+import sys
+import threading
+from typing import Any, Dict, List
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from strategies.soxl_collector import (  # noqa: E402
+    DEFAULT_ARCHIVE_DB_PATH,
+    DEFAULT_INITIAL_START_ISO,
+    DEFAULT_TIMEFRAMES,
+    SOXLArchiveStore,
+    SOXLDataCollector,
+    TF_MS,
+)
+from strategies.soxl_data import DEFAULT_SNAPSHOT_PATH  # noqa: E402
+
+
+def _print_summary(summary: Dict[str, Any]) -> None:
+    print(
+        f"[{summary['finished_iso']}] status={summary['status']} "
+        f"rows_upserted={summary['rows_upserted']} gaps_filled={summary['gaps_filled']} "
+        f"streams={summary['succeeded_streams']}/{summary['attempted_streams']}"
+    )
+    if summary.get("errors"):
+        for err in summary["errors"]:
+            print(f"  ERROR {err['stream']}: {err['error']}", file=sys.stderr)
+
+
+def _print_status(cov: Dict[str, Any]) -> None:
+    print(f"SOXL Archive DB: {cov['db_path']}")
+    for section in (
+        "klines",
+        "funding_rates",
+        "open_interest",
+        "long_short_ratios",
+        "taker_buy_sell",
+        "market_snapshots",
+    ):
+        rows = cov.get(section) or []
+        print(f"\n[{section}] ({len(rows)} series)")
+        for r in rows:
+            parts: List[str] = [str(r.get("exchange", ""))]
+            if r.get("symbol"):
+                parts.append(str(r["symbol"]))
+            if r.get("timeframe"):
+                parts.append(str(r["timeframe"]))
+            if r.get("series"):
+                parts.append(str(r["series"]))
+            label = " | ".join(parts)
+            gap_str = (
+                f" | gaps={r['internal_gap_count']}"
+                if "internal_gap_count" in r
+                else ""
+            )
+            print(
+                f"  {label:<58s} count={r['count']:6d} | "
+                f"{r['first_iso']} -> {r['last_iso']}{gap_str}"
+            )
+    runs = cov.get("recent_runs") or []
+    if runs:
+        print(f"\n[recent_runs] (last {len(runs)})")
+        for run in runs:
+            print(
+                f"  #{run['id']} {run['started_iso']} mode={run['mode']} "
+                f"status={run['status']} rows={run['rows_upserted']} gaps_filled={run['gaps_filled']}"
+            )
+
+
+def main(argv: List[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="SOXL data collector (Binance klines + Binance/OKX derivatives) with gap auto-fill."
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=DEFAULT_ARCHIVE_DB_PATH,
+        help=f"SQLite archive path (default: {DEFAULT_ARCHIVE_DB_PATH})",
+    )
+    parser.add_argument(
+        "--timeframes",
+        default=",".join(DEFAULT_TIMEFRAMES),
+        help=f"Comma-separated timeframes (default: {','.join(DEFAULT_TIMEFRAMES)})",
+    )
+    parser.add_argument(
+        "--initial-start",
+        default=DEFAULT_INITIAL_START_ISO,
+        help=f"Initial backfill UTC ISO timestamp (default: {DEFAULT_INITIAL_START_ISO})",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Print archive coverage and gap summary offline without fetching.",
+    )
+    parser.add_argument(
+        "--seed-snapshot",
+        type=Path,
+        nargs="?",
+        const=DEFAULT_SNAPSHOT_PATH,
+        default=None,
+        help="Import an existing soxl_usdt_fut_snapshot.json into SQLite before collecting.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run one collection + gap-fill cycle and exit.",
+    )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Run continuously on a schedule (catches up downtime on startup).",
+    )
+    parser.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=1800,
+        help="Collection interval in seconds for --daemon mode (default: 1800 = 30m).",
+    )
+    parser.add_argument(
+        "--no-align",
+        action="store_true",
+        help="Disable wall-clock interval alignment in --daemon mode.",
+    )
+    parser.add_argument(
+        "--no-gap-repair",
+        action="store_true",
+        help="Disable internal gap scanning/repair (tail-fill still runs).",
+    )
+    parser.add_argument(
+        "--no-snapshots",
+        action="store_true",
+        help="Skip live ticker/spread market_snapshots.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output JSON summary.",
+    )
+    args = parser.parse_args(argv)
+
+    tfs = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
+    if not args.status:
+        if not tfs:
+            print("ERROR: --timeframes must specify at least one timeframe.", file=sys.stderr)
+            return 1
+        bad_tfs = [t for t in tfs if t not in TF_MS]
+        if bad_tfs:
+            print(
+                f"ERROR: Unsupported timeframe(s) {bad_tfs}; expected subset of {sorted(TF_MS)}",
+                file=sys.stderr,
+            )
+            return 1
+
+    with SOXLArchiveStore(args.db) as store:
+        if args.seed_snapshot is not None:
+            if not args.seed_snapshot.exists():
+                print(f"ERROR: Snapshot file not found: {args.seed_snapshot}", file=sys.stderr)
+                return 1
+            imported = store.import_snapshot_file(args.seed_snapshot)
+            if not args.json:
+                print(f"Seeded {imported} rows from snapshot: {args.seed_snapshot}")
+
+        if args.status:
+            cov = store.get_coverage_summary()
+            if args.json:
+                print(json.dumps(cov, ensure_ascii=False, indent=2))
+            else:
+                _print_status(cov)
+            return 0
+
+        collector = SOXLDataCollector(
+            store,
+            timeframes=tfs,
+            initial_start_iso=args.initial_start,
+            repair_internal_gaps=not args.no_gap_repair,
+            include_market_snapshots=not args.no_snapshots,
+        )
+
+        if args.daemon and not args.once:
+            stop_event = threading.Event()
+
+            def _handle_sig(_signum: int, _frame: Any) -> None:
+                stop_event.set()
+
+            signal.signal(signal.SIGINT, _handle_sig)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, _handle_sig)
+
+            def _on_cycle(res: Dict[str, Any]) -> None:
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False), flush=True)
+                else:
+                    _print_summary(res)
+
+            collector.run_daemon(
+                interval_seconds=args.interval_seconds,
+                align_to_interval=not args.no_align,
+                stop_event=stop_event,
+                on_cycle=_on_cycle,
+            )
+            return 0
+
+        res = collector.collect_once(mode="once")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            _print_summary(res)
+        return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
