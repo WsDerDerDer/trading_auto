@@ -44,6 +44,7 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "pause", "description": "手动暂停监控与新单提交"},
     {"command": "resume", "description": "手动恢复运行与轮询对账"},
     {"command": "autoscan", "description": "开关或查看自动策略扫盘"},
+    {"command": "signal", "description": "查看当前信号状态与目标触发条件"},
     {"command": "datastatus", "description": "查看 SOXL/QQQ 数据归档状态"},
     {"command": "collect", "description": "立即手动执行一次数据归集"},
     {"command": "help", "description": "显示控制指令说明"},
@@ -681,6 +682,8 @@ class TelegramBotController:
             )
             if s_info.get("last_status"):
                 text += f"- 最近扫盘: {s_info.get('last_status')} ({s_info.get('last_scan_iso') or '-'})\n"
+            if s_info.get("signal_summary"):
+                text += f"- 信号进度: {s_info.get('signal_summary')}\n"
         text += "请选择下方操作按钮或直接发送 `/` 指令："
         rows: List[List[Dict[str, str]]] = [
             [
@@ -704,10 +707,11 @@ class TelegramBotController:
             s_enabled = bool(scanner.status_summary().get("enabled"))
             rows.append(
                 [
+                    {"text": "📡 信号状态", "callback_data": "menu:signal"},
                     {
                         "text": "⏸️ 关闭自动策略" if s_enabled else "🤖 开启自动策略",
                         "callback_data": "action:toggle_scan",
-                    }
+                    },
                 ]
             )
         rows.append([{"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"}])
@@ -760,6 +764,143 @@ class TelegramBotController:
             ]
         }
         return self._format_status(runner), markup
+
+    @staticmethod
+    def _format_signal_snapshot(snap: Mapping[str, Any], *, s_info: Optional[Mapping[str, Any]] = None) -> str:
+        strategy_name = snap.get("strategy_name") or "-"
+        symbol = snap.get("symbol") or "-"
+        tf = snap.get("exec_timeframe") or "-"
+        bar_bj = snap.get("bar_time_bj") or "-"
+        bar_utc = snap.get("bar_time_utc") or "-"
+        close_px = snap.get("close")
+        close_txt = f"${float(close_px):.2f}" if close_px is not None else "-"
+        sess_badge = "⏸️" if snap.get("blocked_session") else "🟢"
+        sess_label = snap.get("session_label") or "-"
+
+        lines = [
+            f"📡 策略信号与市场状态 ({symbol})",
+            f"- 策略: {strategy_name} @ {tf}",
+            f"- 最新收盘K线: {bar_bj} ({bar_utc})",
+            f"- 收盘价: {close_txt} | 时段: {sess_badge} {sess_label}",
+        ]
+        if s_info is not None:
+            s_badge = "ON" if s_info.get("enabled") else "OFF"
+            lines.append(
+                f"- 自动扫盘: {s_badge} | 最近={s_info.get('last_status') or '-'}"
+            )
+
+        metrics = snap.get("metrics") or {}
+        ch = metrics.get("channel") or {}
+        m1 = metrics.get("1h") or {}
+        m4 = metrics.get("4h") or {}
+        if ch.get("lo") is not None and ch.get("hi") is not None:
+            lines.append(
+                f"- {ch.get('bars', 20)}h 通道: [{float(ch['lo']):.2f}, {float(ch['hi']):.2f}]"
+            )
+        if m1:
+            e20 = m1.get("ema20")
+            e50 = m1.get("ema50")
+            adx = m1.get("adx14")
+            rsi = m1.get("rsi14")
+            vr = m1.get("vol_ratio")
+            lines.append(
+                "- 1h 指标: "
+                f"EMA20={f'{e20:.2f}' if e20 is not None else '-'} / "
+                f"EMA50={f'{e50:.2f}' if e50 is not None else '-'} | "
+                f"ADX={f'{adx:.1f}' if adx is not None else '-'} | "
+                f"RSI={f'{rsi:.1f}' if rsi is not None else '-'} | "
+                f"量比={f'{vr:.2f}x' if vr is not None else '-'}"
+            )
+        if m4:
+            e20_4 = m4.get("ema20")
+            e50_4 = m4.get("ema50")
+            rsi4 = m4.get("rsi14")
+            macd4 = m4.get("macd_hist")
+            lines.append(
+                "- 4h 指标: "
+                f"EMA20={f'{e20_4:.2f}' if e20_4 is not None else '-'} / "
+                f"EMA50={f'{e50_4:.2f}' if e50_4 is not None else '-'} | "
+                f"RSI={f'{rsi4:.1f}' if rsi4 is not None else '-'} | "
+                f"MACD={f'{macd4:.3f}' if macd4 is not None else '-'}"
+            )
+
+        long_conds = snap.get("long_conditions") or []
+        short_conds = snap.get("short_conditions") or []
+        if long_conds:
+            l_met, l_tot = snap.get("long_score") or (
+                sum(1 for c in long_conds if c.get("met")),
+                len(long_conds),
+            )
+            lines.append(f"\n📈 目标多头条件 ({l_met}/{l_tot}):")
+            for c in long_conds:
+                icon = "✅" if c.get("met") else "❌"
+                lines.append(f"  {icon} {c['label']}: {c['current']} (目标: {c['target']})")
+
+        if short_conds:
+            s_met, s_tot = snap.get("short_score") or (
+                sum(1 for c in short_conds if c.get("met")),
+                len(short_conds),
+            )
+            lines.append(f"\n📉 目标空头条件 ({s_met}/{s_tot}):")
+            for c in short_conds:
+                icon = "✅" if c.get("met") else "❌"
+                lines.append(f"  {icon} {c['label']}: {c['current']} (目标: {c['target']})")
+
+        for note in snap.get("notes") or []:
+            lines.append(f"- {note}")
+
+        return "\n".join(lines)
+
+    async def _build_signal_view_async(
+        self,
+        runner: Any,
+        *,
+        force_refresh: bool = False,
+    ) -> Tuple[str, Dict[str, Any]]:
+        scanner = getattr(runner, "strategy_scanner", None)
+        if scanner is None or not hasattr(scanner, "status_summary"):
+            reply = "ℹ️ 当前未挂载自动策略扫盘器（请以 --strategy 参数启动 exbot watch）。"
+            markup = {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]}
+            return reply, markup
+
+        s_info = scanner.status_summary()
+        snap = s_info.get("signal_snapshot")
+        refresh_err: Optional[str] = None
+        if (force_refresh or snap is None) and hasattr(scanner, "refresh_signal_snapshot"):
+            try:
+                snap = await scanner.refresh_signal_snapshot(runner)
+                s_info = scanner.status_summary()
+            except Exception as exc:  # noqa: BLE001
+                refresh_err = str(exc)
+
+        if snap is None:
+            reply = (
+                f"📡 策略信号状态 ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
+                "- 暂无已缓存的市场信号快照，请点击「实时刷新」拉取最新已收盘 K 线。"
+            )
+            if refresh_err:
+                reply += f"\n- 刷新失败: {refresh_err}"
+        else:
+            reply = self._format_signal_snapshot(snap, s_info=s_info)
+            if refresh_err:
+                reply += f"\n⚠️ 本次实时刷新失败，显示上次缓存: {refresh_err}"
+
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 实时刷新", "callback_data": "action:refresh_signal"},
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                ],
+                [
+                    {
+                        "text": "⏸️ 关闭自动策略" if s_info.get("enabled") else "🤖 开启自动策略",
+                        "callback_data": "action:toggle_scan",
+                    },
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ],
+            ]
+        }
+        return reply, markup
 
     def _build_positions_view(
         self,
@@ -986,6 +1127,7 @@ class TelegramBotController:
             "/pause - 手动暂停监控与新单\n"
             "/resume - 手动恢复运行\n"
             "/autoscan [on|off] - 开关或查看自动策略扫盘\n"
+            "/signal - 查看当前信号状态与目标触发条件\n"
             "/datastatus - 查看 SOXL/QQQ 数据归档状态\n"
             "/collect - 立即手动执行一次数据归集\n"
             "/cancel <intent_id> - 撤销指定意图挂单\n"
@@ -1277,6 +1419,10 @@ class TelegramBotController:
             }
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
+        if cmd == "/signal":
+            reply, markup = await self._build_signal_view_async(runner, force_refresh=False)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
         if cmd == "/datastatus":
             reply, markup = self._build_data_status_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
@@ -1350,6 +1496,12 @@ class TelegramBotController:
         elif data == "menu:data_status":
             reply, markup = self._build_data_status_view(runner)
             cb_notice = "数据集状态已刷新"
+        elif data == "menu:signal":
+            reply, markup = await self._build_signal_view_async(runner, force_refresh=False)
+            cb_notice = "信号状态"
+        elif data == "action:refresh_signal":
+            reply, markup = await self._build_signal_view_async(runner, force_refresh=True)
+            cb_notice = "信号已实时刷新"
         elif data == "action:collect_now":
             trigger_fn = getattr(runner, "trigger_data_collection", None)
             if callable(trigger_fn):

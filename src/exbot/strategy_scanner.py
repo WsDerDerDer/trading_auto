@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -186,6 +187,7 @@ class StrategyScanner:
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
         self._last_result: Optional[ScanResult] = None
+        self._last_signal_snapshot: Optional[Dict[str, Any]] = None
 
         entry = _strategy_registry()[config.strategy_name]
         self.exec_timeframe: str = str(entry["exec_timeframe"])
@@ -205,6 +207,10 @@ class StrategyScanner:
     @property
     def last_eval_bar_ts(self) -> Optional[int]:
         return self._last_eval_bar_ts
+
+    @property
+    def signal_snapshot(self) -> Optional[Dict[str, Any]]:
+        return self._last_signal_snapshot
 
     def enable(self) -> None:
         self.enabled = True
@@ -228,7 +234,302 @@ class StrategyScanner:
             "last_eval_bar_ts": self._last_eval_bar_ts,
             "last_status": self._last_result.status if self._last_result else None,
             "last_intent_id": self._last_result.intent_id if self._last_result else None,
+            "signal_summary": (
+                self._last_signal_snapshot.get("summary_line")
+                if self._last_signal_snapshot
+                else None
+            ),
+            "signal_snapshot": self._last_signal_snapshot,
         }
+
+    @staticmethod
+    def _session_status(ts_ms: int) -> Tuple[bool, str]:
+        from strategies.soxl_paradigms import _is_blocked_session, _is_weekend_utc
+        from exbot.guards import to_et_datetime
+
+        if not _is_blocked_session(ts_ms):
+            return False, "允许交易时段"
+        if _is_weekend_utc(ts_ms) or to_et_datetime(ts_ms).weekday() >= 5:
+            return True, "周末休市过滤 (流动性稀疏)"
+        return True, "美股盘后过滤 (16:00-20:00 ET)"
+
+    @staticmethod
+    def _fmt_num(val: Optional[float], digits: int = 2) -> str:
+        if val is None:
+            return "-"
+        return f"{val:.{digits}f}"
+
+    def _compute_signal_snapshot(self, latest_bar: Bar, snap: Any) -> Dict[str, Any]:
+        ts_ms = int(latest_bar.ts)
+        dt_utc = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+        dt_bj = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone(timedelta(hours=8)))
+        blocked, session_label = self._session_status(ts_ms)
+        close_px = float(latest_bar.close)
+        open_px = float(latest_bar.open)
+
+        payload: Dict[str, Any] = {
+            "strategy_name": self.config.strategy_name,
+            "symbol": self.config.symbol,
+            "exec_timeframe": self.exec_timeframe,
+            "bar_ts": ts_ms,
+            "bar_time_utc": dt_utc.strftime("%Y-%m-%d %H:%M UTC"),
+            "bar_time_bj": dt_bj.strftime("%m-%d %H:%M BJ"),
+            "close": close_px,
+            "open": open_px,
+            "blocked_session": blocked,
+            "session_label": session_label,
+            "long_conditions": [],
+            "short_conditions": [],
+            "long_score": (0, 0),
+            "short_score": (0, 0),
+            "metrics": {},
+            "notes": [],
+        }
+
+        if self.config.strategy_name == "Regime_Breakout_OI_Trend":
+            channel_bars = 20
+            t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume"]) or {}
+            t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
+            bars1 = snap.bars("1h", limit=channel_bars + 2)
+            chan_hi: Optional[float] = None
+            chan_lo: Optional[float] = None
+            if len(bars1) >= channel_bars + 1:
+                prior = bars1[-(channel_bars + 1) : -1]
+                chan_hi = float(max(b.high for b in prior))
+                chan_lo = float(min(b.low for b in prior))
+
+            vol1 = t1.get("volatility") or {}
+            tr1 = t1.get("trend") or {}
+            mom1 = t1.get("momentum") or {}
+            v20_1 = (t1.get("volume") or {}).get("vol20") or {}
+            adx1_d = tr1.get("adx14") or {}
+            atr_1h = vol1.get("atr14")
+            e20_1 = tr1.get("ema20")
+            e50_1 = tr1.get("ema50")
+            adx1 = adx1_d.get("adx")
+            dip1 = adx1_d.get("di_plus")
+            dim1 = adx1_d.get("di_minus")
+            rsi1 = mom1.get("rsi14")
+            vol_ratio = v20_1.get("ratio")
+
+            tr4 = t4.get("trend") or {}
+            mom4 = t4.get("momentum") or {}
+            vol4 = t4.get("volatility") or {}
+            adx4_d = tr4.get("adx14") or {}
+            e20_4 = tr4.get("ema20")
+            e50_4 = tr4.get("ema50")
+            adx4 = adx4_d.get("adx")
+            dip4 = adx4_d.get("di_plus")
+            dim4 = adx4_d.get("di_minus")
+            rsi4 = mom4.get("rsi14")
+            macd4_hist = (mom4.get("macd") or {}).get("hist")
+            atr_4h = vol4.get("atr14")
+
+            payload["metrics"] = {
+                "1h": {
+                    "ema20": e20_1,
+                    "ema50": e50_1,
+                    "adx14": adx1,
+                    "di_plus": dip1,
+                    "di_minus": dim1,
+                    "rsi14": rsi1,
+                    "atr14": atr_1h,
+                    "vol_ratio": vol_ratio,
+                },
+                "4h": {
+                    "ema20": e20_4,
+                    "ema50": e50_4,
+                    "adx14": adx4,
+                    "di_plus": dip4,
+                    "di_minus": dim4,
+                    "rsi14": rsi4,
+                    "macd_hist": macd4_hist,
+                    "atr14": atr_4h,
+                },
+                "channel": {"lo": chan_lo, "hi": chan_hi, "bars": channel_bars},
+            }
+
+            body = abs(close_px - open_px)
+            body_ok = atr_1h is not None and atr_1h > 0 and body <= 2.6 * atr_1h
+            vr = vol_ratio if vol_ratio is not None else 1.0
+
+            bull_1h = (
+                e20_1 is not None
+                and e50_1 is not None
+                and e20_1 > e50_1
+                and adx1 is not None
+                and adx1 >= 18.0
+                and dip1 is not None
+                and dim1 is not None
+                and dip1 > dim1
+            )
+            bull_4h = (
+                (e20_4 is not None and e50_4 is not None and e20_4 > e50_4)
+                or (macd4_hist is not None and macd4_hist > 0)
+            )
+            long_breakout = chan_hi is not None and close_px > chan_hi and close_px > open_px
+            long_rsi_ok = rsi4 is not None and rsi1 is not None and rsi4 < 59.0 and rsi1 < 68.0
+
+            long_conds = [
+                {
+                    "label": "允许交易时段",
+                    "met": not blocked,
+                    "current": session_label,
+                    "target": "非周末/非盘后",
+                },
+                {
+                    "label": "突破20h上轨并收阳",
+                    "met": bool(long_breakout),
+                    "current": f"${close_px:.2f} ({'阳' if close_px > open_px else '阴/平'})",
+                    "target": f"> ${chan_hi:.2f}" if chan_hi is not None else "-",
+                },
+                {
+                    "label": "1h量能放大",
+                    "met": vr >= 1.15,
+                    "current": f"{vr:.2f}x",
+                    "target": ">= 1.15x",
+                },
+                {
+                    "label": "1h多头排列+ADX",
+                    "met": bool(bull_1h),
+                    "current": f"E20={self._fmt_num(e20_1)}/E50={self._fmt_num(e50_1)} ADX={self._fmt_num(adx1, 1)}",
+                    "target": "E20>E50 & ADX>=18 & +DI>-DI",
+                },
+                {
+                    "label": "4h多头共振",
+                    "met": bool(bull_4h),
+                    "current": f"E20={self._fmt_num(e20_4)}/E50={self._fmt_num(e50_4)} MACD={self._fmt_num(macd4_hist, 3)}",
+                    "target": "E20>E50 或 MACD>0",
+                },
+                {
+                    "label": "动量未超买&不过热",
+                    "met": bool(long_rsi_ok and body_ok),
+                    "current": f"4hRSI={self._fmt_num(rsi4, 1)} 1hRSI={self._fmt_num(rsi1, 1)}",
+                    "target": "4h<59 & 1h<68 & 实体<=2.6ATR",
+                },
+            ]
+
+            bear_1h = e20_1 is not None and e50_1 is not None and e20_1 < e50_1
+            bear_4h = (
+                (e20_4 is not None and e50_4 is not None and e20_4 < e50_4)
+                or (adx4 is not None and adx4 >= 20.0 and dim4 is not None and dip4 is not None and dim4 > dip4)
+                or (macd4_hist is not None and macd4_hist < 0)
+            )
+            not_bull_surge = not (macd4_hist is not None and macd4_hist > 0 and rsi4 is not None and rsi4 > 40.0)
+            short_breakdown = chan_lo is not None and close_px < chan_lo and close_px < open_px
+            short_rsi_ok = rsi4 is not None and rsi4 > 31.0
+
+            short_conds = [
+                {
+                    "label": "允许交易时段",
+                    "met": not blocked,
+                    "current": session_label,
+                    "target": "非周末/非盘后",
+                },
+                {
+                    "label": "跌破20h下轨并收阴",
+                    "met": bool(short_breakdown),
+                    "current": f"${close_px:.2f} ({'阴' if close_px < open_px else '阳/平'})",
+                    "target": f"< ${chan_lo:.2f}" if chan_lo is not None else "-",
+                },
+                {
+                    "label": "1h量能放大",
+                    "met": vr >= 1.10,
+                    "current": f"{vr:.2f}x",
+                    "target": ">= 1.10x",
+                },
+                {
+                    "label": "1h空头排列",
+                    "met": bool(bear_1h),
+                    "current": f"E20={self._fmt_num(e20_1)}/E50={self._fmt_num(e50_1)}",
+                    "target": "E20 < E50",
+                },
+                {
+                    "label": "4h空头共振",
+                    "met": bool(bear_4h),
+                    "current": f"E20={self._fmt_num(e20_4)}/E50={self._fmt_num(e50_4)} MACD={self._fmt_num(macd4_hist, 3)}",
+                    "target": "E20<E50 / ADX空 / MACD<0",
+                },
+                {
+                    "label": "非多头反抽&未超卖",
+                    "met": bool(not_bull_surge and short_rsi_ok and body_ok),
+                    "current": f"4hRSI={self._fmt_num(rsi4, 1)} MACD={self._fmt_num(macd4_hist, 3)}",
+                    "target": "4hRSI>31 & 非反抽 & 实体<=2.6ATR",
+                },
+            ]
+
+            l_met = sum(1 for c in long_conds if c["met"])
+            s_met = sum(1 for c in short_conds if c["met"])
+            payload["long_conditions"] = long_conds
+            payload["short_conditions"] = short_conds
+            payload["long_score"] = (l_met, len(long_conds))
+            payload["short_score"] = (s_met, len(short_conds))
+            ch_txt = f"[{chan_lo:.2f}, {chan_hi:.2f}]" if (chan_lo is not None and chan_hi is not None) else "[-]"
+            sess_tag = "⏸️时段过滤" if blocked else "🟢时段可交易"
+            payload["summary_line"] = (
+                f"${close_px:.2f} | 20h通道{ch_txt} | 多 {l_met}/{len(long_conds)} · 空 {s_met}/{len(short_conds)} | {sess_tag}"
+            )
+            return payload
+
+        # Generic fallback for Dual_Mode_Regime_Router / other strategies
+        t_exec = snap.technicals(self.exec_timeframe, groups=["trend", "momentum", "volatility", "volume"]) or {}
+        t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
+        tr4 = t4.get("trend") or {}
+        mom4 = t4.get("momentum") or {}
+        vol4 = t4.get("volatility") or {}
+        e20_4 = tr4.get("ema20")
+        e50_4 = tr4.get("ema50")
+        atr_4h = vol4.get("atr14")
+        adx4 = (tr4.get("adx14") or {}).get("adx")
+        rsi4 = mom4.get("rsi14")
+        rsi_exec = (t_exec.get("momentum") or {}).get("rsi14")
+        atr_exec = (t_exec.get("volatility") or {}).get("atr14")
+        spread_atr = (
+            abs(e20_4 - e50_4) / atr_4h
+            if (e20_4 is not None and e50_4 is not None and atr_4h and atr_4h > 0)
+            else None
+        )
+        payload["metrics"] = {
+            self.exec_timeframe: {"rsi14": rsi_exec, "atr14": atr_exec},
+            "4h": {"ema20": e20_4, "ema50": e50_4, "adx14": adx4, "rsi14": rsi4, "atr14": atr_4h},
+        }
+        regime_txt = "趋势态" if (adx4 is not None and adx4 >= 22.0) else "震荡/过渡态"
+        if spread_atr is not None:
+            regime_txt += f" (均线距={spread_atr:.2f}ATR)"
+        payload["notes"].append(f"4h 状态: {regime_txt}")
+        sess_tag = "⏸️时段过滤" if blocked else "🟢时段可交易"
+        payload["summary_line"] = f"${close_px:.2f} | {regime_txt} | {sess_tag}"
+        return payload
+
+    async def refresh_signal_snapshot(
+        self,
+        runner: Any,
+        *,
+        now_ms: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """按需拉取最新已收盘 K 线并刷新市场信号快照（只读，不提交下单也不改写扫盘节流状态）。"""
+        ts_now = int(now_ms if now_ms is not None else time.time() * 1000)
+        bars_by_tf: Dict[str, List[Bar]] = {}
+        for tf in self._timeframes:
+            raw_rows = await self._fetch_ohlcv(runner, tf)
+            bars_by_tf[tf] = bars_from_ohlcv_rows(
+                raw_rows,
+                symbol=self.config.symbol,
+                timeframe=tf,
+                now_ms=ts_now,
+            )
+        exec_bars = bars_by_tf.get(self.exec_timeframe, [])
+        if not exec_bars:
+            return self._last_signal_snapshot
+        latest_bar = exec_bars[-1]
+        feed = CausalMarketFeed(
+            bars_by_tf=bars_by_tf,
+            enable_derivatives=False,
+            enable_funding=False,
+        )
+        snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
+        self._last_signal_snapshot = self._compute_signal_snapshot(latest_bar, snap)
+        return self._last_signal_snapshot
 
     def _make_intent_id(self, bar_ts: int) -> str:
         slug = _STRATEGY_SLUGS.get(self.config.strategy_name, "strat")
@@ -540,6 +841,7 @@ class StrategyScanner:
 
         ctx = _LiveStrategyContext(self.config.symbol, equity, prec)
         snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
+        self._last_signal_snapshot = self._compute_signal_snapshot(latest_bar, snap)
         plan = strategy.generate_entry(ctx, latest_bar, snap)
         self._last_eval_bar_ts = latest_bar.ts
 

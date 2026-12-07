@@ -688,3 +688,58 @@ def test_small_equity_disables_split_when_quantized_leg_below_min_notional(tmp_p
     assert intent.take_profits[0].price == Decimal("46.99")
     assert intent.take_profits[0].ratio == Decimal("1")
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_signal_snapshot_populated_and_refreshable_for_breakout_strategy(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timezone
+
+    # 2026-12-03 14:00:00 UTC (Thursday 09:00 ET, regular session)
+    now_ms = int(datetime(2026, 12, 3, 14, 5, tzinfo=timezone.utc).timestamp() * 1000)
+
+    end_ms_ref = [now_ms]
+
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        return _make_ohlcv(tf=tf, count=220, end_closed_ms=end_ms_ref[0], base_price=36.0)
+
+    store = IntentStore(tmp_path / "sig_snap.sqlite")
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=DryRunBackend(),
+        config=RunnerConfig(confirm_live=False),
+    )
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Regime_Breakout_OI_Trend",
+            symbol="SOXL/USDT:USDT",
+            scan_interval_sec=60.0,
+        ),
+        ohlcv_fn=ohlcv_fn,
+    )
+    assert scanner.signal_snapshot is None
+
+    res = await scanner.scan_and_submit(runner, now_ms=now_ms)
+    assert res.status in ("no_signal", "submitted", "rejected")
+    snap = scanner.signal_snapshot
+    assert snap is not None
+    assert snap["strategy_name"] == "Regime_Breakout_OI_Trend"
+    assert snap["blocked_session"] is False
+    assert len(snap["long_conditions"]) == 6
+    assert len(snap["short_conditions"]) == 6
+    assert "20h通道" in snap["summary_line"]
+
+    summary = scanner.status_summary()
+    assert summary["signal_summary"] == snap["summary_line"]
+    assert summary["signal_snapshot"] is snap
+
+    # refresh_signal_snapshot updates snapshot without mutating _last_eval_bar_ts
+    prev_eval_ts = scanner.last_eval_bar_ts
+    end_ms_ref[0] = now_ms + 3_600_000
+    refreshed = await scanner.refresh_signal_snapshot(runner, now_ms=end_ms_ref[0])
+    assert refreshed is not None
+    assert refreshed["bar_ts"] > prev_eval_ts
+    assert scanner.last_eval_bar_ts == prev_eval_ts
+    store.close()

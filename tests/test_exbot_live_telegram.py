@@ -1151,3 +1151,110 @@ async def test_telegram_drain_stale_updates_skips_backlog_on_startup(
     assert new_offset == 778
     assert ctrl._offset == 778
     assert calls == [(-1, 0), (778, 0)]
+
+
+@pytest.mark.asyncio
+async def test_telegram_menu_and_signal_command_show_current_vs_target_conditions(
+    tmp_path: Path,
+) -> None:
+    sent_markups: List[tuple[str, str, Optional[Dict[str, Any]]]] = []
+    edited_markups: List[tuple[str, int, str, Optional[Dict[str, Any]]]] = []
+
+    class _FakeScanner:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.refreshed = 0
+            self.snap = {
+                "strategy_name": "Regime_Breakout_OI_Trend",
+                "symbol": "SOXL/USDT:USDT",
+                "exec_timeframe": "1h",
+                "bar_ts": 1_796_600_000_000,
+                "bar_time_utc": "2026-12-07 03:00 UTC",
+                "bar_time_bj": "12-07 11:00 BJ",
+                "close": 36.87,
+                "open": 37.10,
+                "blocked_session": True,
+                "session_label": "周末休市过滤 (流动性稀疏)",
+                "summary_line": "$36.87 | 20h通道[35.80, 39.20] | 多 1/6 · 空 3/6 | ⏸️时段过滤",
+                "metrics": {
+                    "channel": {"lo": 35.80, "hi": 39.20, "bars": 20},
+                    "1h": {"ema20": 37.10, "ema50": 37.80, "adx14": 21.3, "rsi14": 39.5, "vol_ratio": 0.85},
+                    "4h": {"ema20": 38.20, "ema50": 40.10, "rsi14": 35.2, "macd_hist": -0.142},
+                },
+                "long_conditions": [
+                    {"label": "允许交易时段", "met": False, "current": "周末休市过滤", "target": "非周末/非盘后"},
+                    {"label": "突破20h上轨并收阳", "met": False, "current": "$36.87 (阴/平)", "target": "> $39.20"},
+                ],
+                "short_conditions": [
+                    {"label": "允许交易时段", "met": False, "current": "周末休市过滤", "target": "非周末/非盘后"},
+                    {"label": "1h空头排列", "met": True, "current": "E20=37.10/E50=37.80", "target": "E20 < E50"},
+                ],
+                "long_score": (0, 2),
+                "short_score": (1, 2),
+                "notes": [],
+            }
+
+        def status_summary(self) -> Dict[str, Any]:
+            return {
+                "enabled": self.enabled,
+                "strategy_name": "Regime_Breakout_OI_Trend",
+                "symbol": "SOXL/USDT:USDT",
+                "exec_timeframe": "1h",
+                "last_status": "no_signal",
+                "last_scan_iso": "2026-12-07 03:50:34 UTC",
+                "signal_summary": self.snap["summary_line"],
+                "signal_snapshot": self.snap,
+            }
+
+        async def refresh_signal_snapshot(self, runner: Any) -> Dict[str, Any]:
+            self.refreshed += 1
+            self.snap["close"] = 36.95
+            return self.snap
+
+    ctrl = TelegramBotController(
+        TelegramConfig(bot_token="123:ABC", chat_id="1001"),
+        send_markup_fn=lambda cid, txt, rm: sent_markups.append(
+            (cid, txt, dict(rm) if rm else None)
+        ),
+        edit_fn=lambda cid, mid, txt, rm: edited_markups.append(
+            (cid, mid, txt, dict(rm) if rm else None)
+        ),
+        answer_cb_fn=lambda cbid, txt, alert: None,
+    )
+    store = IntentStore(tmp_path / "tg_signal.sqlite")
+    runner = ExecutionRunner(
+        policy=AccountRiskPolicy(
+            max_single_risk_quote=Decimal("1.00"),
+            max_daily_loss_quote=Decimal("2.00"),
+            max_open_positions=1,
+            max_leverage=Decimal("1.5"),
+            allow_live=False,
+        ),
+        store=store,
+        backend=DryRunBackend(),
+        config=RunnerConfig(confirm_live=False),
+    )
+    scanner = _FakeScanner()
+    runner._strategy_scanner = scanner
+
+    # /menu includes signal summary & "📡 信号状态" button
+    await ctrl.handle_command(runner, "1001", "/menu")
+    menu_txt, menu_mk = sent_markups[-1][1], sent_markups[-1][2]
+    assert "信号进度: $36.87 | 20h通道[35.80, 39.20]" in menu_txt
+    flat_cbs = [btn["callback_data"] for row in menu_mk["inline_keyboard"] for btn in row]
+    assert "menu:signal" in flat_cbs
+
+    # /signal shows detailed current vs target conditions
+    await ctrl.handle_command(runner, "1001", "/signal")
+    sig_txt, sig_mk = sent_markups[-1][1], sent_markups[-1][2]
+    assert "📡 策略信号与市场状态 (SOXL/USDT:USDT)" in sig_txt
+    assert "📈 目标多头条件 (0/2)" in sig_txt
+    assert "📉 目标空头条件 (1/2)" in sig_txt
+    assert "突破20h上轨并收阳" in sig_txt
+    assert "目标: > $39.20" in sig_txt
+
+    # action:refresh_signal triggers live refresh and updates message
+    await ctrl.handle_callback(runner, "1001", 99, "action:refresh_signal", callback_query_id="cb-ref")
+    assert scanner.refreshed == 1
+    assert "$36.95" in edited_markups[-1][2]
+    store.close()
