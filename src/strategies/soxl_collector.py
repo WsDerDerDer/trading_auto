@@ -20,7 +20,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import inspect
 import json
 from pathlib import Path
 import sqlite3
@@ -39,6 +41,38 @@ BINANCE_SYMBOL = "SOXL/USDT:USDT"
 BINANCE_NATIVE_SYMBOL = "SOXLUSDT"
 OKX_FUT_SYMBOL = "SOXL-USDT-SWAP"
 OKX_SPOT_SYMBOL = "XSOXL-USDT"
+
+
+@dataclass(frozen=True)
+class CollectorAssetSpec:
+    """单个标在双所的合约与现货符号映射。"""
+
+    name: str
+    binance_symbol: str
+    binance_native_symbol: str
+    okx_fut_symbol: str
+    okx_spot_symbol: str
+
+
+SOXL_ASSET = CollectorAssetSpec(
+    name="SOXL",
+    binance_symbol=BINANCE_SYMBOL,
+    binance_native_symbol=BINANCE_NATIVE_SYMBOL,
+    okx_fut_symbol=OKX_FUT_SYMBOL,
+    okx_spot_symbol=OKX_SPOT_SYMBOL,
+)
+QQQ_ASSET = CollectorAssetSpec(
+    name="QQQ",
+    binance_symbol="QQQ/USDT:USDT",
+    binance_native_symbol="QQQUSDT",
+    okx_fut_symbol="QQQ-USDT-SWAP",
+    okx_spot_symbol="XQQQ-USDT",
+)
+DEFAULT_ASSETS: Tuple[CollectorAssetSpec, ...] = (SOXL_ASSET, QQQ_ASSET)
+ASSET_PRESETS: Dict[str, CollectorAssetSpec] = {
+    "SOXL": SOXL_ASSET,
+    "QQQ": QQQ_ASSET,
+}
 
 DEFAULT_TIMEFRAMES: Tuple[str, ...] = ("5m", "30m", "1h", "4h")
 TF_MS: Dict[str, int] = {
@@ -982,7 +1016,13 @@ class SOXLArchiveStore:
 # Exchange Fetchers (Binance + OKX)
 # ---------------------------------------------------------------------------
 
-def fetch_binance_klines(tf: str, start_ms: int, end_ms: int) -> List[Dict[str, Any]]:
+def fetch_binance_klines(
+    tf: str,
+    start_ms: int,
+    end_ms: int,
+    *,
+    symbol: str = BINANCE_SYMBOL,
+) -> List[Dict[str, Any]]:
     tf_ms = TF_MS[tf]
     chunk_span = 4500 * tf_ms
     by_ts: Dict[int, Dict[str, Any]] = {}
@@ -990,7 +1030,7 @@ def fetch_binance_klines(tf: str, start_ms: int, end_ms: int) -> List[Dict[str, 
     while cursor <= end_ms:
         chunk_end = min(int(end_ms), cursor + chunk_span - 1)
         resp = exdata_api.klines(
-            BINANCE_SYMBOL,
+            symbol,
             timeframe=tf,
             limit=5000,
             exchange=BINANCE_EXCHANGE,
@@ -1098,6 +1138,7 @@ def fetch_binance_derivatives_series(
     end_ms: int,
     *,
     now_ms: Optional[int] = None,
+    symbol: str = BINANCE_NATIVE_SYMBOL,
 ) -> List[Dict[str, Any]]:
     path = _BINANCE_DERIV_ENDPOINTS[series_name]
     url = exdata_exchanges.BINANCE_FUT + path
@@ -1113,7 +1154,7 @@ def fetch_binance_derivatives_series(
     while c_start <= end_ms:
         c_end = min(int(end_ms), c_start + chunk_span - 1)
         params = {
-            "symbol": BINANCE_NATIVE_SYMBOL,
+            "symbol": symbol,
             "period": tf,
             "startTime": c_start,
             "endTime": c_end,
@@ -1140,7 +1181,13 @@ def fetch_binance_derivatives_series(
     return [by_ts[t] for t in sorted(by_ts)]
 
 
-def fetch_okx_open_interest(tf: str, start_ms: int, end_ms: int) -> List[Dict[str, Any]]:
+def fetch_okx_open_interest(
+    tf: str,
+    start_ms: int,
+    end_ms: int,
+    *,
+    symbol: str = OKX_FUT_SYMBOL,
+) -> List[Dict[str, Any]]:
     tf_ms = TF_MS[tf]
     chunk_span = 1800 * tf_ms
     by_ts: Dict[int, Dict[str, Any]] = {}
@@ -1148,7 +1195,7 @@ def fetch_okx_open_interest(tf: str, start_ms: int, end_ms: int) -> List[Dict[st
     while cursor <= end_ms:
         chunk_end = min(int(end_ms), cursor + chunk_span - 1)
         resp = exdata_api.open_interest(
-            OKX_FUT_SYMBOL,
+            symbol,
             timeframe=tf,
             limit=2000,
             exchange=OKX_EXCHANGE,
@@ -1170,19 +1217,22 @@ def fetch_okx_ls_series(
     end_ms: int,
     *,
     max_pages: int = 200,
+    symbol: str = OKX_FUT_SYMBOL,
+    ccy: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     path, kind, supports_limit = _OKX_RUBIK_LS_ENDPOINTS[series_name]
     period = _OKX_PERIOD[tf]
     page_cap = 100
     by_ts: Dict[int, Dict[str, Any]] = {}
     end_cursor: Optional[int] = int(end_ms)
+    resolved_ccy = ccy or symbol.split("-")[0]
 
     for page_idx in range(max_pages):
         params: Dict[str, Any] = {"period": period}
         if series_name == "coin_wide_account_ratio":
-            params["ccy"] = "SOXL"
+            params["ccy"] = resolved_ccy
         else:
-            params["instId"] = OKX_FUT_SYMBOL
+            params["instId"] = symbol
         if supports_limit:
             params["limit"] = str(page_cap)
         if end_cursor is not None:
@@ -1248,12 +1298,18 @@ def fetch_okx_ls_series(
     return [by_ts[t] for t in sorted(by_ts)]
 
 
-def fetch_live_market_snapshots() -> List[Dict[str, Any]]:
-    targets = [
-        (BINANCE_EXCHANGE, "futures", BINANCE_SYMBOL),
-        (OKX_EXCHANGE, "futures", OKX_FUT_SYMBOL),
-        (OKX_EXCHANGE, "spot", OKX_SPOT_SYMBOL),
-    ]
+def fetch_live_market_snapshots(
+    assets: Sequence[CollectorAssetSpec] = DEFAULT_ASSETS,
+) -> List[Dict[str, Any]]:
+    targets: List[Tuple[str, str, str]] = []
+    for asset in assets:
+        targets.extend(
+            [
+                (BINANCE_EXCHANGE, "futures", asset.binance_symbol),
+                (OKX_EXCHANGE, "futures", asset.okx_fut_symbol),
+                (OKX_EXCHANGE, "spot", asset.okx_spot_symbol),
+            ]
+        )
     out: List[Dict[str, Any]] = []
     for ex_name, mt, sym in targets:
         try:
@@ -1273,30 +1329,45 @@ def fetch_live_market_snapshots() -> List[Dict[str, Any]]:
 # Collector Orchestrator
 # ---------------------------------------------------------------------------
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
 class SOXLDataCollector:
-    """定时归集器：支持多所历史拉取、断档自动补全与周期调度。"""
+    """定时归集器：支持多标的、多所历史拉取、断档自动补全与周期调度。"""
 
     def __init__(
         self,
         store: SOXLArchiveStore,
         *,
+        assets: Sequence[CollectorAssetSpec] = DEFAULT_ASSETS,
         timeframes: Sequence[str] = DEFAULT_TIMEFRAMES,
         initial_start_iso: str = DEFAULT_INITIAL_START_ISO,
         repair_internal_gaps: bool = True,
         include_market_snapshots: bool = True,
         # Dependency injection hooks for testing
-        fetch_bn_klines_fn: Callable[[str, int, int], List[Dict[str, Any]]] = fetch_binance_klines,
+        fetch_bn_klines_fn: Callable[..., List[Dict[str, Any]]] = fetch_binance_klines,
         fetch_funding_fn: Callable[[str, str, int, int], Tuple[Optional[float], List[Dict[str, Any]]]] = fetch_funding_history,
         fetch_bn_deriv_fn: Callable[..., List[Dict[str, Any]]] = fetch_binance_derivatives_series,
-        fetch_okx_oi_fn: Callable[[str, int, int], List[Dict[str, Any]]] = fetch_okx_open_interest,
-        fetch_okx_ls_fn: Callable[[str, str, int, int], List[Dict[str, Any]]] = fetch_okx_ls_series,
-        fetch_snapshots_fn: Callable[[], List[Dict[str, Any]]] = fetch_live_market_snapshots,
+        fetch_okx_oi_fn: Callable[..., List[Dict[str, Any]]] = fetch_okx_open_interest,
+        fetch_okx_ls_fn: Callable[..., List[Dict[str, Any]]] = fetch_okx_ls_series,
+        fetch_snapshots_fn: Callable[..., List[Dict[str, Any]]] = fetch_live_market_snapshots,
         now_ms_fn: Callable[[], int] = exdata_exchanges._now_ms,
     ) -> None:
+        if not assets:
+            raise ValueError("assets must not be empty")
         for tf in timeframes:
             if tf not in TF_MS:
                 raise ValueError(f"Unsupported timeframe {tf!r}; expected one of {sorted(TF_MS)}")
         self.store = store
+        self.assets = tuple(assets)
         self.timeframes = tuple(timeframes)
         self.initial_start_ms = parse_utc_ms(initial_start_iso)
         self.repair_internal_gaps = repair_internal_gaps
@@ -1389,324 +1460,382 @@ class SOXLDataCollector:
                 errors.append({"stream": name, "error": f"{type(exc).__name__}: {exc}"})
                 streams_summary[name] = {"ok": False, "error": str(exc)}
 
-        # 1. Binance Klines
-        for tf in self.timeframes:
-            step_ms = TF_MS[tf]
+        def _call_bn_klines(tf: str, s: int, e: int, bn_sym: str) -> List[Dict[str, Any]]:
+            if _accepts_kwarg(self._fetch_bn_klines, "symbol"):
+                return self._fetch_bn_klines(tf, s, e, symbol=bn_sym)
+            return self._fetch_bn_klines(tf, s, e)
 
-            def _bn_kline_task(tf: str = tf, step_ms: int = step_ms) -> Tuple[int, int]:
-                last_ts = self.store.get_max_ts(
-                    "klines", exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, timeframe=tf
+        def _call_bn_deriv(
+            series_name: str, tf: str, s: int, e: int, native_sym: str
+        ) -> List[Dict[str, Any]]:
+            if _accepts_kwarg(self._fetch_bn_deriv, "symbol"):
+                return self._fetch_bn_deriv(
+                    series_name, tf, s, e, now_ms=started_ts, symbol=native_sym
                 )
-                start_ms = self._compute_tail_start(
-                    last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=None
-                )
-                rows = self._fetch_bn_klines(tf, start_ms, started_ts)
-                upserted = self.store.upsert_klines(
-                    exchange=BINANCE_EXCHANGE,
-                    symbol=BINANCE_SYMBOL,
-                    timeframe=tf,
-                    rows=rows,
-                    collected_ts=started_ts,
-                )
-                gaps_n = self._repair_gaps_for_stream(
-                    stream_key=("klines", BINANCE_EXCHANGE, tf),
-                    table="klines",
-                    step_ms=step_ms,
-                    now_ms=started_ts,
-                    retention_ms=None,
-                    filters={"exchange": BINANCE_EXCHANGE, "symbol": BINANCE_SYMBOL, "timeframe": tf},
-                    fetch_range_fn=lambda gs, ge: self.store.upsert_klines(
+            return self._fetch_bn_deriv(series_name, tf, s, e, now_ms=started_ts)
+
+        def _call_okx_oi(tf: str, s: int, e: int, okx_sym: str) -> List[Dict[str, Any]]:
+            if _accepts_kwarg(self._fetch_okx_oi, "symbol"):
+                return self._fetch_okx_oi(tf, s, e, symbol=okx_sym)
+            return self._fetch_okx_oi(tf, s, e)
+
+        def _call_okx_ls(
+            series_name: str, tf: str, s: int, e: int, okx_sym: str, asset_name: str
+        ) -> List[Dict[str, Any]]:
+            kwargs: Dict[str, Any] = {}
+            if _accepts_kwarg(self._fetch_okx_ls, "symbol"):
+                kwargs["symbol"] = okx_sym
+            if _accepts_kwarg(self._fetch_okx_ls, "ccy"):
+                kwargs["ccy"] = asset_name
+            return self._fetch_okx_ls(series_name, tf, s, e, **kwargs)
+
+        for asset in self.assets:
+            apfx = asset.name.lower()
+            bn_sym = asset.binance_symbol
+            bn_native = asset.binance_native_symbol
+            okx_fut = asset.okx_fut_symbol
+
+            # 1. Binance Klines
+            for tf in self.timeframes:
+                step_ms = TF_MS[tf]
+
+                def _bn_kline_task(
+                    tf: str = tf, step_ms: int = step_ms, bn_sym: str = bn_sym, apfx: str = apfx
+                ) -> Tuple[int, int]:
+                    last_ts = self.store.get_max_ts(
+                        "klines", exchange=BINANCE_EXCHANGE, symbol=bn_sym, timeframe=tf
+                    )
+                    start_ms = self._compute_tail_start(
+                        last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=None
+                    )
+                    rows = _call_bn_klines(tf, start_ms, started_ts, bn_sym)
+                    upserted = self.store.upsert_klines(
                         exchange=BINANCE_EXCHANGE,
-                        symbol=BINANCE_SYMBOL,
+                        symbol=bn_sym,
                         timeframe=tf,
-                        rows=self._fetch_bn_klines(tf, gs, ge),
+                        rows=rows,
                         collected_ts=started_ts,
-                    ),
-                )
-                return upserted + gaps_n, gaps_n
+                    )
+                    gaps_n = self._repair_gaps_for_stream(
+                        stream_key=("klines", BINANCE_EXCHANGE, bn_sym, tf),
+                        table="klines",
+                        step_ms=step_ms,
+                        now_ms=started_ts,
+                        retention_ms=None,
+                        filters={"exchange": BINANCE_EXCHANGE, "symbol": bn_sym, "timeframe": tf},
+                        fetch_range_fn=lambda gs, ge: self.store.upsert_klines(
+                            exchange=BINANCE_EXCHANGE,
+                            symbol=bn_sym,
+                            timeframe=tf,
+                            rows=_call_bn_klines(tf, gs, ge, bn_sym),
+                            collected_ts=started_ts,
+                        ),
+                    )
+                    return upserted + gaps_n, gaps_n
 
-            _run_stream(f"binance.klines.{tf}", _bn_kline_task)
+                _run_stream(f"{apfx}.binance.klines.{tf}", _bn_kline_task)
 
-        # 2. Funding Rates (Binance + OKX)
-        for ex_name, sym in ((BINANCE_EXCHANGE, BINANCE_SYMBOL), (OKX_EXCHANGE, OKX_FUT_SYMBOL)):
-            def _funding_task(ex_name: str = ex_name, sym: str = sym) -> Tuple[int, int]:
-                last_ts = self.store.get_max_ts("funding_rates", exchange=ex_name, symbol=sym)
-                start_ms = self._compute_tail_start(
-                    last_ts, step_ms=8 * HOUR_MS, now_ms=started_ts, retention_ms=None
-                )
-                iv_h, rows = self._fetch_funding(ex_name, sym, start_ms, started_ts)
-                upserted = self.store.upsert_funding_rates(
-                    exchange=ex_name,
-                    symbol=sym,
-                    rows=rows,
-                    funding_interval_hours=iv_h,
-                    collected_ts=started_ts,
-                )
-                step_ms = int(round((iv_h if iv_h else 8.0) * HOUR_MS))
-                gaps_n = self._repair_gaps_for_stream(
-                    stream_key=("funding", ex_name, sym),
-                    table="funding_rates",
-                    step_ms=step_ms,
-                    tolerance_ms=int(step_ms * 0.25),
-                    now_ms=started_ts,
-                    retention_ms=None,
-                    filters={"exchange": ex_name, "symbol": sym},
-                    fetch_range_fn=lambda gs, ge: self.store.upsert_funding_rates(
+            # 2. Funding Rates (Binance + OKX)
+            for ex_name, sym in ((BINANCE_EXCHANGE, bn_sym), (OKX_EXCHANGE, okx_fut)):
+                def _funding_task(ex_name: str = ex_name, sym: str = sym) -> Tuple[int, int]:
+                    last_ts = self.store.get_max_ts("funding_rates", exchange=ex_name, symbol=sym)
+                    start_ms = self._compute_tail_start(
+                        last_ts, step_ms=8 * HOUR_MS, now_ms=started_ts, retention_ms=None
+                    )
+                    iv_h, rows = self._fetch_funding(ex_name, sym, start_ms, started_ts)
+                    upserted = self.store.upsert_funding_rates(
                         exchange=ex_name,
                         symbol=sym,
-                        rows=self._fetch_funding(ex_name, sym, gs, ge)[1],
+                        rows=rows,
                         funding_interval_hours=iv_h,
                         collected_ts=started_ts,
-                    ),
-                )
-                return upserted + gaps_n, gaps_n
+                    )
+                    step_ms = int(round((iv_h if iv_h else 8.0) * HOUR_MS))
+                    gaps_n = self._repair_gaps_for_stream(
+                        stream_key=("funding", ex_name, sym),
+                        table="funding_rates",
+                        step_ms=step_ms,
+                        tolerance_ms=int(step_ms * 0.25),
+                        now_ms=started_ts,
+                        retention_ms=None,
+                        filters={"exchange": ex_name, "symbol": sym},
+                        fetch_range_fn=lambda gs, ge: self.store.upsert_funding_rates(
+                            exchange=ex_name,
+                            symbol=sym,
+                            rows=self._fetch_funding(ex_name, sym, gs, ge)[1],
+                            funding_interval_hours=iv_h,
+                            collected_ts=started_ts,
+                        ),
+                    )
+                    return upserted + gaps_n, gaps_n
 
-            _run_stream(f"{ex_name}.funding", _funding_task)
+                _run_stream(f"{apfx}.{ex_name}.funding", _funding_task)
 
-        # 3. Binance Derivatives (OI, L/S x3, Taker)
-        for tf in self.timeframes:
-            step_ms = TF_MS[tf]
+            # 3. Binance Derivatives (OI, L/S x3, Taker)
+            for tf in self.timeframes:
+                step_ms = TF_MS[tf]
 
-            def _bn_oi_task(tf: str = tf, step_ms: int = step_ms) -> Tuple[int, int]:
-                last_ts = self.store.get_max_ts(
-                    "open_interest", exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, timeframe=tf
-                )
-                start_ms = self._compute_tail_start(
-                    last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=BINANCE_DERIV_RETENTION_MS
-                )
-                rows = self._fetch_bn_deriv("open_interest", tf, start_ms, started_ts, now_ms=started_ts)
-                upserted = self.store.upsert_open_interest(
-                    exchange=BINANCE_EXCHANGE,
-                    symbol=BINANCE_SYMBOL,
-                    timeframe=tf,
-                    rows=rows,
-                    collected_ts=started_ts,
-                )
-                gaps_n = self._repair_gaps_for_stream(
-                    stream_key=("oi", BINANCE_EXCHANGE, tf),
-                    table="open_interest",
-                    step_ms=step_ms,
-                    now_ms=started_ts,
-                    retention_ms=BINANCE_DERIV_RETENTION_MS,
-                    filters={"exchange": BINANCE_EXCHANGE, "symbol": BINANCE_SYMBOL, "timeframe": tf},
-                    fetch_range_fn=lambda gs, ge: self.store.upsert_open_interest(
-                        exchange=BINANCE_EXCHANGE,
-                        symbol=BINANCE_SYMBOL,
-                        timeframe=tf,
-                        rows=self._fetch_bn_deriv("open_interest", tf, gs, ge, now_ms=started_ts),
-                        collected_ts=started_ts,
-                    ),
-                )
-                return upserted + gaps_n, gaps_n
-
-            _run_stream(f"binance.oi.{tf}", _bn_oi_task)
-
-            for s_name in BINANCE_LS_SERIES:
-                def _bn_ls_task(tf: str = tf, step_ms: int = step_ms, s_name: str = s_name) -> Tuple[int, int]:
+                def _bn_oi_task(
+                    tf: str = tf, step_ms: int = step_ms, bn_sym: str = bn_sym, bn_native: str = bn_native
+                ) -> Tuple[int, int]:
                     last_ts = self.store.get_max_ts(
-                        "long_short_ratios",
-                        exchange=BINANCE_EXCHANGE,
-                        symbol=BINANCE_SYMBOL,
-                        timeframe=tf,
-                        series=s_name,
+                        "open_interest", exchange=BINANCE_EXCHANGE, symbol=bn_sym, timeframe=tf
                     )
                     start_ms = self._compute_tail_start(
                         last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=BINANCE_DERIV_RETENTION_MS
                     )
-                    rows = self._fetch_bn_deriv(s_name, tf, start_ms, started_ts, now_ms=started_ts)
-                    upserted = self.store.upsert_long_short_ratios(
+                    rows = _call_bn_deriv("open_interest", tf, start_ms, started_ts, bn_native)
+                    upserted = self.store.upsert_open_interest(
                         exchange=BINANCE_EXCHANGE,
-                        symbol=BINANCE_SYMBOL,
+                        symbol=bn_sym,
                         timeframe=tf,
-                        series=s_name,
                         rows=rows,
                         collected_ts=started_ts,
                     )
                     gaps_n = self._repair_gaps_for_stream(
-                        stream_key=("ls", BINANCE_EXCHANGE, tf, s_name),
-                        table="long_short_ratios",
+                        stream_key=("oi", BINANCE_EXCHANGE, bn_sym, tf),
+                        table="open_interest",
                         step_ms=step_ms,
                         now_ms=started_ts,
                         retention_ms=BINANCE_DERIV_RETENTION_MS,
-                        filters={
-                            "exchange": BINANCE_EXCHANGE,
-                            "symbol": BINANCE_SYMBOL,
-                            "timeframe": tf,
-                            "series": s_name,
-                        },
-                        fetch_range_fn=lambda gs, ge: self.store.upsert_long_short_ratios(
+                        filters={"exchange": BINANCE_EXCHANGE, "symbol": bn_sym, "timeframe": tf},
+                        fetch_range_fn=lambda gs, ge: self.store.upsert_open_interest(
                             exchange=BINANCE_EXCHANGE,
-                            symbol=BINANCE_SYMBOL,
+                            symbol=bn_sym,
                             timeframe=tf,
-                            series=s_name,
-                            rows=self._fetch_bn_deriv(s_name, tf, gs, ge, now_ms=started_ts),
+                            rows=_call_bn_deriv("open_interest", tf, gs, ge, bn_native),
                             collected_ts=started_ts,
                         ),
                     )
                     return upserted + gaps_n, gaps_n
 
-                _run_stream(f"binance.ls.{s_name}.{tf}", _bn_ls_task)
+                _run_stream(f"{apfx}.binance.oi.{tf}", _bn_oi_task)
 
-            def _bn_taker_task(tf: str = tf, step_ms: int = step_ms) -> Tuple[int, int]:
-                last_ts = self.store.get_max_ts(
-                    "taker_buy_sell", exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, timeframe=tf
-                )
-                start_ms = self._compute_tail_start(
-                    last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=BINANCE_DERIV_RETENTION_MS
-                )
-                rows = self._fetch_bn_deriv("taker_buy_sell", tf, start_ms, started_ts, now_ms=started_ts)
-                upserted = self.store.upsert_taker_buy_sell(
-                    exchange=BINANCE_EXCHANGE,
-                    symbol=BINANCE_SYMBOL,
-                    timeframe=tf,
-                    rows=rows,
-                    collected_ts=started_ts,
-                )
-                gaps_n = self._repair_gaps_for_stream(
-                    stream_key=("taker", BINANCE_EXCHANGE, tf),
-                    table="taker_buy_sell",
-                    step_ms=step_ms,
-                    now_ms=started_ts,
-                    retention_ms=BINANCE_DERIV_RETENTION_MS,
-                    filters={"exchange": BINANCE_EXCHANGE, "symbol": BINANCE_SYMBOL, "timeframe": tf},
-                    fetch_range_fn=lambda gs, ge: self.store.upsert_taker_buy_sell(
-                        exchange=BINANCE_EXCHANGE,
-                        symbol=BINANCE_SYMBOL,
-                        timeframe=tf,
-                        rows=self._fetch_bn_deriv("taker_buy_sell", tf, gs, ge, now_ms=started_ts),
-                        collected_ts=started_ts,
-                    ),
-                )
-                return upserted + gaps_n, gaps_n
+                for s_name in BINANCE_LS_SERIES:
+                    def _bn_ls_task(
+                        tf: str = tf,
+                        step_ms: int = step_ms,
+                        s_name: str = s_name,
+                        bn_sym: str = bn_sym,
+                        bn_native: str = bn_native,
+                    ) -> Tuple[int, int]:
+                        last_ts = self.store.get_max_ts(
+                            "long_short_ratios",
+                            exchange=BINANCE_EXCHANGE,
+                            symbol=bn_sym,
+                            timeframe=tf,
+                            series=s_name,
+                        )
+                        start_ms = self._compute_tail_start(
+                            last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=BINANCE_DERIV_RETENTION_MS
+                        )
+                        rows = _call_bn_deriv(s_name, tf, start_ms, started_ts, bn_native)
+                        upserted = self.store.upsert_long_short_ratios(
+                            exchange=BINANCE_EXCHANGE,
+                            symbol=bn_sym,
+                            timeframe=tf,
+                            series=s_name,
+                            rows=rows,
+                            collected_ts=started_ts,
+                        )
+                        gaps_n = self._repair_gaps_for_stream(
+                            stream_key=("ls", BINANCE_EXCHANGE, bn_sym, tf, s_name),
+                            table="long_short_ratios",
+                            step_ms=step_ms,
+                            now_ms=started_ts,
+                            retention_ms=BINANCE_DERIV_RETENTION_MS,
+                            filters={
+                                "exchange": BINANCE_EXCHANGE,
+                                "symbol": bn_sym,
+                                "timeframe": tf,
+                                "series": s_name,
+                            },
+                            fetch_range_fn=lambda gs, ge: self.store.upsert_long_short_ratios(
+                                exchange=BINANCE_EXCHANGE,
+                                symbol=bn_sym,
+                                timeframe=tf,
+                                series=s_name,
+                                rows=_call_bn_deriv(s_name, tf, gs, ge, bn_native),
+                                collected_ts=started_ts,
+                            ),
+                        )
+                        return upserted + gaps_n, gaps_n
 
-            _run_stream(f"binance.taker.{tf}", _bn_taker_task)
+                    _run_stream(f"{apfx}.binance.ls.{s_name}.{tf}", _bn_ls_task)
 
-        # 4. OKX Derivatives (OI, L/S x3, Taker)
-        for tf in self.timeframes:
-            step_ms = TF_MS[tf]
-
-            def _okx_oi_task(tf: str = tf, step_ms: int = step_ms) -> Tuple[int, int]:
-                last_ts = self.store.get_max_ts(
-                    "open_interest", exchange=OKX_EXCHANGE, symbol=OKX_FUT_SYMBOL, timeframe=tf
-                )
-                start_ms = self._compute_tail_start(
-                    last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=OKX_DERIV_RETENTION_MS
-                )
-                rows = self._fetch_okx_oi(tf, start_ms, started_ts)
-                upserted = self.store.upsert_open_interest(
-                    exchange=OKX_EXCHANGE,
-                    symbol=OKX_FUT_SYMBOL,
-                    timeframe=tf,
-                    rows=rows,
-                    collected_ts=started_ts,
-                )
-                gaps_n = self._repair_gaps_for_stream(
-                    stream_key=("oi", OKX_EXCHANGE, tf),
-                    table="open_interest",
-                    step_ms=step_ms,
-                    now_ms=started_ts,
-                    retention_ms=OKX_DERIV_RETENTION_MS,
-                    filters={"exchange": OKX_EXCHANGE, "symbol": OKX_FUT_SYMBOL, "timeframe": tf},
-                    fetch_range_fn=lambda gs, ge: self.store.upsert_open_interest(
-                        exchange=OKX_EXCHANGE,
-                        symbol=OKX_FUT_SYMBOL,
-                        timeframe=tf,
-                        rows=self._fetch_okx_oi(tf, gs, ge),
-                        collected_ts=started_ts,
-                    ),
-                )
-                return upserted + gaps_n, gaps_n
-
-            _run_stream(f"okx.oi.{tf}", _okx_oi_task)
-
-            for s_name in OKX_LS_SERIES:
-                # OKX /rubik/stat/contracts/long-short-account-ratio only supports 5m, 1H, 1D.
-                if s_name == "coin_wide_account_ratio" and tf not in ("5m", "1h", "1d"):
-                    continue
-
-                def _okx_ls_task(tf: str = tf, step_ms: int = step_ms, s_name: str = s_name) -> Tuple[int, int]:
+                def _bn_taker_task(
+                    tf: str = tf, step_ms: int = step_ms, bn_sym: str = bn_sym, bn_native: str = bn_native
+                ) -> Tuple[int, int]:
                     last_ts = self.store.get_max_ts(
-                        "long_short_ratios",
-                        exchange=OKX_EXCHANGE,
-                        symbol=OKX_FUT_SYMBOL,
+                        "taker_buy_sell", exchange=BINANCE_EXCHANGE, symbol=bn_sym, timeframe=tf
+                    )
+                    start_ms = self._compute_tail_start(
+                        last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=BINANCE_DERIV_RETENTION_MS
+                    )
+                    rows = _call_bn_deriv("taker_buy_sell", tf, start_ms, started_ts, bn_native)
+                    upserted = self.store.upsert_taker_buy_sell(
+                        exchange=BINANCE_EXCHANGE,
+                        symbol=bn_sym,
                         timeframe=tf,
-                        series=s_name,
+                        rows=rows,
+                        collected_ts=started_ts,
+                    )
+                    gaps_n = self._repair_gaps_for_stream(
+                        stream_key=("taker", BINANCE_EXCHANGE, bn_sym, tf),
+                        table="taker_buy_sell",
+                        step_ms=step_ms,
+                        now_ms=started_ts,
+                        retention_ms=BINANCE_DERIV_RETENTION_MS,
+                        filters={"exchange": BINANCE_EXCHANGE, "symbol": bn_sym, "timeframe": tf},
+                        fetch_range_fn=lambda gs, ge: self.store.upsert_taker_buy_sell(
+                            exchange=BINANCE_EXCHANGE,
+                            symbol=bn_sym,
+                            timeframe=tf,
+                            rows=_call_bn_deriv("taker_buy_sell", tf, gs, ge, bn_native),
+                            collected_ts=started_ts,
+                        ),
+                    )
+                    return upserted + gaps_n, gaps_n
+
+                _run_stream(f"{apfx}.binance.taker.{tf}", _bn_taker_task)
+
+            # 4. OKX Derivatives (OI, L/S x3, Taker)
+            for tf in self.timeframes:
+                step_ms = TF_MS[tf]
+
+                def _okx_oi_task(tf: str = tf, step_ms: int = step_ms, okx_fut: str = okx_fut) -> Tuple[int, int]:
+                    last_ts = self.store.get_max_ts(
+                        "open_interest", exchange=OKX_EXCHANGE, symbol=okx_fut, timeframe=tf
                     )
                     start_ms = self._compute_tail_start(
                         last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=OKX_DERIV_RETENTION_MS
                     )
-                    rows = self._fetch_okx_ls(s_name, tf, start_ms, started_ts)
-                    upserted = self.store.upsert_long_short_ratios(
+                    rows = _call_okx_oi(tf, start_ms, started_ts, okx_fut)
+                    upserted = self.store.upsert_open_interest(
                         exchange=OKX_EXCHANGE,
-                        symbol=OKX_FUT_SYMBOL,
+                        symbol=okx_fut,
                         timeframe=tf,
-                        series=s_name,
                         rows=rows,
                         collected_ts=started_ts,
                     )
                     gaps_n = self._repair_gaps_for_stream(
-                        stream_key=("ls", OKX_EXCHANGE, tf, s_name),
-                        table="long_short_ratios",
+                        stream_key=("oi", OKX_EXCHANGE, okx_fut, tf),
+                        table="open_interest",
                         step_ms=step_ms,
                         now_ms=started_ts,
                         retention_ms=OKX_DERIV_RETENTION_MS,
-                        filters={
-                            "exchange": OKX_EXCHANGE,
-                            "symbol": OKX_FUT_SYMBOL,
-                            "timeframe": tf,
-                            "series": s_name,
-                        },
-                        fetch_range_fn=lambda gs, ge: self.store.upsert_long_short_ratios(
+                        filters={"exchange": OKX_EXCHANGE, "symbol": okx_fut, "timeframe": tf},
+                        fetch_range_fn=lambda gs, ge: self.store.upsert_open_interest(
                             exchange=OKX_EXCHANGE,
-                            symbol=OKX_FUT_SYMBOL,
+                            symbol=okx_fut,
                             timeframe=tf,
-                            series=s_name,
-                            rows=self._fetch_okx_ls(s_name, tf, gs, ge),
+                            rows=_call_okx_oi(tf, gs, ge, okx_fut),
                             collected_ts=started_ts,
                         ),
                     )
                     return upserted + gaps_n, gaps_n
 
-                _run_stream(f"okx.ls.{s_name}.{tf}", _okx_ls_task)
+                _run_stream(f"{apfx}.okx.oi.{tf}", _okx_oi_task)
 
-            def _okx_taker_task(tf: str = tf, step_ms: int = step_ms) -> Tuple[int, int]:
-                last_ts = self.store.get_max_ts(
-                    "taker_buy_sell", exchange=OKX_EXCHANGE, symbol=OKX_FUT_SYMBOL, timeframe=tf
-                )
-                start_ms = self._compute_tail_start(
-                    last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=OKX_DERIV_RETENTION_MS
-                )
-                rows = self._fetch_okx_ls("taker_buy_sell", tf, start_ms, started_ts)
-                upserted = self.store.upsert_taker_buy_sell(
-                    exchange=OKX_EXCHANGE,
-                    symbol=OKX_FUT_SYMBOL,
-                    timeframe=tf,
-                    rows=rows,
-                    collected_ts=started_ts,
-                )
-                gaps_n = self._repair_gaps_for_stream(
-                    stream_key=("taker", OKX_EXCHANGE, tf),
-                    table="taker_buy_sell",
-                    step_ms=step_ms,
-                    now_ms=started_ts,
-                    retention_ms=OKX_DERIV_RETENTION_MS,
-                    filters={"exchange": OKX_EXCHANGE, "symbol": OKX_FUT_SYMBOL, "timeframe": tf},
-                    fetch_range_fn=lambda gs, ge: self.store.upsert_taker_buy_sell(
+                for s_name in OKX_LS_SERIES:
+                    # OKX /rubik/stat/contracts/long-short-account-ratio only supports 5m, 1H, 1D.
+                    if s_name == "coin_wide_account_ratio" and tf not in ("5m", "1h", "1d"):
+                        continue
+
+                    def _okx_ls_task(
+                        tf: str = tf,
+                        step_ms: int = step_ms,
+                        s_name: str = s_name,
+                        okx_fut: str = okx_fut,
+                        asset_name: str = asset.name,
+                    ) -> Tuple[int, int]:
+                        last_ts = self.store.get_max_ts(
+                            "long_short_ratios",
+                            exchange=OKX_EXCHANGE,
+                            symbol=okx_fut,
+                            timeframe=tf,
+                            series=s_name,
+                        )
+                        start_ms = self._compute_tail_start(
+                            last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=OKX_DERIV_RETENTION_MS
+                        )
+                        rows = _call_okx_ls(s_name, tf, start_ms, started_ts, okx_fut, asset_name)
+                        upserted = self.store.upsert_long_short_ratios(
+                            exchange=OKX_EXCHANGE,
+                            symbol=okx_fut,
+                            timeframe=tf,
+                            series=s_name,
+                            rows=rows,
+                            collected_ts=started_ts,
+                        )
+                        gaps_n = self._repair_gaps_for_stream(
+                            stream_key=("ls", OKX_EXCHANGE, okx_fut, tf, s_name),
+                            table="long_short_ratios",
+                            step_ms=step_ms,
+                            now_ms=started_ts,
+                            retention_ms=OKX_DERIV_RETENTION_MS,
+                            filters={
+                                "exchange": OKX_EXCHANGE,
+                                "symbol": okx_fut,
+                                "timeframe": tf,
+                                "series": s_name,
+                            },
+                            fetch_range_fn=lambda gs, ge: self.store.upsert_long_short_ratios(
+                                exchange=OKX_EXCHANGE,
+                                symbol=okx_fut,
+                                timeframe=tf,
+                                series=s_name,
+                                rows=_call_okx_ls(s_name, tf, gs, ge, okx_fut, asset_name),
+                                collected_ts=started_ts,
+                            ),
+                        )
+                        return upserted + gaps_n, gaps_n
+
+                    _run_stream(f"{apfx}.okx.ls.{s_name}.{tf}", _okx_ls_task)
+
+                def _okx_taker_task(
+                    tf: str = tf, step_ms: int = step_ms, okx_fut: str = okx_fut, asset_name: str = asset.name
+                ) -> Tuple[int, int]:
+                    last_ts = self.store.get_max_ts(
+                        "taker_buy_sell", exchange=OKX_EXCHANGE, symbol=okx_fut, timeframe=tf
+                    )
+                    start_ms = self._compute_tail_start(
+                        last_ts, step_ms=step_ms, now_ms=started_ts, retention_ms=OKX_DERIV_RETENTION_MS
+                    )
+                    rows = _call_okx_ls("taker_buy_sell", tf, start_ms, started_ts, okx_fut, asset_name)
+                    upserted = self.store.upsert_taker_buy_sell(
                         exchange=OKX_EXCHANGE,
-                        symbol=OKX_FUT_SYMBOL,
+                        symbol=okx_fut,
                         timeframe=tf,
-                        rows=self._fetch_okx_ls("taker_buy_sell", tf, gs, ge),
+                        rows=rows,
                         collected_ts=started_ts,
-                    ),
-                )
-                return upserted + gaps_n, gaps_n
+                    )
+                    gaps_n = self._repair_gaps_for_stream(
+                        stream_key=("taker", OKX_EXCHANGE, okx_fut, tf),
+                        table="taker_buy_sell",
+                        step_ms=step_ms,
+                        now_ms=started_ts,
+                        retention_ms=OKX_DERIV_RETENTION_MS,
+                        filters={"exchange": OKX_EXCHANGE, "symbol": okx_fut, "timeframe": tf},
+                        fetch_range_fn=lambda gs, ge: self.store.upsert_taker_buy_sell(
+                            exchange=OKX_EXCHANGE,
+                            symbol=okx_fut,
+                            timeframe=tf,
+                            rows=_call_okx_ls("taker_buy_sell", tf, gs, ge, okx_fut, asset_name),
+                            collected_ts=started_ts,
+                        ),
+                    )
+                    return upserted + gaps_n, gaps_n
 
-            _run_stream(f"okx.taker.{tf}", _okx_taker_task)
+                _run_stream(f"{apfx}.okx.taker.{tf}", _okx_taker_task)
 
         # 5. Best-effort live market snapshots (ticker/basis/spread)
         if self.include_market_snapshots:
             def _snapshots_task() -> Tuple[int, int]:
-                snap_rows = self._fetch_snapshots()
+                if _accepts_kwarg(self._fetch_snapshots, "assets"):
+                    snap_rows = self._fetch_snapshots(assets=self.assets)
+                else:
+                    snap_rows = self._fetch_snapshots()
                 snap_count = self.store.upsert_market_snapshots(snap_rows)
                 return snap_count, 0
 

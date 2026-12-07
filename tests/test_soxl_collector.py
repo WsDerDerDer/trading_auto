@@ -234,9 +234,9 @@ def test_downtime_gap_autofill_catches_up_after_multi_day_outage() -> None:
             assert len(store.query_taker_buy_sell(exchange=ex_name, symbol=sym, timeframe="1h")) == 169
 
         for s_name in BINANCE_LS_SERIES:
-            assert len(store.query_long_short_ratios(exchange=BINANCE_EXCHANGE, series=s_name, timeframe="1h")) == 169
+            assert len(store.query_long_short_ratios(exchange=BINANCE_EXCHANGE, symbol=BINANCE_SYMBOL, series=s_name, timeframe="1h")) == 169
         for s_name in OKX_LS_SERIES:
-            assert len(store.query_long_short_ratios(exchange=OKX_EXCHANGE, series=s_name, timeframe="1h")) == 169
+            assert len(store.query_long_short_ratios(exchange=OKX_EXCHANGE, symbol=OKX_FUT_SYMBOL, series=s_name, timeframe="1h")) == 169
 
         # Tail-fill started from last_ts - step_ms (day 2 - 1h), NOT day 0
         oi_1h_calls = [c for c in bn_deriv_calls if c[0] == "open_interest" and c[1] == "1h"]
@@ -362,8 +362,11 @@ def test_partial_failure_resilience_and_daemon_stop() -> None:
         raise exdata_errors.upstream_error("simulated OKX 503")
 
     with SOXLArchiveStore(":memory:") as store:
+        from strategies.soxl_collector import SOXL_ASSET
+
         collector = SOXLDataCollector(
             store,
+            assets=(SOXL_ASSET,),
             timeframes=("1h",),
             initial_start_iso="2026-12-06T00:00:00Z",
             include_market_snapshots=False,
@@ -469,8 +472,11 @@ def test_market_snapshots_exception_does_not_abort_run() -> None:
         raise RuntimeError("snapshot boom")
 
     with SOXLArchiveStore(":memory:") as store:
+        from strategies.soxl_collector import SOXL_ASSET
+
         collector = SOXLDataCollector(
             store,
+            assets=(SOXL_ASSET,),
             timeframes=("1h",),
             initial_start_iso="2026-12-06T00:00:00Z",
             include_market_snapshots=True,
@@ -547,8 +553,11 @@ def test_daemon_interrupts_promptly_on_long_interval() -> None:
 
     t0 = parse_utc_ms("2026-12-06T00:00:00Z")
     with SOXLArchiveStore(":memory:") as store:
+        from strategies.soxl_collector import SOXL_ASSET
+
         collector = SOXLDataCollector(
             store,
+            assets=(SOXL_ASSET,),
             timeframes=("1h",),
             initial_start_iso="2026-12-06T00:00:00Z",
             include_market_snapshots=False,
@@ -635,3 +644,57 @@ def test_daily_beijing_schedule_calculation() -> None:
     # 12:00 BJT = 04:00 UTC -> 18.5 hours (66600s) until next day 06:30 BJT
     now_after = datetime(2026, 12, 7, 4, 0, 0, tzinfo=timezone.utc)
     assert abs(_seconds_until_next_daily_time(6, 30, tz_offset_hours=8, now_utc=now_after) - 66600.0) < 1e-6
+
+
+def test_multi_asset_soxl_and_qqq_collection() -> None:
+    from strategies.soxl_collector import DEFAULT_ASSETS, QQQ_ASSET, SOXL_ASSET
+
+    assert DEFAULT_ASSETS == (SOXL_ASSET, QQQ_ASSET)
+    t0 = parse_utc_ms("2026-12-06T00:00:00Z")
+    t_end = t0 + 3 * HOUR_MS
+    seen_klines: List[str] = []
+    seen_bn_deriv: List[str] = []
+    seen_okx_oi: List[str] = []
+    seen_okx_ccy: List[Optional[str]] = []
+
+    def _bn_klines(tf: str, s: int, e: int, *, symbol: str = BINANCE_SYMBOL) -> List[Dict[str, Any]]:
+        seen_klines.append(symbol)
+        return _gen_klines(s, e, tf)
+
+    def _bn_deriv(series_name: str, tf: str, s: int, e: int, *, now_ms: Optional[int] = None, symbol: str = "SOXLUSDT") -> List[Dict[str, Any]]:
+        seen_bn_deriv.append(symbol)
+        return []
+
+    def _okx_oi(tf: str, s: int, e: int, *, symbol: str = OKX_FUT_SYMBOL) -> List[Dict[str, Any]]:
+        seen_okx_oi.append(symbol)
+        return []
+
+    def _okx_ls(series_name: str, tf: str, s: int, e: int, *, symbol: str = OKX_FUT_SYMBOL, ccy: Optional[str] = None) -> List[Dict[str, Any]]:
+        seen_okx_ccy.append(ccy)
+        return []
+
+    with SOXLArchiveStore(":memory:") as store:
+        collector = SOXLDataCollector(
+            store,
+            timeframes=("1h",),
+            initial_start_iso="2026-12-06T00:00:00Z",
+            include_market_snapshots=False,
+            fetch_bn_klines_fn=_bn_klines,
+            fetch_funding_fn=lambda ex, sym, s, e: (8.0, _gen_funding(s, e)),
+            fetch_bn_deriv_fn=_bn_deriv,
+            fetch_okx_oi_fn=_okx_oi,
+            fetch_okx_ls_fn=_okx_ls,
+            now_ms_fn=lambda: t_end,
+        )
+        res = collector.collect_once(now_ms=t_end)
+        assert res["status"] == "ok"
+        assert "SOXL/USDT:USDT" in seen_klines
+        assert "QQQ/USDT:USDT" in seen_klines
+        assert "SOXLUSDT" in seen_bn_deriv
+        assert "QQQUSDT" in seen_bn_deriv
+        assert "SOXL-USDT-SWAP" in seen_okx_oi
+        assert "QQQ-USDT-SWAP" in seen_okx_oi
+        assert "SOXL" in seen_okx_ccy
+        assert "QQQ" in seen_okx_ccy
+        assert len(store.query_klines(symbol="SOXL/USDT:USDT", timeframe="1h")) == 3
+        assert len(store.query_klines(symbol="QQQ/USDT:USDT", timeframe="1h")) == 3

@@ -17,7 +17,9 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from strategies.soxl_collector import (  # noqa: E402
+    ASSET_PRESETS,
     DEFAULT_ARCHIVE_DB_PATH,
+    DEFAULT_ASSETS,
     DEFAULT_INITIAL_START_ISO,
     DEFAULT_TIMEFRAMES,
     SOXLArchiveStore,
@@ -89,6 +91,11 @@ def main(argv: List[str] | None = None) -> int:
         help=f"SQLite archive path (default: {DEFAULT_ARCHIVE_DB_PATH})",
     )
     parser.add_argument(
+        "--assets",
+        default=",".join(a.name for a in DEFAULT_ASSETS),
+        help=f"Comma-separated assets (default: {','.join(a.name for a in DEFAULT_ASSETS)})",
+    )
+    parser.add_argument(
         "--timeframes",
         default=",".join(DEFAULT_TIMEFRAMES),
         help=f"Comma-separated timeframes (default: {','.join(DEFAULT_TIMEFRAMES)})",
@@ -150,7 +157,20 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     tfs = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
+    asset_names = tuple(a.strip().upper() for a in args.assets.split(",") if a.strip())
+    assets = DEFAULT_ASSETS
     if not args.status:
+        if not asset_names:
+            print("ERROR: --assets must specify at least one asset.", file=sys.stderr)
+            return 1
+        bad_assets = [a for a in asset_names if a not in ASSET_PRESETS]
+        if bad_assets:
+            print(
+                f"ERROR: Unsupported asset(s) {bad_assets}; expected subset of {sorted(ASSET_PRESETS)}",
+                file=sys.stderr,
+            )
+            return 1
+        assets = tuple(ASSET_PRESETS[a] for a in asset_names)
         if not tfs:
             print("ERROR: --timeframes must specify at least one timeframe.", file=sys.stderr)
             return 1
@@ -181,6 +201,7 @@ def main(argv: List[str] | None = None) -> int:
 
         collector = SOXLDataCollector(
             store,
+            assets=assets,
             timeframes=tfs,
             initial_start_iso=args.initial_start,
             repair_internal_gaps=not args.no_gap_repair,
