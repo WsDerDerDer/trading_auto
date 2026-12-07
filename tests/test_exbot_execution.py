@@ -2163,3 +2163,166 @@ async def test_force_exit_entry_cancel_failure_and_price_fetch_error_surfacing(t
     assert store.get_intent("ent-fail-001").status == IntentStatus.ENTERING
     assert any(e["event_type"] == "auto_exit_cancel_failed" for e in store.list_events("ent-fail-001"))
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_execution_mode_market_and_ioc_and_trailing_activation_gate(tmp_path: Path) -> None:
+    from exbot.runner import build_execution_plan
+    from exbot.risk import RiskGuard, RiskCheckContext
+
+    prec = MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    )
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("500"),
+        max_daily_loss_quote=Decimal("1500"),
+        max_open_positions=3,
+        max_leverage=Decimal("3"),
+        allow_live=False,
+        kill_switch=False,
+    )
+    guard = RiskGuard(policy)
+
+    for mode, exp_type, exp_tif in (
+        (ExecutionMode.MARKET, "market", None),
+        (ExecutionMode.IOC, "limit", "IOC"),
+    ):
+        raw = _sample_soxl_intent(intent_id=f"mode-{mode}").to_dict()
+        raw["execution_mode"] = str(mode)
+        raw["trailing_atr_mult"] = "2.2"
+        raw["trailing_activation_atr_mult"] = "1.4"
+        intent = TradeIntent.from_dict(raw)
+        assert TradeIntent.from_dict(intent.to_dict()) == intent
+        risk_res = guard.validate(
+            intent,
+            RiskCheckContext(
+                daily_realized_pnl=Decimal("0"),
+                open_positions_count=0,
+                market_precision=prec,
+                reference_price=Decimal("30.00"),
+                ts_ms=1_700_000_000_000,
+            ),
+        )
+        assert risk_res.approved
+        plan = build_execution_plan(intent, risk_res, prec)
+        assert len(plan.entry_orders) == 1
+        assert plan.entry_orders[0].order_type == exp_type
+        assert plan.entry_orders[0].time_in_force == exp_tif
+        assert plan.entry_orders[0].post_only is False
+
+    # Test trailing_activation_atr_mult gate in update_trailing_stop
+    store = IntentStore(tmp_path / "trail_gate.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(policy=policy, store=store, backend=backend)
+
+    raw_act = _sample_soxl_intent(intent_id="trail-act-001").to_dict()
+    raw_act["execution_mode"] = "market"
+    raw_act["trailing_atr_mult"] = "2.0"
+    raw_act["trailing_activation_atr_mult"] = "1.5"
+    intent_act = TradeIntent.from_dict(raw_act)
+    rec = await runner.submit_intent(
+        intent_act,
+        precision=prec,
+        reference_price=Decimal("30.00"),
+        ts_ms=1_700_000_000_000,
+    )
+    assert rec.status == IntentStatus.ACTIVE
+    orig_sl_id = rec.stop_order_id
+
+    # ATR = 1.0 -> activation requires +1.50 (ref >= 31.50). At 31.00 (+1.00 < 1.50), must NOT trail.
+    rec_blocked = await runner.update_trailing_stop(
+        "trail-act-001",
+        reference_price=Decimal("31.00"),
+        atr=Decimal("1.00"),
+        precision=prec,
+        ts_ms=1_700_000_060_000,
+    )
+    assert rec_blocked.stop_order_id == orig_sl_id
+
+    # At 32.00 (+2.00 >= 1.50), new SL = 32.00 - 2.0*1.00 = 30.00 > orig SL (27.00), must trail!
+    rec_trailed = await runner.update_trailing_stop(
+        "trail-act-001",
+        reference_price=Decimal("32.00"),
+        atr=Decimal("1.00"),
+        precision=prec,
+        ts_ms=1_700_000_120_000,
+    )
+    assert rec_trailed.stop_order_id != orig_sl_id
+    new_sl = await backend.fetch_order(rec_trailed.stop_order_id, "SOXL/USDT:USDT")
+    assert new_sl.stop_price == Decimal("30.00")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_adapter_backend_ioc_propagates_time_in_force_to_binance_params() -> None:
+    from types import SimpleNamespace
+    from exbot.runner import AdapterBackend, PlannedOrder
+    from exexec.exchanges.base import Secrets
+    from exexec.exchanges.binance import BinanceAdapter
+    from exexec.models import MarginMode, OrderRequest, OrderResult, OrderStatus, Side
+
+    captured: list[OrderRequest] = []
+
+    class _FakeAdapter:
+        async def create_order(self, req: OrderRequest) -> OrderResult:
+            captured.append(req)
+            return OrderResult(
+                id="ex-ioc-1",
+                client_id=req.client_id,
+                status=OrderStatus.CLOSED,
+                side=req.side,
+                price=req.price,
+                amount=req.qty,
+                filled=req.qty,
+                remaining=Decimal("0"),
+            )
+
+    backend = AdapterBackend(_FakeAdapter())
+    res = await backend.place_order(
+        PlannedOrder(
+            role="entry",
+            symbol="SOXL/USDT:USDT",
+            side=Side.BUY,
+            order_type="limit",
+            qty=Decimal("1"),
+            price=Decimal("30.00"),
+            post_only=False,
+            reduce_only=False,
+            margin=True,
+            time_in_force="IOC",
+            client_id="exbot-ioc-1",
+        )
+    )
+    assert res.id == "ex-ioc-1"
+    assert len(captured) == 1
+    assert captured[0].time_in_force == "IOC"
+    assert captured[0].fallback == "none"
+
+    cfg = SimpleNamespace(
+        name="binance",
+        sandbox=True,
+        symbol="SOXL/USDT:USDT",
+        margin_mode=MarginMode.CROSS,
+        leverage=3,
+    )
+    adapter = BinanceAdapter(
+        cfg,  # type: ignore[arg-type]
+        Secrets(api_key="dummy-binance-key-12345", secret="dummy-binance-secret-67890"),
+        sandbox=True,
+    )
+    params_ioc = adapter._order_params(captured[0], post_only=False)
+    assert params_ioc["timeInForce"] == "IOC"
+
+    req_gtc = OrderRequest(
+        symbol="SOXL/USDT:USDT",
+        side=Side.BUY,
+        qty=Decimal("1"),
+        price=Decimal("30.00"),
+        post_only=False,
+        margin=True,
+    )
+    params_gtc = adapter._order_params(req_gtc, post_only=False)
+    assert params_gtc["timeInForce"] == "GTC"

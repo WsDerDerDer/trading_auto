@@ -228,8 +228,10 @@ async def test_scanner_end_to_end_real_feed_and_signal_submission(
 async def test_run_loop_stays_alive_with_scanner_and_telegram_controls(tmp_path: Path) -> None:
     now_ms = 1_796_611_200_000
 
+    end_ms_ref = [now_ms]
+
     async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
-        return _make_ohlcv(tf=tf, count=80, end_closed_ms=now_ms)
+        return _make_ohlcv(tf=tf, count=80, end_closed_ms=end_ms_ref[0])
 
     store = IntentStore(tmp_path / "loop.sqlite")
     backend = DryRunBackend()
@@ -741,7 +743,8 @@ async def test_signal_snapshot_populated_and_refreshable_for_breakout_strategy(
         c["label"] == "非多头反抽&未超卖" and "4hRSI>35" in c["target"]
         for c in snap["short_conditions"]
     )
-    assert "20h通道" in snap["summary_line"]
+    assert snap["metrics"]["channel"]["bars"] == 8
+    assert "8h通道" in snap["summary_line"]
 
     summary = scanner.status_summary()
     assert summary["signal_summary"] == snap["summary_line"]
@@ -816,3 +819,658 @@ def test_breakout_signal_snapshot_clean_o1_checklist_gates() -> None:
     assert short_sw_ok["met"] is True
     assert long_sw_ok["current"] == "7.00%"
     assert short_rsi_ok["met"] is True
+
+
+@pytest.mark.asyncio
+async def test_dual30mv3_scanner_registration_floor_atr_and_ceil_leverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from exbot.guards import et_to_utc_ms
+    from exbot.intent import ExecutionMode
+    from exbot.live import make_live_atr_fn
+    from exbot.strategy_scanner import _STRATEGY_SLUGS, _STRATEGY_TIMEFRAMES
+    import exbot.cli as cli_mod
+
+    assert _STRATEGY_SLUGS["Dual30mV3"] == "d30v3"
+    assert _STRATEGY_TIMEFRAMES["Dual30mV3"] == ("30m", "1h", "4h")
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual30mV3",
+            enable_derivatives=True,
+            execution_mode=ExecutionMode.IOC,
+            trailing_atr_mult=Decimal("2.2"),
+            trailing_activation_atr_mult=Decimal("1.4"),
+        )
+    )
+    ts_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+    bar = Bar(
+        ts=ts_ms,
+        open=Decimal("29.80"),
+        high=Decimal("30.30"),
+        low=Decimal("29.70"),
+        close=Decimal("30.10"),
+        volume=Decimal("200"),
+        symbol="SOXL/USDT:USDT",
+        timeframe="30m",
+        closed=True,
+    )
+
+    class _FakeSnap30:
+        def bars(self, tf: str, limit: int = 34) -> List[Bar]:
+            return [bar] * 33
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "30m":
+                return {
+                    "volatility": {"atr14": 0.40},
+                    "trend": {"ema20": 29.8, "ema50": 29.2},
+                    "momentum": {"rsi14": 55.0},
+                    "volume": {"vol20": {"ratio": 1.30}},
+                }
+            if tf == "1h":
+                return {
+                    "volatility": {"atr14": 0.90},
+                    "trend": {"ema20": 29.6, "ema50": 29.0},
+                    "momentum": {"rsi14": 54.0},
+                }
+            return {
+                "trend": {"ema20": 29.0, "ema50": 28.5},
+                "momentum": {"rsi14": 52.0, "macd": {"hist": 0.15}},
+                "volatility": {"atr14": 1.4, "atr_pctile": 50.0},
+            }
+
+    sig = scanner._compute_signal_snapshot(bar, _FakeSnap30())
+    assert sig["strategy_name"] == "Dual30mV3"
+    assert sig["metrics"]["eff_atr"] == pytest.approx(max(0.40, 0.65 * 0.90))
+    assert len(sig["long_conditions"]) == 8
+    assert len(sig["short_conditions"]) == 8
+    assert "30m通道" in sig["summary_line"]
+
+    # Test make_live_atr_fn with 1h floor: atr_30m small, atr_1h larger -> 0.65 * atr_1h wins
+    class _FakeAtrBackend:
+        async def fetch_ohlcv(self, symbol: str, *, timeframe: str = "4h", limit: int = 60) -> List[List[Any]]:
+            # 20 closed + 1 unclosed; 30m range=0.20, 1h range=2.00 -> 0.65*2.00 = 1.30 > 0.20
+            rng = 0.20 if timeframe == "30m" else 2.00
+            rows = []
+            for i in range(21):
+                rows.append([1_700_000_000_000 + i * 1_800_000, 30.0, 30.0 + rng, 30.0, 30.0 + rng * 0.5, 100.0])
+            return rows
+
+    atr_fn = make_live_atr_fn(_FakeAtrBackend(), timeframe="30m", period=14, floor_timeframe="1h", floor_mult=Decimal("0.65"))
+    eff_atr_dec = await atr_fn("SOXL/USDT:USDT")
+    assert eff_atr_dec > Decimal("1.00")
+
+
+def test_cli_watch_ceil_leverage_and_dual30mv3_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import exbot.cli as cli_mod
+
+    # Test cli.py math.ceil(policy.max_leverage) -> 1.5 becomes 2, not 1
+    policy_path = tmp_path / "policy_15.yaml"
+    policy_path.write_text(
+        'max_single_risk_quote: "1.00"\n'
+        'max_daily_loss_quote: "2.00"\n'
+        "max_open_positions: 1\n"
+        'max_leverage: "1.5"\n'
+        "allow_live: true\n"
+        "kill_switch: false\n",
+        encoding="utf-8",
+    )
+    seen_levs: List[int] = []
+
+    class _FakeWatchBackend:
+        async def load_markets(self) -> None:
+            return None
+
+        async def market_precision(self, _sym: str) -> MarketPrecision:
+            return MarketPrecision(amount_step=Decimal("0.01"), price_tick=Decimal("0.01"), min_notional=Decimal("5"), min_amount=Decimal("0.01"))
+
+        async def fetch_ohlcv(self, *_a: Any, **_kw: Any) -> List[List[Any]]:
+            return []
+
+        async def close(self) -> None:
+            return None
+
+    def _cap_backend(*_a: Any, **kw: Any) -> _FakeWatchBackend:
+        seen_levs.append(int(kw["leverage"]))
+        return _FakeWatchBackend()
+
+    monkeypatch.setattr(cli_mod, "build_live_binance_backend", _cap_backend)
+    monkeypatch.setattr(cli_mod, "make_live_price_fn", lambda _b: (lambda _s: Decimal("30")))
+    monkeypatch.setattr(cli_mod, "make_live_atr_fn", lambda *_a, **_kw: (lambda _s: Decimal("1")))
+
+    rc = exbot_cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(tmp_path / "ceil_lev.sqlite"),
+            "--policy",
+            str(policy_path),
+            "--symbol",
+            "SOXL/USDT:USDT",
+            "--strategy",
+            "Dual30mV3",
+            "--live",
+            "--confirm-live",
+            "--interval",
+            "0.01",
+            "--max-iterations",
+            "1",
+            "--no-telegram",
+            "--no-collect",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert seen_levs == [2]
+
+
+@pytest.mark.asyncio
+async def test_dual30mv3_bo_registration_snapshot_and_activation_plumbing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from exbot.guards import et_to_utc_ms
+    from exbot.strategy_scanner import _STRATEGY_SLUGS, _STRATEGY_TIMEFRAMES
+    from strategies.soxl_paradigms import STRATEGY_REGISTRY, Dual30mV3_BO
+    import exbot.cli as cli_mod
+
+    assert "Dual30mV3_BO" in STRATEGY_REGISTRY
+    assert STRATEGY_REGISTRY["Dual30mV3_BO"]["factory"] is Dual30mV3_BO
+    assert STRATEGY_REGISTRY["Dual30mV3_BO"]["exec_timeframe"] == "30m"
+    assert _STRATEGY_SLUGS["Dual30mV3_BO"] == "d30v3bo"
+    assert _STRATEGY_TIMEFRAMES["Dual30mV3_BO"] == ("30m", "1h", "4h")
+
+    scanner = StrategyScanner(StrategyScannerConfig(strategy_name="Dual30mV3_BO"))
+    ts_ms = et_to_utc_ms(2026, 12, 7, 10, 30)
+    bar = Bar(
+        ts=ts_ms,
+        open=Decimal("29.80"),
+        high=Decimal("30.30"),
+        low=Decimal("29.70"),
+        close=Decimal("30.10"),
+        volume=Decimal("200"),
+        symbol="SOXL/USDT:USDT",
+        timeframe="30m",
+        closed=True,
+    )
+
+    class _FakeSnap30:
+        def bars(self, tf: str, limit: int = 34) -> List[Bar]:
+            return [bar] * 33
+
+        def technicals(self, tf: str, groups: Optional[List[str]] = None) -> Dict[str, Any]:
+            if tf == "30m":
+                return {
+                    "volatility": {"atr14": 0.40},
+                    "trend": {"ema20": 29.8, "ema50": 29.2},
+                    "momentum": {"rsi14": 55.0},
+                    "volume": {"vol20": {"ratio": 1.30}},
+                }
+            if tf == "1h":
+                return {
+                    "volatility": {"atr14": 0.90},
+                    "trend": {"ema20": 29.6, "ema50": 29.0},
+                    "momentum": {"rsi14": 54.0},
+                }
+            return {
+                "trend": {"ema20": 29.0, "ema50": 28.5},
+                "momentum": {"rsi14": 52.0, "macd": {"hist": 0.15}},
+                "volatility": {"atr14": 1.4, "atr_pctile": 50.0},
+            }
+
+    sig = scanner._compute_signal_snapshot(bar, _FakeSnap30())
+    assert sig["strategy_name"] == "Dual30mV3_BO"
+    assert len(sig["long_conditions"]) == 8
+    assert "30m通道" in sig["summary_line"]
+
+    # Default trailing_activation_atr_mult plumbing without explicit config
+    store = IntentStore(tmp_path / "act_plumb.sqlite")
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=DryRunBackend(),
+        config=RunnerConfig(confirm_live=False),
+    )
+    prec = MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    )
+    plan = _EntryPlan(
+        side=Side.BUY,
+        hard_sl=Decimal("28.00"),
+        tp1_price=Decimal("32.00"),
+        tp2_price=Decimal("35.00"),
+        tp1_frac=Decimal("0.5"),
+        sizing=SizingDecision(
+            accepted=True,
+            reject_reason="",
+            side=Side.BUY,
+            ref_entry=Decimal("30.10"),
+            hard_sl=Decimal("28.00"),
+            stop_dist_pct=Decimal("0.0698"),
+            requested_leverage=Decimal("1.5"),
+            target_leverage=Decimal("1.5"),
+            actual_entry_leverage=Decimal("1.5"),
+            qty=Decimal("0.50"),
+            notional=Decimal("15.05"),
+            conviction_score=1.5,
+            conviction_reasons=("dual30m_bo30",),
+        ),
+        equity_before=Decimal("20"),
+    )
+    for strat_name, expected_act in (
+        ("Dual30mV3", Decimal("1.4")),
+        ("Dual30mV3_BO", Decimal("1.4")),
+        ("Dual_Mode_Regime_Router", Decimal("1.5")),
+        ("MTF_SR_Flow_Reversal", Decimal("1.4")),
+        ("Regime_Breakout_OI_Trend", Decimal("1.2")),
+    ):
+        sc = StrategyScanner(StrategyScannerConfig(strategy_name=strat_name))
+        intent = sc._build_intent_from_plan(
+            intent_id=f"act-{strat_name}",
+            plan=plan,
+            entry_bar=bar,
+            precision=prec,
+            equity=Decimal("20"),
+            runner=runner,
+            now_ms=ts_ms,
+        )
+        assert intent is not None
+        assert intent.trailing_activation_atr_mult == expected_act
+
+    # Explicit config override must win
+    sc_override = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual30mV3_BO",
+            trailing_activation_atr_mult=Decimal("2.0"),
+        )
+    )
+    intent_ovr = sc_override._build_intent_from_plan(
+        intent_id="act-ovr",
+        plan=plan,
+        entry_bar=bar,
+        precision=prec,
+        equity=Decimal("20"),
+        runner=runner,
+        now_ms=ts_ms,
+    )
+    assert intent_ovr is not None
+    assert intent_ovr.trailing_activation_atr_mult == Decimal("2.0")
+    store.close()
+
+
+def test_cli_watch_dual_mode_router_uses_4h_035_atr_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import exbot.cli as cli_mod
+
+    policy_path = tmp_path / "policy_dmrr.yaml"
+    policy_path.write_text(
+        'max_single_risk_quote: "1.00"\n'
+        'max_daily_loss_quote: "2.00"\n'
+        "max_open_positions: 1\n"
+        'max_leverage: "1.5"\n'
+        "allow_live: true\n"
+        "kill_switch: false\n",
+        encoding="utf-8",
+    )
+    seen_atr_kw: List[Dict[str, Any]] = []
+
+    class _FakeWatchBackend:
+        async def load_markets(self) -> None:
+            return None
+
+        async def market_precision(self, _sym: str) -> MarketPrecision:
+            return MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        async def fetch_ohlcv(self, *_a: Any, **_kw: Any) -> List[List[Any]]:
+            return []
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli_mod, "build_live_binance_backend", lambda *_a, **_kw: _FakeWatchBackend())
+    monkeypatch.setattr(cli_mod, "make_live_price_fn", lambda _b: (lambda _s: Decimal("30")))
+
+    def _cap_atr(_b: Any, **kw: Any) -> Any:
+        seen_atr_kw.append(dict(kw))
+        return lambda _s: Decimal("1")
+
+    monkeypatch.setattr(cli_mod, "make_live_atr_fn", _cap_atr)
+
+    rc = exbot_cli_main(
+        [
+            "watch",
+            "--state-db",
+            str(tmp_path / "dmrr_floor.sqlite"),
+            "--policy",
+            str(policy_path),
+            "--symbol",
+            "SOXL/USDT:USDT",
+            "--strategy",
+            "Dual_Mode_Regime_Router",
+            "--live",
+            "--confirm-live",
+            "--interval",
+            "0.01",
+            "--max-iterations",
+            "1",
+            "--no-telegram",
+            "--no-collect",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert seen_atr_kw == [
+        {"timeframe": "30m", "floor_timeframe": "4h", "floor_mult": Decimal("0.35")}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scanner_enforces_cooldown_bars_from_store_closed_positions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from exbot.intent import ExecutionMode, IntentStatus, TradeDirection, TradeIntent
+    from exbot.store import IntentRecord
+
+    now_ms = 1_796_611_200_000
+    tf_ms = TF_MS["30m"]
+    latest_bar_ts = now_ms - tf_ms
+
+    end_ms_ref = [now_ms]
+
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        return _make_ohlcv(tf=tf, count=80, end_closed_ms=end_ms_ref[0])
+
+    store = IntentStore(tmp_path / "cooldown.sqlite")
+    backend = DryRunBackend(fill_entries_immediately=True)
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False),
+    )
+
+    # Seed a CLOSED intent for SOXL/USDT:USDT 2 bars ago (< cooldown_bars=6)
+    closed_intent = TradeIntent(
+        intent_id="prev-closed-1",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("30.00"),
+        stop_loss=Decimal("28.00"),
+        risk_budget_quote=Decimal("1.00"),
+        max_notional_quote=Decimal("30.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="prev-closed-1",
+            status=IntentStatus.CLOSED,
+            intent=closed_intent,
+            dry_run=True,
+            suggested_qty="0.50",
+            effective_leverage="1.5",
+            created_ts_ms=latest_bar_ts - 4 * tf_ms,
+            updated_ts_ms=latest_bar_ts - 2 * tf_ms,
+        )
+    )
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual30mV3_BO",
+            symbol="SOXL/USDT:USDT",
+            scan_interval_sec=1.0,
+        ),
+        ohlcv_fn=ohlcv_fn,
+    )
+
+    # Patch _eval_dual so that if cooldown did NOT block generate_entry, it would return a valid plan
+    orig_factory = scanner._factory
+
+    def _wrapped_factory(feed: Any, **kwargs: Any) -> Any:
+        strat = orig_factory(feed, **kwargs)
+
+        def _force_eval_dual(ctx: Any, bar: Bar, _snap: Any) -> _EntryPlan:
+            entry = bar.close
+            sl = (entry - Decimal("1.50")).quantize(Decimal("0.01"))
+            return _EntryPlan(
+                side=Side.BUY,
+                hard_sl=sl,
+                tp1_price=(entry + Decimal("1.50")).quantize(Decimal("0.01")),
+                tp2_price=(entry + Decimal("3.00")).quantize(Decimal("0.01")),
+                tp1_frac=Decimal("0.5"),
+                sizing=SizingDecision(
+                    accepted=True,
+                    reject_reason="",
+                    side=Side.BUY,
+                    ref_entry=entry,
+                    hard_sl=sl,
+                    stop_dist_pct=Decimal("0.05"),
+                    requested_leverage=Decimal("1.5"),
+                    target_leverage=Decimal("1.5"),
+                    actual_entry_leverage=Decimal("1.5"),
+                    qty=Decimal("0.50"),
+                    notional=Decimal("15.00"),
+                    conviction_score=2.0,
+                    conviction_reasons=("dual30m_bo30",),
+                ),
+                equity_before=ctx.equity(),
+            )
+
+        monkeypatch.setattr(strat, "_eval_dual", _force_eval_dual)
+        return strat
+
+    monkeypatch.setattr(scanner, "_factory", _wrapped_factory)
+
+    # Within cooldown (2 bars < 6 bars) -> generate_entry must return None -> no_signal
+    res_cool = await scanner.scan_and_submit(runner, now_ms=now_ms)
+    assert res_cool.status == "no_signal"
+
+    # Advance time past cooldown (6 bars >= 6 bars) -> submitted
+    later_now_ms = now_ms + 4 * tf_ms
+    end_ms_ref[0] = later_now_ms
+    res_ok = await scanner.scan_and_submit(runner, now_ms=later_now_ms)
+    assert res_ok.status == "submitted"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_scanner_cooldown_ignores_other_symbols_and_non_closed_intents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from exbot.intent import ExecutionMode, IntentStatus, TradeDirection, TradeIntent
+    from exbot.store import IntentRecord
+
+    now_ms = 1_796_611_200_000
+    tf_ms = TF_MS["30m"]
+    latest_bar_ts = now_ms - tf_ms
+
+    async def ohlcv_fn(symbol: str, tf: str, limit: int) -> List[List[Any]]:
+        return _make_ohlcv(tf=tf, count=80, end_closed_ms=now_ms)
+
+    store = IntentStore(tmp_path / "cooldown_filter.sqlite")
+    runner = ExecutionRunner(
+        policy=_policy_20u(allow_live=False),
+        store=store,
+        backend=DryRunBackend(fill_entries_immediately=True),
+        config=RunnerConfig(confirm_live=False),
+    )
+
+    # 1) CLOSED intent for a DIFFERENT symbol 1 bar ago -> must NOT block SOXL
+    other_sym_intent = TradeIntent(
+        intent_id="other-sym-closed",
+        exchange="binance",
+        symbol="BTC/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("90000.00"),
+        stop_loss=Decimal("88000.00"),
+        risk_budget_quote=Decimal("1.00"),
+        max_notional_quote=Decimal("30.00"),
+        leverage=Decimal("1.5"),
+        dry_run=True,
+    )
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="other-sym-closed",
+            status=IntentStatus.CLOSED,
+            intent=other_sym_intent,
+            dry_run=True,
+            suggested_qty="0.001",
+            effective_leverage="1.5",
+            created_ts_ms=latest_bar_ts - 2 * tf_ms,
+            updated_ts_ms=latest_bar_ts - tf_ms,
+        )
+    )
+
+    # 2) REJECTED / EXPIRED intents for SOXL 1 bar ago -> must NOT block SOXL
+    for idx, st in enumerate((IntentStatus.REJECTED, IntentStatus.EXPIRED)):
+        soxl_intent = TradeIntent(
+            intent_id=f"soxl-nonclosed-{idx}",
+            exchange="binance",
+            symbol="SOXL/USDT:USDT",
+            market_type=MarginMode.CROSS,
+            direction=TradeDirection.LONG,
+            execution_mode=ExecutionMode.BRACKET,
+            entry_price=Decimal("30.00"),
+            stop_loss=Decimal("28.00"),
+            risk_budget_quote=Decimal("1.00"),
+            max_notional_quote=Decimal("30.00"),
+            leverage=Decimal("1.5"),
+            dry_run=True,
+        )
+        store.upsert_intent(
+            IntentRecord(
+                intent_id=f"soxl-nonclosed-{idx}",
+                status=st,
+                intent=soxl_intent,
+                dry_run=True,
+                suggested_qty="0.50",
+                effective_leverage="1.5",
+                created_ts_ms=latest_bar_ts - 2 * tf_ms,
+                updated_ts_ms=latest_bar_ts - tf_ms,
+            )
+        )
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_name="Dual30mV3_BO",
+            symbol="SOXL/USDT:USDT",
+            scan_interval_sec=1.0,
+        ),
+        ohlcv_fn=ohlcv_fn,
+    )
+    assert scanner._resolve_last_exit_ts(runner) is None
+
+    orig_factory = scanner._factory
+
+    def _wrapped_factory(feed: Any, **kwargs: Any) -> Any:
+        strat = orig_factory(feed, **kwargs)
+
+        def _force_eval_dual(ctx: Any, bar: Bar, _snap: Any) -> _EntryPlan:
+            entry = bar.close
+            sl = (entry - Decimal("1.50")).quantize(Decimal("0.01"))
+            return _EntryPlan(
+                side=Side.BUY,
+                hard_sl=sl,
+                tp1_price=(entry + Decimal("1.50")).quantize(Decimal("0.01")),
+                tp2_price=(entry + Decimal("3.00")).quantize(Decimal("0.01")),
+                tp1_frac=Decimal("0.5"),
+                sizing=SizingDecision(
+                    accepted=True,
+                    reject_reason="",
+                    side=Side.BUY,
+                    ref_entry=entry,
+                    hard_sl=sl,
+                    stop_dist_pct=Decimal("0.05"),
+                    requested_leverage=Decimal("1.5"),
+                    target_leverage=Decimal("1.5"),
+                    actual_entry_leverage=Decimal("1.5"),
+                    qty=Decimal("0.50"),
+                    notional=Decimal("15.00"),
+                    conviction_score=2.0,
+                    conviction_reasons=("dual30m_bo30",),
+                ),
+                equity_before=ctx.equity(),
+            )
+
+        monkeypatch.setattr(strat, "_eval_dual", _force_eval_dual)
+        return strat
+
+    monkeypatch.setattr(scanner, "_factory", _wrapped_factory)
+    res = await scanner.scan_and_submit(runner, now_ms=now_ms)
+    assert res.status == "submitted"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_live_daemon_dual_mode_router_uses_4h_035_atr_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import exbot.live as live_mod
+
+    seen_atr_kw: List[Dict[str, Any]] = []
+
+    class _FakeLiveBackend:
+        async def load_markets(self) -> None:
+            return None
+
+        async def market_precision(self, _sym: str) -> MarketPrecision:
+            return MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                min_amount=Decimal("0.01"),
+            )
+
+        async def list_open_orders(self, _sym: str) -> List[Any]:
+            return []
+
+        async def fetch_positions(self, _sym: str) -> List[Any]:
+            return []
+
+        async def fetch_ohlcv(self, *_a: Any, **_kw: Any) -> List[List[Any]]:
+            return []
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(live_mod, "make_live_price_fn", lambda _b: (lambda _s: Decimal("30")))
+
+    def _cap_atr(_b: Any, **kw: Any) -> Any:
+        seen_atr_kw.append(dict(kw))
+        return lambda _s: Decimal("1")
+
+    monkeypatch.setattr(live_mod, "make_live_atr_fn", _cap_atr)
+
+    scanner = StrategyScanner(StrategyScannerConfig(strategy_name="Dual_Mode_Regime_Router"))
+    summaries = await live_mod.run_live_daemon(
+        policy=_policy_20u(allow_live=True),
+        state_db=tmp_path / "live_daemon_dmrr.sqlite",
+        symbol="SOXL/USDT:USDT",
+        confirm_live=True,
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        atr_timeframe="30m",
+        enable_telegram=False,
+        backend_override=_FakeLiveBackend(),  # type: ignore[arg-type]
+        strategy_scanner=scanner,
+    )
+    assert len(summaries) == 1
+    assert seen_atr_kw == [
+        {"timeframe": "30m", "floor_timeframe": "4h", "floor_mult": Decimal("0.35")}
+    ]

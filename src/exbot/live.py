@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from decimal import Decimal
 from pathlib import Path
@@ -71,7 +72,7 @@ def load_binance_secrets(
 def build_live_binance_backend(
     symbol: str,
     *,
-    margin_mode: MarginMode = MarginMode.ISOLATED,
+    margin_mode: MarginMode = MarginMode.CROSS,
     leverage: int = 3,
     sandbox: bool = False,
     secrets: Optional[Secrets] = None,
@@ -112,16 +113,20 @@ def make_live_atr_fn(
     *,
     timeframe: str = "4h",
     period: int = 14,
+    floor_timeframe: Optional[str] = None,
+    floor_mult: Decimal = Decimal("0.65"),
 ) -> Callable[[str], Awaitable[Decimal]]:
-    """构造基于已收盘 K 线 Wilder ATR 的异步 ``atr_fn``。"""
+    """构造基于已收盘 K 线 Wilder ATR 的异步 ``atr_fn``（可选多周期 ATR 下限）。"""
     if period < 1:
         raise ValueError("period 必须 >= 1")
+    if floor_mult <= Decimal("0"):
+        raise ValueError("floor_mult 必须 > 0")
 
-    async def _atr_fn(symbol: str) -> Decimal:
+    async def _fetch_tf_atr(symbol: str, tf: str) -> Decimal:
         limit = max(period * 3 + 2, period + 5)
-        ohlcv = await backend.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+        ohlcv = await backend.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
         if len(ohlcv) < period + 2:
-            raise RuntimeError(f"{symbol} 已收盘 K 线不足以计算 ATR({period}): len={len(ohlcv)}")
+            raise RuntimeError(f"{symbol} ({tf}) 已收盘 K 线不足以计算 ATR({period}): len={len(ohlcv)}")
         closed = ohlcv[:-1]
         series = [
             {
@@ -133,11 +138,18 @@ def make_live_atr_fn(
         ]
         val = compute_wilder_atr(series, n=period)
         if val is None:
-            raise RuntimeError(f"{symbol} ATR({period}) 计算返回 None")
+            raise RuntimeError(f"{symbol} ({tf}) ATR({period}) 计算返回 None")
         dec = to_decimal(str(val))
         if dec is None or dec <= Decimal("0"):
-            raise RuntimeError(f"{symbol} ATR({period}) 无效: {val}")
+            raise RuntimeError(f"{symbol} ({tf}) ATR({period}) 无效: {val}")
         return dec
+
+    async def _atr_fn(symbol: str) -> Decimal:
+        primary = await _fetch_tf_atr(symbol, timeframe)
+        if floor_timeframe and floor_timeframe != timeframe:
+            floor_atr = await _fetch_tf_atr(symbol, floor_timeframe)
+            return max(primary, floor_mult * floor_atr)
+        return primary
 
     return _atr_fn
 
@@ -148,12 +160,14 @@ async def run_live_daemon(
     state_db: str | Path,
     symbol: str,
     confirm_live: bool = False,
-    margin_mode: MarginMode = MarginMode.ISOLATED,
+    margin_mode: MarginMode = MarginMode.CROSS,
     leverage: Optional[int] = None,
     sandbox: bool = False,
     poll_interval_sec: float = 15.0,
     max_iterations: Optional[int] = None,
     atr_timeframe: str = "4h",
+    atr_floor_timeframe: Optional[str] = None,
+    atr_floor_mult: Decimal = Decimal("0.65"),
     symbols: Optional[Sequence[str]] = None,
     macro_regime: Optional[str] = None,
     macro_regime_fn: Optional[Callable[[], Any]] = None,
@@ -170,7 +184,7 @@ async def run_live_daemon(
             "拒绝启动实盘守护: 必须同时满足 confirm_live=True 且 policy.allow_live=True"
         )
 
-    eff_lev = int(leverage) if leverage is not None else max(1, int(policy.max_leverage))
+    eff_lev = int(leverage) if leverage is not None else max(1, math.ceil(policy.max_leverage))
     backend = backend_override or build_live_binance_backend(
         symbol,
         margin_mode=margin_mode,
@@ -207,7 +221,25 @@ async def run_live_daemon(
             notifier=notifier,
         )
         price_fn = make_live_price_fn(backend)
-        atr_fn = make_live_atr_fn(backend, timeframe=atr_timeframe)
+        scanner_strat = getattr(getattr(strategy_scanner, "config", None), "strategy_name", None)
+        if atr_floor_timeframe is not None:
+            eff_floor_tf: Optional[str] = atr_floor_timeframe
+            eff_floor_mult = atr_floor_mult
+        elif atr_timeframe == "30m" and scanner_strat == "Dual_Mode_Regime_Router":
+            eff_floor_tf = "4h"
+            eff_floor_mult = Decimal("0.35")
+        elif atr_timeframe == "30m":
+            eff_floor_tf = "1h"
+            eff_floor_mult = atr_floor_mult
+        else:
+            eff_floor_tf = None
+            eff_floor_mult = atr_floor_mult
+        atr_fn = make_live_atr_fn(
+            backend,
+            timeframe=atr_timeframe,
+            floor_timeframe=eff_floor_tf,
+            floor_mult=eff_floor_mult,
+        )
         if notifier is not None:
             await notifier.notify(
                 "runner_resumed",

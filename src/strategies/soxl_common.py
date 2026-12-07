@@ -120,6 +120,7 @@ class RiskBudget:
     crowding_brake_cap: Decimal = Decimal("1.75")
     fee_buffer: Decimal = Decimal("0.995")
     floor_buffer: Decimal = Decimal("1.001")
+    smooth_leverage: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,6 +179,11 @@ def compute_dynamic_sizing(
 
     if target_leverage is not None:
         req_lev = max(budget.min_leverage, min(budget.max_leverage, target_leverage))
+    elif budget.smooth_leverage:
+        # Smooth linear scaling from conviction_score in [1.0, 2.8] -> [min_leverage, max_leverage]
+        t_conv = max(0.0, min(1.0, (float(conviction_score) - 1.0) / 1.8))
+        span = budget.max_leverage - budget.min_leverage
+        req_lev = (budget.min_leverage + span * Decimal(f"{t_conv:.4f}")).quantize(Decimal("0.01"))
     else:
         if conviction_score >= 2.5:
             req_lev = budget.tier3_leverage
@@ -256,11 +262,23 @@ def compute_dynamic_sizing(
             brake_applied = True
             reasons_tuple = reasons_tuple + ("crowding_brake_cap",)
 
-    # Couple stop-width admissibility directly to leverage tier
-    if eff_lev > Decimal("2.00") and stop_dist_pct > budget.tier3_max_stop_pct:
-        eff_lev = min(eff_lev, Decimal("2.00"))
-    if eff_lev > budget.min_leverage and stop_dist_pct > budget.tier2_max_stop_pct:
-        eff_lev = budget.min_leverage
+    # Couple stop-width admissibility directly to leverage tier (or smooth curve)
+    if budget.smooth_leverage and stop_dist_pct > budget.tier3_max_stop_pct:
+        if stop_dist_pct >= budget.tier1_max_stop_pct:
+            eff_lev = budget.min_leverage
+        else:
+            t_stop = (budget.tier1_max_stop_pct - stop_dist_pct) / (
+                budget.tier1_max_stop_pct - budget.tier3_max_stop_pct
+            )
+            stop_cap = (
+                budget.min_leverage + (budget.max_leverage - budget.min_leverage) * t_stop
+            ).quantize(Decimal("0.01"))
+            eff_lev = min(eff_lev, max(budget.min_leverage, stop_cap))
+    else:
+        if eff_lev > Decimal("2.00") and stop_dist_pct > budget.tier3_max_stop_pct:
+            eff_lev = min(eff_lev, Decimal("2.00"))
+        if eff_lev > budget.min_leverage and stop_dist_pct > budget.tier2_max_stop_pct:
+            eff_lev = budget.min_leverage
 
     step = precision.amount_step
     max_cap_notional = equity * budget.max_leverage * budget.fee_buffer

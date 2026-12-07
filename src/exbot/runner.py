@@ -116,9 +116,10 @@ class PlannedOrder:
     reduce_only: bool = False
     margin: bool = False
     client_id: Optional[str] = None
+    time_in_force: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "role": self.role,
             "symbol": self.symbol,
             "side": str(self.side),
@@ -131,6 +132,9 @@ class PlannedOrder:
             "margin": self.margin,
             "client_id": self.client_id,
         }
+        if self.time_in_force is not None:
+            out["time_in_force"] = self.time_in_force
+        return out
 
 
 @dataclass(frozen=True)
@@ -360,7 +364,8 @@ class AdapterBackend:
             client_id=order.client_id,
             margin=order.margin,
             reduce_only=order.reduce_only,
-            fallback="none" if order.post_only else None,
+            fallback="none" if (order.post_only or order.time_in_force == "IOC") else None,
+            time_in_force=order.time_in_force,
         )
         return await self._adapter.create_order(req)
 
@@ -585,7 +590,38 @@ def build_execution_plan(
     min_amt = precision.min_amount or step
 
     entry_orders: List[PlannedOrder] = []
-    if intent.execution_mode == ExecutionMode.BRACKET:
+    if intent.execution_mode == ExecutionMode.MARKET:
+        entry_orders.append(
+            PlannedOrder(
+                role="entry",
+                symbol=intent.symbol,
+                side=entry_side,
+                order_type="market",
+                qty=total_qty,
+                price=risk_res.quantized_entry,
+                post_only=False,
+                reduce_only=False,
+                margin=is_margin,
+                client_id=make_client_id("exbot", intent.symbol, 0, extra=intent.intent_id[:8]),
+            )
+        )
+    elif intent.execution_mode == ExecutionMode.IOC:
+        entry_orders.append(
+            PlannedOrder(
+                role="entry",
+                symbol=intent.symbol,
+                side=entry_side,
+                order_type="limit",
+                qty=total_qty,
+                price=risk_res.quantized_entry,
+                post_only=False,
+                reduce_only=False,
+                margin=is_margin,
+                time_in_force="IOC",
+                client_id=make_client_id("exbot", intent.symbol, 0, extra=intent.intent_id[:8]),
+            )
+        )
+    elif intent.execution_mode == ExecutionMode.BRACKET:
         entry_orders.append(
             PlannedOrder(
                 role="entry",
@@ -1719,17 +1755,26 @@ class ExecutionRunner:
         if cur_sl is None or cur_sl <= ZERO:
             return rec
 
+        act_mult = rec.intent.trailing_activation_atr_mult
         if rec.intent.direction == TradeDirection.LONG:
-            # 仅当价格高于入场价（若已知）且新止损严格高于当前止损时才推进
-            if rec.avg_entry_price is not None and reference_price <= Decimal(rec.avg_entry_price):
-                return rec
+            # 仅当价格高于入场价（若已知）且满足激活门控时才推进
+            if rec.avg_entry_price is not None:
+                entry_px = Decimal(rec.avg_entry_price)
+                if reference_price <= entry_px:
+                    return rec
+                if act_mult is not None and act_mult > ZERO and (reference_price - entry_px) < act_mult * atr:
+                    return rec
             raw_trail = reference_price - mult * atr
             q_trail = quantize_to_step(raw_trail, prec.price_tick)
             if q_trail <= cur_sl or q_trail >= reference_price:
                 return rec
         else:
-            if rec.avg_entry_price is not None and reference_price >= Decimal(rec.avg_entry_price):
-                return rec
+            if rec.avg_entry_price is not None:
+                entry_px = Decimal(rec.avg_entry_price)
+                if reference_price >= entry_px:
+                    return rec
+                if act_mult is not None and act_mult > ZERO and (entry_px - reference_price) < act_mult * atr:
+                    return rec
             raw_trail = reference_price + mult * atr
             q_trail = quantize_to_step(raw_trail, prec.price_tick)
             if q_trail >= cur_sl or q_trail <= reference_price:

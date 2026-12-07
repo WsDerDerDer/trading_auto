@@ -35,7 +35,7 @@ def _strategy_registry() -> Dict[str, Dict[str, Any]]:
 
     return STRATEGY_REGISTRY
 
-from .intent import ExecutionMode, TakeProfitTarget, TradeDirection, TradeIntent
+from .intent import ExecutionMode, IntentStatus, TakeProfitTarget, TradeDirection, TradeIntent
 
 __all__ = [
     "StrategyScannerConfig",
@@ -49,6 +49,8 @@ logger = logging.getLogger(__name__)
 ONE = Decimal("1")
 
 _STRATEGY_SLUGS: Dict[str, str] = {
+    "Dual30mV3": "d30v3",
+    "Dual30mV3_BO": "d30v3bo",
     "Dual_Mode_Regime_Router": "dmrr",
     "Regime_Breakout_OI_Trend": "rbot",
     "MTF_SR_Flow_Reversal": "msfr",
@@ -56,10 +58,20 @@ _STRATEGY_SLUGS: Dict[str, str] = {
 }
 
 _STRATEGY_TIMEFRAMES: Dict[str, Tuple[str, ...]] = {
+    "Dual30mV3": ("30m", "1h", "4h"),
+    "Dual30mV3_BO": ("30m", "1h", "4h"),
     "Dual_Mode_Regime_Router": ("30m", "1h", "4h"),
     "Regime_Breakout_OI_Trend": ("1h", "4h"),
     "MTF_SR_Flow_Reversal": ("1h", "4h"),
     "Baseline_Range_4h": ("4h",),
+}
+
+_STRATEGY_TRAIL_ACTIVATION_ATR_MULT: Dict[str, Decimal] = {
+    "Dual30mV3": Decimal("1.4"),
+    "Dual30mV3_BO": Decimal("1.4"),
+    "Dual_Mode_Regime_Router": Decimal("1.5"),
+    "MTF_SR_Flow_Reversal": Decimal("1.4"),
+    "Regime_Breakout_OI_Trend": Decimal("1.2"),
 }
 
 
@@ -109,16 +121,19 @@ class StrategyScannerConfig:
     strategy_name: str = "Dual_Mode_Regime_Router"
     symbol: str = "SOXL/USDT:USDT"
     exchange: str = "binance"
-    market_type: MarginMode = MarginMode.ISOLATED
+    market_type: MarginMode = MarginMode.CROSS
+    execution_mode: ExecutionMode = ExecutionMode.BRACKET
     live: bool = False
     enabled: bool = True
     scan_interval_sec: float = 60.0
     kline_limit: int = 400
     equity_fallback: Decimal = Decimal("20")
     trailing_atr_mult: Optional[Decimal] = Decimal("2.0")
+    trailing_activation_atr_mult: Optional[Decimal] = None
     entry_ttl_ms: Optional[int] = None
     max_hold_ms: Optional[int] = None
     macro_regime: Optional[str] = None
+    enable_derivatives: bool = False
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -138,6 +153,11 @@ class StrategyScannerConfig:
             raise ValueError("equity_fallback 必须 > 0")
         if self.trailing_atr_mult is not None and self.trailing_atr_mult <= ZERO:
             raise ValueError("trailing_atr_mult 必须 > 0")
+        if (
+            self.trailing_activation_atr_mult is not None
+            and self.trailing_activation_atr_mult <= ZERO
+        ):
+            raise ValueError("trailing_activation_atr_mult 必须 > 0")
 
 
 @dataclass(frozen=True)
@@ -186,6 +206,7 @@ class StrategyScanner:
         self._balance_fn = balance_fn
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
+        self._last_exit_bar_ts: Optional[int] = None
         self._last_result: Optional[ScanResult] = None
         self._last_signal_snapshot: Optional[Dict[str, Any]] = None
 
@@ -288,8 +309,110 @@ class StrategyScanner:
             "notes": [],
         }
 
+        if self.config.strategy_name in ("Dual30mV3", "Dual30mV3_BO"):
+            channel_bars = 32
+            t30 = snap.technicals("30m", groups=["trend", "momentum", "volatility", "volume"]) or {}
+            t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility"]) or {}
+            t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
+            bars30 = snap.bars("30m", limit=channel_bars + 2)
+            chan_hi: Optional[float] = None
+            chan_lo: Optional[float] = None
+            if len(bars30) >= channel_bars + 1:
+                prior = bars30[-(channel_bars + 1) : -1]
+                chan_hi = float(max(b.high for b in prior))
+                chan_lo = float(min(b.low for b in prior))
+
+            atr_30 = (t30.get("volatility") or {}).get("atr14")
+            e20_30 = (t30.get("trend") or {}).get("ema20")
+            e50_30 = (t30.get("trend") or {}).get("ema50")
+            vol_ratio = ((t30.get("volume") or {}).get("vol20") or {}).get("ratio")
+
+            atr_1h = (t1.get("volatility") or {}).get("atr14")
+            e20_1 = (t1.get("trend") or {}).get("ema20")
+            e50_1 = (t1.get("trend") or {}).get("ema50")
+
+            tr4 = t4.get("trend") or {}
+            mom4 = t4.get("momentum") or {}
+            vol4 = t4.get("volatility") or {}
+            e20_4 = tr4.get("ema20")
+            e50_4 = tr4.get("ema50")
+            rsi4 = mom4.get("rsi14")
+            macd4_hist = (mom4.get("macd") or {}).get("hist")
+            atr_pctile_4h = vol4.get("atr_pctile")
+
+            eff_atr: Optional[float] = None
+            if atr_30 is not None and atr_30 > 0:
+                eff_atr = max(float(atr_30), 0.65 * float(atr_1h)) if (atr_1h is not None and atr_1h > 0) else float(atr_30)
+
+            payload["metrics"] = {
+                "30m": {"ema20": e20_30, "ema50": e50_30, "atr14": atr_30, "vol_ratio": vol_ratio},
+                "1h": {"ema20": e20_1, "ema50": e50_1, "atr14": atr_1h},
+                "4h": {"ema20": e20_4, "ema50": e50_4, "rsi14": rsi4, "macd_hist": macd4_hist, "atr_pctile": atr_pctile_4h},
+                "eff_atr": eff_atr,
+                "channel": {"lo": chan_lo, "hi": chan_hi, "bars": channel_bars},
+            }
+
+            body = abs(close_px - open_px)
+            body_ok = atr_30 is not None and atr_30 > 0 and body <= 2.6 * float(atr_30)
+            stop_width_pct = (
+                (2.4 * eff_atr / close_px * 100.0)
+                if (eff_atr is not None and eff_atr > 0 and close_px > 0)
+                else None
+            )
+            stop_width_ok = stop_width_pct is not None and stop_width_pct <= 8.5
+            vr = vol_ratio if vol_ratio is not None else 1.0
+
+            bull_30 = e20_30 is not None and e50_30 is not None and e20_30 > e50_30
+            bear_30 = e20_30 is not None and e50_30 is not None and e20_30 < e50_30
+            bull_1h = e20_1 is not None and e50_1 is not None and e20_1 > e50_1
+            bear_1h = e20_1 is not None and e50_1 is not None and e20_1 < e50_1
+            bull_4h = (e20_4 is not None and e50_4 is not None and e20_4 > e50_4) or (macd4_hist is not None and macd4_hist > 0)
+            bear_4h = (e20_4 is not None and e50_4 is not None and e20_4 < e50_4) or (macd4_hist is not None and macd4_hist < 0)
+
+            long_bo = chan_hi is not None and close_px > chan_hi and close_px > open_px
+            short_bo = chan_lo is not None and close_px < chan_lo and close_px < open_px
+
+            long_conds = [
+                {"label": "时段过滤", "met": not blocked, "current": session_label, "target": "非周末/非盘后"},
+                {"label": "止损宽度门控", "met": stop_width_ok, "current": f"{stop_width_pct:.2f}%" if stop_width_pct is not None else "-", "target": "2.4*eff_atr/close <= 8.5%"},
+                {"label": "K线实体<=2.6ATR", "met": body_ok, "current": self._fmt_num(body), "target": f"<= {self._fmt_num(2.6 * atr_30 if atr_30 else None)}"},
+                {"label": "30m EMA多头", "met": bull_30, "current": f"E20={self._fmt_num(e20_30)}/E50={self._fmt_num(e50_30)}", "target": "E20 > E50"},
+                {"label": "1h/4h 多头共振", "met": bull_1h and bull_4h, "current": f"1h={bull_1h}, 4h={bull_4h}", "target": "1h & 4h 多头"},
+                {"label": "bo30 32bar突破", "met": long_bo, "current": f"${close_px:.2f}", "target": f"> ${self._fmt_num(chan_hi)}"},
+                {"label": "放量>=1.15x", "met": vr >= 1.15, "current": f"{vr:.2f}x", "target": ">= 1.15x"},
+                {"label": "4h RSI<59", "met": rsi4 is not None and rsi4 < 59.0, "current": self._fmt_num(rsi4, 1), "target": "< 59.0"},
+            ]
+            short_conds = [
+                {"label": "时段过滤", "met": not blocked, "current": session_label, "target": "非周末/非盘后"},
+                {"label": "止损宽度门控", "met": stop_width_ok, "current": f"{stop_width_pct:.2f}%" if stop_width_pct is not None else "-", "target": "2.4*eff_atr/close <= 8.5%"},
+                {"label": "K线实体<=2.6ATR", "met": body_ok, "current": self._fmt_num(body), "target": f"<= {self._fmt_num(2.6 * atr_30 if atr_30 else None)}"},
+                {"label": "30m EMA空头", "met": bear_30, "current": f"E20={self._fmt_num(e20_30)}/E50={self._fmt_num(e50_30)}", "target": "E20 < E50"},
+                {"label": "1h/4h 空头共振", "met": bear_1h and bear_4h, "current": f"1h={bear_1h}, 4h={bear_4h}", "target": "1h & 4h 空头"},
+                {"label": "bo30 32bar跌破", "met": short_bo, "current": f"${close_px:.2f}", "target": f"< ${self._fmt_num(chan_lo)}"},
+                {"label": "放量>=1.20x", "met": vr >= 1.20, "current": f"{vr:.2f}x", "target": ">= 1.20x"},
+                {"label": "4h RSI>35", "met": rsi4 is not None and rsi4 > 35.0, "current": self._fmt_num(rsi4, 1), "target": "> 35.0"},
+            ]
+            l_met = sum(1 for c in long_conds if c["met"])
+            s_met = sum(1 for c in short_conds if c["met"])
+            payload["long_conditions"] = long_conds
+            payload["short_conditions"] = short_conds
+            payload["long_score"] = (l_met, len(long_conds))
+            payload["short_score"] = (s_met, len(short_conds))
+            ch_txt = f"[{chan_lo:.2f}, {chan_hi:.2f}]" if (chan_lo is not None and chan_hi is not None) else "[-]"
+            sess_tag = "⏸️时段过滤" if blocked else "🟢时段可交易"
+            payload["summary_line"] = (
+                f"${close_px:.2f} | 30m通道{ch_txt} | 多 {l_met}/{len(long_conds)} · 空 {s_met}/{len(short_conds)} | {sess_tag}"
+            )
+            return payload
+
         if self.config.strategy_name == "Regime_Breakout_OI_Trend":
-            channel_bars = 20
+            channel_bars = 8
+            try:
+                cb_param = inspect.signature(self._factory).parameters.get("channel_bars")
+                if cb_param is not None and isinstance(cb_param.default, int):
+                    channel_bars = cb_param.default
+            except (TypeError, ValueError):
+                pass
             t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume"]) or {}
             t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
             bars1 = snap.bars("1h", limit=channel_bars + 2)
@@ -386,7 +509,7 @@ class StrategyScanner:
                     "target": "非周末/非盘后",
                 },
                 {
-                    "label": "突破20h上轨并收阳",
+                    "label": f"突破{channel_bars}h上轨并收阳",
                     "met": bool(long_breakout),
                     "current": f"${close_px:.2f} ({'阳' if close_px > open_px else '阴/平'})",
                     "target": f"> ${chan_hi:.2f}" if chan_hi is not None else "-",
@@ -441,7 +564,7 @@ class StrategyScanner:
                     "target": "非周末/非盘后",
                 },
                 {
-                    "label": "跌破20h下轨并收阴",
+                    "label": f"跌破{channel_bars}h下轨并收阴",
                     "met": bool(short_breakdown),
                     "current": f"${close_px:.2f} ({'阴' if close_px < open_px else '阳/平'})",
                     "target": f"< ${chan_lo:.2f}" if chan_lo is not None else "-",
@@ -487,7 +610,7 @@ class StrategyScanner:
             ch_txt = f"[{chan_lo:.2f}, {chan_hi:.2f}]" if (chan_lo is not None and chan_hi is not None) else "[-]"
             sess_tag = "⏸️时段过滤" if blocked else "🟢时段可交易"
             payload["summary_line"] = (
-                f"${close_px:.2f} | 20h通道{ch_txt} | 多 {l_met}/{len(long_conds)} · 空 {s_met}/{len(short_conds)} | {sess_tag}"
+                f"${close_px:.2f} | {channel_bars}h通道{ch_txt} | 多 {l_met}/{len(long_conds)} · 空 {s_met}/{len(short_conds)} | {sess_tag}"
             )
             return payload
 
@@ -544,7 +667,7 @@ class StrategyScanner:
         latest_bar = exec_bars[-1]
         feed = CausalMarketFeed(
             bars_by_tf=bars_by_tf,
-            enable_derivatives=False,
+            enable_derivatives=self.config.enable_derivatives,
             enable_funding=False,
         )
         snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
@@ -735,13 +858,21 @@ class StrategyScanner:
         score = float(getattr(plan.sizing, "conviction_score", 0.0) or 0.0)
         thesis = f"[{self.config.strategy_name}] bar={entry_bar.ts} score={score:.2f} {reasons}".strip()
 
+        trail_act_mult = self.config.trailing_activation_atr_mult
+        if trail_act_mult is None:
+            plan_meta = getattr(plan, "meta", None)
+            if isinstance(plan_meta, Mapping) and plan_meta.get("trail_act_atr_mult") is not None:
+                trail_act_mult = Decimal(str(plan_meta["trail_act_atr_mult"]))
+            else:
+                trail_act_mult = _STRATEGY_TRAIL_ACTIVATION_ATR_MULT.get(self.config.strategy_name)
+
         return TradeIntent(
             intent_id=intent_id,
             exchange=self.config.exchange,
             symbol=self.config.symbol,
             market_type=self.config.market_type,
             direction=direction,
-            execution_mode=ExecutionMode.BRACKET,
+            execution_mode=self.config.execution_mode,
             entry_price=entry_px,
             stop_loss=sl_px,
             take_profits=tuple(tps),
@@ -749,12 +880,34 @@ class StrategyScanner:
             max_notional_quote=max_notional,
             leverage=eff_lev,
             trailing_atr_mult=self.config.trailing_atr_mult,
+            trailing_activation_atr_mult=trail_act_mult,
             expires_at_ms=now_ms + ttl_ms,
             max_hold_ms=self.config.max_hold_ms,
             thesis=thesis,
             macro_regime=self.config.macro_regime,
             dry_run=not self.config.live,
         )
+
+    def _resolve_last_exit_ts(self, runner: Any) -> Optional[int]:
+        """Resolve the latest closed-trade exit timestamp from memory and ``runner.store``."""
+        last_ts = self._last_exit_bar_ts
+        store = getattr(runner, "store", None)
+        list_fn = getattr(store, "list_intents", None)
+        if callable(list_fn):
+            try:
+                closed_recs = list_fn(status=IntentStatus.CLOSED)
+            except Exception:  # noqa: BLE001
+                closed_recs = []
+            for rec in closed_recs:
+                intent = getattr(rec, "intent", None)
+                if getattr(intent, "symbol", None) != self.config.symbol:
+                    continue
+                upd = getattr(rec, "updated_ts_ms", None)
+                if isinstance(upd, int) and upd > 0:
+                    last_ts = upd if last_ts is None else max(last_ts, upd)
+        if last_ts is not None:
+            self._last_exit_bar_ts = last_ts
+        return last_ts
 
     async def scan_and_submit(
         self,
@@ -844,7 +997,7 @@ class StrategyScanner:
 
         feed = CausalMarketFeed(
             bars_by_tf=bars_by_tf,
-            enable_derivatives=False,
+            enable_derivatives=self.config.enable_derivatives,
             enable_funding=False,
         )
         factory_kwargs: Dict[str, Any] = {
@@ -852,12 +1005,20 @@ class StrategyScanner:
             "eval_start_ts": 0,
         }
         try:
-            if "macro_regime" in inspect.signature(self._factory).parameters:
+            sig_params = inspect.signature(self._factory).parameters
+            if "macro_regime" in sig_params:
                 factory_kwargs["macro_regime"] = self.config.macro_regime
+            if "execution_guard" in sig_params:
+                factory_kwargs["execution_guard"] = getattr(runner, "execution_guard", None)
+            if "enable_derivatives" in sig_params:
+                factory_kwargs["enable_derivatives"] = self.config.enable_derivatives
         except (TypeError, ValueError):
             pass
         strategy = self._factory(feed, **factory_kwargs)
         self._warm_prev_rsi(strategy, feed, prev_bar, self.exec_timeframe)
+        last_exit_ts = self._resolve_last_exit_ts(runner)
+        if last_exit_ts is not None and hasattr(strategy, "_last_exit_bar_ts"):
+            strategy._last_exit_bar_ts = last_exit_ts
 
         ctx = _LiveStrategyContext(self.config.symbol, equity, prec)
         snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)

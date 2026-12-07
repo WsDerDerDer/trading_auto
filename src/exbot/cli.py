@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import sys
 import time
 from decimal import Decimal
@@ -213,7 +214,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             backend = build_live_binance_backend(
                 intent.symbol,
                 margin_mode=MarginMode.from_value(args.margin_mode),
-                leverage=max(1, int(intent.leverage or 1)),
+                leverage=max(1, math.ceil(intent.leverage or 1)),
                 sandbox=bool(args.sandbox),
             )
             try:
@@ -508,7 +509,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 backend = build_live_binance_backend(
                     target_syms[0],
                     margin_mode=MarginMode.from_value(args.margin_mode),
-                    leverage=max(1, int(policy.max_leverage)),
+                    leverage=max(1, math.ceil(policy.max_leverage)),
                     sandbox=bool(args.sandbox),
                 )
                 try:
@@ -518,9 +519,14 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         for sym in target_syms
                     }
                     live_price_fn = price_fn or make_live_price_fn(backend)
-                    live_atr_fn = atr_fn or make_live_atr_fn(
-                        backend, timeframe=atr_timeframe
-                    )
+                    atr_kw: Dict[str, Any] = {"timeframe": atr_timeframe}
+                    if strategy_name == "Dual_Mode_Regime_Router" and atr_timeframe == "30m":
+                        atr_kw["floor_timeframe"] = "4h"
+                        atr_kw["floor_mult"] = Decimal("0.35")
+                    elif atr_timeframe == "30m":
+                        atr_kw["floor_timeframe"] = "1h"
+                        atr_kw["floor_mult"] = Decimal("0.65")
+                    live_atr_fn = atr_fn or make_live_atr_fn(backend, **atr_kw)
                     runner = ExecutionRunner(
                         policy=policy,
                         store=store,
@@ -693,7 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--live", action="store_true", help="请求实盘执行（受三重门控保护）")
     sp_run.add_argument("--confirm-live", action="store_true", help="二次确认实盘执行")
     sp_run.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
-    sp_run.add_argument("--margin-mode", default="isolated", help="保证金模式（isolated/cross/spot）")
+    sp_run.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
     sp_run.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知")
     sp_run.set_defaults(func=_cmd_run)
 
@@ -710,7 +716,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cancel.add_argument("--live", action="store_true", help="实盘撤单")
     sp_cancel.add_argument("--confirm-live", action="store_true", help="二次确认实盘撤单")
     sp_cancel.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
-    sp_cancel.add_argument("--margin-mode", default="isolated", help="保证金模式（isolated/cross/spot）")
+    sp_cancel.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
     sp_cancel.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知")
     sp_cancel.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_cancel.set_defaults(func=_cmd_cancel)
@@ -746,7 +752,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument("--live", action="store_true", help="连接实盘交易所轮询监控")
     sp_watch.add_argument("--confirm-live", action="store_true", help="二次确认实盘监控")
     sp_watch.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
-    sp_watch.add_argument("--margin-mode", default="isolated", help="保证金模式（isolated/cross/spot）")
+    sp_watch.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
     sp_watch.add_argument(
         "--atr-timeframe",
         default=None,
@@ -755,7 +761,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument(
         "--strategy",
         default=None,
-        help="可选：自动策略扫描器名称（如 Dual_Mode_Regime_Router / Regime_Breakout_OI_Trend / MTF_SR_Flow_Reversal）",
+        help="可选：自动策略扫描器名称（如 Dual30mV3 / Dual30mV3_BO / Dual_Mode_Regime_Router / Regime_Breakout_OI_Trend / MTF_SR_Flow_Reversal）",
     )
     sp_watch.add_argument(
         "--scan-interval",

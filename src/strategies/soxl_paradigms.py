@@ -377,9 +377,9 @@ def _derivatives_confluence(
 class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
     """Multi-timeframe structural S/R & Volume Profile two-way fade strategy.
 
-    Executes on ``1h`` bars using ``4h`` structural S/R, POC/VAH/VAL,
-    swing50/prev_day, anti-waterfall Long guard, ``1h`` MACD confirmation, and
-    causal L/S + funding confluence.
+    Executes on ``1h`` bars using clustered ``4h``/``1h`` S/R zones (broken-level
+    filtered), Volume Profile POC/VAH/VAL, wick/reclaim confirmation, symmetric
+    HTF exhaustion/trend guards, and causal L/S + funding confluence.
     """
 
     exec_timeframe = "1h"
@@ -393,7 +393,9 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
         eval_end_decision_ts: Optional[int] = None,
         pessimistic_sl_first: bool = False,
         risk_budget: RiskBudget = RiskBudget(),
-        cooldown_bars: int = 4,
+        cooldown_bars: int = 6,
+        execution_guard: Optional[Any] = None,
+        exchange_stop_loss: bool = False,
     ) -> None:
         super().__init__(
             feed,
@@ -402,18 +404,39 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
             eval_end_decision_ts=eval_end_decision_ts,
             pessimistic_sl_first=pessimistic_sl_first,
             risk_budget=risk_budget,
+            execution_guard=execution_guard,
+            exchange_stop_loss=exchange_stop_loss,
         )
         self.cooldown_bars = cooldown_bars
         self._prev_rsi_1h: Optional[float] = None
         self._prev_rsi_4h: Optional[float] = None
         self._last_4h_ts: Optional[int] = None
+        self._peak_price: Optional[Decimal] = None
+        self._trough_price: Optional[Decimal] = None
+        self._cached_htf_key: Optional[Tuple[Optional[int], Optional[int], float]] = None
+        self._cached_sr_tuple: Optional[
+            Tuple[List[SRZone], List[SRZone], Optional[float], Optional[float], Optional[float]]
+        ] = None
+
+    def _get_sr_cached(
+        self, t4: Dict[str, Any], t1: Dict[str, Any], cluster_tol: float
+    ) -> Tuple[List[SRZone], List[SRZone], Optional[float], Optional[float], Optional[float]]:
+        key = (t4.get("last_ts"), t1.get("last_ts"), round(cluster_tol, 4))
+        if key != self._cached_htf_key or self._cached_sr_tuple is None:
+            self._cached_htf_key = key
+            self._cached_sr_tuple = collect_sr_zones(t4, t1, cluster_tol=cluster_tol)
+        return self._cached_sr_tuple
 
     def _eval_signal(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
+        if _is_blocked_session(bar.ts):
+            return None
+
         t1 = snap.technicals("1h")
         t4 = snap.technicals("4h")
         bars1 = snap.bars("1h", limit=3)
+        bars4 = snap.bars("4h", limit=3)
         if not t1 or not t4 or len(bars1) < 2:
             return None
 
@@ -432,6 +455,7 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
         macd4_hist = (mom4.get("macd") or {}).get("hist")
         bb4 = vol4.get("bollinger20") or {}
         pct_b4 = bb4.get("pct_b")
+        atr_4h = vol4.get("atr14") or 0.0
         e20_4 = tr4.get("ema20")
         e50_4 = tr4.get("ema50")
         adx4_d = tr4.get("adx14") or {}
@@ -442,74 +466,197 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
         if atr_1h is None or atr_1h <= 0 or rsi_1h is None or rsi_4h is None:
             return None
 
-        supports, resistances, poc, vah, val = _collect_sr_levels(t4, t1)
         close_f = float(bar.close)
         open_f = float(bar.open)
-        low_f = float(bar.low)
-        high_f = float(bar.high)
-        prev_low_f = float(bars1[-2].low)
-        prev_high_f = float(bars1[-2].high)
+        if close_f <= 0 or abs(close_f - open_f) > 2.5 * atr_1h:
+            return None
+
+        eff_atr = float(atr_1h)
+        if (2.1 * eff_atr / close_f) > 0.085:
+            return None
+
+        cluster_tol = (0.05 * float(atr_4h)) if atr_4h > 0 else (0.25 * float(atr_1h))
+        sup_zones, res_zones, poc, vah, val = self._get_sr_cached(t4, t1, cluster_tol)
+        prev_bar = bars1[-2]
         vol_ratio = vol20_1h.get("ratio") or 1.0
 
         prec = self._precision(ctx)
         tick = prec.price_tick
         eq = ctx.equity()
-        atr_dec = Decimal(str(atr_1h))
-        prev_rsi = self._prev_rsi_1h
-        rsi4_rising = self._prev_rsi_4h is None or rsi_4h >= self._prev_rsi_4h
+        eff_atr_dec = Decimal(str(eff_atr))
 
-        # --- Long Fade at 4h Support (with Anti-Waterfall Guard) ---
-        bear_waterfall = (
-            e20_4 is not None
+        bw_pct4 = vol4.get("bandwidth_pctile")
+        if bw_pct4 is not None and bw_pct4 >= 82.0 and (adx4 is None or adx4 < 22.0):
+            return None
+
+        adx1_d = tr1.get("adx14") or {}
+        adx1 = adx1_d.get("adx")
+        dip1 = adx1_d.get("di_plus")
+        dim1 = adx1_d.get("di_minus")
+        e50_1 = tr1.get("ema50")
+        vwap_1 = (t1.get("volume") or {}).get("vwap50")
+
+        # --- Path A: Trend S/R-Flip & VP Pullback (aligned 4h+1h EMA & 4h MACD) ---
+        trend_long_ok = (
+            e20_1 is not None
+            and e50_1 is not None
+            and e20_1 > e50_1
+            and e20_4 is not None
+            and e50_4 is not None
+            and e20_4 > e50_4
+            and (macd4_hist is None or macd4_hist > 0)
+            and rsi_4h < 62.0
+            and rsi_1h > 40.0
+        )
+        if trend_long_ok:
+            cand_items: List[Tuple[float, float, bool, str]] = [
+                (z.price, z.score, z.is_htf, "+".join(z.sources)) for z in sup_zones
+            ]
+            for name, zv in (("1h_ema20", e20_1), ("1h_vwap50", vwap_1), ("4h_vah", vah), ("4h_poc", poc)):
+                if zv is not None and zv <= close_f + 0.45 * atr_1h:
+                    cand_items.append((float(zv), 1.5, False, name))
+            cand_zones = _cluster_weighted_levels(cand_items, max(cluster_tol, 1e-6))
+            sup_zone = select_best_sr_zone(
+                cand_zones,
+                close_f,
+                direction="below",
+                max_dist=2.2 * atr_1h,
+                min_score=1.4,
+                recent_bars=bars4,
+                atr=float(atr_4h),
+                filter_broken=False,
+            )
+            if sup_zone is not None:
+                touched = min(float(bar.low), float(prev_bar.low)) <= sup_zone.price + 0.45 * atr_1h
+                if touched and close_f > sup_zone.price and close_f > open_f and vol_ratio >= 0.85:
+                    d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.BUY, tf="1h")
+                    score = 1.15 + d_bonus + 0.40 + 0.30
+                    reasons = ["sr_flow_trend_long", "4h_ema_bull", "1h_ema_bull"] + d_reasons
+                    if vol_ratio >= 1.25:
+                        score += 0.25
+                        reasons.append("vol_absorption")
+
+                    hard_sl = _q(bar.close - Decimal("2.1") * eff_atr_dec, tick)
+                    risk_f = float(bar.close - hard_sl)
+                    tp1_f = close_f + 1.0 * risk_f
+                    tp2_f = close_f + 3.0 * risk_f
+
+                    sizing = compute_dynamic_sizing(
+                        side=Side.BUY,
+                        ref_entry=bar.close,
+                        hard_sl=hard_sl,
+                        equity=eq,
+                        precision=prec,
+                        conviction_score=score,
+                        conviction_reasons=reasons,
+                        global_account_ratio=g_ratio,
+                        budget=self.risk_budget,
+                    )
+                    if sizing.accepted:
+                        return _EntryPlan(
+                            side=Side.BUY,
+                            hard_sl=hard_sl,
+                            tp1_price=_q(Decimal(str(tp1_f)), tick),
+                            tp2_price=_q(Decimal(str(tp2_f)), tick),
+                            tp1_frac=Decimal("0.5"),
+                            sizing=sizing,
+                            equity_before=eq,
+                            meta={"ref_level": sup_zone.price, "eff_atr": eff_atr},
+                        )
+
+        trend_short_ok = (
+            e20_1 is not None
+            and e50_1 is not None
+            and e20_1 < e50_1
+            and e20_4 is not None
             and e50_4 is not None
             and e20_4 < e50_4
-            and adx4 is not None
-            and adx4 >= 26.0
-            and dim4 is not None
-            and dip4 is not None
-            and dim4 > dip4
+            and (macd4_hist is None or macd4_hist < 0)
+            and rsi_4h > 40.0
+            and rsi_1h < 60.0
         )
-        sup = _nearest_below(supports, close_f, max_dist=2.0 * atr_1h)
-        if sup is not None:
-            tested_sup = min(low_f, prev_low_f) <= sup + 0.65 * atr_1h
-            bull_close = close_f > sup and close_f > open_f
-            htf_exhausted = rsi_4h <= 38.0 or (pct_b4 is not None and pct_b4 <= 0.20)
-            mom_turn = (macd1_hist is not None and macd1_hist > 0) and (
-                e20_1 is None or close_f > e20_1 or (prev_rsi is not None and rsi_1h > prev_rsi + 1.5)
+        if trend_short_ok:
+            cand_items = [
+                (z.price, z.score, z.is_htf, "+".join(z.sources)) for z in res_zones
+            ]
+            for name, zv in (("1h_ema20", e20_1), ("1h_vwap50", vwap_1), ("4h_val", val), ("4h_poc", poc)):
+                if zv is not None and zv >= close_f - 0.45 * atr_1h:
+                    cand_items.append((float(zv), 1.5, False, name))
+            cand_zones = _cluster_weighted_levels(cand_items, max(cluster_tol, 1e-6))
+            res_zone = select_best_sr_zone(
+                cand_zones,
+                close_f,
+                direction="above",
+                max_dist=2.2 * atr_1h,
+                min_score=1.4,
+                recent_bars=bars4,
+                atr=float(atr_4h),
+                filter_broken=False,
             )
-            waterfall_ok = (not bear_waterfall) or (
-                rsi_4h <= 34.0
-                and e20_1 is not None
-                and close_f > e20_1
-                and rsi4_rising
+            if res_zone is not None:
+                touched = max(float(bar.high), float(prev_bar.high)) >= res_zone.price - 0.45 * atr_1h
+                if touched and close_f < res_zone.price and close_f < open_f and vol_ratio >= 0.85:
+                    d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.SELL, tf="1h")
+                    score = 1.15 + d_bonus + 0.40 + 0.30
+                    reasons = ["sr_flow_trend_short", "4h_ema_bear", "1h_ema_bear"] + d_reasons
+                    if vol_ratio >= 1.25:
+                        score += 0.25
+                        reasons.append("vol_rejection")
+
+                    hard_sl = _q(bar.close + Decimal("2.1") * eff_atr_dec, tick)
+                    risk_f = float(hard_sl - bar.close)
+                    tp1_f = max(close_f - 1.0 * risk_f, 0.05)
+                    tp2_f = max(close_f - 3.0 * risk_f, 0.05)
+
+                    sizing = compute_dynamic_sizing(
+                        side=Side.SELL,
+                        ref_entry=bar.close,
+                        hard_sl=hard_sl,
+                        equity=eq,
+                        precision=prec,
+                        conviction_score=score,
+                        conviction_reasons=reasons,
+                        global_account_ratio=g_ratio,
+                        budget=self.risk_budget,
+                    )
+                    if sizing.accepted:
+                        return _EntryPlan(
+                            side=Side.SELL,
+                            hard_sl=hard_sl,
+                            tp1_price=_q(Decimal(str(tp1_f)), tick),
+                            tp2_price=_q(Decimal(str(tp2_f)), tick),
+                            tp1_frac=Decimal("0.5"),
+                            sizing=sizing,
+                            equity_before=eq,
+                            meta={"ref_level": res_zone.price, "eff_atr": eff_atr},
+                        )
+
+        # --- Path B: HTF S/R & Volume Profile (VAH/VAL) Breakout ---
+        prev_c = float(prev_bar.close)
+        if (
+            e20_1 is not None
+            and e50_1 is not None
+            and e20_1 > e50_1
+            and adx1 is not None
+            and adx1 >= 18.0
+            and dip1 is not None
+            and dim1 is not None
+            and dip1 > dim1
+            and ((e20_4 is not None and e50_4 is not None and e20_4 > e50_4) or (macd4_hist is not None and macd4_hist > 0))
+            and rsi_4h < 62.0
+            and rsi_1h < 72.0
+            and vol_ratio >= 1.15
+            and close_f > open_f
+        ):
+            crossed = any(prev_c <= z.price < close_f for z in res_zones if z.is_htf) or (
+                vah is not None and prev_c <= vah < close_f
             )
-            if tested_sup and bull_close and htf_exhausted and mom_turn and waterfall_ok:
+            if crossed:
                 d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.BUY, tf="1h")
-                score = 1.15 + d_bonus
-                reasons = ["sr_support_fade", "4h_oversold_exhaust", "1h_mom_turn"] + d_reasons
-                if rsi_4h <= 33.0:
-                    score += 0.50
-                    reasons.append("4h_deep_oversold")
-                if e20_1 is not None and close_f > e20_1:
-                    score += 0.25
-                    reasons.append("1h_ema20_reclaim")
-                if vol_ratio >= 1.25:
-                    score += 0.25
-                    reasons.append("vol_absorption")
-
-                hard_sl = _q(
-                    max(
-                        min(Decimal(str(sup)) - Decimal("1.6") * atr_dec, bar.close - Decimal("1.8") * atr_dec),
-                        bar.close - Decimal("2.6") * atr_dec,
-                    ),
-                    tick,
-                )
-                risk_f = float(bar.close - hard_sl)
-                opp_res = _nearest_above(resistances, close_f + 1.4 * risk_f, max_dist=8.0 * atr_1h)
-                tp1_f = poc if (poc is not None and poc > close_f + 1.0 * risk_f) else (close_f + 1.3 * risk_f)
-                tp2_f = opp_res if opp_res is not None else (close_f + 2.6 * risk_f)
-                tp2_f = max(tp2_f, tp1_f + 0.6 * atr_1h)
-
+                score = 1.15 + d_bonus + (0.45 if (e20_4 is not None and e50_4 is not None and e20_4 > e50_4) else 0.0) + 0.30
+                reasons = ["sr_vp_breakout_long", "1h_ema_bull"] + d_reasons
+                hard_sl = _q(bar.close - Decimal("2.1") * eff_atr_dec, tick)
+                tp2_f = close_f + 5.5 * eff_atr
                 sizing = compute_dynamic_sizing(
                     side=Side.BUY,
                     ref_entry=bar.close,
@@ -525,67 +672,33 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
                     return _EntryPlan(
                         side=Side.BUY,
                         hard_sl=hard_sl,
-                        tp1_price=_q(Decimal(str(tp1_f)), tick),
+                        tp1_price=None,
                         tp2_price=_q(Decimal(str(tp2_f)), tick),
-                        tp1_frac=Decimal("0.5"),
+                        tp1_frac=ZERO,
                         sizing=sizing,
                         equity_before=eq,
-                        meta={"ref_level": sup},
+                        meta={"eff_atr": eff_atr},
                     )
 
-        # --- Short Fade at 4h Resistance / Supply ---
-        bull_breakout = (
-            e20_4 is not None
-            and e50_4 is not None
-            and e20_4 > e50_4
-            and adx4 is not None
-            and adx4 >= 28.0
-            and dip4 is not None
-            and dim4 is not None
-            and dip4 > dim4
-        )
-        res = _nearest_above(resistances, close_f, max_dist=2.0 * atr_1h)
-        if res is not None:
-            tested_res = max(high_f, prev_high_f) >= res - 0.65 * atr_1h
-            bear_close = close_f < res and close_f < open_f
-            htf_supply = (
-                rsi_4h >= 54.0
-                or (pct_b4 is not None and pct_b4 >= 0.72)
-                or (e20_4 is not None and e50_4 is not None and e20_4 < e50_4 and rsi_1h >= 56.0)
+        if (
+            e20_1 is not None
+            and e50_1 is not None
+            and e20_1 < e50_1
+            and ((e20_4 is not None and e50_4 is not None and e20_4 < e50_4) or (macd4_hist is not None and macd4_hist < 0))
+            and not (macd4_hist is not None and macd4_hist > 0 and rsi_4h > 40.0)
+            and rsi_4h > 35.0
+            and vol_ratio >= 1.10
+            and close_f < open_f
+        ):
+            crossed = any(prev_c >= z.price > close_f for z in sup_zones if z.is_htf) or (
+                val is not None and prev_c >= val > close_f
             )
-            mom_roll = (macd1_hist is not None and macd1_hist < 0) or (
-                prev_rsi is not None and prev_rsi >= 60.0 and rsi_1h < prev_rsi - 1.0
-            )
-            trend_ok = (not bull_breakout) or rsi_4h >= 66.0 or (macd4_hist is not None and macd4_hist < 0)
-            if tested_res and bear_close and htf_supply and mom_roll and trend_ok:
+            if crossed:
                 d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.SELL, tf="1h")
-                score = 1.10 + d_bonus
-                reasons = ["sr_resistance_fade", "4h_supply_reject", "1h_mom_roll"] + d_reasons
-                if e20_4 is not None and e50_4 is not None and e20_4 < e50_4:
-                    score += 0.50
-                    reasons.append("4h_bear_macro")
-                if rsi_4h >= 63.0 or rsi_1h >= 66.0:
-                    score += 0.45
-                    reasons.append("overbought_blowoff")
-                if vol_ratio >= 1.25:
-                    score += 0.25
-                    reasons.append("vol_rejection")
-                if macd4_hist is not None and macd4_hist > 0 and score >= 2.4:
-                    score = 2.1
-
-                hard_sl = _q(
-                    min(
-                        max(Decimal(str(res)) + Decimal("1.6") * atr_dec, bar.close + Decimal("1.8") * atr_dec),
-                        bar.close + Decimal("2.6") * atr_dec,
-                    ),
-                    tick,
-                )
-                risk_f = float(hard_sl - bar.close)
-                opp_sup = _nearest_below(supports, close_f - 1.4 * risk_f, max_dist=8.0 * atr_1h)
-                tp1_f = poc if (poc is not None and poc < close_f - 1.0 * risk_f) else (close_f - 1.3 * risk_f)
-                tp2_f = opp_sup if opp_sup is not None else (close_f - 2.6 * risk_f)
-                tp2_f = max(min(tp2_f, tp1_f - 0.6 * atr_1h), 0.05)
-
+                score = 1.15 + d_bonus + (0.45 if (e20_4 is not None and e50_4 is not None and e20_4 < e50_4) else 0.0) + 0.30
+                reasons = ["sr_vp_breakout_short", "1h_ema_bear"] + d_reasons
+                hard_sl = _q(bar.close + Decimal("2.1") * eff_atr_dec, tick)
+                tp2_f = max(close_f - 5.5 * eff_atr, 0.05)
                 sizing = compute_dynamic_sizing(
                     side=Side.SELL,
                     ref_entry=bar.close,
@@ -601,12 +714,12 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
                     return _EntryPlan(
                         side=Side.SELL,
                         hard_sl=hard_sl,
-                        tp1_price=_q(Decimal(str(max(tp1_f, 0.05))), tick),
+                        tp1_price=None,
                         tp2_price=_q(Decimal(str(tp2_f)), tick),
-                        tp1_frac=Decimal("0.5"),
+                        tp1_frac=ZERO,
                         sizing=sizing,
                         equity_before=eq,
-                        meta={"ref_level": res},
+                        meta={"eff_atr": eff_atr},
                     )
         return None
 
@@ -626,6 +739,8 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
     def generate_entry(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
+        self._peak_price = None
+        self._trough_price = None
         if self._last_exit_bar_ts is not None:
             if (bar.ts - self._last_exit_bar_ts) < self.cooldown_bars * 3_600_000:
                 return None
@@ -639,16 +754,38 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
         side: Side,
         qty: Decimal,
     ) -> Optional[Tuple[str, str, Optional[_EntryPlan]]]:
+        tick = self._precision(ctx).price_tick
+        if self._peak_price is None:
+            self._peak_price = bar.high
+        else:
+            self._peak_price = max(self._peak_price, bar.high)
+        if self._trough_price is None:
+            self._trough_price = bar.low
+        else:
+            self._trough_price = min(self._trough_price, bar.low)
+
         if not self.pessimistic_sl_first and self.hard_sl is not None:
             hit = (bar.close <= self.hard_sl) if side is Side.BUY else (bar.close >= self.hard_sl)
             if hit:
-                reason = "breakeven_sl" if self.tp1_done else "hard_sl"
+                reason = "trailing_or_be_sl" if self.tp1_done else "hard_sl"
                 return ("close", reason, None)
 
-        if self.entry_ts is not None and (bar.ts - self.entry_ts) >= 4 * 3_600_000:
-            rev = self._eval_signal(ctx, bar, snap)
-            if rev is not None and rev.side is not side:
-                return ("reverse", "opposite_sr_signal", rev)
+        if self.entry_price is not None and self.hard_sl is not None:
+            eff_atr = float(self.pos_meta.get("eff_atr") or 0.0)
+            if eff_atr <= 0:
+                t1 = snap.technicals("1h", groups=["volatility"])
+                eff_atr = float(((t1 or {}).get("volatility") or {}).get("atr14") or 0.0)
+            if eff_atr > 0:
+                atr_dec = Decimal(str(eff_atr))
+                if side is Side.BUY and self._peak_price - self.entry_price >= Decimal("1.4") * atr_dec:
+                    trail = _q(self._peak_price - Decimal("2.2") * atr_dec, tick)
+                    if trail > self.hard_sl:
+                        self.hard_sl = trail
+                elif side is Side.SELL and self.entry_price - self._trough_price >= Decimal("1.4") * atr_dec:
+                    trail = _q(self._trough_price + Decimal("2.2") * atr_dec, tick)
+                    if trail < self.hard_sl:
+                        self.hard_sl = trail
+
         return None
 
 
@@ -676,7 +813,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
         eval_end_decision_ts: Optional[int] = None,
         pessimistic_sl_first: bool = False,
         risk_budget: RiskBudget = RiskBudget(),
-        channel_bars: int = 20,
+        channel_bars: int = 8,
         cooldown_bars: int = 4,
         execution_guard: Optional[Any] = None,
         exchange_stop_loss: bool = False,
@@ -773,7 +910,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
                 return None
             d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.SELL, tf="1h")
             score = 1.15 + d_bonus
-            reasons = ["channel_breakdown_20h", "1h_ema_bear"] + d_reasons
+            reasons = ["channel_breakdown", "1h_ema_bear"] + d_reasons
             if e20_4 is not None and e50_4 is not None and e20_4 < e50_4:
                 score += 0.45
                 reasons.append("4h_ema_bear")
@@ -829,15 +966,15 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             and vol_ratio >= 1.15
             and bull_1h
             and bull_4h
-            and rsi4 < 59.0
-            and rsi1 < 68.0
+            and rsi4 < 62.0
+            and rsi1 < 72.0
         ):
             tk = snap.taker_buy_sell_stats("1h", ma_n=4, lookback=48, min_samples=12)
             if tk and (tk.get("count") or 0) >= 12 and (tk.get("ma") or 1.0) < 0.92:
                 return None
             d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.BUY, tf="1h")
             score = 1.15 + d_bonus
-            reasons = ["channel_breakout_20h", "1h_ema_bull"] + d_reasons
+            reasons = ["channel_breakout", "1h_ema_bull"] + d_reasons
             if e20_4 is not None and e50_4 is not None and e20_4 > e50_4:
                 score += 0.45
                 reasons.append("4h_ema_bull")
@@ -871,6 +1008,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
                     sizing=sizing,
                     equity_before=eq,
                 )
+
         return None
 
     def generate_entry(
@@ -957,7 +1095,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         pessimistic_sl_first: bool = False,
         risk_budget: RiskBudget = RiskBudget(),
         cooldown_bars: int = 6,
-        atr_sl_mult: Decimal = Decimal("2.85"),
+        atr_sl_mult: Decimal = Decimal("2.40"),
         enable_range_fade: bool = False,
         execution_guard: Optional[Any] = None,
         exchange_stop_loss: bool = False,
@@ -1011,16 +1149,20 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
     ) -> Optional[_EntryPlan]:
         if _is_blocked_session(bar.ts):
             return None
-        bars30 = snap.bars("30m", limit=4)
+        bars30 = snap.bars("30m", limit=34)
         if len(bars30) < 2:
             return None
-        t30 = snap.technicals("30m", groups=["volatility", "momentum", "volume"])
+        t30 = snap.technicals("30m", groups=["trend", "volatility", "momentum", "volume"])
         if not t30:
             return None
         atr_30 = (t30.get("volatility") or {}).get("atr14")
         rsi_30 = (t30.get("momentum") or {}).get("rsi14")
         if atr_30 is None or atr_30 <= 0 or rsi_30 is None:
             return None
+        tr30 = t30.get("trend") or {}
+        e20_30 = tr30.get("ema20")
+        e50_30 = tr30.get("ema50")
+        vol_ratio_30 = ((t30.get("volume") or {}).get("vol20") or {}).get("ratio") or 1.0
 
         t1 = snap.technicals("1h", groups=["trend", "momentum", "volume", "levels"])
         t4 = snap.technicals("4h")
@@ -1067,6 +1209,10 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         eff_atr_30 = max(atr_30, 0.35 * atr_4h) if atr_4h > 0 else atr_30
         atr_dec = Decimal(str(eff_atr_30))
         sl_m = self.atr_sl_mult
+        if close_f <= 0 or (float(sl_m) * eff_atr_30 / close_f) > 0.085:
+            return None
+        if abs(close_f - float(bar.open)) > 2.6 * atr_30:
+            return None
 
         allow_long, allow_short, macro_long_cap, macro_short_cap = self._macro_constraints()
 
@@ -1100,56 +1246,57 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                     close_f,
                     direction="below",
                     max_dist=2.2 * atr_30,
-                    min_score=1.0,
+                    min_score=1.8,
                     recent_bars=bars4,
                     atr=atr_4h,
                     filter_broken=True,
                 )
                 if sup_zone is not None:
-                    touched = min(float(bar.low), float(prev_bar.low)) <= sup_zone.price + 0.65 * atr_30
+                    touched = min(float(bar.low), float(prev_bar.low)) <= sup_zone.price + 0.55 * atr_30
                     bull = close_f > sup_zone.price and close_f > float(bar.open)
-                    rsi_turn = rsi_30 <= 38.0 or (
+                    rsi_turn = rsi_30 <= 36.0 or (
                         prev_rsi30 is not None and prev_rsi30 <= 35.0 and rsi_30 > prev_rsi30 + 1.0
                     )
-                    if touched and bull and rsi_turn and rsi_4h <= 46.0:
-                        _, strong_wick = confirm_sr_rejection(bar, prev_bar, sup_zone.price, Side.BUY, atr_30)
-                        d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.BUY, tf="1h")
-                        score = 1.1 + d_bonus
-                        reasons = ["range_mode_long_fade"] + d_reasons + (["sr_strong_wick"] if strong_wick else [])
+                    if touched and bull and rsi_turn and rsi_4h <= 42.0 and (macd1_hist is None or macd1_hist > 0):
+                        ok_rej, strong_wick = confirm_sr_rejection(bar, prev_bar, sup_zone.price, Side.BUY, atr_30)
+                        if ok_rej:
+                            d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.BUY, tf="1h")
+                            score = 1.05 + d_bonus
+                            reasons = ["range_mode_long_fade"] + d_reasons + (["sr_strong_wick"] if strong_wick else [])
 
-                        hard_sl = _q(bar.close - sl_m * atr_dec, tick)
-                        risk_f = float(bar.close - hard_sl)
-                        tp1_f = poc if (poc and poc > close_f + 0.9 * risk_f) else (close_f + 1.3 * risk_f)
-                        tp2_f = vah if (vah and vah > tp1_f) else (close_f + 2.4 * risk_f)
+                            hard_sl = _q(bar.close - sl_m * atr_dec, tick)
+                            risk_f = float(bar.close - hard_sl)
+                            tp1_f = poc if (poc and poc > close_f + 0.9 * risk_f) else (close_f + 1.0 * risk_f)
+                            tp2_f = vah if (vah and vah > tp1_f) else (close_f + 2.4 * risk_f)
 
-                        target_lev: Optional[Decimal] = None
-                        for cap in (macro_long_cap, chop_cap):
-                            if cap is not None:
-                                target_lev = cap if target_lev is None else min(target_lev, cap)
+                            target_lev: Optional[Decimal] = Decimal("1.85")
+                            for cap in (macro_long_cap, chop_cap):
+                                if cap is not None:
+                                    target_lev = min(target_lev, cap)
 
-                        sizing = compute_dynamic_sizing(
-                            side=Side.BUY,
-                            ref_entry=bar.close,
-                            hard_sl=hard_sl,
-                            equity=eq,
-                            precision=prec,
-                            target_leverage=target_lev,
-                            conviction_score=score,
-                            conviction_reasons=reasons,
-                            global_account_ratio=g_ratio,
-                            budget=self.risk_budget,
-                        )
-                        if sizing.accepted:
-                            return _EntryPlan(
+                            sizing = compute_dynamic_sizing(
                                 side=Side.BUY,
+                                ref_entry=bar.close,
                                 hard_sl=hard_sl,
-                                tp1_price=_q(Decimal(str(tp1_f)), tick),
-                                tp2_price=_q(Decimal(str(tp2_f)), tick),
-                                tp1_frac=Decimal("0.5"),
-                                sizing=sizing,
-                                equity_before=eq,
-                                meta={"regime": self._regime_state, "sr_score": sup_zone.score},
+                                equity=eq,
+                                precision=prec,
+                                target_leverage=target_lev,
+                                conviction_score=score,
+                                conviction_reasons=reasons,
+                                global_account_ratio=g_ratio,
+                                budget=self.risk_budget,
                             )
+                            if sizing.accepted:
+                                return _EntryPlan(
+                                    side=Side.BUY,
+                                    hard_sl=hard_sl,
+                                    tp1_price=_q(Decimal(str(tp1_f)), tick),
+                                    tp2_price=_q(Decimal(str(tp2_f)), tick),
+                                    tp1_frac=Decimal("0.5"),
+                                    sizing=sizing,
+                                    equity_before=eq,
+                                    meta={"regime": self._regime_state, "sr_score": sup_zone.score},
+                                )
 
             if allow_short:
                 res_zone = select_best_sr_zone(
@@ -1157,56 +1304,57 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                     close_f,
                     direction="above",
                     max_dist=2.2 * atr_30,
-                    min_score=1.0,
+                    min_score=1.8,
                     recent_bars=bars4,
                     atr=atr_4h,
                     filter_broken=True,
                 )
                 if res_zone is not None:
-                    touched = max(float(bar.high), float(prev_bar.high)) >= res_zone.price - 0.65 * atr_30
+                    touched = max(float(bar.high), float(prev_bar.high)) >= res_zone.price - 0.55 * atr_30
                     bear = close_f < res_zone.price and close_f < float(bar.open)
-                    rsi_turn = rsi_30 >= 62.0 or (
+                    rsi_turn = rsi_30 >= 64.0 or (
                         prev_rsi30 is not None and prev_rsi30 >= 65.0 and rsi_30 < prev_rsi30 - 1.0
                     )
-                    if touched and bear and rsi_turn and rsi_4h >= 54.0:
-                        _, strong_wick = confirm_sr_rejection(bar, prev_bar, res_zone.price, Side.SELL, atr_30)
-                        d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.SELL, tf="1h")
-                        score = 1.1 + d_bonus
-                        reasons = ["range_mode_short_fade"] + d_reasons + (["sr_strong_wick"] if strong_wick else [])
+                    if touched and bear and rsi_turn and rsi_4h >= 58.0 and (macd1_hist is None or macd1_hist < 0):
+                        ok_rej, strong_wick = confirm_sr_rejection(bar, prev_bar, res_zone.price, Side.SELL, atr_30)
+                        if ok_rej:
+                            d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, Side.SELL, tf="1h")
+                            score = 1.05 + d_bonus
+                            reasons = ["range_mode_short_fade"] + d_reasons + (["sr_strong_wick"] if strong_wick else [])
 
-                        hard_sl = _q(bar.close + sl_m * atr_dec, tick)
-                        risk_f = float(hard_sl - bar.close)
-                        tp1_f = poc if (poc and poc < close_f - 0.9 * risk_f) else (close_f - 1.3 * risk_f)
-                        tp2_f = val if (val and val < tp1_f) else (close_f - 2.4 * risk_f)
+                            hard_sl = _q(bar.close + sl_m * atr_dec, tick)
+                            risk_f = float(hard_sl - bar.close)
+                            tp1_f = poc if (poc and poc < close_f - 0.9 * risk_f) else (close_f - 1.0 * risk_f)
+                            tp2_f = val if (val and val < tp1_f) else (close_f - 2.4 * risk_f)
 
-                        target_lev = None
-                        for cap in (macro_short_cap, chop_cap):
-                            if cap is not None:
-                                target_lev = cap if target_lev is None else min(target_lev, cap)
+                            target_lev = Decimal("1.85")
+                            for cap in (macro_short_cap, chop_cap):
+                                if cap is not None:
+                                    target_lev = min(target_lev, cap)
 
-                        sizing = compute_dynamic_sizing(
-                            side=Side.SELL,
-                            ref_entry=bar.close,
-                            hard_sl=hard_sl,
-                            equity=eq,
-                            precision=prec,
-                            target_leverage=target_lev,
-                            conviction_score=score,
-                            conviction_reasons=reasons,
-                            global_account_ratio=g_ratio,
-                            budget=self.risk_budget,
-                        )
-                        if sizing.accepted:
-                            return _EntryPlan(
+                            sizing = compute_dynamic_sizing(
                                 side=Side.SELL,
+                                ref_entry=bar.close,
                                 hard_sl=hard_sl,
-                                tp1_price=_q(Decimal(str(max(tp1_f, 0.05))), tick),
-                                tp2_price=_q(Decimal(str(max(tp2_f, 0.05))), tick),
-                                tp1_frac=Decimal("0.5"),
-                                sizing=sizing,
-                                equity_before=eq,
-                                meta={"regime": self._regime_state, "sr_score": res_zone.score},
+                                equity=eq,
+                                precision=prec,
+                                target_leverage=target_lev,
+                                conviction_score=score,
+                                conviction_reasons=reasons,
+                                global_account_ratio=g_ratio,
+                                budget=self.risk_budget,
                             )
+                            if sizing.accepted:
+                                return _EntryPlan(
+                                    side=Side.SELL,
+                                    hard_sl=hard_sl,
+                                    tp1_price=_q(Decimal(str(max(tp1_f, 0.05))), tick),
+                                    tp2_price=_q(Decimal(str(max(tp2_f, 0.05))), tick),
+                                    tp1_frac=Decimal("0.5"),
+                                    sizing=sizing,
+                                    equity_before=eq,
+                                    meta={"regime": self._regime_state, "sr_score": res_zone.score},
+                                )
             return None
 
         # --- TREND MODE: S/R-Flip Pullbacks ---
@@ -1252,9 +1400,14 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
             if zone is not None:
                 pulled_back = max(float(bar.high), float(prev_bar.high)) >= zone.price - 0.6 * atr_30
                 bear_reject = close_f < zone.price and close_f < float(bar.open)
-                mom_ok = (macd1_hist is None or macd1_hist <= 0) and (
-                    rsi_30 <= 52.0
-                    or (prev_rsi30 is not None and prev_rsi30 >= 55.0 and rsi_30 < prev_rsi30)
+                ema4_bear = e20_4 is not None and e50_4 is not None and e20_4 < e50_4
+                ema30_bear = e20_30 is not None and e50_30 is not None and e20_30 < e50_30
+                mom_ok = (ema4_bear and ema30_bear) or (
+                    (macd1_hist is None or macd1_hist <= 0)
+                    and (
+                        rsi_30 <= 52.0
+                        or (prev_rsi30 is not None and prev_rsi30 >= 55.0 and rsi_30 < prev_rsi30)
+                    )
                 )
                 if pulled_back and bear_reject and mom_ok:
                     _, strong_wick = confirm_sr_rejection(bar, prev_bar, zone.price, Side.SELL, atr_30)
@@ -1275,7 +1428,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
 
                     hard_sl = _q(bar.close + sl_m * atr_dec, tick)
                     risk_f = float(hard_sl - bar.close)
-                    tp1_f = max(close_f - 1.4 * risk_f, 0.05)
+                    tp1_f = max(close_f - 1.0 * risk_f, 0.05)
                     tp2_f = max(close_f - 3.6 * risk_f, 0.05)
                     sizing = compute_dynamic_sizing(
                         side=Side.SELL,
@@ -1295,7 +1448,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             hard_sl=hard_sl,
                             tp1_price=_q(Decimal(str(tp1_f)), tick),
                             tp2_price=_q(Decimal(str(tp2_f)), tick),
-                            tp1_frac=Decimal("0.4"),
+                            tp1_frac=Decimal("0.5"),
                             sizing=sizing,
                             equity_before=eq,
                             meta={"regime": self._regime_state, "sr_score": zone.score},
@@ -1325,9 +1478,14 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
             if zone is not None:
                 pulled_back = min(float(bar.low), float(prev_bar.low)) <= zone.price + 0.6 * atr_30
                 bull_bounce = close_f > zone.price and close_f > float(bar.open)
-                mom_ok = (macd1_hist is None or macd1_hist >= 0) and (
-                    rsi_30 >= 48.0
-                    or (prev_rsi30 is not None and prev_rsi30 <= 45.0 and rsi_30 > prev_rsi30)
+                ema4_bull = e20_4 is not None and e50_4 is not None and e20_4 > e50_4
+                ema30_bull = e20_30 is not None and e50_30 is not None and e20_30 > e50_30
+                mom_ok = (ema4_bull and ema30_bull) or (
+                    (macd1_hist is None or macd1_hist >= 0)
+                    and (
+                        rsi_30 >= 48.0
+                        or (prev_rsi30 is not None and prev_rsi30 <= 45.0 and rsi_30 > prev_rsi30)
+                    )
                 )
                 if pulled_back and bull_bounce and mom_ok:
                     _, strong_wick = confirm_sr_rejection(bar, prev_bar, zone.price, Side.BUY, atr_30)
@@ -1348,7 +1506,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
 
                     hard_sl = _q(bar.close - sl_m * atr_dec, tick)
                     risk_f = float(bar.close - hard_sl)
-                    tp1_f = close_f + 1.4 * risk_f
+                    tp1_f = close_f + 1.0 * risk_f
                     tp2_f = close_f + 3.6 * risk_f
                     sizing = compute_dynamic_sizing(
                         side=Side.BUY,
@@ -1368,11 +1526,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             hard_sl=hard_sl,
                             tp1_price=_q(Decimal(str(tp1_f)), tick),
                             tp2_price=_q(Decimal(str(tp2_f)), tick),
-                            tp1_frac=Decimal("0.4"),
+                            tp1_frac=Decimal("0.5"),
                             sizing=sizing,
                             equity_before=eq,
                             meta={"regime": self._regime_state, "sr_score": zone.score},
                         )
+
         return None
 
     def on_bar(self, ctx: BacktestContext, bar: Bar) -> None:
@@ -1431,12 +1590,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
             if atr_30 is not None and atr_30 > 0:
                 eff_atr_30 = max(atr_30, 0.35 * atr_4h) if atr_4h > 0 else atr_30
                 atr_dec = Decimal(str(eff_atr_30))
-                if side is Side.BUY and self._peak_price - self.entry_price >= Decimal("1.6") * atr_dec:
-                    trail = _q(self._peak_price - Decimal("2.4") * atr_dec, tick)
+                if side is Side.BUY and self._peak_price - self.entry_price >= Decimal("1.5") * atr_dec:
+                    trail = _q(self._peak_price - Decimal("2.2") * atr_dec, tick)
                     if trail > self.hard_sl:
                         self.hard_sl = trail
-                elif side is Side.SELL and self.entry_price - self._trough_price >= Decimal("1.6") * atr_dec:
-                    trail = _q(self._trough_price + Decimal("2.4") * atr_dec, tick)
+                elif side is Side.SELL and self.entry_price - self._trough_price >= Decimal("1.5") * atr_dec:
+                    trail = _q(self._trough_price + Decimal("2.2") * atr_dec, tick)
                     if trail < self.hard_sl:
                         self.hard_sl = trail
 
@@ -1446,6 +1605,468 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                 return ("reverse", "regime_router_reverse", rev)
 
         return None
+
+
+# ---------------------------------------------------------------------------
+# Paradigm 4: Dual30mV3 (30m dual-engine bo30 breakout + pb30 1h-EMA20 pullback)
+# ---------------------------------------------------------------------------
+
+
+class Dual30mV3(SOXLBaseStrategy):
+    """30m dual-engine trend strategy: 32-bar breakout (bo30) + 1h-EMA20 pullback (pb30).
+
+    Uses ``eff_atr = max(atr_30, 0.65 * atr_1h)`` for volatility gating, SL/TP2
+    geometry, and trailing stop updates, with TP1 = 1.0R (50% partial) and
+    1.4 / 2.2 * eff_atr trailing stop.
+    """
+
+    exec_timeframe = "30m"
+
+    def __init__(
+        self,
+        feed: CausalMarketFeed,
+        *,
+        symbol: str = SYMBOL,
+        eval_start_ts: int = 0,
+        eval_end_decision_ts: Optional[int] = None,
+        pessimistic_sl_first: bool = False,
+        risk_budget: RiskBudget = RiskBudget(),
+        cooldown_bars: int = 6,
+        channel_bars: int = 32,
+        sl_atr_mult: float = 2.4,
+        tp1_r_mult: float = 1.0,
+        tp1_frac: Decimal = Decimal("0.5"),
+        tp2_atr_mult: float = 6.0,
+        trail_act_atr_mult: float = 1.4,
+        trail_dist_atr_mult: float = 2.2,
+        bo_vol_ratio_long: float = 1.15,
+        bo_vol_ratio_short: float = 1.20,
+        pb_vol_ratio: float = 0.85,
+        pb_zone_atr_mult: float = 0.35,
+        rsi4_bo_long_max: float = 59.0,
+        rsi4_bo_short_min: float = 35.0,
+        rsi4_pb_long_max: float = 62.0,
+        rsi4_pb_short_min: float = 36.0,
+        enable_bo30: bool = True,
+        enable_pb30: bool = True,
+        enable_derivatives: bool = True,
+        adaptive_4h_tp_trail: bool = False,
+        execution_guard: Optional[Any] = None,
+        exchange_stop_loss: bool = False,
+        macro_regime: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            feed,
+            symbol=symbol,
+            eval_start_ts=eval_start_ts,
+            eval_end_decision_ts=eval_end_decision_ts,
+            pessimistic_sl_first=pessimistic_sl_first,
+            risk_budget=risk_budget,
+            execution_guard=execution_guard,
+            exchange_stop_loss=exchange_stop_loss,
+        )
+        self.cooldown_bars = int(cooldown_bars)
+        self.channel_bars = int(channel_bars)
+        self.sl_atr_mult = float(sl_atr_mult)
+        self.tp1_r_mult = float(tp1_r_mult)
+        self.tp1_frac_cfg = Decimal(tp1_frac)
+        self.tp2_atr_mult = float(tp2_atr_mult)
+        self.trail_act_atr_mult = float(trail_act_atr_mult)
+        self.trail_dist_atr_mult = float(trail_dist_atr_mult)
+        self.bo_vol_ratio_long = float(bo_vol_ratio_long)
+        self.bo_vol_ratio_short = float(bo_vol_ratio_short)
+        self.pb_vol_ratio = float(pb_vol_ratio)
+        self.pb_zone_atr_mult = float(pb_zone_atr_mult)
+        self.rsi4_bo_long_max = float(rsi4_bo_long_max)
+        self.rsi4_bo_short_min = float(rsi4_bo_short_min)
+        self.rsi4_pb_long_max = float(rsi4_pb_long_max)
+        self.rsi4_pb_short_min = float(rsi4_pb_short_min)
+        self.enable_bo30 = bool(enable_bo30)
+        self.enable_pb30 = bool(enable_pb30)
+        self.enable_derivatives = bool(enable_derivatives)
+        self.adaptive_4h_tp_trail = bool(adaptive_4h_tp_trail)
+        self.macro_regime = macro_regime.lower().strip() if macro_regime else None
+        self._peak_price: Optional[Decimal] = None
+        self._trough_price: Optional[Decimal] = None
+
+    def _macro_constraints(self) -> Tuple[bool, bool, Optional[Decimal], Optional[Decimal]]:
+        """Map macro_regime to directional & leverage constraints."""
+        mr = self.macro_regime
+        if mr in ("risk_off_systemic", "liquidity_squeeze"):
+            return False, True, Decimal("1.00"), Decimal("1.75")
+        if mr in ("rate_shock", "risk_off_broad", "risk_off_mild"):
+            return True, True, Decimal("1.00"), None
+        if mr == "risk_on":
+            return True, True, None, Decimal("1.00")
+        return True, True, None, None
+
+    @staticmethod
+    def _effective_atr(atr_30: float, atr_1h: Optional[float]) -> float:
+        if atr_1h is not None and atr_1h > 0:
+            return max(atr_30, 0.65 * atr_1h)
+        return atr_30
+
+    def _adaptive_multipliers(self, atr_pctile_4h: Optional[float]) -> Tuple[float, float, float]:
+        """Return (tp2_mult, trail_act_mult, trail_dist_mult), optionally adapted by 4h atr_pctile."""
+        if not self.adaptive_4h_tp_trail or atr_pctile_4h is None:
+            return self.tp2_atr_mult, self.trail_act_atr_mult, self.trail_dist_atr_mult
+        if atr_pctile_4h >= 75.0:
+            # High-volatility regime: widen trailing slightly to avoid premature shakeout, capture runners
+            return self.tp2_atr_mult * 1.15, self.trail_act_atr_mult * 1.15, self.trail_dist_atr_mult * 1.15
+        if atr_pctile_4h <= 30.0:
+            # Low-volatility regime: lock profits earlier
+            return self.tp2_atr_mult * 0.85, self.trail_act_atr_mult * 0.90, self.trail_dist_atr_mult * 0.90
+        return self.tp2_atr_mult, self.trail_act_atr_mult, self.trail_dist_atr_mult
+
+    def _eval_dual(
+        self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
+    ) -> Optional[_EntryPlan]:
+        if _is_blocked_session(bar.ts):
+            return None
+
+        bars30 = snap.bars("30m", limit=self.channel_bars + 2)
+        if len(bars30) < self.channel_bars + 1:
+            return None
+
+        t30 = snap.technicals("30m", groups=["trend", "momentum", "volatility", "volume"])
+        t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility"])
+        t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"])
+        if not t30 or not t1 or not t4:
+            return None
+
+        atr_30 = (t30.get("volatility") or {}).get("atr14")
+        atr_1h = (t1.get("volatility") or {}).get("atr14")
+        if atr_30 is None or atr_30 <= 0:
+            return None
+
+        eff_atr = self._effective_atr(float(atr_30), float(atr_1h) if atr_1h is not None else None)
+        close_f = float(bar.close)
+        if close_f <= 0:
+            return None
+        if (self.sl_atr_mult * eff_atr / close_f) > 0.085:
+            return None
+        if abs(close_f - float(bar.open)) > 2.6 * float(atr_30):
+            return None
+
+        tr30 = t30.get("trend") or {}
+        e20_30 = tr30.get("ema20")
+        e50_30 = tr30.get("ema50")
+        vol_ratio = ((t30.get("volume") or {}).get("vol20") or {}).get("ratio") or 1.0
+
+        tr1 = t1.get("trend") or {}
+        e20_1 = tr1.get("ema20")
+        e50_1 = tr1.get("ema50")
+
+        tr4 = t4.get("trend") or {}
+        mom4 = t4.get("momentum") or {}
+        e20_4 = tr4.get("ema20")
+        e50_4 = tr4.get("ema50")
+        rsi4 = mom4.get("rsi14")
+        macd4_hist = (mom4.get("macd") or {}).get("hist")
+        atr_pctile_4h = (t4.get("volatility") or {}).get("atr_pctile")
+
+        if (
+            e20_30 is None
+            or e50_30 is None
+            or e20_1 is None
+            or e50_1 is None
+            or rsi4 is None
+        ):
+            return None
+
+        bull_30 = e20_30 > e50_30
+        bear_30 = e20_30 < e50_30
+        bull_1h = e20_1 > e50_1
+        bear_1h = e20_1 < e50_1
+        bull_4h = (
+            (e20_4 is not None and e50_4 is not None and e20_4 > e50_4)
+            or (macd4_hist is not None and macd4_hist > 0)
+        )
+        bear_4h = (
+            (e20_4 is not None and e50_4 is not None and e20_4 < e50_4)
+            or (macd4_hist is not None and macd4_hist < 0)
+        )
+
+        allow_long, allow_short, macro_long_cap, macro_short_cap = self._macro_constraints()
+        prior = bars30[-(self.channel_bars + 1) : -1]
+        chan_hi = max(b.high for b in prior)
+        chan_lo = min(b.low for b in prior)
+        prev_bar = bars30[-2]
+
+        chosen_side: Optional[Side] = None
+        engine_tag: str = ""
+
+        # Engine 1: bo30 (32-bar breakout)
+        if self.enable_bo30:
+            if (
+                allow_long
+                and bull_30
+                and bull_1h
+                and bull_4h
+                and bar.close > chan_hi
+                and bar.close > bar.open
+                and vol_ratio >= self.bo_vol_ratio_long
+                and rsi4 < self.rsi4_bo_long_max
+            ):
+                chosen_side = Side.BUY
+                engine_tag = "bo30"
+            elif (
+                allow_short
+                and bear_30
+                and bear_1h
+                and bear_4h
+                and bar.close < chan_lo
+                and bar.close < bar.open
+                and vol_ratio >= self.bo_vol_ratio_short
+                and rsi4 > self.rsi4_bo_short_min
+            ):
+                chosen_side = Side.SELL
+                engine_tag = "bo30"
+
+        # Engine 2: pb30 (pullback to 1h EMA20 ± 0.35 * atr_30 + rejection/reclaim)
+        if chosen_side is None and self.enable_pb30:
+            zone_tol = self.pb_zone_atr_mult * float(atr_30)
+            if (
+                allow_long
+                and bull_30
+                and bull_1h
+                and bull_4h
+                and min(float(bar.low), float(prev_bar.low)) <= e20_1 + zone_tol
+                and close_f > e20_1
+                and close_f > float(bar.open)
+                and vol_ratio >= self.pb_vol_ratio
+                and self.rsi4_pb_short_min < rsi4 < self.rsi4_pb_long_max
+            ):
+                chosen_side = Side.BUY
+                engine_tag = "pb30"
+            elif (
+                allow_short
+                and bear_30
+                and bear_1h
+                and bear_4h
+                and max(float(bar.high), float(prev_bar.high)) >= e20_1 - zone_tol
+                and close_f < e20_1
+                and close_f < float(bar.open)
+                and vol_ratio >= self.pb_vol_ratio
+                and self.rsi4_pb_short_min < rsi4 < self.rsi4_pb_long_max
+            ):
+                chosen_side = Side.SELL
+                engine_tag = "pb30"
+
+        if chosen_side is None:
+            return None
+
+        if self.enable_derivatives:
+            d_bonus, d_reasons, g_ratio = _derivatives_confluence(snap, chosen_side, tf="1h")
+        else:
+            d_bonus, d_reasons, g_ratio = 0.0, [], None
+
+        score = 1.2 + d_bonus
+        reasons = [f"dual30m_{engine_tag}", "30m_ema_align", "1h_ema_align"] + d_reasons
+        if chosen_side is Side.BUY:
+            if e20_4 is not None and e50_4 is not None and e20_4 > e50_4:
+                score += 0.45
+                reasons.append("4h_ema_bull")
+            if macd4_hist is not None and macd4_hist > 0:
+                score += 0.25
+                reasons.append("4h_macd_bull")
+            target_lev = macro_long_cap
+        else:
+            if e20_4 is not None and e50_4 is not None and e20_4 < e50_4:
+                score += 0.45
+                reasons.append("4h_ema_bear")
+            if macd4_hist is not None and macd4_hist < 0:
+                score += 0.25
+                reasons.append("4h_macd_bear")
+            target_lev = macro_short_cap
+
+        if vol_ratio >= 1.35:
+            score += 0.30
+            reasons.append("volume_expansion")
+
+        prec = self._precision(ctx)
+        tick = prec.price_tick
+        eq = ctx.equity()
+        eff_atr_dec = Decimal(str(eff_atr))
+        tp2_mult, _, _ = self._adaptive_multipliers(atr_pctile_4h)
+
+        if chosen_side is Side.BUY:
+            hard_sl = _q(bar.close - Decimal(str(self.sl_atr_mult)) * eff_atr_dec, tick)
+            risk_dec = bar.close - hard_sl
+            tp1 = _q(bar.close + Decimal(str(self.tp1_r_mult)) * risk_dec, tick)
+            tp2 = _q(bar.close + Decimal(str(tp2_mult)) * eff_atr_dec, tick)
+        else:
+            hard_sl = _q(bar.close + Decimal(str(self.sl_atr_mult)) * eff_atr_dec, tick)
+            risk_dec = hard_sl - bar.close
+            tp1 = _q(max(bar.close - Decimal(str(self.tp1_r_mult)) * risk_dec, Decimal("0.05")), tick)
+            tp2 = _q(max(bar.close - Decimal(str(tp2_mult)) * eff_atr_dec, Decimal("0.05")), tick)
+
+        sizing = compute_dynamic_sizing(
+            side=chosen_side,
+            ref_entry=bar.close,
+            hard_sl=hard_sl,
+            equity=eq,
+            precision=prec,
+            target_leverage=target_lev,
+            conviction_score=score,
+            conviction_reasons=reasons,
+            global_account_ratio=g_ratio,
+            budget=self.risk_budget,
+        )
+        if not sizing.accepted:
+            return None
+
+        return _EntryPlan(
+            side=chosen_side,
+            hard_sl=hard_sl,
+            tp1_price=tp1,
+            tp2_price=tp2,
+            tp1_frac=self.tp1_frac_cfg,
+            sizing=sizing,
+            equity_before=eq,
+            meta={
+                "engine": engine_tag,
+                "eff_atr": eff_atr,
+                "atr_pctile_4h": atr_pctile_4h,
+            },
+        )
+
+    def generate_entry(
+        self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
+    ) -> Optional[_EntryPlan]:
+        self._peak_price = None
+        self._trough_price = None
+        if self._last_exit_bar_ts is not None:
+            if (bar.ts - self._last_exit_bar_ts) < self.cooldown_bars * 1_800_000:
+                return None
+        return self._eval_dual(ctx, bar, snap)
+
+    def manage_position(
+        self,
+        ctx: BacktestContext,
+        bar: Bar,
+        snap: CausalSnapshot,
+        side: Side,
+        qty: Decimal,
+    ) -> Optional[Tuple[str, str, Optional[_EntryPlan]]]:
+        tick = self._precision(ctx).price_tick
+
+        if self._peak_price is None:
+            self._peak_price = bar.high
+        else:
+            self._peak_price = max(self._peak_price, bar.high)
+        if self._trough_price is None:
+            self._trough_price = bar.low
+        else:
+            self._trough_price = min(self._trough_price, bar.low)
+
+        if not self.pessimistic_sl_first and self.hard_sl is not None:
+            hit = (bar.close <= self.hard_sl) if side is Side.BUY else (bar.close >= self.hard_sl)
+            if hit:
+                reason = "trailing_or_be_sl" if self.tp1_done else "hard_sl"
+                return ("close", reason, None)
+
+        if self.entry_price is not None and self.hard_sl is not None:
+            t30 = snap.technicals("30m", groups=["volatility"])
+            t1 = snap.technicals("1h", groups=["volatility"])
+            t4 = snap.technicals("4h", groups=["volatility"]) if self.adaptive_4h_tp_trail else None
+            atr_30 = ((t30 or {}).get("volatility") or {}).get("atr14")
+            atr_1h = ((t1 or {}).get("volatility") or {}).get("atr14")
+            atr_pctile_4h = ((t4 or {}).get("volatility") or {}).get("atr_pctile")
+            if atr_30 is not None and atr_30 > 0:
+                eff_atr = self._effective_atr(
+                    float(atr_30), float(atr_1h) if atr_1h is not None else None
+                )
+                _, trail_act_mult, trail_dist_mult = self._adaptive_multipliers(atr_pctile_4h)
+                atr_dec = Decimal(str(eff_atr))
+                act_dist = Decimal(str(trail_act_mult)) * atr_dec
+                trail_dist = Decimal(str(trail_dist_mult)) * atr_dec
+                if side is Side.BUY and self._peak_price - self.entry_price >= act_dist:
+                    trail = _q(self._peak_price - trail_dist, tick)
+                    if trail > self.hard_sl:
+                        self.hard_sl = trail
+                elif side is Side.SELL and self.entry_price - self._trough_price >= act_dist:
+                    trail = _q(self._trough_price + trail_dist, tick)
+                    if trail < self.hard_sl:
+                        self.hard_sl = trail
+
+        if self.entry_ts is not None and (bar.ts - self.entry_ts) >= self.cooldown_bars * 1_800_000:
+            rev = self._eval_dual(ctx, bar, snap)
+            if rev is not None and rev.side is not side:
+                self._peak_price = None
+                self._trough_price = None
+                return ("reverse", "dual30m_reverse", rev)
+
+        return None
+
+
+class Dual30mV3_BO(Dual30mV3):
+    """30m breakout-only variant of Dual30mV3 (``enable_pb30=False``)."""
+
+    def __init__(
+        self,
+        feed: CausalMarketFeed,
+        *,
+        symbol: str = SYMBOL,
+        eval_start_ts: int = 0,
+        eval_end_decision_ts: Optional[int] = None,
+        pessimistic_sl_first: bool = False,
+        risk_budget: RiskBudget = RiskBudget(),
+        cooldown_bars: int = 6,
+        channel_bars: int = 32,
+        sl_atr_mult: float = 2.4,
+        tp1_r_mult: float = 1.0,
+        tp1_frac: Decimal = Decimal("0.5"),
+        tp2_atr_mult: float = 6.0,
+        trail_act_atr_mult: float = 1.4,
+        trail_dist_atr_mult: float = 2.2,
+        bo_vol_ratio_long: float = 1.15,
+        bo_vol_ratio_short: float = 1.20,
+        pb_vol_ratio: float = 0.85,
+        pb_zone_atr_mult: float = 0.35,
+        rsi4_bo_long_max: float = 59.0,
+        rsi4_bo_short_min: float = 35.0,
+        rsi4_pb_long_max: float = 62.0,
+        rsi4_pb_short_min: float = 36.0,
+        enable_bo30: bool = True,
+        enable_pb30: bool = False,
+        enable_derivatives: bool = True,
+        adaptive_4h_tp_trail: bool = False,
+        execution_guard: Optional[Any] = None,
+        exchange_stop_loss: bool = False,
+        macro_regime: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            feed,
+            symbol=symbol,
+            eval_start_ts=eval_start_ts,
+            eval_end_decision_ts=eval_end_decision_ts,
+            pessimistic_sl_first=pessimistic_sl_first,
+            risk_budget=risk_budget,
+            cooldown_bars=cooldown_bars,
+            channel_bars=channel_bars,
+            sl_atr_mult=sl_atr_mult,
+            tp1_r_mult=tp1_r_mult,
+            tp1_frac=tp1_frac,
+            tp2_atr_mult=tp2_atr_mult,
+            trail_act_atr_mult=trail_act_atr_mult,
+            trail_dist_atr_mult=trail_dist_atr_mult,
+            bo_vol_ratio_long=bo_vol_ratio_long,
+            bo_vol_ratio_short=bo_vol_ratio_short,
+            pb_vol_ratio=pb_vol_ratio,
+            pb_zone_atr_mult=pb_zone_atr_mult,
+            rsi4_bo_long_max=rsi4_bo_long_max,
+            rsi4_bo_short_min=rsi4_bo_short_min,
+            rsi4_pb_long_max=rsi4_pb_long_max,
+            rsi4_pb_short_min=rsi4_pb_short_min,
+            enable_bo30=enable_bo30,
+            enable_pb30=enable_pb30,
+            enable_derivatives=enable_derivatives,
+            adaptive_4h_tp_trail=adaptive_4h_tp_trail,
+            execution_guard=execution_guard,
+            exchange_stop_loss=exchange_stop_loss,
+            macro_regime=macro_regime,
+        )
 
 
 STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
@@ -1469,11 +2090,23 @@ STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "exec_timeframe": "30m",
         "description": "30m exec + 1h momentum + 4h ADX/BB regime router (Range fade vs Trend S/R-flip pullback)",
     },
+    "Dual30mV3": {
+        "factory": Dual30mV3,
+        "exec_timeframe": "30m",
+        "description": "30m dual-engine bo30 (32-bar breakout) + pb30 (1h EMA20 pullback) with eff_atr=max(atr30,0.65*atr1h)",
+    },
+    "Dual30mV3_BO": {
+        "factory": Dual30mV3_BO,
+        "exec_timeframe": "30m",
+        "description": "30m breakout-only variant of Dual30mV3 (bo30 32-bar breakout, enable_pb30=False)",
+    },
 }
 
 __all__ = [
     "MTF_SR_Flow_Reversal",
     "Regime_Breakout_OI_Trend",
     "Dual_Mode_Regime_Router",
+    "Dual30mV3",
+    "Dual30mV3_BO",
     "STRATEGY_REGISTRY",
 ]

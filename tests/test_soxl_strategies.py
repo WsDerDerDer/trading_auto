@@ -1897,3 +1897,33 @@ def test_regime_breakout_clean_o1_stop_width_gate_and_short_rsi_floor() -> None:
     assert strat.generate_entry(_FakeCtx(), bar_short, _BreakoutFakeSnap(direction="short", atr_1h=0.80, rsi4=35.0)) is None
     plan_short = strat.generate_entry(_FakeCtx(), bar_short, _BreakoutFakeSnap(direction="short", atr_1h=0.80, rsi4=36.0))
     assert plan_short is not None and plan_short.side is Side.SELL
+
+
+def test_smooth_leverage_scaling_monotonic_and_bounded() -> None:
+    from strategies.soxl_common import compute_dynamic_sizing
+
+    prec = MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    )
+    budget = RiskBudget(smooth_leverage=True)
+    levs = []
+    for score in (1.0, 1.4, 1.8, 2.2, 2.8):
+        d = compute_dynamic_sizing(
+            side=Side.BUY,
+            ref_entry=Decimal("30.00"),
+            hard_sl=Decimal("28.00"),  # 6.67% <= 8.5%
+            equity=Decimal("10000"),
+            precision=prec,
+            conviction_score=score,
+            budget=budget,
+        )
+        assert d.accepted
+        assert Decimal("1.00") <= d.actual_entry_leverage <= Decimal("3.00")
+        levs.append(d.target_leverage)
+    assert levs == sorted(levs)
+    assert levs[0] == Decimal("1.00")
+    assert levs[-1] == Decimal("3.00")
+    assert Decimal("1.00") < levs[2] < Decimal("3.00")

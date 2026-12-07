@@ -40,6 +40,8 @@ class ExecutionMode(_StrEnum):
     BRACKET = "bracket"
     TWAP_CHASE = "twap_chase"
     DCA = "dca"
+    IOC = "ioc"
+    MARKET = "market"
 
 
 class IntentStatus(_StrEnum):
@@ -107,6 +109,7 @@ class TradeIntent:
     take_profits: Tuple[TakeProfitTarget, ...] = ()
     leverage: Optional[Decimal] = None
     trailing_atr_mult: Optional[Decimal] = None
+    trailing_activation_atr_mult: Optional[Decimal] = None
     expires_at_ms: Optional[int] = None
     max_hold_ms: Optional[int] = None
     invalidation_price_low: Optional[Decimal] = None
@@ -155,6 +158,14 @@ class TradeIntent:
 
         if self.trailing_atr_mult is not None and self.trailing_atr_mult <= ZERO:
             raise ValueError(f"trailing_atr_mult 必须 > 0，当前 {self.trailing_atr_mult}")
+
+        if (
+            self.trailing_activation_atr_mult is not None
+            and self.trailing_activation_atr_mult <= ZERO
+        ):
+            raise ValueError(
+                f"trailing_activation_atr_mult 必须 > 0，当前 {self.trailing_activation_atr_mult}"
+            )
 
         if self.max_hold_ms is not None:
             if isinstance(self.max_hold_ms, bool) or not isinstance(self.max_hold_ms, int):
@@ -248,6 +259,9 @@ class TradeIntent:
             max_notional_quote=_require_decimal(raw["max_notional_quote"], "max_notional_quote"),
             leverage=_optional_decimal(raw.get("leverage"), "leverage"),
             trailing_atr_mult=_optional_decimal(raw.get("trailing_atr_mult"), "trailing_atr_mult"),
+            trailing_activation_atr_mult=_optional_decimal(
+                raw.get("trailing_activation_atr_mult"), "trailing_activation_atr_mult"
+            ),
             expires_at_ms=int(raw["expires_at_ms"]) if raw.get("expires_at_ms") is not None else None,
             max_hold_ms=int(max_hold_raw) if max_hold_raw is not None else None,
             invalidation_price_low=_optional_decimal(
@@ -296,6 +310,9 @@ class TradeIntent:
             "leverage": str(self.leverage) if self.leverage is not None else None,
             "trailing_atr_mult": str(self.trailing_atr_mult)
             if self.trailing_atr_mult is not None
+            else None,
+            "trailing_activation_atr_mult": str(self.trailing_activation_atr_mult)
+            if self.trailing_activation_atr_mult is not None
             else None,
             "expires_at_ms": self.expires_at_ms,
             "max_hold_ms": self.max_hold_ms,

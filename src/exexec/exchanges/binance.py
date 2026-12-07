@@ -444,7 +444,7 @@ class BinanceAdapter(ExchangeAdapter):
                 # 必须传 postOnly=True，由 ccxt 映射为 type='LIMIT_MAKER'（不带 timeInForce）。
                 params["postOnly"] = True
         else:
-            params["timeInForce"] = "GTC"
+            params["timeInForce"] = req.time_in_force or "GTC"
         if req.client_id:
             params["clientOrderId"] = req.client_id
         if req.reduce_only:

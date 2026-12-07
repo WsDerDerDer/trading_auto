@@ -415,6 +415,7 @@ class OrderRequest:
     margin: bool = False
     reduce_only: bool = False
     fallback: Optional[str] = None
+    time_in_force: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.side = Side.from_value(self.side)
@@ -422,6 +423,11 @@ class OrderRequest:
         self.price = to_decimal(self.price)  # type: ignore[assignment]
         if self.fallback is not None:
             self.fallback = str(self.fallback).strip().lower()
+        if self.time_in_force is not None:
+            tif = str(self.time_in_force).strip().upper()
+            if tif not in ("GTC", "IOC", "FOK", "GTX"):
+                raise ValueError(f"不支持的 time_in_force: {self.time_in_force!r}")
+            self.time_in_force = tif
 
     def notional_quote(self) -> Decimal:
         """名义金额，风控闸门用它和上限比较。"""
