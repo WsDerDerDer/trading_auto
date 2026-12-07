@@ -123,6 +123,20 @@ class RiskBudget:
     smooth_leverage: bool = False
 
 
+SMALL_CAP_AGGRESSIVE_BUDGET = RiskBudget(
+    min_leverage=Decimal("1.50"),
+    tier2_leverage=Decimal("2.25"),
+    tier3_leverage=Decimal("2.90"),
+    max_leverage=Decimal("3.00"),
+    tier1_max_stop_pct=Decimal("0.14"),
+    tier2_max_stop_pct=Decimal("0.10"),
+    tier3_max_stop_pct=Decimal("0.085"),
+    crowding_brake_ratio=5.0,
+    crowding_brake_cap=Decimal("1.75"),
+    smooth_leverage=False,
+)
+
+
 @dataclass(frozen=True)
 class SizingDecision:
     """Outcome of stop geometry validation, leverage tiering & quantization."""
@@ -287,9 +301,11 @@ def compute_dynamic_sizing(
     notional = q_qty * ref_entry
     actual_lev = notional / equity
 
-    # Ensure strictly >= 1.00x after step quantization (SPEC §5.1)
+    # Ensure strictly >= budget.min_leverage after step quantization (SPEC §5.1)
     if actual_lev < budget.min_leverage:
-        floor_qty = ceil_to_step((equity * budget.floor_buffer) / ref_entry, step)
+        floor_qty = ceil_to_step(
+            (equity * budget.min_leverage * budget.floor_buffer) / ref_entry, step
+        )
         floor_notional = floor_qty * ref_entry
         if floor_notional / equity <= budget.max_leverage:
             q_qty = floor_qty
@@ -564,6 +580,11 @@ class SOXLBaseStrategy(BacktestStrategy):
         if eval_res.leverage_cap is None or plan.sizing.target_leverage <= eval_res.leverage_cap:
             return plan
         reasons = tuple(dict.fromkeys(plan.sizing.conviction_reasons + ("us_open_leverage_cap",)))
+        guard_budget = (
+            replace(self.risk_budget, min_leverage=eval_res.leverage_cap)
+            if eval_res.leverage_cap < self.risk_budget.min_leverage
+            else self.risk_budget
+        )
         capped_sizing = compute_dynamic_sizing(
             side=plan.side,
             ref_entry=plan.sizing.ref_entry,
@@ -574,7 +595,7 @@ class SOXLBaseStrategy(BacktestStrategy):
             conviction_score=plan.sizing.conviction_score,
             conviction_reasons=reasons,
             global_account_ratio=None,
-            budget=self.risk_budget,
+            budget=guard_budget,
         )
         if not capped_sizing.accepted:
             return None

@@ -14,6 +14,7 @@ from exexec.exchanges.common import quantize_to_step
 from exexec.models import ZERO, Side
 
 from .soxl_common import (
+    SMALL_CAP_AGGRESSIVE_BUDGET,
     RangeStrategy,
     RiskBudget,
     SOXLBaseStrategy,
@@ -830,7 +831,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
         eval_start_ts: int = 0,
         eval_end_decision_ts: Optional[int] = None,
         pessimistic_sl_first: bool = False,
-        risk_budget: RiskBudget = RiskBudget(smooth_leverage=True),
+        risk_budget: RiskBudget = SMALL_CAP_AGGRESSIVE_BUDGET,
         channel_bars: int = 8,
         cooldown_bars: int = 4,
         sl_atr_mult: Decimal = Decimal("1.80"),
@@ -1148,7 +1149,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         eval_start_ts: int = 0,
         eval_end_decision_ts: Optional[int] = None,
         pessimistic_sl_first: bool = False,
-        risk_budget: RiskBudget = RiskBudget(),
+        risk_budget: RiskBudget = SMALL_CAP_AGGRESSIVE_BUDGET,
         cooldown_bars: int = 6,
         atr_sl_mult: Decimal = Decimal("2.20"),
         tp1_frac: Decimal = Decimal("0.30"),

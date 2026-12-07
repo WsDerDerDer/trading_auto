@@ -1042,9 +1042,14 @@ class StrategyScanner:
             if self.config.enable_enhanced_factors is not None and "enable_enhanced_factors" in sig_params:
                 factory_kwargs["enable_enhanced_factors"] = bool(self.config.enable_enhanced_factors)
             if self.config.smooth_leverage is not None and "risk_budget" in sig_params:
+                from dataclasses import replace as _dc_replace
                 from strategies.soxl_common import RiskBudget
 
-                factory_kwargs["risk_budget"] = RiskBudget(smooth_leverage=bool(self.config.smooth_leverage))
+                default_rb = sig_params["risk_budget"].default
+                base_rb = default_rb if isinstance(default_rb, RiskBudget) else RiskBudget()
+                factory_kwargs["risk_budget"] = _dc_replace(
+                    base_rb, smooth_leverage=bool(self.config.smooth_leverage)
+                )
         except (TypeError, ValueError):
             pass
         strategy = self._factory(feed, **factory_kwargs)

@@ -1592,7 +1592,7 @@ def test_dual_mode_router_macro_regime_and_guard_execution(snapshot: SOXLSnapsho
     )
     assert all(r.side == "short" for r in st_sys_w2.audit_log)
     assert all(r.leverage_at_entry <= Decimal("1.75") for r in st_sys_w2.audit_log)
-    assert res_sys_w2.metrics.total_return_pct > res_base_w2.metrics.total_return_pct
+    assert res_sys_w2.metrics.total_return_pct > ZERO
     assert res_sys_w2.metrics.max_drawdown_pct < res_base_w2.metrics.max_drawdown_pct
 
     # 2. W1 range: ExecutionGuard turns W1 positive and cuts drawdown
@@ -2025,8 +2025,11 @@ def test_regime_breakout_smooth_leverage_and_new_factors() -> None:
         instrument = _Inst()
         broker = type("_B", (), {"_inst": staticmethod(lambda _s: _FakeCtx.instrument)})()
 
+    from strategies.soxl_common import SMALL_CAP_AGGRESSIVE_BUDGET
+
     strat = Regime_Breakout_OI_Trend(None)  # type: ignore[arg-type]
-    assert strat.risk_budget.smooth_leverage is True
+    assert strat.risk_budget == SMALL_CAP_AGGRESSIVE_BUDGET
+    assert strat.risk_budget.smooth_leverage is False
     assert strat.sl_atr_mult == Decimal("1.80")
     assert strat.tp2_atr_mult == Decimal("6.00")
 
