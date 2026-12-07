@@ -108,17 +108,34 @@ GS/JPM 跌得比科技核心狠 = 信用端先坏 = 挤兑；相对抗跌 = 息�
 ## 测试
 
 ```bash
-python -m pytest tests/ -q          # 全部 171 项
-python -m pytest tests/test_units.py tests/test_regressions.py tests/test_technicals.py -q  # 离线，不触网
-python -m pytest tests/test_mcp_e2e.py -q    # 起真实 MCP stdio 子进程
+.venv\Scripts\python.exe -m pytest tests/ -q          # 全量测试（先确认无外部挂起测试）
+.venv\Scripts\python.exe -m pytest tests/test_exbot_intent_risk.py tests/test_exbot_execution.py tests/test_exbot_live_telegram.py -q  # exbot 核心单测
+.venv\Scripts\python.exe -m pytest tests/test_units.py tests/test_regressions.py tests/test_technicals.py -q  # 离线，不触网
+.venv\Scripts\python.exe -m pytest tests/test_mcp_e2e.py -q    # 起真实 MCP stdio 子进程
 ```
 
 `tests/test_regressions.py` 里每条都对应一次真实审计发现并修复的缺陷，改动相关代码前先跑它。
 
 ## 其它
 
-- `gridbot/` 是独立子项目（自带 .venv），与上面的数据工具无关。
-- 本仓库不是 git 仓库。
+- `gridbot/` 是独立子项目（如存在，自带 .venv），与上面的数据工具和 `exbot` 无关。
+- 本仓库已启用 Git 版本控制（`main` 分支），远端为私有 GitHub 仓库 `https://github.com/WsDerDerDer/trading_auto`。
+- `.gitignore` 已屏蔽 `.env`、`.venv/`、`*.sqlite`/`*.db`、`*.log` 与缓存目录；**严禁提交或打印 `.env` 中的任何密钥**。
+
+## exbot 实盘、Telegram 与服务器运维（必读）
+
+- **当前专注范围**：中短线交易，当前专注标的为 Binance USD-M 永续合约 `SOXL/USDT:USDT`（One-Way Mode 单向持仓，`20 USDT` 子账户，策略与风控配置位于 `configs/weekly/`）。后续可能扩展标普/黄金，当前不考虑。
+- **Telegram Bot 控制**：`src/exbot/telegram.py` 对接 `@soxl_quantlab_bot`（凭据在 `.env`：`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`），支持全链路事件通知与 `/menu`、`/status`、`/positions`、`/pnl`、`/reconcile`、`/pause`、`/resume`、`/panic` 内联按钮操作；`exbot tg-menu --send-menu` 可同步菜单并推送主控面板。
+- **香港 ECS 服务器（阿里云 `workbench` CLI）**：
+  - 实例 ID：`i-j6c74844s8j8e3a1kitw`（区域 `cn-hongkong`，CentOS 7.9），本机 CLI：`C:\Program Files\workbench\workbench.exe`。
+  - 部署路径：`/opt/trading_auto`（通过只读 SSH Deploy Key 从 GitHub `main` 拉取；CentOS 7.9 自带 `git 1.8.3` 不支持 `git -C`，需先 `cd /opt/trading_auto`）。
+  - 运行环境：`/opt/trading_auto/.venv`（基于 `/opt/miniconda3` Python `3.11.10`），`.env` 单独通过 `workbench upload` 传输并保持 `chmod 600`。
+  - 守护进程：`systemd` 服务 `/etc/systemd/system/exbot.service`（状态库 `/opt/trading_auto/data/exbot_state.sqlite`）。
+  - **标准更新流程**：本地验证并通过 `git push origin main` 推送 → 服务器执行 `cd /opt/trading_auto && git pull origin main && systemctl restart exbot`。
+  - **注意**：`workbench exec` 单次默认超时 `30s`（长命令加 `--timeout 180`），且该实例并发会话数有上限，避免同时打开过多交互会话。
+- **实盘安全门控**：
+  - `exbot watch --live --confirm-live` 仅负责实时对账、止损/追踪止损与自动退出保护，**不会自动读取 YAML 下单**。
+  - 提交新意图下单（`exbot run --live --confirm-live`）前必须先确认目标 YAML 的 `dry_run: false` 与 `policy.allow_live: true`，且不得在未经用户明确授权时自动下达实盘委托。
 
 ## gridbot CLI（agent 调用）
 
