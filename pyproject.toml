@@ -29,6 +29,7 @@ packages = [
     "exexec",
     "exexec.exchanges",
     "exbacktest",
+    "exbacktest.validation",
     "exbot",
     "strategies",
 ]
