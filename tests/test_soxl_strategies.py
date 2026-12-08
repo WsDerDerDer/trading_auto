@@ -1095,8 +1095,13 @@ def _assert_strategy_invariants(
         else:
             assert rec.hard_sl > rec.entry_price
         if is_dynamic_paradigm:
-            assert Decimal("1.00") <= rec.actual_entry_leverage <= Decimal("3.00"), (
-                f"Leverage out of [1.0, 3.0]: {rec.actual_entry_leverage}"
+            min_lev_bound = (
+                Decimal("0.49")
+                if type(strat).__name__ == "Bear_BounceShort_30m"
+                else Decimal("1.00")
+            )
+            assert min_lev_bound <= rec.actual_entry_leverage <= Decimal("3.00"), (
+                f"Leverage out of [{min_lev_bound}, 3.0]: {rec.actual_entry_leverage}"
             )
 
 

@@ -53,16 +53,19 @@ ONE = Decimal("1")
 _STRATEGY_SLUGS: Dict[str, str] = {
     "Dual_Mode_Regime_Router": "dmrr",
     "Regime_Breakout_OI_Trend": "rbot",
+    "Bear_BounceShort_30m": "bbss",
 }
 
 _STRATEGY_TIMEFRAMES: Dict[str, Tuple[str, ...]] = {
     "Dual_Mode_Regime_Router": ("30m", "1h", "4h"),
     "Regime_Breakout_OI_Trend": ("1h", "4h"),
+    "Bear_BounceShort_30m": ("30m", "1h", "4h"),
 }
 
 _STRATEGY_TRAIL_ACTIVATION_ATR_MULT: Dict[str, Decimal] = {
     "Dual_Mode_Regime_Router": Decimal("1.5"),
     "Regime_Breakout_OI_Trend": Decimal("1.2"),
+    "Bear_BounceShort_30m": Decimal("2.6"),
 }
 
 
@@ -753,6 +756,86 @@ class StrategyScanner:
             )
             return payload
 
+        if self.config.strategy_name == "Bear_BounceShort_30m":
+            from exbot.guards import to_et_datetime
+
+            t30 = snap.technicals("30m", groups=["trend", "momentum", "volatility"]) or {}
+            t1 = snap.technicals("1h", groups=["trend"]) or {}
+            t4 = snap.technicals("4h", groups=["trend"]) or {}
+            tr30 = t30.get("trend") or {}
+            mom30 = t30.get("momentum") or {}
+            vol30 = t30.get("volatility") or {}
+            tr1 = t1.get("trend") or {}
+            tr4 = t4.get("trend") or {}
+
+            ema20_30 = tr30.get("ema20")
+            rsi30 = mom30.get("rsi14")
+            atr30 = vol30.get("atr14")
+            pct_b = (vol30.get("bollinger20") or {}).get("pct_b")
+            bbz30 = ((float(pct_b) - 0.5) * 4.0) if pct_b is not None else None
+            kcz30 = (
+                (close_px - float(ema20_30)) / float(atr30)
+                if (ema20_30 is not None and atr30 is not None and float(atr30) > 0)
+                else None
+            )
+            e20_1, e50_1 = tr1.get("ema20"), tr1.get("ema50")
+            e20_4, e50_4 = tr4.get("ema20"), tr4.get("ema50")
+
+            is_4h_bear = bool(e20_4 is not None and e50_4 is not None and float(e20_4) < float(e50_4))
+            is_1h_bear = bool(e20_1 is not None and e50_1 is not None and float(e20_1) < float(e50_1))
+            dt_et = to_et_datetime(ts_ms)
+            weekend_blocked = dt_et.weekday() == 5 or (dt_et.weekday() == 6 and dt_et.hour < 20)
+            in_us_cash = 10 <= dt_et.hour < 18
+
+            bars30 = snap.bars("30m", limit=26)
+            prev_lo24 = float(min(b.low for b in bars30[-25:-1])) if len(bars30) >= 25 else None
+            p1_ok = bool(
+                prev_lo24 is not None
+                and atr30 is not None and float(atr30) > 0
+                and ema20_30 is not None
+                and float(latest_bar.low) < prev_lo24
+                and close_px > prev_lo24
+                and close_px > open_px
+                and (close_px - open_px) <= 1.4 * float(atr30)
+                and close_px < float(ema20_30)
+            )
+            rng = max(float(latest_bar.high) - float(latest_bar.low), 1e-9)
+            up_wick = (float(latest_bar.high) - max(open_px, close_px)) / rng
+            p2_ok = bool(
+                in_us_cash
+                and is_4h_bear
+                and float(e20_4) <= close_px < float(e50_4)
+                and (
+                    (bbz30 is not None and bbz30 > 1.35)
+                    or (kcz30 is not None and kcz30 > 1.35)
+                    or (rsi30 is not None and float(rsi30) > 62.0)
+                )
+                and (close_px < open_px or up_wick >= 0.30)
+            )
+
+            payload["metrics"] = {
+                "30m": {"ema20": ema20_30, "rsi14": rsi30, "atr14": atr30, "bbz": bbz30, "kcz": kcz30},
+                "1h": {"ema20": e20_1, "ema50": e50_1},
+                "4h": {"ema20": e20_4, "ema50": e50_4},
+                "prev_lo24": prev_lo24,
+            }
+            short_conds = [
+                {"label": "非周末流动性过滤", "met": not weekend_blocked, "current": dt_et.strftime("%a %H:%M ET"), "target": "非周六/周日<20ET"},
+                {"label": "4h 空头总闸", "met": is_4h_bear, "current": f"E20={self._fmt_num(e20_4)}/E50={self._fmt_num(e50_4)}", "target": "4h E20 < E50"},
+                {"label": "1h 空头共振(加分)", "met": is_1h_bear, "current": f"E20={self._fmt_num(e20_1)}/E50={self._fmt_num(e50_1)}", "target": "1h E20 < E50"},
+                {"label": "P1: 24bar假跌破弱阳陷阱", "met": p1_ok, "current": f"low={float(latest_bar.low):.2f} vs lo24={self._fmt_num(prev_lo24)}", "target": "刺破收回+弱阳压EMA20下"},
+                {"label": "P2: 美盘4h供给带超买拒收", "met": p2_ok, "current": f"BBz={self._fmt_num(bbz30)} RSI={self._fmt_num(rsi30, 1)}", "target": "10-18ET & 4h带内超买拒收"},
+            ]
+            s_met = sum(1 for c in short_conds if c["met"])
+            payload["long_conditions"] = []
+            payload["short_conditions"] = short_conds
+            payload["long_score"] = (0, 0)
+            payload["short_score"] = (s_met, len(short_conds))
+            gate_txt = "4h空头(允许做空)" if is_4h_bear else "4h非空头(观望)"
+            payload["notes"].append(f"纯空熊市特种兵 | {gate_txt}")
+            payload["summary_line"] = f"${close_px:.2f} | {gate_txt} | 空 {s_met}/{len(short_conds)}"
+            return payload
+
         # Generic fallback for other strategies
         t_exec = snap.technicals(self.exec_timeframe, groups=["trend", "momentum", "volatility", "volume"]) or {}
         t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
@@ -957,8 +1040,9 @@ class StrategyScanner:
             return None
 
         plan_lev = getattr(plan.sizing, "target_leverage", Decimal("1")) or Decimal("1")
+        notional_lev = min(plan_lev, runner.policy.max_leverage)
         eff_lev = min(max(plan_lev, Decimal("1")), runner.policy.max_leverage)
-        max_notional = quantize_to_step(equity * eff_lev, Decimal("0.01"))
+        max_notional = quantize_to_step(equity * notional_lev, Decimal("0.01"))
         if max_notional <= ZERO:
             max_notional = Decimal("30.00")
 

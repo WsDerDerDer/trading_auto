@@ -91,6 +91,7 @@ def test_scanner_config_rejects_unknown_strategy() -> None:
     assert set(STRATEGY_REGISTRY.keys()) == {
         "Regime_Breakout_OI_Trend",
         "Dual_Mode_Regime_Router",
+        "Bear_BounceShort_30m",
     }
     for bad in (
         "NonExistentStrategy",
@@ -849,6 +850,7 @@ async def test_plan_a_strategy_registration_floor_atr_and_macro_plumbing(
     assert set(STRATEGY_REGISTRY.keys()) == {
         "Regime_Breakout_OI_Trend",
         "Dual_Mode_Regime_Router",
+        "Bear_BounceShort_30m",
     }
     assert STRATEGY_REGISTRY["Regime_Breakout_OI_Trend"]["factory"] is Regime_Breakout_OI_Trend
     assert STRATEGY_REGISTRY["Dual_Mode_Regime_Router"]["factory"] is Dual_Mode_Regime_Router
@@ -1504,3 +1506,128 @@ def test_dmrr_defaults_and_signal_snapshot_checklist() -> None:
     assert sig["long_score"][1] == 6
     assert sig["short_score"][1] == 6
     assert "regime" in sig["metrics"]
+
+
+def test_bear_bounce_short_registry_snapshot_and_sub_1x_notional_cap(tmp_path: Path) -> None:
+    from exbot.intent import ExecutionMode
+    from exbot.risk import AccountRiskPolicy
+    from exbot.runner import DryRunBackend, ExecutionRunner, RunnerConfig
+    from exbot.store import IntentStore
+    from exbot.strategy_scanner import (
+        _STRATEGY_SLUGS,
+        _STRATEGY_TIMEFRAMES,
+        _STRATEGY_TRAIL_ACTIVATION_ATR_MULT,
+    )
+    from strategies.soxl_common import SizingDecision, _EntryPlan
+    from strategies.soxl_data import CausalMarketFeed
+    from strategies.soxl_paradigms import STRATEGY_REGISTRY, Bear_BounceShort_30m
+
+    assert "Bear_BounceShort_30m" in STRATEGY_REGISTRY
+    assert STRATEGY_REGISTRY["Bear_BounceShort_30m"]["factory"] is Bear_BounceShort_30m
+    assert _STRATEGY_SLUGS["Bear_BounceShort_30m"] == "bbss"
+    assert _STRATEGY_TIMEFRAMES["Bear_BounceShort_30m"] == ("30m", "1h", "4h")
+    assert _STRATEGY_TRAIL_ACTIVATION_ATR_MULT["Bear_BounceShort_30m"] == Decimal("2.6")
+
+    now_ms = 1_796_611_200_000
+    bars_by_tf = {
+        tf: bars_from_ohlcv_rows(
+            _make_ohlcv(tf=tf, count=100, end_closed_ms=now_ms),
+            symbol="SOXL/USDT:USDT",
+            timeframe=tf,
+            now_ms=now_ms,
+        )
+        for tf in ("30m", "1h", "4h")
+    }
+    feed = CausalMarketFeed(bars_by_tf=bars_by_tf, enable_derivatives=False, enable_funding=False)
+    strat = Bear_BounceShort_30m(feed)
+
+    # Verify true 0.50x de-leveraging floor on high-volatility stop_dist_pct (10%) & Pillar 2 0.60x scaling
+    lev_p1_hi_vol = strat._calc_target_leverage(2.4, 0.10, risk_scale=1.0)
+    lev_p2_scaled = strat._calc_target_leverage(2.3, 0.06, risk_scale=0.6)
+    assert lev_p1_hi_vol == Decimal("0.50")
+    assert lev_p2_scaled == Decimal("0.50")
+
+    # Verify /signal snapshot checklist
+    scanner = StrategyScanner(
+        StrategyScannerConfig(strategy_name="Bear_BounceShort_30m", symbol="SOXL/USDT:USDT")
+    )
+    latest_bar = bars_by_tf["30m"][-1]
+    snap = feed.snapshot_for_bar(latest_bar, "30m")
+    sig = scanner._compute_signal_snapshot(latest_bar, snap)
+    assert sig["long_score"] == (0, 0)
+    assert sig["short_score"][1] == 5
+
+    # Verify _build_intent_from_plan preserves <1.0x notional scaling while keeping intent.leverage >= 1
+    store = IntentStore(tmp_path / "bbss.sqlite")
+    try:
+        runner = ExecutionRunner(
+            policy=AccountRiskPolicy(
+                max_single_risk_quote=Decimal("10"),
+                max_daily_loss_quote=Decimal("20"),
+                max_open_positions=2,
+                max_leverage=Decimal("2.3"),
+                allow_live=False,
+            ),
+            store=store,
+            backend=DryRunBackend(fill_entries_immediately=True),
+            config=RunnerConfig(confirm_live=False),
+        )
+        prec = MarketPrecision(
+            amount_step=Decimal("0.01"),
+            price_tick=Decimal("0.01"),
+            min_notional=Decimal("5"),
+            min_amount=Decimal("0.01"),
+        )
+        plan = _EntryPlan(
+            side=Side.SELL,
+            hard_sl=Decimal("21.60"),
+            tp1_price=Decimal("18.60"),
+            tp2_price=Decimal("16.00"),
+            tp1_frac=Decimal("0.50"),
+            sizing=SizingDecision(
+                accepted=True,
+                reject_reason="",
+                side=Side.SELL,
+                ref_entry=Decimal("20.00"),
+                hard_sl=Decimal("21.60"),
+                stop_dist_pct=Decimal("0.08"),
+                requested_leverage=Decimal("0.60"),
+                target_leverage=Decimal("0.60"),
+                actual_entry_leverage=Decimal("0.60"),
+                qty=Decimal("1.50"),
+                notional=Decimal("30.00"),
+                conviction_score=1.75,
+                conviction_reasons=("htf_supply_bounce_short",),
+            ),
+            equity_before=Decimal("50"),
+            meta={"trail_act_atr_mult": "2.6", "trail_dist_atr_mult": "2.4"},
+        )
+        intent = scanner._build_intent_from_plan(
+            intent_id="bbss-test-1",
+            plan=plan,
+            entry_bar=Bar(
+                ts=latest_bar.ts,
+                open=Decimal("20.00"),
+                high=Decimal("20.20"),
+                low=Decimal("19.90"),
+                close=Decimal("20.00"),
+                volume=Decimal("1000"),
+                symbol="SOXL/USDT:USDT",
+                timeframe="30m",
+                closed=True,
+                quote_volume=Decimal("20000"),
+            ),
+            precision=prec,
+            equity=Decimal("50"),
+            runner=runner,
+            now_ms=now_ms,
+        )
+        assert intent is not None
+        assert intent.leverage == Decimal("1")
+        assert intent.max_notional_quote == Decimal("30.00")
+        assert intent.trailing_activation_atr_mult == Decimal("2.6")
+        assert intent.trailing_atr_mult == Decimal("2.4")
+        assert len(intent.take_profits) == 2
+        assert intent.take_profits[0].ratio == Decimal("0.50")
+    finally:
+        store.close()

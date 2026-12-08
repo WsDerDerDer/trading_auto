@@ -2296,6 +2296,8 @@ class Dual30mV3_BO(Dual30mV3):
         )
 
 
+from .soxl_bear_short import BEAR_SHORT_RISK_BUDGET, Bear_BounceShort_30m
+
 STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
     "Regime_Breakout_OI_Trend": {
         "factory": Regime_Breakout_OI_Trend,
@@ -2307,10 +2309,17 @@ STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "exec_timeframe": "30m",
         "description": "30m exec + 1h momentum + 4h ADX/BB regime router (Trend S/R-flip pullback + range/chop avoidance)",
     },
+    "Bear_BounceShort_30m": {
+        "factory": Bear_BounceShort_30m,
+        "exec_timeframe": "30m",
+        "description": "30m bear-market / crash short-only specialist (sweep-low dead-cat trap + US-session 4h supply rejection, V2 audited)",
+    },
 }
 
 __all__ = [
     "Regime_Breakout_OI_Trend",
     "Dual_Mode_Regime_Router",
+    "Bear_BounceShort_30m",
+    "BEAR_SHORT_RISK_BUDGET",
     "STRATEGY_REGISTRY",
 ]
