@@ -850,6 +850,24 @@ class TelegramBotController:
             return self.supervisor
         return None
 
+    def _resolve_scanners(self, runner: Any) -> List[Tuple[Any, Any]]:
+        """解析单账号或多账号模式下的 `(scanner, target_runner)` 列表。"""
+        sup = self._resolve_supervisor(runner)
+        if sup is not None and callable(getattr(sup, "list_scanners", None)):
+            out: List[Tuple[Any, Any]] = []
+            for sc in sup.list_scanners() or ():
+                if not hasattr(sc, "status_summary"):
+                    continue
+                acc_id = str(getattr(getattr(sc, "config", None), "account_id", "") or "")
+                _, target_runner = self._get_account_ctx_and_runner(sup, acc_id) if acc_id else (None, None)
+                out.append((sc, target_runner or runner))
+            if out:
+                return out
+        scanner = getattr(runner, "strategy_scanner", None)
+        if scanner is not None and hasattr(scanner, "status_summary"):
+            return [(scanner, runner)]
+        return []
+
     def _resolve_runners_map(self, runner: Any) -> Optional[Dict[str, Any]]:
         if isinstance(runner, Mapping):
             return dict(runner)
@@ -1652,34 +1670,45 @@ class TelegramBotController:
         *,
         force_refresh: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
-        scanner = getattr(runner, "strategy_scanner", None)
-        if scanner is None or not hasattr(scanner, "status_summary"):
-            reply = "ℹ️ 当前未挂载自动策略扫盘器（请以 --strategy 参数启动 exbot watch）。"
+        scanners = self._resolve_scanners(runner)
+        if not scanners:
+            reply = "ℹ️ 当前未挂载自动策略扫盘器（请以 --strategy 参数启动 exbot watch 或配置 strategies.yaml）。"
             markup = {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]}
             return reply, markup
 
-        s_info = scanner.status_summary()
-        snap = s_info.get("signal_snapshot")
-        refresh_err: Optional[str] = None
-        if (force_refresh or snap is None) and hasattr(scanner, "refresh_signal_snapshot"):
-            try:
-                snap = await scanner.refresh_signal_snapshot(runner)
-                s_info = scanner.status_summary()
-            except Exception as exc:  # noqa: BLE001
-                refresh_err = str(exc)
+        blocks: List[str] = []
+        any_enabled = False
+        is_multi_scanner = len(scanners) > 1
+        for scanner, target_runner in scanners:
+            s_info = scanner.status_summary()
+            if s_info.get("enabled"):
+                any_enabled = True
+            snap = s_info.get("signal_snapshot")
+            refresh_err: Optional[str] = None
+            if (force_refresh or snap is None) and hasattr(scanner, "refresh_signal_snapshot"):
+                try:
+                    snap = await scanner.refresh_signal_snapshot(target_runner)
+                    s_info = scanner.status_summary()
+                except Exception as exc:  # noqa: BLE001
+                    refresh_err = str(exc)
 
-        if snap is None:
-            reply = (
-                f"📡 策略信号状态 ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
-                "- 暂无已缓存的市场信号快照，请点击「实时刷新」拉取最新已收盘 K 线。"
-            )
-            if refresh_err:
-                reply += f"\n- 刷新失败: {refresh_err}"
-        else:
-            reply = self._format_signal_snapshot(snap, s_info=s_info)
-            if refresh_err:
-                reply += f"\n⚠️ 本次实时刷新失败，显示上次缓存: {refresh_err}"
+            acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
+            strat_id = str(getattr(getattr(scanner, "config", None), "strategy_id", "") or "")
+            prefix = f"【{acc_id} / {strat_id}】\n" if is_multi_scanner and (acc_id or strat_id) else ""
+            if snap is None:
+                block = (
+                    f"{prefix}📡 策略信号状态 ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
+                    "- 暂无已缓存的市场信号快照，请点击「实时刷新」拉取最新已收盘 K 线。"
+                )
+                if refresh_err:
+                    block += f"\n- 刷新失败: {refresh_err}"
+            else:
+                block = prefix + self._format_signal_snapshot(snap, s_info=s_info)
+                if refresh_err:
+                    block += f"\n⚠️ 本次实时刷新失败，显示上次缓存: {refresh_err}"
+            blocks.append(block)
 
+        reply = "\n\n".join(blocks)
         markup = {
             "inline_keyboard": [
                 [
@@ -1688,7 +1717,7 @@ class TelegramBotController:
                 ],
                 [
                     {
-                        "text": "⏸️ 关闭自动策略" if s_info.get("enabled") else "🤖 开启自动策略",
+                        "text": "⏸️ 关闭自动策略" if any_enabled else "🤖 开启自动策略",
                         "callback_data": "action:toggle_scan",
                     },
                     {"text": "📱 主菜单", "callback_data": "menu:home"},
@@ -2657,30 +2686,38 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/autoscan":
-            scanner = getattr(runner, "strategy_scanner", None)
-            if scanner is None or not hasattr(scanner, "status_summary"):
-                reply = "ℹ️ 当前未挂载自动策略扫盘器（请以 --strategy 参数启动 exbot watch）。"
+            scanners = self._resolve_scanners(runner)
+            if not scanners:
+                reply = "ℹ️ 当前未挂载自动策略扫盘器（请以 --strategy 参数启动 exbot watch 或配置 strategies.yaml）。"
                 markup = {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]}
                 await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
                 return reply
             low_arg = arg.lower()
-            if low_arg in ("on", "enable", "start"):
-                scanner.enable()
-            elif low_arg in ("off", "disable", "stop"):
-                scanner.disable()
-            s_info = scanner.status_summary()
-            s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
-            reply = (
-                f"🤖 自动策略扫盘: {s_badge}\n"
-                f"- 策略: {s_info.get('strategy_name')} ({s_info.get('exec_timeframe')})\n"
-                f"- 标的: {s_info.get('symbol')}\n"
-                f"- 最近扫盘: {s_info.get('last_status') or '-'} ({s_info.get('last_scan_iso') or '-'})"
-            )
+            lines_scan: List[str] = []
+            any_enabled = False
+            for scanner, _ in scanners:
+                if low_arg in ("on", "enable", "start"):
+                    scanner.enable()
+                elif low_arg in ("off", "disable", "stop"):
+                    scanner.disable()
+                s_info = scanner.status_summary()
+                if s_info.get("enabled"):
+                    any_enabled = True
+                s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
+                acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
+                prefix = f"[{acc_id}] " if len(scanners) > 1 and acc_id else ""
+                lines_scan.append(
+                    f"{prefix}🤖 自动策略扫盘: {s_badge}\n"
+                    f"- 策略: {s_info.get('strategy_name')} ({s_info.get('exec_timeframe')})\n"
+                    f"- 标的: {s_info.get('symbol')}\n"
+                    f"- 最近扫盘: {s_info.get('last_status') or '-'} ({s_info.get('last_scan_iso') or '-'})"
+                )
+            reply = "\n\n".join(lines_scan)
             markup = {
                 "inline_keyboard": [
                     [
                         {
-                            "text": "⏸️ 关闭自动策略" if s_info.get("enabled") else "🤖 开启自动策略",
+                            "text": "⏸️ 关闭自动策略" if any_enabled else "🤖 开启自动策略",
                             "callback_data": "action:toggle_scan",
                         },
                         {"text": "📱 主菜单", "callback_data": "menu:home"},
@@ -2887,13 +2924,16 @@ class TelegramBotController:
             reply, markup = await self._resume_accounts_async(runner, account_id=target)
             cb_notice = "▶️ 已恢复运行"
         elif data == "action:toggle_scan":
-            scanner = getattr(runner, "strategy_scanner", None)
-            if scanner is not None:
-                if getattr(scanner, "enabled", False):
-                    scanner.disable()
+            scanners = self._resolve_scanners(runner)
+            if scanners:
+                any_on = any(getattr(sc, "enabled", False) for sc, _ in scanners)
+                if any_on:
+                    for sc, _ in scanners:
+                        sc.disable()
                     cb_notice = "⏸️ 已关闭自动策略扫盘"
                 else:
-                    scanner.enable()
+                    for sc, _ in scanners:
+                        sc.enable()
                     cb_notice = "🤖 已开启自动策略扫盘"
             else:
                 cb_notice = "未挂载自动策略"
