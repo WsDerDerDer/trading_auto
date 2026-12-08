@@ -412,6 +412,75 @@ def _resolve_health_port(health_port: Optional[int]) -> Optional[int]:
     return port_val if port_val >= 0 else None
 
 
+def _resolve_atr_params(
+    strategy_name: Optional[str],
+    atr_timeframe: Optional[str] = None,
+    atr_floor_timeframe: Optional[str] = None,
+    atr_floor_mult: Decimal = Decimal("0.65"),
+) -> tuple[str, Optional[str], Decimal]:
+    """统一解析追踪止损 ATR 周期及下限参数（对齐 CLI 与策略 exec_timeframe）。"""
+    eff_tf = atr_timeframe
+    if not eff_tf:
+        if strategy_name:
+            try:
+                from strategies.soxl_paradigms import STRATEGY_REGISTRY
+
+                entry = STRATEGY_REGISTRY.get(strategy_name)
+                eff_tf = str(entry["exec_timeframe"]) if entry else "4h"
+            except Exception:  # noqa: BLE001
+                eff_tf = "4h"
+        else:
+            eff_tf = "4h"
+    if atr_floor_timeframe is not None:
+        return eff_tf, atr_floor_timeframe, atr_floor_mult
+    if eff_tf == "30m" and strategy_name == "Dual_Mode_Regime_Router":
+        return eff_tf, "4h", Decimal("0.35")
+    if eff_tf == "30m":
+        return eff_tf, "1h", atr_floor_mult
+    return eff_tf, None, atr_floor_mult
+
+
+def _parse_bool_extra(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"false", "0", "no", "off", ""}:
+            return False
+        if low in {"true", "1", "yes", "on"}:
+            return True
+    return bool(val)
+
+
+def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
+    """将 StrategyBinding.extra 中合法的 StrategyScannerConfig 可选字段安全透传。"""
+    if not extra:
+        return {}
+    out: Dict[str, Any] = {}
+    decimal_fields = ("trailing_atr_mult", "trailing_activation_atr_mult", "atr_sl_mult", "equity_fallback")
+    int_fields = ("entry_ttl_ms", "max_hold_ms", "cooldown_bars", "kline_limit")
+    bool_fields = ("enable_derivatives", "enable_enhanced_factors", "smooth_leverage")
+    for k in decimal_fields:
+        if k in extra and extra[k] is not None:
+            out[k] = Decimal(str(extra[k]))
+    for k in int_fields:
+        if k in extra and extra[k] is not None:
+            out[k] = int(extra[k])
+    for k in bool_fields:
+        if k in extra and extra[k] is not None:
+            out[k] = _parse_bool_extra(extra[k])
+    if "macro_regime" in extra and extra["macro_regime"] is not None:
+        out["macro_regime"] = str(extra["macro_regime"])
+    if "execution_mode" in extra and extra["execution_mode"] is not None:
+        from .intent import ExecutionMode
+
+        raw_mode = extra["execution_mode"]
+        out["execution_mode"] = (
+            raw_mode if isinstance(raw_mode, ExecutionMode) else ExecutionMode(str(raw_mode).strip().lower())
+        )
+    return out
+
+
 async def run_live_daemon(
     *,
     policy: AccountRiskPolicy,
@@ -423,7 +492,7 @@ async def run_live_daemon(
     sandbox: bool = False,
     poll_interval_sec: float = 15.0,
     max_iterations: Optional[int] = None,
-    atr_timeframe: str = "4h",
+    atr_timeframe: Optional[str] = None,
     atr_floor_timeframe: Optional[str] = None,
     atr_floor_mult: Decimal = Decimal("0.65"),
     symbols: Optional[Sequence[str]] = None,
@@ -516,21 +585,15 @@ async def run_live_daemon(
         )
         price_fn = make_live_price_fn(backend)
         scanner_strat = getattr(getattr(strategy_scanner, "config", None), "strategy_name", None)
-        if atr_floor_timeframe is not None:
-            eff_floor_tf: Optional[str] = atr_floor_timeframe
-            eff_floor_mult = atr_floor_mult
-        elif atr_timeframe == "30m" and scanner_strat == "Dual_Mode_Regime_Router":
-            eff_floor_tf = "4h"
-            eff_floor_mult = Decimal("0.35")
-        elif atr_timeframe == "30m":
-            eff_floor_tf = "1h"
-            eff_floor_mult = atr_floor_mult
-        else:
-            eff_floor_tf = None
-            eff_floor_mult = atr_floor_mult
+        eff_atr_tf, eff_floor_tf, eff_floor_mult = _resolve_atr_params(
+            scanner_strat,
+            atr_timeframe=atr_timeframe,
+            atr_floor_timeframe=atr_floor_timeframe,
+            atr_floor_mult=atr_floor_mult,
+        )
         atr_fn = make_live_atr_fn(
             backend,
-            timeframe=atr_timeframe,
+            timeframe=eff_atr_tf,
             floor_timeframe=eff_floor_tf,
             floor_mult=eff_floor_mult,
         )
@@ -614,6 +677,7 @@ async def run_multi_account_daemon(
     router_override: Optional[AccountBackendRouter] = None,
     secret_provider: Optional[SecretProvider] = None,
     ws_enabled: bool = False,
+    macro_events_dynamic: bool = True,
     missing_stop_loss_policy: str = "replace",
     api_error_pause_threshold: int = 5,
     telegram_controller: Optional[Any] = None,
@@ -690,6 +754,54 @@ async def run_multi_account_daemon(
                 await backend.load_markets()
 
             acc_symbols = list(symbols_by_acc.get(acc_id, ()))
+            acc_precision_by_symbol: Dict[str, MarketPrecision] = {}
+            if hasattr(backend, "market_precision") and callable(backend.market_precision):
+                for sym in acc_symbols:
+                    try:
+                        acc_precision_by_symbol[sym] = await backend.market_precision(sym)
+                    except Exception:  # noqa: BLE001
+                        pass
+            acc_bindings = [b for b in bindings if b.account_id == acc_id]
+            active_bindings = [b for b in acc_bindings if b.enabled] or acc_bindings
+            atr_fn_by_symbol: Dict[str, Callable[[str], Any]] = {}
+            for b in active_bindings:
+                if b.symbol in atr_fn_by_symbol:
+                    continue
+                b_tf, b_floor_tf, b_floor_mult = _resolve_atr_params(
+                    b.strategy_name,
+                    atr_timeframe=b.extra.get("atr_timeframe"),
+                    atr_floor_timeframe=b.extra.get("atr_floor_timeframe"),
+                    atr_floor_mult=(
+                        Decimal(str(b.extra["atr_floor_mult"]))
+                        if b.extra.get("atr_floor_mult") is not None
+                        else Decimal("0.65")
+                    ),
+                )
+                atr_fn_by_symbol[b.symbol] = make_live_atr_fn(
+                    backend,
+                    timeframe=b_tf,
+                    floor_timeframe=b_floor_tf,
+                    floor_mult=b_floor_mult,
+                )
+            default_atr_fn = (
+                next(iter(atr_fn_by_symbol.values()))
+                if atr_fn_by_symbol
+                else make_live_atr_fn(backend, timeframe="4h")
+            )
+
+            async def _dispatch_atr_fn(
+                sym: str,
+                _map: Dict[str, Callable[[str], Any]] = atr_fn_by_symbol,
+                _default: Callable[[str], Any] = default_atr_fn,
+            ) -> Decimal:
+                fn = _map.get(sym, _default)
+                res = fn(sym)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res
+
+            acc_price_fn = make_live_price_fn(backend)
+            acc_atr_fn = _dispatch_atr_fn
             private_ws = (
                 PrivateAccountWsBridge(acc_id, backend, acc_symbols)
                 if ws_enabled and acc_symbols
@@ -704,6 +816,9 @@ async def run_multi_account_daemon(
                 policy=acc_policy,
                 store=store,
                 backend=backend,
+                execution_guard=ExecutionGuard(
+                    ExecutionGuardConfig(dynamic_refresh_enabled=bool(macro_events_dynamic))
+                ),
                 config=RunnerConfig(
                     confirm_live=bool(live and confirm_live and not profile.sandbox),
                     ws_enabled=bool(ws_enabled),
@@ -727,6 +842,9 @@ async def run_multi_account_daemon(
                 api_error_breaker=ApiErrorBreaker(threshold=int(api_error_pause_threshold)),
                 client_id_prefix=profile.client_id_prefix,
                 symbols=acc_symbols,
+                price_fn=acc_price_fn,
+                atr_fn=acc_atr_fn,
+                precision_by_symbol=acc_precision_by_symbol or None,
             )
             if health_server is not None:
                 health_server.set_account_status(acc_id, "ok", exchange=profile.exchange)
@@ -746,6 +864,7 @@ async def run_multi_account_daemon(
                 enabled=b.enabled,
                 scan_interval_sec=b.scan_interval_sec,
                 max_capital_quote=b.max_capital_quote,
+                **_scanner_kwargs_from_extra(b.extra),
             )
             scanners.append(StrategyScanner(sc_cfg))
 

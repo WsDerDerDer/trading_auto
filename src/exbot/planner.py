@@ -176,7 +176,7 @@ def _scoped_prefix(default_prefix: str, account_prefix: Optional[str]) -> str:
     if not clean:
         return default_prefix
     role_tag = default_prefix[-2:] if len(default_prefix) >= 2 else default_prefix
-    return f"{clean}{role_tag}"
+    return f"{clean[:6]}{role_tag}"
 
 
 def _build_sl_order(

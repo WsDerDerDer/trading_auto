@@ -250,6 +250,9 @@ class RiskGuard:
             )
         risk_qty = effective_risk_budget / (stop_distance * contract_size)
         effective_max_notional = intent.max_notional_quote
+        if ctx.equity_quote is not None:
+            equity_notional_cap = max(ZERO, ctx.equity_quote) * eff_leverage
+            effective_max_notional = min(effective_max_notional, equity_notional_cap)
         if ctx.available_margin_quote is not None:
             margin_notional_cap = max(ZERO, ctx.available_margin_quote) * eff_leverage
             effective_max_notional = min(effective_max_notional, margin_notional_cap)

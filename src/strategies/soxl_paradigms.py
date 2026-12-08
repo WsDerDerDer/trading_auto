@@ -1139,6 +1139,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
     atr_sl_mult: Decimal = Decimal("2.20")
     tp1_frac_trend: Decimal = Decimal("0.30")
     enable_trend_bo: bool = True
+    enable_bo30_long: bool = False
     bo_channel_bars: int = 32
 
     def __init__(
@@ -1150,10 +1151,11 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         eval_end_decision_ts: Optional[int] = None,
         pessimistic_sl_first: bool = False,
         risk_budget: RiskBudget = SMALL_CAP_AGGRESSIVE_BUDGET,
-        cooldown_bars: int = 6,
+        cooldown_bars: int = 9,
         atr_sl_mult: Decimal = Decimal("2.20"),
         tp1_frac: Decimal = Decimal("0.30"),
         enable_trend_bo: bool = True,
+        enable_bo30_long: bool = False,
         bo_channel_bars: int = 32,
         enable_range_fade: bool = False,
         enable_enhanced_factors: bool = False,
@@ -1175,6 +1177,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         self.atr_sl_mult = atr_sl_mult
         self.tp1_frac_trend = tp1_frac
         self.enable_trend_bo = enable_trend_bo
+        self.enable_bo30_long = enable_bo30_long
         self.bo_channel_bars = int(bo_channel_bars)
         self.enable_range_fade = enable_range_fade
         self.enable_enhanced_factors = enable_enhanced_factors
@@ -1281,15 +1284,14 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         )
 
         # 3-State Market Mode: range | chop_defensive | trend
+        is_chop = bw_pct4 is not None and bw_pct4 >= 80.0 and (adx4 is None or adx4 < 23.0)
         is_range_regime = (
-            adx4 is not None
+            not is_chop
+            and adx4 is not None
             and adx4 < 24.0
-            and (bw_pct4 is None or bw_pct4 < 75.0)
             and ema_spread_atr_4 < 1.2
         )
-        is_chop = bw_pct4 is not None and bw_pct4 >= 80.0 and (adx4 is None or adx4 < 23.0)
-        self._regime_state = "range" if is_range_regime else ("chop_defensive" if is_chop else "trend")
-        chop_cap = Decimal("1.50") if is_chop else None
+        self._regime_state = "chop_defensive" if is_chop else ("range" if is_range_regime else "trend")
 
         if is_chop:
             return None
@@ -1338,9 +1340,8 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             tp2_f = vah if (vah and vah > tp1_f) else (close_f + 2.4 * risk_f)
 
                             target_lev: Optional[Decimal] = Decimal("1.85")
-                            for cap in (macro_long_cap, chop_cap):
-                                if cap is not None:
-                                    target_lev = min(target_lev, cap)
+                            if macro_long_cap is not None:
+                                target_lev = min(target_lev, macro_long_cap)
 
                             sizing = compute_dynamic_sizing(
                                 side=Side.BUY,
@@ -1363,7 +1364,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                                     tp1_frac=Decimal("0.5"),
                                     sizing=sizing,
                                     equity_before=eq,
-                                    meta={"regime": self._regime_state, "sr_score": sup_zone.score},
+                                    meta={
+                                        "regime": self._regime_state,
+                                        "sr_score": sup_zone.score,
+                                        "trail_act_atr_mult": "1.5",
+                                        "trail_dist_atr_mult": "2.2",
+                                    },
                                 )
 
             if allow_short:
@@ -1406,9 +1412,8 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             tp2_f = val if (val and val < tp1_f) else (close_f - 2.4 * risk_f)
 
                             target_lev = Decimal("1.85")
-                            for cap in (macro_short_cap, chop_cap):
-                                if cap is not None:
-                                    target_lev = min(target_lev, cap)
+                            if macro_short_cap is not None:
+                                target_lev = min(target_lev, macro_short_cap)
 
                             sizing = compute_dynamic_sizing(
                                 side=Side.SELL,
@@ -1431,7 +1436,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                                     tp1_frac=Decimal("0.5"),
                                     sizing=sizing,
                                     equity_before=eq,
-                                    meta={"regime": self._regime_state, "sr_score": res_zone.score},
+                                    meta={
+                                        "regime": self._regime_state,
+                                        "sr_score": res_zone.score,
+                                        "trail_act_atr_mult": "1.5",
+                                        "trail_dist_atr_mult": "2.2",
+                                    },
                                 )
             return None
 
@@ -1512,10 +1522,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                         if strong_wick:
                             score += 0.25
 
-                    target_lev: Optional[Decimal] = None
-                    for cap in (macro_short_cap, chop_cap):
-                        if cap is not None:
-                            target_lev = cap if target_lev is None else min(target_lev, cap)
+                    target_lev: Optional[Decimal] = macro_short_cap
 
                     hard_sl = _q(bar.close + sl_m * atr_dec, tick)
                     risk_f = float(hard_sl - bar.close)
@@ -1542,7 +1549,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             tp1_frac=self.tp1_frac_trend,
                             sizing=sizing,
                             equity_before=eq,
-                            meta={"regime": self._regime_state, "sr_score": zone.score},
+                            meta={
+                                "regime": self._regime_state,
+                                "sr_score": zone.score,
+                                "trail_act_atr_mult": "1.5",
+                                "trail_dist_atr_mult": "2.2",
+                            },
                         )
 
         # Long S/R-Flip Pullback
@@ -1603,10 +1615,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                         if strong_wick:
                             score += 0.25
 
-                    target_lev = None
-                    for cap in (macro_long_cap, chop_cap):
-                        if cap is not None:
-                            target_lev = cap if target_lev is None else min(target_lev, cap)
+                    target_lev = macro_long_cap
 
                     hard_sl = _q(bar.close - sl_m * atr_dec, tick)
                     risk_f = float(bar.close - hard_sl)
@@ -1633,7 +1642,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                             tp1_frac=self.tp1_frac_trend,
                             sizing=sizing,
                             equity_before=eq,
-                            meta={"regime": self._regime_state, "sr_score": zone.score},
+                            meta={
+                                "regime": self._regime_state,
+                                "sr_score": zone.score,
+                                "trail_act_atr_mult": "1.5",
+                                "trail_dist_atr_mult": "2.2",
+                            },
                         )
 
         # --- TREND MODE FALLBACK: 30m Channel Breakout (when no S/R-Flip triggered) ---
@@ -1651,7 +1665,8 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
             chan_lo = min(b.low for b in prior_bo)
             bo_side: Optional[Side] = None
             if (
-                allow_long
+                self.enable_bo30_long
+                and allow_long
                 and e20_30 > e50_30
                 and e20_1 > e50_1
                 and ((e20_4 is not None and e50_4 is not None and e20_4 > e50_4) or macd4_hist > 0)
@@ -1701,10 +1716,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                     score += 0.30
                     reasons.append("volume_expansion")
 
-                target_lev = None
-                for cap in (bo_cap, chop_cap):
-                    if cap is not None:
-                        target_lev = cap if target_lev is None else min(target_lev, cap)
+                target_lev = bo_cap
 
                 if bo_side is Side.BUY:
                     hard_sl = _q(bar.close - sl_m * atr_dec, tick)
@@ -1738,7 +1750,12 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                         tp1_frac=self.tp1_frac_trend,
                         sizing=sizing,
                         equity_before=eq,
-                        meta={"regime": self._regime_state, "engine": "trend_bo30"},
+                        meta={
+                            "regime": self._regime_state,
+                            "engine": "trend_bo30",
+                            "trail_act_atr_mult": "1.5",
+                            "trail_dist_atr_mult": "2.2",
+                        },
                     )
 
         return None

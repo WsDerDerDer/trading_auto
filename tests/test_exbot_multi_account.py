@@ -962,3 +962,157 @@ def test_deploy_service_and_ci_workflow_fixes() -> None:
     ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "- main" in ci_text
     assert "- master" in ci_text
+
+
+def test_live_resolve_atr_params_and_binding_extra_forwarding() -> None:
+    from exbot.live import _resolve_atr_params, _scanner_kwargs_from_extra
+
+    assert _resolve_atr_params("Dual_Mode_Regime_Router") == ("30m", "4h", Decimal("0.35"))
+    assert _resolve_atr_params("TrackC_SnapbackRev_30m") == ("30m", "1h", Decimal("0.65"))
+    assert _resolve_atr_params("Regime_Breakout_OI_Trend") == ("1h", None, Decimal("0.65"))
+    assert _resolve_atr_params(None) == ("4h", None, Decimal("0.65"))
+
+    from exbot.intent import ExecutionMode
+    from exbot.planner import _scoped_prefix
+
+    assert _scoped_prefix("extr", "abcdefgh") == "abcdeftr"
+    kw = _scanner_kwargs_from_extra(
+        {
+            "trailing_atr_mult": "2.2",
+            "trailing_activation_atr_mult": "1.5",
+            "cooldown_bars": 9,
+            "enable_derivatives": "false",
+            "execution_mode": "bracket",
+            "macro_regime": "risk_off_broad",
+            "unknown_key": "ignored",
+        }
+    )
+    assert kw == {
+        "trailing_atr_mult": Decimal("2.2"),
+        "trailing_activation_atr_mult": Decimal("1.5"),
+        "cooldown_bars": 9,
+        "enable_derivatives": False,
+        "execution_mode": ExecutionMode.BRACKET,
+        "macro_regime": "risk_off_broad",
+    }
+
+
+@pytest.mark.asyncio
+async def test_supervisor_step_account_advances_trailing_stop_with_prefix_and_isolation(
+    tmp_path: Path,
+) -> None:
+    from exbot.account_context import AccountContext
+    from exbot.intent import ExecutionMode, IntentStatus, TradeDirection, TradeIntent
+    from exbot.risk import AccountRiskPolicy, PortfolioRiskGuard, PortfolioRiskPolicy
+    from exbot.runner import ExecutionRunner, RunnerConfig
+    from exbot.store import IntentStore
+    from exbot.supervisor import MultiAccountSupervisor
+    from exbot.runner import DryRunBackend
+    from exexec.models import MarginMode, MarketPrecision
+
+    store = IntentStore(tmp_path / "sup_trail.sqlite")
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("20"),
+        max_daily_loss_quote=Decimal("50"),
+        max_open_positions=2,
+        max_leverage=Decimal("2.5"),
+        allow_live=False,
+    )
+    prec = MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    )
+
+    backend_a = DryRunBackend(fill_entries_immediately=True)
+    backend_b = DryRunBackend(fill_entries_immediately=True)
+    runner_a = ExecutionRunner(
+        policy=policy,
+        store=store,
+        backend=backend_a,
+        config=RunnerConfig(confirm_live=False),
+        account_id="acc_a",
+        client_id_prefix="acca",
+    )
+    runner_b = ExecutionRunner(
+        policy=policy,
+        store=store,
+        backend=backend_b,
+        config=RunnerConfig(confirm_live=False),
+        account_id="acc_b",
+        client_id_prefix="accb",
+    )
+
+    # Submit an ACTIVE position on acc_a and acc_b
+    for runner, acc_id, iid in ((runner_a, "acc_a", "i-trail-a"), (runner_b, "acc_b", "i-trail-b")):
+        intent = TradeIntent(
+            intent_id=iid,
+            exchange="binance",
+            symbol="SOXL/USDT:USDT",
+            market_type=MarginMode.CROSS,
+            direction=TradeDirection.LONG,
+            execution_mode=ExecutionMode.BRACKET,
+            entry_price=Decimal("20.00"),
+            stop_loss=Decimal("18.00"),
+            risk_budget_quote=Decimal("10"),
+            max_notional_quote=Decimal("100"),
+            leverage=Decimal("2.0"),
+            trailing_atr_mult=Decimal("2.2"),
+            trailing_activation_atr_mult=Decimal("1.5"),
+            dry_run=True,
+            account_id=acc_id,
+        )
+        rec = await runner.submit_intent(
+            intent,
+            precision=prec,
+            reference_price=Decimal("20.00"),
+            equity_quote=Decimal("100"),
+        )
+        assert rec.status == IntentStatus.ACTIVE
+
+    old_sl_a = store.get_intent("i-trail-a").stop_order_id
+    old_sl_b = store.get_intent("i-trail-b").stop_order_id
+
+    # Price moved up to 24.00 with ATR=1.00 -> profit 4.0 >= 1.5*1.0 -> new SL = 24.0 - 2.2 = 21.80 > 18.00
+    ctx_a = AccountContext(
+        account_id="acc_a",
+        exchange="binance",
+        environment="sandbox",
+        runner=runner_a,
+        client_id_prefix="acca",
+        symbols=["SOXL/USDT:USDT"],
+        price_fn=lambda _sym: Decimal("24.00"),
+        atr_fn=lambda _sym: Decimal("1.00"),
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+    )
+    ctx_b = AccountContext(
+        account_id="acc_b",
+        exchange="binance",
+        environment="sandbox",
+        runner=runner_b,
+        client_id_prefix="accb",
+        symbols=["SOXL/USDT:USDT"],
+        price_fn=lambda _sym: Decimal("20.00"),
+        atr_fn=lambda _sym: Decimal("1.00"),
+        precision_by_symbol={"SOXL/USDT:USDT": prec},
+    )
+    sup = MultiAccountSupervisor(
+        contexts={"acc_a": ctx_a, "acc_b": ctx_b},
+        store=store,
+        portfolio_risk_guard=PortfolioRiskGuard(PortfolioRiskPolicy()),
+    )
+
+    summary_a = await sup.step_account("acc_a", now_ms=1_796_611_200_000)
+    assert summary_a.errors == ()
+
+    rec_a = store.get_intent("i-trail-a")
+    rec_b = store.get_intent("i-trail-b")
+    assert rec_a.stop_order_id != old_sl_a
+    # acc_b must remain completely untouched by acc_a's step
+    assert rec_b.stop_order_id == old_sl_b
+
+    # Verify new trailing SL order carries acc_a's client_id_prefix ("accatr...")
+    new_sl_order = await backend_a.fetch_order(rec_a.stop_order_id, "SOXL/USDT:USDT")
+    assert new_sl_order.stop_price == Decimal("21.80")
+    assert new_sl_order.client_id is not None and new_sl_order.client_id.startswith("accatr")

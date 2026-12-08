@@ -60,6 +60,7 @@ from .planner import (
     PlannedOrder,
     _build_sl_order,
     _build_tp_orders,
+    _scoped_prefix,
     _stop_limit_price,
     build_execution_plan,
     default_precision_for_symbol,
@@ -2690,7 +2691,7 @@ class ExecutionRunner:
             + 1
         )
         trail_client_id = make_client_id(
-            "extr",
+            _scoped_prefix("extr", self.client_id_prefix),
             rec.intent.symbol,
             trail_seq,
             extra=intent_id[:6],
@@ -4788,8 +4789,8 @@ class ExecutionRunner:
         price_cache: Dict[str, Tuple[Optional[Decimal], Optional[str]]] = {}
         atr_cache: Dict[str, Tuple[Optional[Decimal], Optional[str]]] = {}
         trail_errors: List[Dict[str, Any]] = []
-
-        for rec in self.store.list_non_terminal_intents():
+        non_terminal = self.store.list_non_terminal_intents(account_id=self.account_id)
+        for rec in non_terminal:
             if isinstance(self.backend, DryRunBackend) and not rec.dry_run:
                 continue
             if rec.status != IntentStatus.ACTIVE or not rec.stop_order_id:

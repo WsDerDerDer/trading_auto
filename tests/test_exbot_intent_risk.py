@@ -404,3 +404,52 @@ def test_cli_load_policy_parses_max_single_risk_pct(tmp_path) -> None:
     assert policy.max_leverage == Decimal("2.3")
     assert policy.effective_single_risk_quote(Decimal("100")) == Decimal("15.00")
     assert policy.effective_single_risk_quote(Decimal("500")) == Decimal("75.00")
+
+
+def test_us_open_leverage_cap_enforces_equity_quote_cap_when_quota_below_balance() -> None:
+    # 2026-11-16 14:35:00 UTC = 09:35:00 EST (US market open -> 1.0x leverage cap)
+    us_open_ms = 1_794_839_700_000
+    policy = AccountRiskPolicy(
+        max_single_risk_quote=Decimal("20"),
+        max_daily_loss_quote=Decimal("50"),
+        max_open_positions=2,
+        max_leverage=Decimal("2.5"),
+        allow_live=False,
+    )
+    from exbot.guards import ExecutionGuard
+    guard = RiskGuard(policy, execution_guard=ExecutionGuard())
+    intent = TradeIntent(
+        intent_id="us-open-quota-cap",
+        exchange="binance",
+        symbol="SOXL/USDT:USDT",
+        market_type=MarginMode.CROSS,
+        direction=TradeDirection.LONG,
+        execution_mode=ExecutionMode.BRACKET,
+        entry_price=Decimal("20.00"),
+        stop_loss=Decimal("18.00"),
+        risk_budget_quote=Decimal("15"),
+        max_notional_quote=Decimal("230"),  # pre-cap 2.3x on 100U quota
+        leverage=Decimal("2.3"),
+        dry_run=True,
+    )
+    from exbot.risk import RiskCheckContext
+    ctx = RiskCheckContext(
+        reference_price=Decimal("20.00"),
+        market_precision=MarketPrecision(
+            amount_step=Decimal("0.01"),
+            price_tick=Decimal("0.01"),
+            min_notional=Decimal("5"),
+            min_amount=Decimal("0.01"),
+        ),
+        open_positions_count=0,
+        daily_realized_pnl=Decimal("0"),
+        available_margin_quote=Decimal("500"),  # account balance > 100U strategy quota
+        equity_quote=Decimal("100"),
+        ts_ms=us_open_ms,
+    )
+    res = guard.validate(intent, ctx)
+    assert res.approved is True
+    assert res.us_open_capped is True
+    assert res.effective_leverage == Decimal("1.0")
+    assert res.estimated_notional is not None
+    assert res.estimated_notional <= Decimal("100")

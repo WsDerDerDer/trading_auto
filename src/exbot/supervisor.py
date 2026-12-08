@@ -17,7 +17,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -403,9 +403,14 @@ class MultiAccountSupervisor:
                     reconciled_intents=0,
                     closed_intents=0,
                 )
+            eff_precision = (
+                precision_by_symbol
+                if precision_by_symbol is not None
+                else ctx.precision_by_symbol
+            )
             try:
                 summary = await ctx.runner.reconcile_all(
-                    precision_by_symbol=precision_by_symbol,
+                    precision_by_symbol=eff_precision,
                     default_precision=default_precision,
                     symbols=ctx.symbols or None,
                     ts_ms=ts,
@@ -423,6 +428,37 @@ class MultiAccountSupervisor:
                     errors=({"account_id": account_id, "stage": "reconcile_all", "error": str(exc)},),
                 )
 
+            if ctx.atr_fn is not None and not ctx.paused and not ctx.runner.paused:
+                try:
+                    trail_errors = await ctx.runner._evaluate_trailing_stops(
+                        ts,
+                        precision_by_symbol=eff_precision,
+                        default_precision=default_precision,
+                        price_fn=ctx.price_fn,
+                        atr_fn=ctx.atr_fn,
+                    )
+                    if trail_errors:
+                        first_err = str(trail_errors[0].get("error", "trailing_stop_error"))
+                        if ctx.api_error_breaker.record_error("trailing_stop", first_err):
+                            ctx.pause(reason=f"api_error_breaker:{first_err}")
+                        summary = replace(
+                            summary,
+                            errors=summary.errors + tuple(trail_errors),
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    if ctx.api_error_breaker.record_error("trailing_stop", str(exc)):
+                        ctx.pause(reason=f"api_error_breaker:{exc}")
+                    logger.warning(
+                        "账号 %s 追踪止损推进异常: %s",
+                        acc_id_safe(account_id),
+                        exc,
+                    )
+                    summary = replace(
+                        summary,
+                        errors=summary.errors
+                        + ({"account_id": account_id, "stage": "trailing_stop", "error": str(exc)},),
+                    )
+
             for scanner in self._scanners_by_account.get(ctx.account_id, ()):
                 if not scanner.enabled or ctx.paused or ctx.runner.paused:
                     continue
@@ -430,7 +466,7 @@ class MultiAccountSupervisor:
                     await scanner.scan_and_submit(
                         ctx.runner,
                         now_ms=ts,
-                        precision_by_symbol=precision_by_symbol,
+                        precision_by_symbol=eff_precision,
                         default_precision=default_precision,
                     )
                 except Exception as exc:  # noqa: BLE001

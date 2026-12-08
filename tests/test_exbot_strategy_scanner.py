@@ -1217,8 +1217,14 @@ async def test_scanner_enforces_cooldown_bars_from_store_closed_positions(
     res_cool = await scanner.scan_and_submit(runner, now_ms=now_ms)
     assert res_cool.status == "no_signal"
 
-    # Advance time past cooldown (6 bars >= 6 bars) -> submitted
-    later_now_ms = now_ms + 4 * tf_ms
+    # At 6 bars (< cooldown_bars=9) -> still blocked
+    mid_now_ms = now_ms + 4 * tf_ms
+    end_ms_ref[0] = mid_now_ms
+    res_mid = await scanner.scan_and_submit(runner, now_ms=mid_now_ms)
+    assert res_mid.status == "no_signal"
+
+    # Advance time past cooldown (9 bars >= 9 bars) -> submitted
+    later_now_ms = now_ms + 7 * tf_ms
     end_ms_ref[0] = later_now_ms
     res_ok = await scanner.scan_and_submit(runner, now_ms=later_now_ms)
     assert res_ok.status == "submitted"
@@ -1468,3 +1474,35 @@ async def test_scanner_forwards_dmrr_optimized_overrides(
     assert inst.atr_sl_mult == Decimal("2.00")
     assert inst.enable_enhanced_factors is True
     assert inst.risk_budget.smooth_leverage is True
+
+
+def test_dmrr_defaults_and_signal_snapshot_checklist() -> None:
+    from strategies.soxl_data import CausalMarketFeed
+    from strategies.soxl_paradigms import Dual_Mode_Regime_Router
+
+    now_ms = 1_796_611_200_000
+    bars_by_tf = {
+        tf: bars_from_ohlcv_rows(
+            _make_ohlcv(tf=tf, count=100, end_closed_ms=now_ms),
+            symbol="SOXL/USDT:USDT",
+            timeframe=tf,
+            now_ms=now_ms,
+        )
+        for tf in ("30m", "1h", "4h")
+    }
+    feed = CausalMarketFeed(bars_by_tf=bars_by_tf, enable_derivatives=False, enable_funding=False)
+    strat = Dual_Mode_Regime_Router(feed)
+    assert strat.cooldown_bars == 9
+    assert strat.enable_bo30_long is False
+
+    scanner = StrategyScanner(
+        StrategyScannerConfig(strategy_name="Dual_Mode_Regime_Router", symbol="SOXL/USDT:USDT")
+    )
+    latest_bar = bars_by_tf["30m"][-1]
+    snap = feed.snapshot_for_bar(latest_bar, "30m")
+    sig = scanner._compute_signal_snapshot(latest_bar, snap)
+    assert len(sig["long_conditions"]) == 6
+    assert len(sig["short_conditions"]) == 6
+    assert sig["long_score"][1] == 6
+    assert sig["short_score"][1] == 6
+    assert "regime" in sig["metrics"]

@@ -797,7 +797,140 @@ class StrategyScanner:
             )
             return payload
 
-        # Generic fallback for Dual_Mode_Regime_Router / other strategies
+        if self.config.strategy_name == "Dual_Mode_Regime_Router":
+            t30 = snap.technicals("30m", groups=["trend", "momentum", "volatility", "volume"]) or {}
+            t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume"]) or {}
+            t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
+            tr30 = t30.get("trend") or {}
+            mom30 = t30.get("momentum") or {}
+            vol30 = t30.get("volatility") or {}
+            tr1 = t1.get("trend") or {}
+            mom1 = t1.get("momentum") or {}
+            tr4 = t4.get("trend") or {}
+            mom4 = t4.get("momentum") or {}
+            vol4 = t4.get("volatility") or {}
+
+            e20_30, e50_30 = tr30.get("ema20"), tr30.get("ema50")
+            rsi30 = mom30.get("rsi14")
+            atr30 = vol30.get("atr14")
+            vol_ratio = ((t30.get("volume") or {}).get("vol20") or {}).get("ratio")
+            e20_1, e50_1 = tr1.get("ema20"), tr1.get("ema50")
+            macd1_hist = (mom1.get("macd") or {}).get("hist")
+            e20_4, e50_4 = tr4.get("ema20"), tr4.get("ema50")
+            adx4_d = tr4.get("adx14") or {}
+            adx4 = adx4_d.get("adx")
+            dip4 = adx4_d.get("di_plus")
+            dim4 = adx4_d.get("di_minus")
+            rsi4 = mom4.get("rsi14")
+            macd4_hist = (mom4.get("macd") or {}).get("hist")
+            atr4 = vol4.get("atr14")
+            bw_pct4 = vol4.get("bandwidth_pctile")
+
+            spread_atr = (
+                abs(e20_4 - e50_4) / atr4
+                if (e20_4 is not None and e50_4 is not None and atr4 and atr4 > 0)
+                else 0.0
+            )
+            is_chop = bw_pct4 is not None and bw_pct4 >= 80.0 and (adx4 is None or adx4 < 23.0)
+            is_range = (not is_chop) and adx4 is not None and adx4 < 24.0 and spread_atr < 1.2
+            is_trend = (not is_chop) and (not is_range)
+            regime_txt = "高波震荡(观望)" if is_chop else ("震荡态(观望)" if is_range else "趋势态")
+
+            strong_bear_macro = bool(
+                e20_4 is not None and e50_4 is not None and e20_4 < e50_4
+                and adx4 is not None and adx4 >= 26.0
+                and dim4 is not None and dip4 is not None and dim4 > dip4
+            )
+            strong_bull_macro = bool(
+                e20_4 is not None and e50_4 is not None and e20_4 > e50_4
+                and adx4 is not None and adx4 >= 26.0
+                and dip4 is not None and dim4 is not None and dip4 > dim4
+            )
+
+            eff_atr = (
+                max(float(atr30), 0.35 * float(atr4))
+                if (atr30 is not None and atr30 > 0 and atr4 is not None and atr4 > 0)
+                else (float(atr30) if (atr30 is not None and atr30 > 0) else None)
+            )
+            sl_mult_f = float(self.config.atr_sl_mult) if self.config.atr_sl_mult is not None else 2.2
+            stop_width_pct = (
+                (sl_mult_f * eff_atr / close_px * 100.0)
+                if (eff_atr is not None and close_px > 0)
+                else None
+            )
+            stop_width_ok = stop_width_pct is not None and stop_width_pct <= 8.5
+            body = abs(close_px - open_px)
+            body_ok = atr30 is not None and atr30 > 0 and body <= 2.6 * float(atr30)
+
+            bars30 = snap.bars("30m", limit=34)
+            chan_lo = float(min(b.low for b in bars30[-33:-1])) if len(bars30) >= 33 else None
+
+            payload["metrics"] = {
+                "30m": {"ema20": e20_30, "ema50": e50_30, "rsi14": rsi30, "atr14": atr30, "vol_ratio": vol_ratio},
+                "1h": {"ema20": e20_1, "ema50": e50_1, "macd_hist": macd1_hist},
+                "4h": {"ema20": e20_4, "ema50": e50_4, "adx14": adx4, "rsi14": rsi4, "macd_hist": macd4_hist, "atr14": atr4, "bw_pct": bw_pct4},
+                "eff_atr": eff_atr,
+                "regime": regime_txt,
+            }
+
+            long_bear_ok = (not strong_bear_macro) or (
+                (rsi4 is not None and rsi4 <= 36.0)
+                or (e20_1 is not None and e50_1 is not None and e20_1 > e50_1)
+            )
+            long_conds = [
+                {"label": "时段过滤", "met": not blocked, "current": session_label, "target": "非周末/非盘后"},
+                {"label": "4h 趋势态", "met": is_trend, "current": f"ADX={self._fmt_num(adx4, 1)} 距={spread_atr:.2f}ATR", "target": "非chop且ADX>=24或距>=1.2"},
+                {"label": "止损宽度<=8.5%", "met": stop_width_ok, "current": f"{stop_width_pct:.2f}%" if stop_width_pct is not None else "-", "target": f"{sl_mult_f:.2f}*eff_atr/close <= 8.5%"},
+                {"label": "K线实体<=2.6ATR", "met": body_ok, "current": self._fmt_num(body), "target": f"<= {self._fmt_num(2.6 * atr30 if atr30 else None)}"},
+                {"label": "4h 多头动量与逆势门控", "met": bool(macd4_hist is not None and macd4_hist > 0 and rsi4 is not None and rsi4 < 59.0 and long_bear_ok), "current": f"MACD={self._fmt_num(macd4_hist, 3)} RSI={self._fmt_num(rsi4, 1)}", "target": "MACD>0 & RSI<59 & 非强空"},
+                {"label": "30m 收阳反弹(需叠加S/R位)", "met": close_px > open_px, "current": f"${close_px:.2f} vs ${open_px:.2f}", "target": "close > open (S/R-Flip)"},
+            ]
+            bear_4h_ok = bool(
+                (e20_4 is not None and e50_4 is not None and e20_4 < e50_4)
+                or (macd4_hist is not None and macd4_hist < 0)
+            )
+            short_sr_macro_ok = bool(
+                macd4_hist is not None and macd4_hist < 0
+                and rsi4 is not None and rsi4 > 39.0
+                and ((not strong_bull_macro) or rsi4 >= 64.0)
+            )
+            short_bo_macro_ok = bool(bear_4h_ok and rsi4 is not None and rsi4 > 35.0)
+            short_bo_ok = (
+                is_trend
+                and short_bo_macro_ok
+                and chan_lo is not None
+                and close_px < chan_lo
+                and close_px < open_px
+                and (vol_ratio or 1.0) >= 1.15
+                and e20_30 is not None and e50_30 is not None and e20_30 < e50_30
+                and e20_1 is not None and e50_1 is not None and e20_1 < e50_1
+            )
+            short_conds = [
+                {"label": "时段过滤", "met": not blocked, "current": session_label, "target": "非周末/非盘后"},
+                {"label": "4h 趋势态", "met": is_trend, "current": f"ADX={self._fmt_num(adx4, 1)} 距={spread_atr:.2f}ATR", "target": "非chop且ADX>=24或距>=1.2"},
+                {"label": "止损宽度<=8.5%", "met": stop_width_ok, "current": f"{stop_width_pct:.2f}%" if stop_width_pct is not None else "-", "target": f"{sl_mult_f:.2f}*eff_atr/close <= 8.5%"},
+                {"label": "K线实体<=2.6ATR", "met": body_ok, "current": self._fmt_num(body), "target": f"<= {self._fmt_num(2.6 * atr30 if atr30 else None)}"},
+                {"label": "4h 空头动量(SR/bo30)", "met": bool(short_sr_macro_ok or short_bo_macro_ok), "current": f"MACD={self._fmt_num(macd4_hist, 3)} RSI={self._fmt_num(rsi4, 1)}", "target": "SR:MACD<0&RSI>39 | bo30:空&RSI>35"},
+                {"label": "30m 收阴或bo30破位", "met": bool(close_px < open_px or short_bo_ok), "current": f"${close_px:.2f} (bo30<{self._fmt_num(chan_lo)})", "target": "S/R-Flip收阴 或 bo30空头破位"},
+            ]
+            l_met = sum(1 for c in long_conds if c["met"])
+            s_met = sum(1 for c in short_conds if c["met"])
+            payload["long_conditions"] = long_conds
+            payload["short_conditions"] = short_conds
+            payload["long_score"] = (l_met, len(long_conds))
+            payload["short_score"] = (s_met, len(short_conds))
+            payload["notes"].append(f"4h 状态: {regime_txt} (均线距={spread_atr:.2f}ATR)")
+            if strong_bear_macro:
+                payload["notes"].append("宏观约束: 4h 强空头(ADX>=26), 限制逆势做多")
+            elif strong_bull_macro:
+                payload["notes"].append("宏观约束: 4h 强多头(ADX>=26), 限制逆势做空")
+            sess_tag = "⏸️时段过滤" if blocked else "🟢时段可交易"
+            payload["summary_line"] = (
+                f"${close_px:.2f} | {regime_txt} | {sess_tag} | 多 {l_met}/{len(long_conds)} · 空 {s_met}/{len(short_conds)}"
+            )
+            return payload
+
+        # Generic fallback for other strategies
         t_exec = snap.technicals(self.exec_timeframe, groups=["trend", "momentum", "volatility", "volume"]) or {}
         t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
         tr4 = t4.get("trend") or {}

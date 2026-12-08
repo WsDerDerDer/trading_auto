@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .risk import RiskGuard
 from .runner import ExecutionRunner
@@ -80,6 +80,9 @@ class AccountContext:
     api_error_breaker: ApiErrorBreaker = field(default_factory=ApiErrorBreaker)
     client_id_prefix: str = ""
     symbols: List[str] = field(default_factory=list)
+    price_fn: Optional[Callable[[str], Any]] = None
+    atr_fn: Optional[Callable[[str], Any]] = None
+    precision_by_symbol: Optional[Mapping[str, Any]] = None
 
     def __post_init__(self) -> None:
         acc_id = str(self.account_id or "").strip()
