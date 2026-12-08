@@ -1621,45 +1621,71 @@ class TelegramBotController:
                 f"- {ch.get('bars', 20)}h 通道: [{float(ch['lo']):.2f}, {float(ch['hi']):.2f}]"
             )
         if m30:
+            p30: List[str] = []
             e20_30 = m30.get("ema20")
+            e50_30 = m30.get("ema50")
             rsi30 = m30.get("rsi14")
+            atr30 = m30.get("atr14")
+            vr30 = m30.get("vol_ratio")
             bbz30 = m30.get("bbz")
             kcz30 = m30.get("kcz")
             lo24 = m30.get("prev_lo24")
-            lines.append(
-                "- 30m 指标: "
-                f"EMA20={f'{e20_30:.2f}' if e20_30 is not None else '-'} | "
-                f"RSI={f'{rsi30:.1f}' if rsi30 is not None else '-'} | "
-                f"bbz={f'{bbz30:.2f}' if bbz30 is not None else '-'} | "
-                f"kcz={f'{kcz30:.2f}' if kcz30 is not None else '-'} | "
-                f"前24低={f'${lo24:.2f}' if lo24 is not None else '-'}"
-            )
+            if e20_30 is not None and e50_30 is not None:
+                p30.append(f"EMA20={e20_30:.2f} / EMA50={e50_30:.2f}")
+            elif e20_30 is not None:
+                p30.append(f"EMA20={e20_30:.2f}")
+            if rsi30 is not None:
+                p30.append(f"RSI={rsi30:.1f}")
+            if atr30 is not None:
+                p30.append(f"ATR={atr30:.3f}")
+            if vr30 is not None:
+                p30.append(f"量比={vr30:.2f}x")
+            if bbz30 is not None:
+                p30.append(f"bbz={bbz30:.2f}")
+            if kcz30 is not None:
+                p30.append(f"kcz={kcz30:.2f}")
+            if lo24 is not None:
+                p30.append(f"前24低=${lo24:.2f}")
+            if p30:
+                lines.append("- 30m 指标: " + " | ".join(p30))
         if m1:
             e20 = m1.get("ema20")
             e50 = m1.get("ema50")
             adx = m1.get("adx14")
             rsi = m1.get("rsi14")
             vr = m1.get("vol_ratio")
-            lines.append(
-                "- 1h 指标: "
+            macd1 = m1.get("macd_hist")
+            p1: List[str] = [
                 f"EMA20={f'{e20:.2f}' if e20 is not None else '-'} / "
-                f"EMA50={f'{e50:.2f}' if e50 is not None else '-'} | "
-                f"ADX={f'{adx:.1f}' if adx is not None else '-'} | "
-                f"RSI={f'{rsi:.1f}' if rsi is not None else '-'} | "
-                f"量比={f'{vr:.2f}x' if vr is not None else '-'}"
-            )
+                f"EMA50={f'{e50:.2f}' if e50 is not None else '-'}"
+            ]
+            if adx is not None:
+                p1.append(f"ADX={adx:.1f}")
+            if rsi is not None:
+                p1.append(f"RSI={rsi:.1f}")
+            if vr is not None:
+                p1.append(f"量比={vr:.2f}x")
+            if macd1 is not None:
+                p1.append(f"MACD={macd1:.3f}")
+            lines.append("- 1h 指标: " + " | ".join(p1))
         if m4:
             e20_4 = m4.get("ema20")
             e50_4 = m4.get("ema50")
+            adx4 = m4.get("adx14")
             rsi4 = m4.get("rsi14")
             macd4 = m4.get("macd_hist")
-            lines.append(
-                "- 4h 指标: "
+            bw4 = m4.get("bw_pct")
+            p4: List[str] = [
                 f"EMA20={f'{e20_4:.2f}' if e20_4 is not None else '-'} / "
-                f"EMA50={f'{e50_4:.2f}' if e50_4 is not None else '-'} | "
-                f"RSI={f'{rsi4:.1f}' if rsi4 is not None else '-'} | "
-                f"MACD={f'{macd4:.3f}' if macd4 is not None else '-'}"
-            )
+                f"EMA50={f'{e50_4:.2f}' if e50_4 is not None else '-'}"
+            ]
+            if adx4 is not None:
+                p4.append(f"ADX={adx4:.1f}")
+            p4.append(f"RSI={f'{rsi4:.1f}' if rsi4 is not None else '-'}")
+            p4.append(f"MACD={f'{macd4:.3f}' if macd4 is not None else '-'}")
+            if bw4 is not None:
+                p4.append(f"带宽={bw4:.0f}%")
+            lines.append("- 4h 指标: " + " | ".join(p4))
 
         long_conds = snap.get("long_conditions") or []
         short_conds = snap.get("short_conditions") or []

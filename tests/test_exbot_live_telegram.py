@@ -1448,3 +1448,37 @@ async def test_telegram_live_positions_unrealized_and_target_pnl(tmp_path: Path)
     assert "当前无实时持仓。" in flat_txt
     assert "累计已实现 🟢 +3.50 USDT" in flat_txt
     store.close()
+
+
+def test_format_signal_snapshot_dmrr_metrics() -> None:
+    snap = {
+        "strategy_name": "Dual_Mode_Regime_Router",
+        "symbol": "SOXL/USDT:USDT",
+        "exec_timeframe": "30m",
+        "bar_time_bj": "2026-12-08 14:00 BJ",
+        "bar_time_utc": "2026-12-08 06:00 UTC",
+        "close": 38.5,
+        "blocked_session": False,
+        "session_label": "正常交易时段",
+        "metrics": {
+            "30m": {"ema20": 38.1, "ema50": 37.5, "rsi14": 54.2, "atr14": 0.45, "vol_ratio": 1.25},
+            "1h": {"ema20": 37.9, "ema50": 37.2, "macd_hist": 0.123},
+            "4h": {"ema20": 37.4, "ema50": 36.8, "adx14": 27.5, "rsi14": 56.1, "macd_hist": 0.234, "atr14": 1.1, "bw_pct": 42.0},
+        },
+        "long_conditions": [{"label": "4h 趋势态", "met": True, "current": "ADX=27.5", "target": ">=24"}],
+        "short_conditions": [],
+        "long_score": (1, 1),
+        "short_score": (0, 0),
+        "notes": ["4h 状态: 趋势态 (均线距=0.55ATR)"],
+    }
+    txt = TelegramBotController._format_signal_snapshot(snap)
+    assert "Dual_Mode_Regime_Router @ 30m" in txt
+    assert "EMA20=38.10 / EMA50=37.50" in txt
+    assert "ATR=0.450" in txt
+    assert "量比=1.25x" in txt
+    assert "bbz=-" not in txt
+    assert "前24低=-" not in txt
+    assert "MACD=0.123" in txt
+    assert "ADX=-" not in txt
+    assert "ADX=27.5" in txt
+    assert "带宽=42%" in txt
