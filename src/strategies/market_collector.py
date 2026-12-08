@@ -2056,7 +2056,7 @@ class SOXLArchiveStore:
         total += self.upsert_funding_rates(
             exchange=BINANCE_EXCHANGE,
             symbol=BINANCE_SYMBOL,
-            rows=payload.get("funding_history") or [],
+            rows=payload.get("funding_history") or payload.get("funding") or [],
             funding_interval_hours=float(iv) if iv is not None else None,
             collected_ts=now_ts,
         )
@@ -2090,6 +2090,143 @@ class SOXLArchiveStore:
                         collected_ts=now_ts,
                     )
         return total
+
+    def export_snapshot_file(
+        self,
+        snapshot_path: str | Path,
+        *,
+        symbol: str = BINANCE_SYMBOL,
+        exchange: str = BINANCE_EXCHANGE,
+    ) -> Optional[Path]:
+        """Export/refresh ``soxl_usdt_fut_snapshot.json`` from local SQLite archive (zero API calls).
+
+        Preserves existing ``instrument_spec``, ``leverage_tiers``, and ``funding_info`` when the
+        target file already exists; returns ``None`` if no klines exist for ``symbol``.
+        """
+        out_path = Path(snapshot_path)
+        tfs = ("30m", "1h", "4h")
+        klines_out: Dict[str, List[Dict[str, Any]]] = {}
+        for tf in tfs:
+            rows = [
+                {
+                    "ts": int(r["ts"]),
+                    "datetime": r.get("datetime") or ms_to_iso(int(r["ts"])),
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "base_volume": float(r["base_volume"]) if r.get("base_volume") is not None else 0.0,
+                    "quote_volume": float(r["quote_volume"]) if r.get("quote_volume") is not None else 0.0,
+                    "closed": bool(r.get("closed", True)),
+                }
+                for r in self.query_klines(exchange=exchange, symbol=symbol, timeframe=tf)
+                if r.get("closed", True)
+            ]
+            if not rows:
+                return None
+            klines_out[tf] = rows
+
+        base: Dict[str, Any] = {}
+        if out_path.exists() and out_path.stat().st_size > 0:
+            try:
+                loaded = json.loads(out_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    base = loaded
+            except Exception:
+                base = {}
+
+        funding_rows = [
+            {
+                "ts": int(r["ts"]),
+                "datetime": r.get("datetime") or ms_to_iso(int(r["ts"])),
+                "funding_rate": float(r["funding_rate"]),
+                **(
+                    {"mark_price": float(r["mark_price"])}
+                    if r.get("mark_price") is not None
+                    else {}
+                ),
+            }
+            for r in self.query_funding_rates(exchange=exchange, symbol=symbol)
+        ]
+
+        oi_out: Dict[str, List[Dict[str, Any]]] = {}
+        ls_out: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        ls_series = ("global_account_ratio", "top_account_ratio", "top_position_ratio")
+        for tf in tfs:
+            oi_out[tf] = [
+                {
+                    "ts": int(r["ts"]),
+                    "datetime": r.get("datetime") or ms_to_iso(int(r["ts"])),
+                    "oi_base": float(r["oi_base"]) if r.get("oi_base") is not None else None,
+                    "oi_quote": float(r["oi_quote"]) if r.get("oi_quote") is not None else None,
+                }
+                for r in self.query_open_interest(exchange=exchange, symbol=symbol, timeframe=tf)
+            ]
+            tf_ls: Dict[str, List[Dict[str, Any]]] = {}
+            for s_name in ls_series:
+                tf_ls[s_name] = [
+                    {
+                        "ts": int(r["ts"]),
+                        "datetime": r.get("datetime") or ms_to_iso(int(r["ts"])),
+                        "long_short_ratio": float(r["long_short_ratio"]) if r.get("long_short_ratio") is not None else None,
+                        "long_account": float(r["long_account"]) if r.get("long_account") is not None else None,
+                        "short_account": float(r["short_account"]) if r.get("short_account") is not None else None,
+                    }
+                    for r in self.query_long_short_ratios(
+                        exchange=exchange, symbol=symbol, timeframe=tf, series=s_name
+                    )
+                ]
+            tf_ls["taker_buy_sell"] = [
+                {
+                    "ts": int(r["ts"]),
+                    "datetime": r.get("datetime") or ms_to_iso(int(r["ts"])),
+                    "buy_sell_ratio": float(r["buy_sell_ratio"]) if r.get("buy_sell_ratio") is not None else None,
+                    "buy_volume": float(r["buy_volume"]) if r.get("buy_volume") is not None else None,
+                    "sell_volume": float(r["sell_volume"]) if r.get("sell_volume") is not None else None,
+                }
+                for r in self.query_taker_buy_sell(exchange=exchange, symbol=symbol, timeframe=tf)
+            ]
+            ls_out[tf] = tf_ls
+
+        now_ms = exdata_exchanges._now_ms()
+        meta = dict(base.get("metadata") or {})
+        meta["snapshot_ts"] = now_ms
+        meta["snapshot_iso"] = ms_to_iso(now_ms)
+        meta.setdefault("symbol", symbol)
+        meta.setdefault("exchange", exchange)
+        meta.setdefault("market_type", "futures")
+        meta["exported_from_archive"] = True
+        meta["klines_coverage"] = {
+            tf: {
+                "count": len(rows),
+                "first_ts": rows[0]["ts"],
+                "first_iso": rows[0]["datetime"],
+                "last_ts": rows[-1]["ts"],
+                "last_iso": rows[-1]["datetime"],
+            }
+            for tf, rows in klines_out.items()
+        }
+        common_last = min(
+            int(klines_out[tf][-1]["ts"]) + TF_MS[tf] for tf in tfs
+        )
+        meta["latest_common_closed_decision_ts"] = common_last
+        meta["latest_common_closed_decision_iso"] = ms_to_iso(common_last)
+
+        payload = {
+            "metadata": meta,
+            "instrument_spec": dict(base.get("instrument_spec") or {}),
+            "leverage_tiers": dict(base.get("leverage_tiers") or {}),
+            "funding_info": dict(base.get("funding_info") or {"funding_interval_hours": 8}),
+            "klines": klines_out,
+            "funding": funding_rows,
+            "open_interest": oi_out,
+            "long_short": ls_out,
+        }
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, out_path)
+        return out_path
 
 
 # ---------------------------------------------------------------------------

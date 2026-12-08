@@ -353,8 +353,13 @@ def main(argv: List[str] | None = None) -> int:
             )
 
         def _run_backup() -> Dict[str, Any]:
+            snapshot_target = args.db.parent / DEFAULT_SNAPSHOT_PATH.name
+            try:
+                store.export_snapshot_file(snapshot_target)
+            except Exception as exc:
+                print(f"[backup] warn: failed to refresh {snapshot_target.name} from sqlite: {exc}", file=sys.stderr)
             extra_dbs = [args.db.parent / "exbot_state.sqlite"]
-            extra_files = [args.db.parent / DEFAULT_SNAPSHOT_PATH.name]
+            extra_files = [snapshot_target]
             return run_backup_pipeline(
                 args.db,
                 backup_dir=args.backup_dir,

@@ -1056,3 +1056,68 @@ def test_multiseries_hot_cold_dedup_and_overlap_coverage() -> None:
             (BINANCE_EXCHANGE, 1),
             (OKX_EXCHANGE, 1),
         ]
+
+
+def test_export_snapshot_file_roundtrip(tmp_path: Path) -> None:
+    """MarketArchiveStore.export_snapshot_file exports valid SOXLSnapshot JSON with zero API calls."""
+    from strategies.soxl_data import SOXLSnapshot, is_valid_snapshot_file
+
+    db_path = tmp_path / "archive.sqlite"
+    snap_path = tmp_path / "soxl_usdt_fut_snapshot.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "metadata": {"symbol": BINANCE_SYMBOL, "exchange": BINANCE_EXCHANGE},
+                "instrument_spec": {"symbol": BINANCE_SYMBOL, "tick_size": "0.01"},
+                "leverage_tiers": {"tiers": []},
+                "funding_info": {"funding_interval_hours": 8},
+                "klines": {"30m": [], "1h": [], "4h": []},
+                "funding": [],
+                "open_interest": {},
+                "long_short": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    base_ts = 1796601600000
+    with SOXLArchiveStore(db_path) as store:
+        for tf, step_ms in (("30m", 1_800_000), ("1h", 3_600_000), ("4h", 14_400_000)):
+            store.upsert_klines(
+                exchange=BINANCE_EXCHANGE,
+                symbol=BINANCE_SYMBOL,
+                timeframe=tf,
+                rows=[
+                    {
+                        "ts": base_ts + i * step_ms,
+                        "open": 34.0 + i,
+                        "high": 35.0 + i,
+                        "low": 33.5 + i,
+                        "close": 34.5 + i,
+                        "base_volume": 100.0,
+                        "quote_volume": 3450.0,
+                        "closed": True,
+                    }
+                    for i in range(2)
+                ],
+                collected_ts=base_ts,
+            )
+        store.upsert_funding_rates(
+            exchange=BINANCE_EXCHANGE,
+            symbol=BINANCE_SYMBOL,
+            rows=[{"ts": base_ts, "funding_rate": 0.0001, "mark_price": 34.5}],
+            funding_interval_hours=8.0,
+            collected_ts=base_ts,
+        )
+        out = store.export_snapshot_file(snap_path)
+        assert out == snap_path
+
+    assert is_valid_snapshot_file(snap_path)
+    payload = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert payload["instrument_spec"] == {"symbol": BINANCE_SYMBOL, "tick_size": "0.01"}
+    assert payload["metadata"]["exported_from_archive"] is True
+    snap = SOXLSnapshot.from_payload(payload)
+    assert len(snap.bars_by_tf["30m"]) == 2
+    assert len(snap.bars_by_tf["1h"]) == 2
+    assert len(snap.bars_by_tf["4h"]) == 2
+    assert len(snap.funding_events) == 1
