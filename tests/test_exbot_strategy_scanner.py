@@ -91,7 +91,6 @@ def test_scanner_config_rejects_unknown_strategy() -> None:
     assert set(STRATEGY_REGISTRY.keys()) == {
         "Regime_Breakout_OI_Trend",
         "Dual_Mode_Regime_Router",
-        "TrackC_SnapbackRev_30m",
     }
     for bad in (
         "NonExistentStrategy",
@@ -850,7 +849,6 @@ async def test_plan_a_strategy_registration_floor_atr_and_macro_plumbing(
     assert set(STRATEGY_REGISTRY.keys()) == {
         "Regime_Breakout_OI_Trend",
         "Dual_Mode_Regime_Router",
-        "TrackC_SnapbackRev_30m",
     }
     assert STRATEGY_REGISTRY["Regime_Breakout_OI_Trend"]["factory"] is Regime_Breakout_OI_Trend
     assert STRATEGY_REGISTRY["Dual_Mode_Regime_Router"]["factory"] is Dual_Mode_Regime_Router

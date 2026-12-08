@@ -968,7 +968,7 @@ def test_live_resolve_atr_params_and_binding_extra_forwarding() -> None:
     from exbot.live import _resolve_atr_params, _scanner_kwargs_from_extra
 
     assert _resolve_atr_params("Dual_Mode_Regime_Router") == ("30m", "4h", Decimal("0.35"))
-    assert _resolve_atr_params("TrackC_SnapbackRev_30m") == ("30m", "1h", Decimal("0.65"))
+    assert _resolve_atr_params(None, atr_timeframe="30m") == ("30m", "1h", Decimal("0.65"))
     assert _resolve_atr_params("Regime_Breakout_OI_Trend") == ("1h", None, Decimal("0.65"))
     assert _resolve_atr_params(None) == ("4h", None, Decimal("0.65"))
 
