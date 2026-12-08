@@ -30,6 +30,7 @@ from exexec.models import (
     Position,
     Side,
     Ticker,
+    to_decimal,
 )
 
 from .broker import SimulatedBroker
@@ -59,6 +60,7 @@ class BacktestExchangeAdapter(ExchangeAdapter):
         exchange_cfg: Any = None,
         secrets: Optional[Secrets] = None,
         margin_mode: Optional[MarginMode] = None,
+        strategy_id: Optional[str] = None,
     ) -> None:
         first_inst = next(iter(broker.instruments.values()))
         eff_mode = margin_mode or first_inst.margin_mode
@@ -68,6 +70,7 @@ class BacktestExchangeAdapter(ExchangeAdapter):
         self.id = first_inst.exchange
         self._margin_mode = eff_mode
         self._broker = broker
+        self._strategy_id = strategy_id
         self._markets_loaded = False
 
     @property
@@ -77,6 +80,10 @@ class BacktestExchangeAdapter(ExchangeAdapter):
     @property
     def broker(self) -> SimulatedBroker:
         return self._broker
+
+    @property
+    def strategy_id(self) -> Optional[str]:
+        return self._strategy_id
 
     # -- 生命周期 ---------------------------------------------------------- #
 
@@ -114,33 +121,45 @@ class BacktestExchangeAdapter(ExchangeAdapter):
             timestamp=self._broker.now_ts,
         )
 
+    async def fetch_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str = "1h",
+        since: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> List[List[Any]]:
+        """无前视拉取已收盘历史 OHLCV（仅返回 ``ts <= now_ts`` 的已推进 K 线）。"""
+        if symbol not in self._broker.instruments:
+            raise GridExchangeError(self.id, "fetch_ohlcv", f"未知标的: {symbol}")
+        bars = self._broker.get_bar_history(symbol, since=since, limit=limit)
+        return [
+            [b.ts, b.open, b.high, b.low, b.close, b.volume]
+            for b in bars
+        ]
+
     async def fetch_balance(self, currency: Optional[str] = None) -> Dict[str, Balance]:
+        """返回账户余额快照（合约模式下正确反映冻结保证金 ``used`` 与可用 ``free``）。"""
         if currency is not None:
-            bal = self._broker._balance(currency)
-            return {
-                currency: Balance(
-                    currency=bal.currency,
-                    free=bal.free,
-                    used=bal.used,
-                    total=bal.total,
-                    debt=bal.debt,
-                )
-            }
+            return {currency: self._broker.get_balance_snapshot(currency)}
         return {
-            ccy: Balance(
-                currency=b.currency,
-                free=b.free,
-                used=b.used,
-                total=b.total,
-                debt=b.debt,
-            )
-            for ccy, b in self._broker.balances.items()
+            ccy: self._broker.get_balance_snapshot(ccy)
+            for ccy in self._broker.balances
         }
 
     # -- 订单 -------------------------------------------------------------- #
 
-    async def create_order(self, req: OrderRequest) -> OrderResult:
-        return self._broker.submit_order(req)
+    async def create_order(
+        self,
+        req: OrderRequest,
+        *,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+    ) -> OrderResult:
+        return self._broker.submit_order(
+            req,
+            position_side=position_side,
+            strategy_id=strategy_id or self._strategy_id,
+        )
 
     async def create_stop_market_order(
         self,
@@ -152,6 +171,8 @@ class BacktestExchangeAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
     ) -> OrderResult:
         return self._broker.submit_stop_market_order(
             symbol,
@@ -160,6 +181,8 @@ class BacktestExchangeAdapter(ExchangeAdapter):
             stop_price,
             reduce_only=reduce_only,
             client_id=client_id,
+            position_side=position_side,
+            strategy_id=strategy_id or self._strategy_id,
         )
 
     async def create_stop_limit_order(
@@ -173,12 +196,10 @@ class BacktestExchangeAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
     ) -> OrderResult:
-        """Stop-Limit 条件单（触发后按限价委托）。
-
-        ``ExecutionRunner`` 默认用 ``stop_limit`` 挂止损；回测必须实现它才能
-        端到端验证实盘执行路径（审计 P1-3）。
-        """
+        """Stop-Limit 条件单（触发后按限价委托）。"""
         return self._broker.submit_stop_limit_order(
             symbol,
             side,
@@ -187,6 +208,8 @@ class BacktestExchangeAdapter(ExchangeAdapter):
             stop_price,
             reduce_only=reduce_only,
             client_id=client_id,
+            position_side=position_side,
+            strategy_id=strategy_id or self._strategy_id,
         )
 
     async def create_market_order(
@@ -197,6 +220,8 @@ class BacktestExchangeAdapter(ExchangeAdapter):
         *,
         reduce_only: bool = True,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
     ) -> OrderResult:
         """市价单（紧急平仓路径）。"""
         return self._broker.submit_market_order(
@@ -205,6 +230,8 @@ class BacktestExchangeAdapter(ExchangeAdapter):
             qty,
             reduce_only=reduce_only,
             client_id=client_id,
+            position_side=position_side,
+            strategy_id=strategy_id or self._strategy_id,
         )
 
     async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
@@ -216,6 +243,19 @@ class BacktestExchangeAdapter(ExchangeAdapter):
             raise GridExchangeError(self.id, "fetch_order", f"订单不存在: {order_id}")
         return self._broker._to_order_result(order)
 
+    async def fetch_order_by_client_id(
+        self,
+        client_id: str,
+        symbol: str,
+    ) -> Optional[OrderResult]:
+        """按客户端幂等键 ``client_id`` 反查订单；未找到返回 ``None``。"""
+        if not client_id:
+            return None
+        for order in self._broker.orders.values():
+            if order.symbol == symbol and order.client_id == client_id:
+                return self._broker._to_order_result(order)
+        return None
+
     async def fetch_open_orders(self, symbol: str) -> List[OrderResult]:
         return self._broker.get_open_orders(symbol)
 
@@ -223,11 +263,10 @@ class BacktestExchangeAdapter(ExchangeAdapter):
         self,
         symbol: str,
         since: Optional[int] = None,
+        order_id: Optional[str] = None,
     ) -> List[Fill]:
-        return [
-            f for f in self._broker.fills
-            if f.symbol == symbol and (since is None or (f.timestamp or 0) >= since)
-        ]
+        """按 ``symbol``/``order_id`` 索引查询成交流水，消除 O(N^2) 全量扫描。"""
+        return self._broker.get_fills_indexed(symbol, since=since, order_id=order_id)
 
     # -- 借贷 -------------------------------------------------------------- #
 
@@ -266,26 +305,43 @@ class BacktestExchangeAdapter(ExchangeAdapter):
         ccys = {c for c in (inst.base_currency, inst.quote_currency, inst.settle_currency) if c}
         return [r for r in self._broker.interest_records if r.currency in ccys]
 
-    async def prepare_margin(self, symbol: str, mode: MarginMode, leverage: int) -> None:
-        if mode is MarginMode.SPOT:
+    async def prepare_margin(self, symbol: str, mode: MarginMode | str, leverage: int) -> None:
+        """归一化保证金模式并校验杠杆合法性与上限（P1-08）。"""
+        try:
+            norm_mode = MarginMode.from_value(mode)
+        except ValueError as exc:
+            raise GridExchangeError(self.id, "prepare_margin", str(exc)) from exc
+        if norm_mode is MarginMode.SPOT:
             return
         inst = self._broker._inst(symbol)
-        inst.margin_mode = mode
-        inst.leverage = Decimal(leverage)
+        lev = to_decimal(leverage)
+        if lev is None or lev < Decimal("1"):
+            raise GridExchangeError(
+                self.id,
+                "prepare_margin",
+                f"无效杠杆倍数: {leverage!r}（必须 >= 1）",
+            )
+        max_lev = inst.effective_max_leverage()
+        if lev > max_lev:
+            raise GridExchangeError(
+                self.id,
+                "prepare_margin",
+                f"杠杆倍数 {lev} 超过标的 {symbol} 允许上限 {max_lev}",
+            )
+        inst.margin_mode = norm_mode
+        inst.leverage = lev
+        self._margin_mode = norm_mode
 
     # -- 合约扩展 ---------------------------------------------------------- #
 
-    async def fetch_positions(self, symbol: Optional[str] = None) -> List[Position]:
-        out: List[Position] = []
-        for sym, inst in self._broker.instruments.items():
-            if not inst.is_futures:
-                continue
-            if symbol is not None and sym != symbol:
-                continue
-            pos = self._broker.get_position(sym)
-            if pos is not None:
-                out.append(pos)
-        return out
+    async def fetch_positions(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        include_zero: bool = False,
+    ) -> List[Position]:
+        """查询合约持仓（默认过滤零持仓对齐实盘；``include_zero=True`` 返回全部）。"""
+        return self._broker.get_positions(symbol, include_zero=include_zero)
 
     async def fetch_funding_rate(self, symbol: str) -> FundingRate:
         inst = self._broker._inst(symbol)

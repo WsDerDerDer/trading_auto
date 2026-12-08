@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""安全密码输入器：支持本地浏览器密码表单（--web）、终端掩码输入（--cli）与桌面弹窗（--gui）。
+"""安全密码输入器：支持本地浏览器密码表单（--web）与终端掩码输入（--cli）。
 
-写入工作区 .env，绝不在 stdout/stderr/日志中输出任何密钥明文。
+写入工作区 .env，强制 0600 权限、变量名正则校验、防换行注入、64KB 请求体上限与原子替换，
+绝不在 stdout/stderr/日志中输出任何密钥明文（P0-11）。
 """
 
 from __future__ import annotations
@@ -9,23 +10,65 @@ from __future__ import annotations
 import argparse
 from getpass import getpass
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
 from pathlib import Path
+import re
 import secrets
+import tempfile
 from typing import Dict
 from urllib.parse import parse_qs
 
 
 DEFAULT_ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 
+#: 合法环境变量名正则（防止注入 `=`、空格或非法控制字符）
+VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+#: Web 表单 POST 请求体上限（64KB）
+MAX_BODY_BYTES = 64 * 1024
+
+
+def validate_env_var_name(name: str) -> str:
+    """校验环境变量名是否符合 ``^[A-Z][A-Z0-9_]{1,63}$``。"""
+    cleaned = str(name or "").strip()
+    if not VAR_NAME_RE.match(cleaned):
+        raise ValueError(
+            f"非法环境变量名 {name!r}：必须匹配 {VAR_NAME_RE.pattern}"
+        )
+    return cleaned
+
+
+def validate_env_value(value: str, var_name: str = "") -> str:
+    """校验密钥值：禁止空串以及换行/回车/NUL 字符注入。"""
+    if not isinstance(value, str):
+        raise ValueError(f"变量 {var_name or '<unknown>'} 的值必须是字符串")
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise ValueError(
+            f"变量 {var_name or '<unknown>'} 的值包含非法换行或控制字符，已拒绝写入"
+        )
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"变量 {var_name or '<unknown>'} 的值不能为空")
+    return cleaned
+
 
 def _upsert_dotenv(env_path: Path, updates: Dict[str, str]) -> None:
-    """原子更新 .env 中的指定环境变量，保留其余行。"""
+    """原子更新 .env 中的指定环境变量，强制 0600 权限并防注入（P0-11）。"""
+    validated: Dict[str, str] = {}
+    for k, val in updates.items():
+        vk = validate_env_var_name(k)
+        vv = validate_env_value(val, vk)
+        validated[vk] = vv
+
+    env_path = Path(env_path)
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+
     existing_lines = (
         env_path.read_text(encoding="utf-8").splitlines()
         if env_path.exists()
         else []
     )
-    remaining = dict(updates)
+    remaining = dict(validated)
     new_lines = []
     for line in existing_lines:
         stripped = line.strip()
@@ -41,9 +84,32 @@ def _upsert_dotenv(env_path: Path, updates: Dict[str, str]) -> None:
     for k, val in remaining.items():
         new_lines.append(f"{k}={val}")
     content = "\n".join(new_lines) + "\n"
-    tmp_path = env_path.with_suffix(".env.tmp")
-    tmp_path.write_text(content, encoding="utf-8")
-    tmp_path.replace(env_path)
+
+    tmp_name = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(env_path.parent),
+            prefix=".env.tmp.",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            if os.name == "posix":
+                os.chmod(tmp_name, 0o600)
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, env_path)
+        if os.name == "posix":
+            os.chmod(env_path, 0o600)
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
 
 
 def run_cli(env_path: Path, default_key_var: str, default_sec_var: str) -> int:
@@ -55,7 +121,11 @@ def run_cli(env_path: Path, default_key_var: str, default_sec_var: str) -> int:
     if not ak or not sc:
         print("CANCELLED: empty key or secret")
         return 1
-    _upsert_dotenv(env_path, {kv: ak, sv: sc})
+    try:
+        _upsert_dotenv(env_path, {kv: ak, sv: sc})
+    except ValueError as exc:
+        print(f"REJECTED: {exc}")
+        return 1
     print(f"SAVED: {kv}(len={len(ak)}), {sv}(len={len(sc)}) -> {env_path}")
     return 0
 
@@ -85,7 +155,7 @@ def run_web(env_path: Path, default_key_var: str, default_sec_var: str, port: in
 <body>
   <div class="card">
     <h2>Binance 子账户 API 安全输入器</h2>
-    <p>仅本地回环 <code>127.0.0.1</code> 接收，直接写入工作区 <code>.env</code>，提交后服务自动关闭，不会在对话或日志中保留任何明文。</p>
+    <p>仅本地回环 <code>127.0.0.1</code> 接收，直接写入工作区 <code>.env</code>（0600 权限），提交后服务自动关闭，不会在对话或日志中保留任何明文。</p>
     <form method="POST" action="/save" autocomplete="off">
       <input type="hidden" name="token" value="{csrf_token}">
       <label>API Key 变量名</label>
@@ -136,7 +206,16 @@ def run_web(env_path: Path, default_key_var: str, default_sec_var: str, port: in
                 self.send_response(404)
                 self.end_headers()
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                return
+            if length < 0 or length > MAX_BODY_BYTES:
+                self.send_response(413)
+                self.end_headers()
+                return
             raw = self.rfile.read(length).decode("utf-8", errors="replace")
             fields = parse_qs(raw, keep_blank_values=False)
             token = (fields.get("token") or [""])[0]
@@ -146,14 +225,15 @@ def run_web(env_path: Path, default_key_var: str, default_sec_var: str, port: in
                 return
             kv = (fields.get("key_var") or [default_key_var])[0].strip()
             sv = (fields.get("sec_var") or [default_sec_var])[0].strip()
-            ak = (fields.get("api_key") or [""])[0].strip()
-            sc = (fields.get("api_secret") or [""])[0].strip()
-            if not kv or not sv or not ak or not sc:
+            ak = (fields.get("api_key") or [""])[0]
+            sc = (fields.get("api_secret") or [""])[0]
+            try:
+                _upsert_dotenv(env_path, {kv: ak, sv: sc})
+            except ValueError:
                 self.send_response(400)
                 self.end_headers()
                 return
-            _upsert_dotenv(env_path, {kv: ak, sv: sc})
-            print(f"SAVED: {kv}(len={len(ak)}), {sv}(len={len(sc)}) -> {env_path}", flush=True)
+            print(f"SAVED: {kv}(len={len(ak.strip())}), {sv}(len={len(sc.strip())}) -> {env_path}", flush=True)
             body = done_html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")

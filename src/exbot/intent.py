@@ -4,7 +4,8 @@
 人工/AI 分析层与自动执行层之间的唯一交接契约：
 * 数值字段一律使用 :class:`decimal.Decimal`，通过 :func:`exexec.models.to_decimal` 解析；
 * 禁止裸仓位：必须显式给出 ``stop_loss`` 与 ``risk_budget_quote``；
-* 默认 ``dry_run=True``，实盘执行需要意图与账户策略双重放行。
+* 默认 ``dry_run=True``，实盘执行需要意图与账户策略双重放行；
+* 多账号/多策略扩展（P2-04）：支持 ``account_id``、``strategy_id`` 与 ``position_side``。
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ __all__ = [
     "TradeDirection",
     "TradeIntent",
 ]
+
+_VALID_POSITION_SIDES = frozenset({"long", "short", "both", "net"})
 
 
 class TradeDirection(_StrEnum):
@@ -118,6 +121,10 @@ class TradeIntent:
     thesis: str = ""
     macro_regime: Optional[str] = None
     dry_run: bool = True
+    # P2-04 多账号与多策略归属字段（向后兼容默认值）
+    account_id: str = "default"
+    strategy_id: Optional[str] = None
+    position_side: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.intent_id.strip():
@@ -132,6 +139,20 @@ class TradeIntent:
             raise ValueError(f"risk_budget_quote 必须 > 0，当前 {self.risk_budget_quote}")
         if self.max_notional_quote <= ZERO:
             raise ValueError(f"max_notional_quote 必须 > 0，当前 {self.max_notional_quote}")
+
+        # 归一化多账号/多策略字段
+        acc_id = str(self.account_id or "default").strip() or "default"
+        object.__setattr__(self, "account_id", acc_id)
+        if self.strategy_id is not None:
+            sid = str(self.strategy_id).strip() or None
+            object.__setattr__(self, "strategy_id", sid)
+        if self.position_side is not None:
+            ps = str(self.position_side).strip().lower() or None
+            if ps is not None and ps not in _VALID_POSITION_SIDES:
+                raise ValueError(
+                    f"position_side 非法: {self.position_side!r}，可选: {', '.join(sorted(_VALID_POSITION_SIDES))}"
+                )
+            object.__setattr__(self, "position_side", ps)
 
         # 现货只允许做多且无杠杆
         if self.market_type == MarginMode.SPOT:
@@ -220,7 +241,7 @@ class TradeIntent:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "TradeIntent":
-        """从字典解析并校验 TradeIntent。"""
+        """从字典解析并校验 TradeIntent（向后兼容缺省 account_id/strategy_id/position_side）。"""
         entry_zone_raw = raw.get("entry_zone")
         entry_zone: Optional[Tuple[Decimal, Decimal]] = None
         if entry_zone_raw is not None:
@@ -243,6 +264,10 @@ class TradeIntent:
         max_hold_raw = raw.get("max_hold_ms")
         if isinstance(max_hold_raw, (bool, float)):
             raise TypeError("max_hold_ms 必须为整数毫秒，不允许 bool 或 float")
+
+        account_id_raw = raw.get("account_id")
+        strategy_id_raw = raw.get("strategy_id")
+        position_side_raw = raw.get("position_side")
 
         return cls(
             intent_id=str(raw["intent_id"]),
@@ -276,6 +301,9 @@ class TradeIntent:
             thesis=str(raw.get("thesis", "")),
             macro_regime=str(raw["macro_regime"]) if raw.get("macro_regime") is not None else None,
             dry_run=bool(raw.get("dry_run", True)),
+            account_id=str(account_id_raw).strip() if account_id_raw is not None and str(account_id_raw).strip() else "default",
+            strategy_id=str(strategy_id_raw).strip() if strategy_id_raw is not None and str(strategy_id_raw).strip() else None,
+            position_side=str(position_side_raw).strip().lower() if position_side_raw is not None and str(position_side_raw).strip() else None,
         )
 
     @classmethod
@@ -328,4 +356,7 @@ class TradeIntent:
             "thesis": self.thesis,
             "macro_regime": self.macro_regime,
             "dry_run": self.dry_run,
+            "account_id": self.account_id,
+            "strategy_id": self.strategy_id,
+            "position_side": self.position_side,
         }

@@ -3,19 +3,20 @@
 
 设计目标：
 1. 纯 ``Decimal`` 账务，精确对齐 ``exexec`` 的精度量化、最小下单量/名义额、
-   ``post_only`` 拒单与 ``OrderStatus`` 状态机；
+   ``post_only`` / ``fallback`` / ``IOC`` / ``FOK`` 与 ``OrderStatus`` 状态机；
 2. 严谨的现货资金冻结/解冻、线性/反向永续合约保证金、未实现盈亏、
-   资金费率结算（尊重 ``funding_interval_hours``）与强平判定；
+   资金费率结算（``evt.ts == bar.ts`` 取 ``bar.open`` 无前视）与 K 线子段内强平判定；
 3. 支持 ``TOUCH`` / ``STRICT_CROSS`` 限价撮合、K 线内部路径、成交量参与率上限、
-   价差与滑点模拟、以及 FIFO 完整回合（RoundTrip）归因。
+   价差与滑点模拟、双向持仓（Hedge Mode）、策略/账号虚拟账本归因及 FIFO 回合统计。
 """
 
 from __future__ import annotations
 
+import bisect
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 from exexec.exchanges.base import GridOrderRejected
 from exexec.exchanges.common import (
@@ -32,7 +33,6 @@ from exexec.models import (
     InterestRecord,
     MarginInfo,
     MarginMode,
-    MarketPrecision,
     OrderRequest,
     OrderResult,
     OrderStatus,
@@ -50,6 +50,7 @@ from .models import (
     LiquidationEvent,
     MarketFillTiming,
     RoundTrip,
+    StrategyAttribution,
 )
 
 __all__ = ["SimulatedBroker"]
@@ -80,6 +81,10 @@ class _SimOrder:
     reserved_currency: Optional[str] = None
     reserved_amount: Decimal = ZERO
     stop_price: Optional[Decimal] = None
+    time_in_force: str = "GTC"
+    position_side: Optional[str] = None  # None (net) | "long" | "short"
+    strategy_id: Optional[str] = None
+    account_id: str = "default"
 
 
 @dataclass
@@ -88,6 +93,7 @@ class _PositionState:
     signed_contracts: Decimal = ZERO  # >0 多, <0 空
     entry_price: Decimal = ZERO
     realized_pnl: Decimal = ZERO
+    position_side: Optional[str] = None  # None (net) | "long" | "short"
 
 
 @dataclass
@@ -97,21 +103,29 @@ class _Lot:
     price: Decimal
     qty: Decimal
     fee_per_unit: Decimal
+    strategy_id: Optional[str] = None
+    account_id: str = "default"
+    position_side: Optional[str] = None
 
 
 class SimulatedBroker:
-    """单/多标的通用回测撮合与账务引擎。"""
+    """单/多标的通用回测撮合与账务引擎（支持 Net/Hedge Mode 与策略/账号标签）。"""
 
     def __init__(
         self,
         instruments: Dict[str, InstrumentConfig],
         config: Optional[BacktestConfig] = None,
         funding_events: Optional[Dict[str, List[FundingEvent]]] = None,
+        *,
+        hedge_mode: Optional[bool] = None,
+        account_id: Optional[str] = None,
     ) -> None:
         if not instruments:
             raise ValueError("instruments 不能为空")
         self.instruments: Dict[str, InstrumentConfig] = dict(instruments)
         self.config: BacktestConfig = config or BacktestConfig()
+        self.hedge_mode: bool = self.config.hedge_mode if hedge_mode is None else bool(hedge_mode)
+        self.account_id: str = account_id or self.config.account_id
         self.funding_events: Dict[str, List[FundingEvent]] = {
             sym: sorted(evts, key=lambda e: e.ts)
             for sym, evts in (funding_events or {}).items()
@@ -121,6 +135,7 @@ class SimulatedBroker:
         self.now_ts: int = 0
         self.last_bars: Dict[str, Bar] = {}
         self.last_prices: Dict[str, Decimal] = {}
+        self._bar_history: Dict[str, List[Bar]] = {sym: [] for sym in self.instruments}
 
         # 账户余额（按币种）
         self.balances: Dict[str, Balance] = {}
@@ -136,12 +151,20 @@ class SimulatedBroker:
                 total=self.config.initial_cash,
             )
 
-        # 合约持仓
+        # 合约持仓（净额 + 双向）
         self.positions: Dict[str, _PositionState] = {
             sym: _PositionState(symbol=sym)
             for sym, inst in self.instruments.items()
             if inst.is_futures
         }
+        self.hedge_positions: Dict[Tuple[str, str], _PositionState] = {}
+        self._hedge_lots: Dict[Tuple[str, str], Deque[_Lot]] = {}
+        for sym, inst in self.instruments.items():
+            if inst.is_futures:
+                self.hedge_positions[(sym, "long")] = _PositionState(symbol=sym, position_side="long")
+                self.hedge_positions[(sym, "short")] = _PositionState(symbol=sym, position_side="short")
+                self._hedge_lots[(sym, "long")] = deque()
+                self._hedge_lots[(sym, "short")] = deque()
 
         # 订单与成交
         self._order_seq: int = 0
@@ -149,18 +172,35 @@ class SimulatedBroker:
         self.orders: Dict[str, _SimOrder] = {}
         self._pending_market_orders: List[str] = []
         self.fills: List[Fill] = []
+        self._fills_by_symbol: Dict[str, List[Fill]] = {}
+        self._fill_ts_by_symbol: Dict[str, List[int]] = {}
+        self._fills_by_order_id: Dict[str, List[Fill]] = {}
+        self.fill_metadata: Dict[str, Dict[str, Optional[str]]] = {}
         self.round_trips: List[RoundTrip] = []
         self.liquidations: List[LiquidationEvent] = []
         self.interest_records: List[InterestRecord] = []
         self._last_interest_ts: int = 0
         self._lots: Dict[str, Deque[_Lot]] = {sym: deque() for sym in self.instruments}
 
-        # 统计累计
+        # 统计累计（拆分 quote/base 及按币种记录，避免正向/反向合约混加）
         self.total_fees_quote: Decimal = ZERO
         self.total_funding_quote: Decimal = ZERO
+        self.total_fees_base: Decimal = ZERO
+        self.total_funding_base: Decimal = ZERO
+        self.total_fees_by_currency: Dict[str, Decimal] = {}
+        self.total_funding_by_currency: Dict[str, Decimal] = {}
         self.total_slippage_quote: Decimal = ZERO
         self.turnover_quote: Decimal = ZERO
         self.realized_pnl_total: Decimal = ZERO
+        self.bankruptcy_deficit: Decimal = ZERO
+        self.bankruptcy_deficit_by_currency: Dict[str, Decimal] = {}
+
+        # 按策略虚拟账本归因
+        self._strategy_fills: Dict[str, List[Fill]] = {}
+        self._strategy_round_trips: Dict[str, List[RoundTrip]] = {}
+        self._strategy_fees: Dict[str, Decimal] = {}
+        self._strategy_realized_pnl: Dict[str, Decimal] = {}
+        self._strategy_turnover: Dict[str, Decimal] = {}
 
     # ------------------------------------------------------------------ #
     # 内部工具
@@ -183,6 +223,139 @@ class SimulatedBroker:
     def _next_trade_id(self) -> str:
         self._trade_seq += 1
         return f"bt_trd_{self._trade_seq}"
+
+    def _resolve_position_side(
+        self,
+        inst: InstrumentConfig,
+        side: Side,
+        reduce_only: bool,
+        position_side: Optional[str],
+    ) -> Optional[str]:
+        if not inst.is_futures or not self.hedge_mode:
+            return None
+        if position_side is not None:
+            ps = str(position_side).strip().lower()
+            if ps in ("long", "short"):
+                return ps
+            if ps not in ("", "net"):
+                raise GridOrderRejected(
+                    inst.exchange,
+                    "create_order",
+                    f"无效的 position_side: {position_side!r}",
+                    payload={"reason": "invalid_position_side"},
+                )
+        if reduce_only:
+            return "short" if side is Side.BUY else "long"
+        return "long" if side is Side.BUY else "short"
+
+    def _is_closing_direction(
+        self,
+        inst: InstrumentConfig,
+        side: Side,
+        reduce_only: bool,
+        position_side: Optional[str],
+    ) -> bool:
+        if not inst.is_futures:
+            return False
+        if self.hedge_mode and position_side in ("long", "short"):
+            return (position_side == "long" and side is Side.SELL) or (
+                position_side == "short" and side is Side.BUY
+            )
+        return reduce_only
+
+    def _get_pos_state(self, symbol: str, position_side: Optional[str] = None) -> _PositionState:
+        if self.hedge_mode and position_side in ("long", "short"):
+            return self.hedge_positions[(symbol, position_side)]
+        return self.positions[symbol]
+
+    def _get_lots(self, symbol: str, position_side: Optional[str] = None) -> Deque[_Lot]:
+        if self.hedge_mode and position_side in ("long", "short"):
+            return self._hedge_lots[(symbol, position_side)]
+        return self._lots[symbol]
+
+    def _sync_net_position(self, symbol: str) -> None:
+        if not self.hedge_mode or symbol not in self.positions:
+            return
+        lp = self.hedge_positions[(symbol, "long")]
+        sp = self.hedge_positions[(symbol, "short")]
+        net = self.positions[symbol]
+        net.signed_contracts = lp.signed_contracts + sp.signed_contracts
+        net.realized_pnl = lp.realized_pnl + sp.realized_pnl
+        if net.signed_contracts > ZERO:
+            net.entry_price = lp.entry_price
+        elif net.signed_contracts < ZERO:
+            net.entry_price = sp.entry_price
+        else:
+            net.entry_price = ZERO
+
+    def _iter_futures_positions(
+        self,
+        symbol: Optional[str] = None,
+    ) -> List[Tuple[str, Optional[str], _PositionState]]:
+        out: List[Tuple[str, Optional[str], _PositionState]] = []
+        if self.hedge_mode:
+            for sym, inst in self.instruments.items():
+                if not inst.is_futures:
+                    continue
+                if symbol is not None and sym != symbol:
+                    continue
+                out.append((sym, "long", self.hedge_positions[(sym, "long")]))
+                out.append((sym, "short", self.hedge_positions[(sym, "short")]))
+        else:
+            for sym, pos in self.positions.items():
+                if symbol is not None and sym != symbol:
+                    continue
+                out.append((sym, None, pos))
+        return out
+
+    def _record_fee_stats(self, fee: Decimal, fee_ccy: str, inst: InstrumentConfig) -> None:
+        self.total_fees_by_currency[fee_ccy] = self.total_fees_by_currency.get(fee_ccy, ZERO) + fee
+        if fee_ccy == self.config.quote_currency:
+            self.total_fees_quote += fee
+        if inst.is_inverse:
+            self.total_fees_base += fee
+
+    def _record_funding_stats(self, payment: Decimal, settle: str, inst: InstrumentConfig) -> None:
+        self.total_funding_by_currency[settle] = self.total_funding_by_currency.get(settle, ZERO) + payment
+        if settle == self.config.quote_currency:
+            self.total_funding_quote += payment
+        if inst.is_inverse:
+            self.total_funding_base += payment
+
+    def _index_fill(
+        self,
+        fill: Fill,
+        *,
+        strategy_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        position_side: Optional[str] = None,
+        notional: Decimal = ZERO,
+    ) -> None:
+        self.fills.append(fill)
+        sym_list = self._fills_by_symbol.setdefault(fill.symbol, [])
+        ts_list = self._fill_ts_by_symbol.setdefault(fill.symbol, [])
+        sym_list.append(fill)
+        ts_list.append(fill.timestamp or 0)
+        if fill.order_id:
+            self._fills_by_order_id.setdefault(fill.order_id, []).append(fill)
+        eff_acc = account_id or self.account_id
+        self.fill_metadata[fill.trade_id] = {
+            "strategy_id": strategy_id,
+            "account_id": eff_acc,
+            "position_side": position_side,
+        }
+        if strategy_id:
+            self._strategy_fills.setdefault(strategy_id, []).append(fill)
+            self._strategy_fees[strategy_id] = self._strategy_fees.get(strategy_id, ZERO) + (fill.fee_cost or ZERO)
+            self._strategy_turnover[strategy_id] = self._strategy_turnover.get(strategy_id, ZERO) + notional
+
+    def _record_round_trip(self, rt: RoundTrip) -> None:
+        self.round_trips.append(rt)
+        if rt.strategy_id:
+            self._strategy_round_trips.setdefault(rt.strategy_id, []).append(rt)
+            self._strategy_realized_pnl[rt.strategy_id] = (
+                self._strategy_realized_pnl.get(rt.strategy_id, ZERO) + rt.gross_pnl
+            )
 
     def _notional(self, contracts: Decimal, price: Decimal, inst: InstrumentConfig) -> Decimal:
         if price <= ZERO or contracts == ZERO:
@@ -222,6 +395,112 @@ class SimulatedBroker:
     def _max_fee_rate(self) -> Decimal:
         return max(self.config.fee_schedule.maker_rate, self.config.fee_schedule.taker_rate, ZERO)
 
+    def _check_min_notional(self, inst: InstrumentConfig, price: Decimal, q_qty: Decimal) -> None:
+        if not inst.is_futures:
+            if not check_min_notional(price, q_qty, inst.precision.min_notional):
+                raise GridOrderRejected(
+                    inst.exchange,
+                    "create_order",
+                    f"名义金额 {price * q_qty} 低于最小名义额 {inst.precision.min_notional}",
+                    payload={"reason": "min_notional"},
+                )
+        elif inst.precision.min_notional is not None:
+            actual_notional = (
+                q_qty * inst.precision.contract_size
+                if inst.is_inverse
+                else q_qty * inst.precision.contract_size * price
+            )
+            if actual_notional < inst.precision.min_notional:
+                raise GridOrderRejected(
+                    inst.exchange,
+                    "create_order",
+                    f"名义金额 {actual_notional} 低于最小名义额 {inst.precision.min_notional}",
+                    payload={"reason": "min_notional"},
+                )
+
+    def _check_funds_or_margin(
+        self,
+        inst: InstrumentConfig,
+        side: Side,
+        q_qty: Decimal,
+        ref_px: Decimal,
+        *,
+        reduce_only: bool,
+        position_side: Optional[str],
+        reserve_spot: bool = False,
+    ) -> Tuple[Optional[str], Decimal]:
+        """校验现货资金或合约保证金；必要时冻结现货余额。"""
+        reserved_ccy: Optional[str] = None
+        reserved_amt = ZERO
+        if not inst.is_futures:
+            if side is Side.BUY:
+                reserved_ccy = inst.quote_currency or self.config.quote_currency
+                reserved_amt = ref_px * q_qty * (ONE + self._max_fee_rate())
+                bal = self._balance(reserved_ccy)
+                if bal.free < reserved_amt:
+                    raise GridOrderRejected(
+                        inst.exchange,
+                        "create_order",
+                        f"可用 {reserved_ccy} 不足: need={reserved_amt}, free={bal.free}",
+                        payload={"reason": "insufficient_funds"},
+                    )
+                if reserve_spot:
+                    bal.free -= reserved_amt
+                    bal.used += reserved_amt
+                else:
+                    reserved_ccy = None
+                    reserved_amt = ZERO
+            else:
+                reserved_ccy = inst.base_currency or "BASE"
+                reserved_amt = q_qty
+                bal = self._balance(reserved_ccy)
+                if bal.free < reserved_amt:
+                    raise GridOrderRejected(
+                        inst.exchange,
+                        "create_order",
+                        f"可用 {reserved_ccy} 不足: need={reserved_amt}, free={bal.free}",
+                        payload={"reason": "insufficient_funds"},
+                    )
+                if reserve_spot:
+                    bal.free -= reserved_amt
+                    bal.used += reserved_amt
+                else:
+                    reserved_ccy = None
+                    reserved_amt = ZERO
+        else:
+            pos = self._get_pos_state(inst.symbol, position_side)
+            closing = self._is_closing_direction(inst, side, reduce_only, position_side)
+            if closing:
+                if pos.signed_contracts == ZERO:
+                    raise GridOrderRejected(
+                        inst.exchange,
+                        "create_order",
+                        "reduce_only 订单在空仓时被拒绝",
+                        payload={"reason": "reduce_only"},
+                    )
+                if (pos.signed_contracts > ZERO and side is Side.BUY) or (
+                    pos.signed_contracts < ZERO and side is Side.SELL
+                ):
+                    raise GridOrderRejected(
+                        inst.exchange,
+                        "create_order",
+                        "reduce_only 订单方向与当前持仓同向",
+                        payload={"reason": "reduce_only"},
+                    )
+            else:
+                settle = inst.settle_currency or self.config.quote_currency
+                avail = self._futures_available_margin(settle)
+                notional = self._notional(q_qty, ref_px, inst)
+                req_im = notional / inst.leverage + notional * self._max_fee_rate()
+                if avail < req_im:
+                    raise GridOrderRejected(
+                        inst.exchange,
+                        "create_order",
+                        f"可用保证金不足: need={req_im}, avail={avail}",
+                        payload={"reason": "insufficient_funds"},
+                    )
+        return reserved_ccy, reserved_amt
+
     def _to_order_result(self, o: _SimOrder) -> OrderResult:
         return OrderResult(
             id=o.order_id,
@@ -243,10 +522,16 @@ class SimulatedBroker:
     # 下单与撤单
     # ------------------------------------------------------------------ #
 
-    def submit_order(self, req: OrderRequest) -> OrderResult:
-        """提交限价单（完全对齐 ``ExchangeAdapter.create_order`` 契约）。"""
+    def submit_order(
+        self,
+        req: OrderRequest,
+        *,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+    ) -> OrderResult:
+        """提交限价单（完全对齐 ``ExchangeAdapter.create_order`` 契约，含 IOC/FOK/fallback）。"""
         inst = self._inst(req.symbol)
-        # 检查 client_id 幂等冲突（同 OPEN 订单不可重复）
         if req.client_id:
             for existing in self.orders.values():
                 if existing.client_id == req.client_id and existing.status is OrderStatus.OPEN:
@@ -265,103 +550,68 @@ class SimulatedBroker:
                 f"数量 {q_qty} 低于最小下单量 {inst.precision.min_amount}",
                 payload={"reason": "min_amount"},
             )
-        if not inst.is_futures:
-            if not check_min_notional(q_price, q_qty, inst.precision.min_notional):
-                raise GridOrderRejected(
-                    inst.exchange,
-                    "create_order",
-                    f"名义金额 {q_price * q_qty} 低于最小名义额 {inst.precision.min_notional}",
-                    payload={"reason": "min_notional"},
-                )
-        elif inst.precision.min_notional is not None:
-            actual_notional = (
-                q_qty * inst.precision.contract_size
-                if inst.is_inverse
-                else q_qty * inst.precision.contract_size * q_price
-            )
-            if actual_notional < inst.precision.min_notional:
-                raise GridOrderRejected(
-                    inst.exchange,
-                    "create_order",
-                    f"名义金额 {actual_notional} 低于最小名义额 {inst.precision.min_notional}",
-                    payload={"reason": "min_notional"},
-                )
+        self._check_min_notional(inst, q_price, q_qty)
 
+        eff_tif = (req.time_in_force or "GTC").strip().upper()
+        is_post_only = bool(req.post_only or eff_tif == "GTX")
         ref_price = self.last_prices.get(req.symbol)
+        crosses = False
         if ref_price is not None and ref_price > ZERO:
             bid, ask = self._bbo(ref_price)
             crosses = (req.side is Side.BUY and q_price >= ask) or (
                 req.side is Side.SELL and q_price <= bid
             )
-            if req.post_only and crosses:
+            if is_post_only and crosses:
+                fb = (req.fallback or "").strip().lower()
+                if fb and fb not in ("none", "reject"):
+                    # post-only 降级为普通限价单（或指定 TIF）
+                    is_post_only = False
+                    if fb in ("ioc", "fok", "gtc"):
+                        eff_tif = fb.upper()
+                    elif eff_tif == "GTX":
+                        eff_tif = "GTC"
+                else:
+                    raise GridOrderRejected(
+                        inst.exchange,
+                        "create_order",
+                        f"post_only 订单会立即吃单: side={req.side.value}, price={q_price}, ref={ref_price}",
+                        payload={"reason": "post_only"},
+                    )
+
+        ps = self._resolve_position_side(inst, req.side, req.reduce_only, position_side)
+        eff_reduce_only = self._is_closing_direction(inst, req.side, req.reduce_only, ps)
+
+        # FOK 预检：不可立即全部成交时直接拒单
+        if eff_tif == "FOK":
+            can_fill_all = (not is_post_only) and (ref_price is not None and ref_price > ZERO) and crosses
+            if can_fill_all and inst.is_futures and eff_reduce_only:
+                pos = self._get_pos_state(req.symbol, ps)
+                if abs(pos.signed_contracts) < q_qty:
+                    can_fill_all = False
+            if can_fill_all and self.config.fill_config.volume_participation_cap is not None:
+                last_bar = self.last_bars.get(req.symbol)
+                if last_bar is not None:
+                    cap_qty = last_bar.volume * self.config.fill_config.volume_participation_cap
+                    if cap_qty < q_qty:
+                        can_fill_all = False
+            if not can_fill_all:
                 raise GridOrderRejected(
                     inst.exchange,
                     "create_order",
-                    f"post_only 订单会立即吃单: side={req.side.value}, price={q_price}, ref={ref_price}",
-                    payload={"reason": "post_only"},
+                    f"FOK 订单无法立即全部成交: side={req.side.value}, price={q_price}, qty={q_qty}",
+                    payload={"reason": "fok_unfillable"},
                 )
 
         # 资金 / 保证金预检与冻结
-        reserved_ccy: Optional[str] = None
-        reserved_amt = ZERO
-        if not inst.is_futures:
-            if req.side is Side.BUY:
-                reserved_ccy = inst.quote_currency or self.config.quote_currency
-                reserved_amt = q_price * q_qty * (ONE + self._max_fee_rate())
-                bal = self._balance(reserved_ccy)
-                if bal.free < reserved_amt:
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        f"可用 {reserved_ccy} 不足: need={reserved_amt}, free={bal.free}",
-                        payload={"reason": "insufficient_funds"},
-                    )
-                bal.free -= reserved_amt
-                bal.used += reserved_amt
-            else:
-                reserved_ccy = inst.base_currency or "BASE"
-                reserved_amt = q_qty
-                bal = self._balance(reserved_ccy)
-                if bal.free < reserved_amt:
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        f"可用 {reserved_ccy} 不足: need={reserved_amt}, free={bal.free}",
-                        payload={"reason": "insufficient_funds"},
-                    )
-                bal.free -= reserved_amt
-                bal.used += reserved_amt
-        else:
-            pos = self.positions[req.symbol]
-            if req.reduce_only:
-                if pos.signed_contracts == ZERO:
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        "reduce_only 订单在空仓时被拒绝",
-                        payload={"reason": "reduce_only"},
-                    )
-                if (pos.signed_contracts > ZERO and req.side is Side.BUY) or (
-                    pos.signed_contracts < ZERO and req.side is Side.SELL
-                ):
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        "reduce_only 订单方向与当前持仓同向",
-                        payload={"reason": "reduce_only"},
-                    )
-            else:
-                settle = inst.settle_currency or self.config.quote_currency
-                avail = self._futures_available_margin(settle)
-                notional = self._notional(q_qty, q_price, inst)
-                req_im = notional / inst.leverage + notional * self._max_fee_rate()
-                if avail < req_im:
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        f"可用保证金不足: need={req_im}, avail={avail}",
-                        payload={"reason": "insufficient_funds"},
-                    )
+        reserved_ccy, reserved_amt = self._check_funds_or_margin(
+            inst,
+            req.side,
+            q_qty,
+            q_price,
+            reduce_only=req.reduce_only,
+            position_side=ps,
+            reserve_spot=True,
+        )
 
         oid = self._next_order_id()
         order = _SimOrder(
@@ -374,47 +624,55 @@ class SimulatedBroker:
             amount=q_qty,
             filled=ZERO,
             remaining=q_qty,
-            post_only=req.post_only,
-            reduce_only=req.reduce_only,
+            post_only=is_post_only,
+            reduce_only=eff_reduce_only,
             status=OrderStatus.OPEN,
             created_ts=self.now_ts,
             updated_ts=self.now_ts,
             fee_currency=inst.settle_currency or self.config.quote_currency,
             reserved_currency=reserved_ccy,
             reserved_amount=reserved_amt,
+            time_in_force=eff_tif,
+            position_side=ps,
+            strategy_id=strategy_id,
+            account_id=account_id or self.account_id,
         )
         self.orders[oid] = order
 
         # 若非 post_only 且在当前参考价上可立即吃单（Taker）
-        if (
-            not req.post_only
-            and ref_price is not None
-            and ref_price > ZERO
-        ):
-            bid, ask = self._bbo(ref_price)
-            crosses = (req.side is Side.BUY and q_price >= ask) or (
-                req.side is Side.SELL and q_price <= bid
-            )
-            if crosses:
-                if self.config.fill_config.market_fill_timing is MarketFillTiming.CURRENT_CLOSE:
-                    exec_px = self._taker_exec_price(req.side, ref_price)
-                    # 限价单不得比限价更差成交
-                    if req.side is Side.BUY:
-                        exec_px = min(exec_px, q_price)
-                    else:
-                        exec_px = max(exec_px, q_price)
-                    self._execute_fill(
-                        order,
-                        fill_qty=order.remaining,
-                        fill_price=exec_px,
-                        fee_rate=self.config.fee_schedule.taker_rate,
-                        ts=self.now_ts,
-                        slippage_ref=ref_price,
-                    )
+        if not is_post_only and ref_price is not None and ref_price > ZERO and crosses:
+            if self.config.fill_config.market_fill_timing is MarketFillTiming.CURRENT_CLOSE:
+                exec_px = self._taker_exec_price(req.side, ref_price)
+                if req.side is Side.BUY:
+                    exec_px = min(exec_px, q_price)
                 else:
-                    # 标记为待下一根开盘撮合
-                    order.order_type = "market_capped"
-                    self._pending_market_orders.append(oid)
+                    exec_px = max(exec_px, q_price)
+                qty_to_fill = order.remaining
+                if eff_tif == "IOC" and self.config.fill_config.volume_participation_cap is not None:
+                    last_bar = self.last_bars.get(req.symbol)
+                    if last_bar is not None:
+                        cap_qty = last_bar.volume * self.config.fill_config.volume_participation_cap
+                        qty_to_fill = min(qty_to_fill, cap_qty)
+                self._execute_fill(
+                    order,
+                    fill_qty=qty_to_fill,
+                    fill_price=exec_px,
+                    fee_rate=self.config.fee_schedule.taker_rate,
+                    ts=self.now_ts,
+                    slippage_ref=ref_price,
+                )
+                if eff_tif == "IOC" and order.status is OrderStatus.OPEN and order.remaining > ZERO:
+                    self._release_reservation(order)
+                    order.status = OrderStatus.CANCELED
+                    order.updated_ts = self.now_ts
+            else:
+                order.order_type = "market_capped"
+                self._pending_market_orders.append(oid)
+        elif eff_tif == "IOC":
+            # 未能立即吃单的 IOC 订单立即撤单（不得留作 GTC 挂单）
+            self._release_reservation(order)
+            order.status = OrderStatus.CANCELED
+            order.updated_ts = self.now_ts
 
         return self._to_order_result(order)
 
@@ -426,8 +684,11 @@ class SimulatedBroker:
         *,
         reduce_only: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        account_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交市价单。"""
+        """提交市价单（含 min_amount 与 min_notional 校验）。"""
         inst = self._inst(symbol)
         if client_id:
             for existing in self.orders.values():
@@ -455,61 +716,22 @@ class SimulatedBroker:
                 payload={"reason": "min_amount"},
             )
 
-        reserved_ccy: Optional[str] = None
-        reserved_amt = ZERO
         est_px = self._taker_exec_price(side, ref_price)
-        if not inst.is_futures:
-            if side is Side.BUY:
-                reserved_ccy = inst.quote_currency or self.config.quote_currency
-                reserved_amt = est_px * q_qty * (ONE + self._max_fee_rate())
-                bal = self._balance(reserved_ccy)
-                if bal.free < reserved_amt:
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        f"可用 {reserved_ccy} 不足: need={reserved_amt}, free={bal.free}",
-                        payload={"reason": "insufficient_funds"},
-                    )
-                bal.free -= reserved_amt
-                bal.used += reserved_amt
-            else:
-                reserved_ccy = inst.base_currency or "BASE"
-                reserved_amt = q_qty
-                bal = self._balance(reserved_ccy)
-                if bal.free < reserved_amt:
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        f"可用 {reserved_ccy} 不足: need={reserved_amt}, free={bal.free}",
-                        payload={"reason": "insufficient_funds"},
-                    )
-                bal.free -= reserved_amt
-                bal.used += reserved_amt
-        else:
-            pos = self.positions[symbol]
-            if reduce_only:
-                if pos.signed_contracts == ZERO or (
-                    (pos.signed_contracts > ZERO and side is Side.BUY)
-                    or (pos.signed_contracts < ZERO and side is Side.SELL)
-                ):
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        "reduce_only 市价单无效",
-                        payload={"reason": "reduce_only"},
-                    )
-            else:
-                settle = inst.settle_currency or self.config.quote_currency
-                avail = self._futures_available_margin(settle)
-                notional = self._notional(q_qty, est_px, inst)
-                req_im = notional / inst.leverage + notional * self._max_fee_rate()
-                if avail < req_im:
-                    raise GridOrderRejected(
-                        inst.exchange,
-                        "create_order",
-                        f"可用保证金不足: need={req_im}, avail={avail}",
-                        payload={"reason": "insufficient_funds"},
-                    )
+        ps = self._resolve_position_side(inst, side, reduce_only, position_side)
+        eff_reduce_only = self._is_closing_direction(inst, side, reduce_only, ps)
+
+        if not eff_reduce_only:
+            self._check_min_notional(inst, est_px, q_qty)
+
+        reserved_ccy, reserved_amt = self._check_funds_or_margin(
+            inst,
+            side,
+            q_qty,
+            est_px,
+            reduce_only=reduce_only,
+            position_side=ps,
+            reserve_spot=True,
+        )
 
         oid = self._next_order_id()
         order = _SimOrder(
@@ -523,13 +745,17 @@ class SimulatedBroker:
             filled=ZERO,
             remaining=q_qty,
             post_only=False,
-            reduce_only=reduce_only,
+            reduce_only=eff_reduce_only,
             status=OrderStatus.OPEN,
             created_ts=self.now_ts,
             updated_ts=self.now_ts,
             fee_currency=inst.settle_currency or self.config.quote_currency,
             reserved_currency=reserved_ccy,
             reserved_amount=reserved_amt,
+            time_in_force="IOC",
+            position_side=ps,
+            strategy_id=strategy_id,
+            account_id=account_id or self.account_id,
         )
         self.orders[oid] = order
 
@@ -556,8 +782,11 @@ class SimulatedBroker:
         *,
         reduce_only: bool = True,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        account_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交交易所原生 Stop-Market 条件单（触发后按市价成交）。"""
+        """提交交易所原生 Stop-Market 条件单（触发后按市价成交；非 reduce_only 补齐资金/保证金预检）。"""
         inst = self._inst(symbol)
         if client_id:
             for existing in self.orders.values():
@@ -583,18 +812,18 @@ class SimulatedBroker:
                 f"数量 {q_qty} 低于最小下单量 {inst.precision.min_amount}",
                 payload={"reason": "min_amount"},
             )
-        if inst.is_futures and reduce_only:
-            pos = self.positions[symbol]
-            if pos.signed_contracts == ZERO or (
-                (pos.signed_contracts > ZERO and side is Side.BUY)
-                or (pos.signed_contracts < ZERO and side is Side.SELL)
-            ):
-                raise GridOrderRejected(
-                    inst.exchange,
-                    "create_order",
-                    "reduce_only 止损单无效",
-                    payload={"reason": "reduce_only"},
-                )
+
+        ps = self._resolve_position_side(inst, side, reduce_only, position_side)
+        eff_reduce_only = self._is_closing_direction(inst, side, reduce_only, ps)
+        self._check_funds_or_margin(
+            inst,
+            side,
+            q_qty,
+            q_stop,
+            reduce_only=reduce_only,
+            position_side=ps,
+            reserve_spot=False,
+        )
 
         oid = self._next_order_id()
         order = _SimOrder(
@@ -608,11 +837,15 @@ class SimulatedBroker:
             filled=ZERO,
             remaining=q_qty,
             post_only=False,
-            reduce_only=reduce_only,
+            reduce_only=eff_reduce_only,
             status=OrderStatus.OPEN,
             created_ts=self.now_ts,
             updated_ts=self.now_ts,
+            stop_price=q_stop,
             fee_currency=inst.settle_currency or self.config.quote_currency,
+            position_side=ps,
+            strategy_id=strategy_id,
+            account_id=account_id or self.account_id,
         )
         self.orders[oid] = order
         return self._to_order_result(order)
@@ -627,12 +860,11 @@ class SimulatedBroker:
         *,
         reduce_only: bool = True,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        account_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交交易所原生 Stop-Limit 条件单（触发后按限价委托）。
-
-        触发前不参与撮合；触发后转为同价位的普通限价单（``order_type`` 改为
-        ``limit``），后续撮合逻辑与限价单一致。
-        """
+        """提交交易所原生 Stop-Limit 条件单（触发后按限价委托；非 reduce_only 补齐资金/保证金预检）。"""
         inst = self._inst(symbol)
         if client_id:
             for existing in self.orders.values():
@@ -666,18 +898,18 @@ class SimulatedBroker:
                 f"数量 {q_qty} 低于最小下单量 {inst.precision.min_amount}",
                 payload={"reason": "min_amount"},
             )
-        if inst.is_futures and reduce_only:
-            pos = self.positions[symbol]
-            if pos.signed_contracts == ZERO or (
-                (pos.signed_contracts > ZERO and side is Side.BUY)
-                or (pos.signed_contracts < ZERO and side is Side.SELL)
-            ):
-                raise GridOrderRejected(
-                    inst.exchange,
-                    "create_order",
-                    "reduce_only 止损单无效",
-                    payload={"reason": "reduce_only"},
-                )
+
+        ps = self._resolve_position_side(inst, side, reduce_only, position_side)
+        eff_reduce_only = self._is_closing_direction(inst, side, reduce_only, ps)
+        self._check_funds_or_margin(
+            inst,
+            side,
+            q_qty,
+            q_price,
+            reduce_only=reduce_only,
+            position_side=ps,
+            reserve_spot=False,
+        )
 
         oid = self._next_order_id()
         order = _SimOrder(
@@ -691,51 +923,100 @@ class SimulatedBroker:
             filled=ZERO,
             remaining=q_qty,
             post_only=False,
-            reduce_only=reduce_only,
+            reduce_only=eff_reduce_only,
             status=OrderStatus.OPEN,
             created_ts=self.now_ts,
             updated_ts=self.now_ts,
             stop_price=q_stop,
             fee_currency=inst.settle_currency or self.config.quote_currency,
+            position_side=ps,
+            strategy_id=strategy_id,
+            account_id=account_id or self.account_id,
         )
         self.orders[oid] = order
         return self._to_order_result(order)
 
-    def _trigger_stop_limits(self, sym: str, p_start: Decimal, p_end: Decimal) -> bool:
-        """把区间 ``[p_start, p_end]`` 内被触发的 Stop-Limit 转为限价单。
+    def _trigger_stop_limits(
+        self,
+        sym: str,
+        p_start: Decimal,
+        p_end: Decimal,
+        bar_ts: int,
+        vol_cap: Optional[Decimal] = None,
+        bar_filled_qty: Decimal = ZERO,
+        *,
+        side_filter: Optional[Side] = None,
+        stop_gt: Optional[Decimal] = None,
+        stop_lt: Optional[Decimal] = None,
+    ) -> Tuple[List[Fill], Decimal]:
+        """在区间 ``[p_start, p_end]`` 内触发 Stop-Limit，并在当前子段检查是否可立即 Taker 吃单。
 
-        返回是否有订单被触发。判定口径与 :meth:`submit_stop_market_order` 一致：
-
-        * SELL 止损：价格**触及或跌破**触发价即触发（``lo <= stop_px``），
-          含跳空低开；
-        * BUY 止损：价格**触及或涨破**触发价即触发（``hi >= stop_px``），
-          含跳空高开。
-
-        注意不能用无方向的 ``lo <= stop_px <= hi``：SELL 止损会在上行穿越时
-        误触发，止损单挂出后第一根 bar 就会被市价平掉。
+        * SELL 止损：``lo <= stop_px`` 触发，触发价 ``trig_px = min(stop_px, p_start)``；
+          若 ``limit <= trig_px``，立即按 Taker 费率 + 滑点（不劣于限价）成交。
+        * BUY 止损：``hi >= stop_px`` 触发，触发价 ``trig_px = max(stop_px, p_start)``；
+          若 ``limit >= trig_px``，立即按 Taker 费率 + 滑点（不劣于限价）成交。
+        * 未能立即吃单（如跳空越过限价）或部分成交后，转普通限价单等待后续子段。
         """
-        triggered_any = False
+        fills: List[Fill] = []
         lo, hi = (p_end, p_start) if p_end <= p_start else (p_start, p_end)
-        for o in sorted(
-            (
-                o
-                for o in self.orders.values()
-                if o.symbol == sym
-                and o.status is OrderStatus.OPEN
-                and o.order_type == "stop_limit"
-            ),
-            key=lambda o: o.created_ts,
-        ):
+        candidates = [
+            o
+            for o in self.orders.values()
+            if o.symbol == sym
+            and o.status is OrderStatus.OPEN
+            and o.order_type == "stop_limit"
+            and (side_filter is None or o.side is side_filter)
+        ]
+        # 按触发先后排序：SELL 高触发价先触发，BUY 低触发价先触发
+        if side_filter is Side.SELL:
+            candidates.sort(key=lambda o: (-(o.stop_price or o.price), o.created_ts))
+        elif side_filter is Side.BUY:
+            candidates.sort(key=lambda o: ((o.stop_price or o.price), o.created_ts))
+        else:
+            candidates.sort(key=lambda o: o.created_ts)
+
+        for o in candidates:
             stop_px = o.stop_price if o.stop_price is not None else o.price
             if stop_px is None or stop_px <= ZERO:
+                continue
+            if stop_gt is not None and not (stop_px > stop_gt):
+                continue
+            if stop_lt is not None and not (stop_px < stop_lt):
                 continue
             hit = lo <= stop_px if o.side is Side.SELL else hi >= stop_px
             if not hit:
                 continue
             o.order_type = "limit"
-            o.updated_ts = self.now_ts
-            triggered_any = True
-        return triggered_any
+            o.updated_ts = bar_ts
+
+            trig_px = min(stop_px, p_start) if o.side is Side.SELL else max(stop_px, p_start)
+            can_cross = (o.side is Side.SELL and o.price <= trig_px) or (
+                o.side is Side.BUY and o.price >= trig_px
+            )
+            if can_cross:
+                qty_to_fill = o.remaining
+                if vol_cap is not None:
+                    avail_vol = max(ZERO, vol_cap - bar_filled_qty)
+                    if avail_vol <= ZERO:
+                        continue
+                    qty_to_fill = min(qty_to_fill, avail_vol)
+                exec_px = self._taker_exec_price(o.side, trig_px)
+                if o.side is Side.SELL:
+                    exec_px = max(exec_px, o.price)
+                else:
+                    exec_px = min(exec_px, o.price)
+                f = self._execute_fill(
+                    o,
+                    fill_qty=qty_to_fill,
+                    fill_price=exec_px,
+                    fee_rate=self.config.fee_schedule.taker_rate,
+                    ts=bar_ts,
+                    slippage_ref=trig_px,
+                )
+                if f is not None:
+                    fills.append(f)
+                    bar_filled_qty += f.amount
+        return fills, bar_filled_qty
 
     def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
         """幂等撤单。"""
@@ -758,10 +1039,17 @@ class SimulatedBroker:
             order.updated_ts = self.now_ts
         return self._to_order_result(order)
 
-    def cancel_all(self, symbol: Optional[str] = None) -> List[OrderResult]:
+    def cancel_all(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        position_side: Optional[str] = None,
+    ) -> List[OrderResult]:
         results: List[OrderResult] = []
         for order in list(self.orders.values()):
             if order.status is OrderStatus.OPEN and (symbol is None or order.symbol == symbol):
+                if position_side is not None and order.position_side != position_side:
+                    continue
                 results.append(self.cancel_order(order.order_id, order.symbol))
         return results
 
@@ -777,8 +1065,24 @@ class SimulatedBroker:
     # 撮合与 K 线推进
     # ------------------------------------------------------------------ #
 
+    def step_bars(self, bars: Sequence[Bar]) -> List[Fill]:
+        """推进同一时间戳批次的多标的 K 线。
+
+        先统一更新本批次全部标的的 ``last_prices``，再依次推进撮合与强平检查，
+        消除跨标的交叉强平判定对标的字典序的依赖（P1-08）。
+        """
+        if not bars:
+            return []
+        for b in bars:
+            self._inst(b.symbol)
+            self.last_prices[b.symbol] = b.close
+        all_fills: List[Fill] = []
+        for b in bars:
+            all_fills.extend(self.step_bar(b))
+        return all_fills
+
     def step_bar(self, bar: Bar) -> List[Fill]:
-        """推进单根已收盘 K 线：借币计息 -> 资金费率 -> 市价/跳空/限价撮合 -> 强平检查 -> 更新参考价。"""
+        """推进单根已收盘 K 线：借币计息 -> 资金费率 -> 市价/跳空/子段撮合与强平 -> 更新参考价。"""
         sym = bar.symbol
         inst = self._inst(sym)
         prev_ts = self.now_ts
@@ -790,7 +1094,7 @@ class SimulatedBroker:
         if self.config.borrow_rate_hourly > ZERO and prev_ts > 0 and bar.ts > prev_ts:
             self._accrue_borrow_interest(bar.ts, prev_ts)
 
-        # 1. 资金费率结算（在 bar 时间点前到期的全部结算事件）
+        # 1. 资金费率结算（在 bar 时间点前及当前开盘到期的全部结算事件，取 bar.open 无前视）
         if inst.is_futures:
             self._process_funding(sym, bar)
 
@@ -806,12 +1110,16 @@ class SimulatedBroker:
                     continue
                 exec_px = self._taker_exec_price(ord_obj.side, bar.open)
                 if ord_obj.order_type == "market_capped":
-                    if ord_obj.side is Side.BUY and exec_px > ord_obj.price:
-                        # 价格跳高超过限价，转为普通挂单等待后续路径
-                        ord_obj.order_type = "limit"
-                        continue
-                    if ord_obj.side is Side.SELL and exec_px < ord_obj.price:
-                        ord_obj.order_type = "limit"
+                    missed_limit = (ord_obj.side is Side.BUY and exec_px > ord_obj.price) or (
+                        ord_obj.side is Side.SELL and exec_px < ord_obj.price
+                    )
+                    if missed_limit:
+                        if ord_obj.time_in_force in ("IOC", "FOK"):
+                            self._release_reservation(ord_obj)
+                            ord_obj.status = OrderStatus.CANCELED
+                            ord_obj.updated_ts = bar.ts
+                        else:
+                            ord_obj.order_type = "limit"
                         continue
                 f = self._execute_fill(
                     ord_obj,
@@ -823,16 +1131,24 @@ class SimulatedBroker:
                 )
                 if f is not None:
                     new_fills.append(f)
+                if ord_obj.time_in_force == "IOC" and ord_obj.status is OrderStatus.OPEN and ord_obj.remaining > ZERO:
+                    self._release_reservation(ord_obj)
+                    ord_obj.status = OrderStatus.CANCELED
+                    ord_obj.updated_ts = bar.ts
             self._pending_market_orders = remaining_pending
 
-        # 3. 限价挂单撮合（仅在 bar 推进之前就已经处于 OPEN 的挂单）
+        # 3. 限价/条件挂单撮合（仅在 bar 推进之前就已经处于 OPEN 的挂单）
         bar_filled_qty = ZERO
         vol_cap: Optional[Decimal] = None
         if self.config.fill_config.volume_participation_cap is not None:
             vol_cap = bar.volume * self.config.fill_config.volume_participation_cap
 
-        # 3a. 先处理开盘跳空已穿过的限价单与 Stop-Market 条件单（按 bar.open 成交）
-        self._trigger_stop_limits(sym, bar.open, bar.open)
+        # 3a. 开盘跳空处理：Stop-Limit -> Stop-Market -> 跳空限价单 -> 开盘强平检查
+        sl_fills, bar_filled_qty = self._trigger_stop_limits(
+            sym, bar.open, bar.open, bar.ts, vol_cap, bar_filled_qty
+        )
+        new_fills.extend(sl_fills)
+
         open_stop_orders = [
             o for o in self.orders.values()
             if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "stop_market"
@@ -910,125 +1226,250 @@ class SimulatedBroker:
                 new_fills.append(f)
                 bar_filled_qty += f.amount
 
+        if inst.is_futures and self.config.check_liquidation:
+            liq_fills = self._check_liquidation_segment(sym, bar.open, bar.open, bar.ts)
+            new_fills.extend(liq_fills)
+
+        # 3b. 按 K 线内部价格子段依次撮合与强平判定
         segments = self._bar_segments(bar)
         for p_start, p_end in segments:
-            # Stop-Limit 触发后转为限价单，与本段限价撮合一起处理。
-            self._trigger_stop_limits(sym, p_start, p_end)
-            open_orders = [
-                o for o in self.orders.values()
-                if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "limit"
-            ]
-            open_stops = [
-                o for o in self.orders.values()
-                if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "stop_market"
-            ]
-            has_pending_stop_limits = any(
-                o.symbol == sym
-                and o.status is OrderStatus.OPEN
-                and o.order_type == "stop_limit"
+            has_open = any(
+                o.symbol == sym and o.status is OrderStatus.OPEN
                 for o in self.orders.values()
             )
-            # 未触发的 Stop-Limit 也必须让循环继续：否则后续段里的触发判定
-            # 永远得不到执行（早期 break 会漏掉止损）。
-            if not open_orders and not open_stops and not has_pending_stop_limits:
+            has_fut_pos = inst.is_futures and self.config.check_liquidation and any(
+                p.signed_contracts != ZERO for _, _, p in self._iter_futures_positions(sym)
+            )
+            if not has_open and not has_fut_pos:
                 break
-            if p_end <= p_start:
-                # 下行段：先检查卖出 Stop-Market 止损，再撮合高价买单
-                for o in sorted(
-                    (o for o in open_stops if o.side is Side.SELL),
-                    key=lambda o: (-o.price, o.created_ts),
-                ):
-                    if p_start <= o.price or p_end <= o.price:
-                        trig_px = min(o.price, p_start)
-                        exec_px = self._taker_exec_price(Side.SELL, trig_px)
-                        f = self._execute_fill(
-                            o,
-                            fill_qty=o.remaining,
-                            fill_price=exec_px,
-                            fee_rate=self.config.fee_schedule.taker_rate,
-                            ts=bar.ts,
-                            slippage_ref=trig_px,
-                        )
-                        if f is not None:
-                            new_fills.append(f)
-                # 下行段：先撮合高价买单
-                buy_candidates = sorted(
-                    (o for o in open_orders if o.side is Side.BUY),
-                    key=lambda o: (-o.price, o.created_ts),
-                )
-                for o in buy_candidates:
-                    if not self._limit_triggered(o.side, o.price, p_start, p_end):
-                        continue
-                    qty_to_fill = o.remaining
-                    if vol_cap is not None:
-                        avail_vol = max(ZERO, vol_cap - bar_filled_qty)
-                        if avail_vol <= ZERO:
-                            break
-                        qty_to_fill = min(qty_to_fill, avail_vol)
-                    fill_px = min(o.price, p_start)  # 跳空低开按更优开盘/起点价成交
-                    f = self._execute_fill(
-                        o,
-                        fill_qty=qty_to_fill,
-                        fill_price=fill_px,
-                        fee_rate=self.config.fee_schedule.maker_rate,
-                        ts=bar.ts,
-                    )
-                    if f is not None:
-                        new_fills.append(f)
-                        bar_filled_qty += f.amount
-            if p_end >= p_start:
-                # 上行段：先检查买入 Stop-Market 止损，再撮合低价卖单
-                for o in sorted(
-                    (o for o in open_stops if o.side is Side.BUY),
-                    key=lambda o: (o.price, o.created_ts),
-                ):
-                    if p_start >= o.price or p_end >= o.price:
-                        trig_px = max(o.price, p_start)
-                        exec_px = self._taker_exec_price(Side.BUY, trig_px)
-                        f = self._execute_fill(
-                            o,
-                            fill_qty=o.remaining,
-                            fill_price=exec_px,
-                            fee_rate=self.config.fee_schedule.taker_rate,
-                            ts=bar.ts,
-                            slippage_ref=trig_px,
-                        )
-                        if f is not None:
-                            new_fills.append(f)
-                # 上行段：先撮合低价卖单
-                sell_candidates = sorted(
-                    (o for o in open_orders if o.side is Side.SELL),
-                    key=lambda o: (o.price, o.created_ts),
-                )
-                for o in sell_candidates:
-                    if not self._limit_triggered(o.side, o.price, p_start, p_end):
-                        continue
-                    qty_to_fill = o.remaining
-                    if vol_cap is not None:
-                        avail_vol = max(ZERO, vol_cap - bar_filled_qty)
-                        if avail_vol <= ZERO:
-                            break
-                        qty_to_fill = min(qty_to_fill, avail_vol)
-                    fill_px = max(o.price, p_start)  # 跳空高开按更优起点价成交
-                    f = self._execute_fill(
-                        o,
-                        fill_qty=qty_to_fill,
-                        fill_price=fill_px,
-                        fee_rate=self.config.fee_schedule.maker_rate,
-                        ts=bar.ts,
-                    )
-                    if f is not None:
-                        new_fills.append(f)
-                        bar_filled_qty += f.amount
 
-        # 4. 强平检查（合约）
-        if inst.is_futures and self.config.check_liquidation:
-            self._check_liquidation(sym, bar)
+            if p_end < p_start:
+                # 下行段：价格从 p_start 跌至 p_end
+                # 若存在多头持仓，先计算理论爆仓价；位于爆仓价之上的止损单先于强平触发
+                long_liq_px = self._estimate_liquidation_price_for_direction(sym, is_long=True) if has_fut_pos else None
+                if long_liq_px is not None and p_end <= long_liq_px:
+                    # 1) 先触发 stop_px > long_liq_px 的 SELL 止损（Stop-Limit 与 Stop-Market）
+                    sl_pre, bar_filled_qty = self._trigger_stop_limits(
+                        sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
+                        side_filter=Side.SELL, stop_gt=long_liq_px,
+                    )
+                    new_fills.extend(sl_pre)
+                    new_fills.extend(
+                        self._fill_stop_markets_down(sym, p_start, p_end, bar.ts, stop_gt=long_liq_px)
+                    )
+                    # 2) 检查多头强平（若止损未完全平仓则强平并撤销剩余挂单）
+                    new_fills.extend(
+                        self._check_liquidation_segment(sym, p_start, p_end, bar.ts, direction="long")
+                    )
 
-        # 5. 更新最新行情
+                # 3) 剩余 SELL Stop-Limit / Stop-Market 与下行 BUY 限价单
+                sl_f, bar_filled_qty = self._trigger_stop_limits(
+                    sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
+                )
+                new_fills.extend(sl_f)
+                new_fills.extend(self._fill_stop_markets_down(sym, p_start, p_end, bar.ts))
+                lim_f, bar_filled_qty = self._fill_limit_buys(sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty)
+                new_fills.extend(lim_f)
+
+                if inst.is_futures and self.config.check_liquidation:
+                    new_fills.extend(self._check_liquidation_segment(sym, p_start, p_end, bar.ts))
+
+            elif p_end > p_start:
+                # 上行段：价格从 p_start 涨至 p_end
+                # 若存在空头持仓，位于爆仓价之下的 BUY 止损单先于强平触发
+                short_liq_px = self._estimate_liquidation_price_for_direction(sym, is_long=False) if has_fut_pos else None
+                if short_liq_px is not None and p_end >= short_liq_px:
+                    sl_pre, bar_filled_qty = self._trigger_stop_limits(
+                        sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
+                        side_filter=Side.BUY, stop_lt=short_liq_px,
+                    )
+                    new_fills.extend(sl_pre)
+                    new_fills.extend(
+                        self._fill_stop_markets_up(sym, p_start, p_end, bar.ts, stop_lt=short_liq_px)
+                    )
+                    new_fills.extend(
+                        self._check_liquidation_segment(sym, p_start, p_end, bar.ts, direction="short")
+                    )
+
+                sl_f, bar_filled_qty = self._trigger_stop_limits(
+                    sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
+                )
+                new_fills.extend(sl_f)
+                new_fills.extend(self._fill_stop_markets_up(sym, p_start, p_end, bar.ts))
+                lim_f, bar_filled_qty = self._fill_limit_sells(sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty)
+                new_fills.extend(lim_f)
+
+                if inst.is_futures and self.config.check_liquidation:
+                    new_fills.extend(self._check_liquidation_segment(sym, p_start, p_end, bar.ts))
+
+            else:
+                # 平段 (p_start == p_end)
+                sl_f, bar_filled_qty = self._trigger_stop_limits(
+                    sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
+                )
+                new_fills.extend(sl_f)
+                new_fills.extend(self._fill_stop_markets_down(sym, p_start, p_end, bar.ts))
+                new_fills.extend(self._fill_stop_markets_up(sym, p_start, p_end, bar.ts))
+                lim_b, bar_filled_qty = self._fill_limit_buys(sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty)
+                new_fills.extend(lim_b)
+                lim_s, bar_filled_qty = self._fill_limit_sells(sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty)
+                new_fills.extend(lim_s)
+                if inst.is_futures and self.config.check_liquidation:
+                    new_fills.extend(self._check_liquidation_segment(sym, p_start, p_end, bar.ts))
+
+        # 4. 更新最新行情与已收盘历史（严格无前视）
         self.last_bars[sym] = bar
         self.last_prices[sym] = bar.close
+        self._bar_history.setdefault(sym, []).append(bar)
         return new_fills
+
+    def _fill_stop_markets_down(
+        self,
+        sym: str,
+        p_start: Decimal,
+        p_end: Decimal,
+        bar_ts: int,
+        *,
+        stop_gt: Optional[Decimal] = None,
+    ) -> List[Fill]:
+        fills: List[Fill] = []
+        open_stops = [
+            o for o in self.orders.values()
+            if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "stop_market" and o.side is Side.SELL
+        ]
+        for o in sorted(open_stops, key=lambda o: (-o.price, o.created_ts)):
+            if stop_gt is not None and not (o.price > stop_gt):
+                continue
+            if p_start <= o.price or p_end <= o.price:
+                trig_px = min(o.price, p_start)
+                exec_px = self._taker_exec_price(Side.SELL, trig_px)
+                f = self._execute_fill(
+                    o,
+                    fill_qty=o.remaining,
+                    fill_price=exec_px,
+                    fee_rate=self.config.fee_schedule.taker_rate,
+                    ts=bar_ts,
+                    slippage_ref=trig_px,
+                )
+                if f is not None:
+                    fills.append(f)
+        return fills
+
+    def _fill_stop_markets_up(
+        self,
+        sym: str,
+        p_start: Decimal,
+        p_end: Decimal,
+        bar_ts: int,
+        *,
+        stop_lt: Optional[Decimal] = None,
+    ) -> List[Fill]:
+        fills: List[Fill] = []
+        open_stops = [
+            o for o in self.orders.values()
+            if o.symbol == sym and o.status is OrderStatus.OPEN and o.order_type == "stop_market" and o.side is Side.BUY
+        ]
+        for o in sorted(open_stops, key=lambda o: (o.price, o.created_ts)):
+            if stop_lt is not None and not (o.price < stop_lt):
+                continue
+            if p_start >= o.price or p_end >= o.price:
+                trig_px = max(o.price, p_start)
+                exec_px = self._taker_exec_price(Side.BUY, trig_px)
+                f = self._execute_fill(
+                    o,
+                    fill_qty=o.remaining,
+                    fill_price=exec_px,
+                    fee_rate=self.config.fee_schedule.taker_rate,
+                    ts=bar_ts,
+                    slippage_ref=trig_px,
+                )
+                if f is not None:
+                    fills.append(f)
+        return fills
+
+    def _fill_limit_buys(
+        self,
+        sym: str,
+        p_start: Decimal,
+        p_end: Decimal,
+        bar_ts: int,
+        vol_cap: Optional[Decimal],
+        bar_filled_qty: Decimal,
+    ) -> Tuple[List[Fill], Decimal]:
+        fills: List[Fill] = []
+        buy_candidates = sorted(
+            (
+                o for o in self.orders.values()
+                if o.symbol == sym
+                and o.status is OrderStatus.OPEN
+                and o.order_type == "limit"
+                and o.side is Side.BUY
+            ),
+            key=lambda o: (-o.price, o.created_ts),
+        )
+        for o in buy_candidates:
+            if not self._limit_triggered(o.side, o.price, p_start, p_end):
+                continue
+            qty_to_fill = o.remaining
+            if vol_cap is not None:
+                avail_vol = max(ZERO, vol_cap - bar_filled_qty)
+                if avail_vol <= ZERO:
+                    break
+                qty_to_fill = min(qty_to_fill, avail_vol)
+            fill_px = min(o.price, p_start)
+            f = self._execute_fill(
+                o,
+                fill_qty=qty_to_fill,
+                fill_price=fill_px,
+                fee_rate=self.config.fee_schedule.maker_rate,
+                ts=bar_ts,
+            )
+            if f is not None:
+                fills.append(f)
+                bar_filled_qty += f.amount
+        return fills, bar_filled_qty
+
+    def _fill_limit_sells(
+        self,
+        sym: str,
+        p_start: Decimal,
+        p_end: Decimal,
+        bar_ts: int,
+        vol_cap: Optional[Decimal],
+        bar_filled_qty: Decimal,
+    ) -> Tuple[List[Fill], Decimal]:
+        fills: List[Fill] = []
+        sell_candidates = sorted(
+            (
+                o for o in self.orders.values()
+                if o.symbol == sym
+                and o.status is OrderStatus.OPEN
+                and o.order_type == "limit"
+                and o.side is Side.SELL
+            ),
+            key=lambda o: (o.price, o.created_ts),
+        )
+        for o in sell_candidates:
+            if not self._limit_triggered(o.side, o.price, p_start, p_end):
+                continue
+            qty_to_fill = o.remaining
+            if vol_cap is not None:
+                avail_vol = max(ZERO, vol_cap - bar_filled_qty)
+                if avail_vol <= ZERO:
+                    break
+                qty_to_fill = min(qty_to_fill, avail_vol)
+            fill_px = max(o.price, p_start)
+            f = self._execute_fill(
+                o,
+                fill_qty=qty_to_fill,
+                fill_price=fill_px,
+                fee_rate=self.config.fee_schedule.maker_rate,
+                ts=bar_ts,
+            )
+            if f is not None:
+                fills.append(f)
+                bar_filled_qty += f.amount
+        return fills, bar_filled_qty
 
     def _bar_segments(self, bar: Bar) -> List[Tuple[Decimal, Decimal]]:
         path = self.config.fill_config.intra_bar_path
@@ -1057,7 +1498,7 @@ class SimulatedBroker:
         strict = self.config.fill_config.limit_fill_mode is LimitFillMode.STRICT_CROSS
         if side is Side.BUY:
             if p_start < limit_price:
-                return True  # 跳空已穿过
+                return True
             return (p_end < limit_price) if strict else (p_end <= limit_price)
         else:
             if p_start > limit_price:
@@ -1082,14 +1523,23 @@ class SimulatedBroker:
             return None
         fill_qty = min(fill_qty, order.remaining)
         inst = self._inst(order.symbol)
+        truncated_reduce_only = False
 
-        # reduce_only 保护：不允许超仓
+        # reduce_only / 双向平仓保护：不允许超仓
         if inst.is_futures and order.reduce_only:
-            pos = self.positions[order.symbol]
+            pos = self._get_pos_state(order.symbol, order.position_side)
             if pos.signed_contracts == ZERO:
                 self.cancel_order(order.order_id, order.symbol)
                 return None
-            fill_qty = min(fill_qty, abs(pos.signed_contracts))
+            if (pos.signed_contracts > ZERO and order.side is Side.BUY) or (
+                pos.signed_contracts < ZERO and order.side is Side.SELL
+            ):
+                self.cancel_order(order.order_id, order.symbol)
+                return None
+            avail_pos = abs(pos.signed_contracts)
+            if order.remaining > avail_pos:
+                truncated_reduce_only = True
+            fill_qty = min(fill_qty, avail_pos)
 
         # 纯现货买单跳空高开保护：实际扣款不得超过可用+本单冻结资金
         if not inst.is_futures and order.side is Side.BUY and inst.margin_mode is MarginMode.SPOT:
@@ -1117,10 +1567,12 @@ class SimulatedBroker:
             slip_cost = abs(fill_price - slippage_ref) * fill_qty * inst.precision.contract_size
             if inst.is_inverse:
                 slip_cost = abs(ONE / fill_price - ONE / slippage_ref) * fill_qty * inst.precision.contract_size
-            self.total_slippage_quote += slip_cost
+            if fee_ccy == self.config.quote_currency:
+                self.total_slippage_quote += slip_cost
 
-        self.total_fees_quote += fee
-        self.turnover_quote += notional
+        self._record_fee_stats(fee, fee_ccy, inst)
+        if fee_ccy == self.config.quote_currency:
+            self.turnover_quote += notional
 
         if not inst.is_futures:
             self._apply_spot_fill(order, fill_qty, fill_price, fee, inst, ts)
@@ -1141,6 +1593,10 @@ class SimulatedBroker:
             order.remaining = ZERO
             order.status = OrderStatus.CLOSED
             self._release_reservation(order)
+        elif truncated_reduce_only:
+            # P1-08: reduce_only 被持仓量截断成交后，立即撤销剩余挂单
+            self._release_reservation(order)
+            order.status = OrderStatus.CANCELED
 
         fill = Fill(
             trade_id=self._next_trade_id(),
@@ -1153,7 +1609,13 @@ class SimulatedBroker:
             fee_currency=fee_ccy,
             timestamp=ts,
         )
-        self.fills.append(fill)
+        self._index_fill(
+            fill,
+            strategy_id=order.strategy_id,
+            account_id=order.account_id,
+            position_side=order.position_side,
+            notional=notional,
+        )
         return fill
 
     def _apply_spot_fill(
@@ -1172,7 +1634,6 @@ class SimulatedBroker:
 
         if order.side is Side.BUY:
             cost = fill_qty * fill_price + fee
-            # 按比例释放冻结资金
             if order.remaining == fill_qty:
                 rel = order.reserved_amount
             else:
@@ -1188,7 +1649,7 @@ class SimulatedBroker:
 
             b_bal.free += fill_qty
             b_bal.total += fill_qty
-            self._record_spot_lot(order.symbol, Side.BUY, fill_qty, fill_price, fee, ts)
+            self._record_spot_lot(order, Side.BUY, fill_qty, fill_price, fee, ts)
         else:
             proceeds = fill_qty * fill_price - fee
             rel = min(fill_qty, order.reserved_amount, b_bal.used)
@@ -1199,21 +1660,31 @@ class SimulatedBroker:
 
             q_bal.free += proceeds
             q_bal.total += proceeds
-            self._record_spot_lot(order.symbol, Side.SELL, fill_qty, fill_price, fee, ts)
+            self._record_spot_lot(order, Side.SELL, fill_qty, fill_price, fee, ts)
 
     def _record_spot_lot(
         self,
-        symbol: str,
+        order: _SimOrder,
         side: Side,
         qty: Decimal,
         price: Decimal,
         fee: Decimal,
         ts: int,
     ) -> None:
-        lots = self._lots[symbol]
+        lots = self._lots[order.symbol]
         fee_per_unit = fee / qty if qty > ZERO else ZERO
         if side is Side.BUY:
-            lots.append(_Lot(ts=ts, side=Side.BUY, price=price, qty=qty, fee_per_unit=fee_per_unit))
+            lots.append(
+                _Lot(
+                    ts=ts,
+                    side=Side.BUY,
+                    price=price,
+                    qty=qty,
+                    fee_per_unit=fee_per_unit,
+                    strategy_id=order.strategy_id,
+                    account_id=order.account_id,
+                )
+            )
             return
         rem = qty
         while rem > ZERO and lots:
@@ -1223,9 +1694,9 @@ class SimulatedBroker:
             fees = (lot.fee_per_unit + fee_per_unit) * matched
             net = gross - fees
             self.realized_pnl_total += net
-            self.round_trips.append(
+            self._record_round_trip(
                 RoundTrip(
-                    symbol=symbol,
+                    symbol=order.symbol,
                     side=Side.BUY,
                     entry_ts=lot.ts,
                     exit_ts=ts,
@@ -1235,6 +1706,8 @@ class SimulatedBroker:
                     gross_pnl=gross,
                     fees=fees,
                     net_pnl=net,
+                    strategy_id=order.strategy_id or lot.strategy_id,
+                    account_id=order.account_id or lot.account_id,
                 )
             )
             lot.qty -= matched
@@ -1251,7 +1724,7 @@ class SimulatedBroker:
         inst: InstrumentConfig,
         ts: int,
     ) -> None:
-        pos = self.positions[order.symbol]
+        pos = self._get_pos_state(order.symbol, order.position_side)
         settle = inst.settle_currency or self.config.quote_currency
         bal = self._balance(settle)
 
@@ -1261,7 +1734,7 @@ class SimulatedBroker:
 
         signed_delta = fill_qty if order.side is Side.BUY else -fill_qty
         fee_per_unit = fee / fill_qty if fill_qty > ZERO else ZERO
-        lots = self._lots[order.symbol]
+        lots = self._get_lots(order.symbol, order.position_side)
 
         if pos.signed_contracts == ZERO or (pos.signed_contracts * signed_delta > ZERO):
             # 新开或加仓
@@ -1275,9 +1748,20 @@ class SimulatedBroker:
             else:
                 pos.entry_price = (old_abs * pos.entry_price + fill_qty * fill_price) / new_abs
             pos.signed_contracts += signed_delta
-            lots.append(_Lot(ts=ts, side=order.side, price=fill_price, qty=fill_qty, fee_per_unit=fee_per_unit))
+            lots.append(
+                _Lot(
+                    ts=ts,
+                    side=order.side,
+                    price=fill_price,
+                    qty=fill_qty,
+                    fee_per_unit=fee_per_unit,
+                    strategy_id=order.strategy_id,
+                    account_id=order.account_id,
+                    position_side=order.position_side,
+                )
+            )
         else:
-            # 减仓 / 平仓 / 反手
+            # 减仓 / 平仓 / 反手（双向持仓下已在 _execute_fill 限制不可超仓反手）
             close_qty = min(abs(pos.signed_contracts), fill_qty)
             closed_signed = close_qty if pos.signed_contracts > ZERO else -close_qty
             realized = self._unrealized_pnl(closed_signed, pos.entry_price, fill_price, inst)
@@ -1294,7 +1778,7 @@ class SimulatedBroker:
                 lot_signed = matched if lot.side is Side.BUY else -matched
                 gross = self._unrealized_pnl(lot_signed, lot.price, fill_price, inst)
                 fees = (lot.fee_per_unit + fee_per_unit) * matched
-                self.round_trips.append(
+                self._record_round_trip(
                     RoundTrip(
                         symbol=order.symbol,
                         side=lot.side,
@@ -1306,6 +1790,9 @@ class SimulatedBroker:
                         gross_pnl=gross,
                         fees=fees,
                         net_pnl=gross - fees,
+                        strategy_id=order.strategy_id or lot.strategy_id,
+                        account_id=order.account_id or lot.account_id,
+                        position_side=order.position_side or lot.position_side,
                     )
                 )
                 lot.qty -= matched
@@ -1317,11 +1804,25 @@ class SimulatedBroker:
             if open_qty > ZERO:
                 pos.signed_contracts = open_qty if signed_delta > ZERO else -open_qty
                 pos.entry_price = fill_price
-                lots.append(_Lot(ts=ts, side=order.side, price=fill_price, qty=open_qty, fee_per_unit=fee_per_unit))
+                lots.append(
+                    _Lot(
+                        ts=ts,
+                        side=order.side,
+                        price=fill_price,
+                        qty=open_qty,
+                        fee_per_unit=fee_per_unit,
+                        strategy_id=order.strategy_id,
+                        account_id=order.account_id,
+                        position_side=order.position_side,
+                    )
+                )
             else:
                 pos.signed_contracts += signed_delta
                 if pos.signed_contracts == ZERO:
                     pos.entry_price = ZERO
+
+        if self.hedge_mode:
+            self._sync_net_position(order.symbol)
 
     # ------------------------------------------------------------------ #
     # 资金费率与强平
@@ -1355,7 +1856,6 @@ class SimulatedBroker:
         if not events:
             return
         idx = self._funding_cursor[symbol]
-        pos = self.positions[symbol]
         inst = self._inst(symbol)
         settle = inst.settle_currency or self.config.quote_currency
         bal = self._balance(settle)
@@ -1363,29 +1863,91 @@ class SimulatedBroker:
         while idx < len(events) and events[idx].ts <= bar.ts:
             evt = events[idx]
             idx += 1
-            if pos.signed_contracts == ZERO:
-                continue
-            mark_px = bar.close if evt.ts == bar.ts else bar.open
-            notional = self._notional(pos.signed_contracts, mark_px, inst)
-            direction = ONE if pos.signed_contracts > ZERO else -ONE
-            payment = direction * notional * evt.rate
-            bal.total -= payment
-            bal.free = bal.total - bal.used
-            self.total_funding_quote += payment
+            # P0-13: evt.ts == bar.ts 时使用 bar.open 消除 1 根 K 线前视偏差
+            mark_px = bar.open
+            for _, _, pos in self._iter_futures_positions(symbol):
+                if pos.signed_contracts == ZERO:
+                    continue
+                notional = self._notional(pos.signed_contracts, mark_px, inst)
+                direction = ONE if pos.signed_contracts > ZERO else -ONE
+                payment = direction * notional * evt.rate
+                bal.total -= payment
+                bal.free = bal.total - bal.used
+                self._record_funding_stats(payment, settle, inst)
         self._funding_cursor[symbol] = idx
 
-    def _check_liquidation(self, symbol: str, bar: Bar) -> None:
-        pos = self.positions.get(symbol)
-        if pos is None or pos.signed_contracts == ZERO:
-            return
+    def _estimate_liquidation_price_for_direction(self, symbol: str, *, is_long: bool) -> Optional[Decimal]:
+        """估算多/空持仓的理论强平触发价，用于子段内判定止损单与强平的先后顺序。"""
         inst = self._inst(symbol)
         settle = inst.settle_currency or self.config.quote_currency
-        worst_px = bar.low if pos.signed_contracts > ZERO else bar.high
-
         wallet = self._balance(settle).total
+        best_px: Optional[Decimal] = None
+
+        for _, ps, pos in self._iter_futures_positions(symbol):
+            if pos.signed_contracts == ZERO:
+                continue
+            if is_long and pos.signed_contracts < ZERO:
+                continue
+            if (not is_long) and pos.signed_contracts > ZERO:
+                continue
+            qty = abs(pos.signed_contracts) * inst.precision.contract_size
+            if qty <= ZERO or pos.entry_price <= ZERO:
+                continue
+
+            if inst.margin_mode is MarginMode.ISOLATED:
+                eq_before = self._notional(pos.signed_contracts, pos.entry_price, inst) / inst.leverage
+            else:
+                other_upnl = self._other_positions_upnl(symbol, ps, settle)
+                eq_before = wallet + other_upnl
+
+            notional_entry = self._notional(pos.signed_contracts, pos.entry_price, inst)
+            mmr = inst.mmr_for_notional(notional_entry)
+            if inst.is_inverse:
+                # 反向合约：eq_before + signed_qty * (1/entry - 1/P) <= (qty/P) * mmr
+                if is_long:
+                    denom = eq_before + qty / pos.entry_price
+                    if denom <= ZERO:
+                        liq_px = Decimal("Infinity")
+                    else:
+                        liq_px = qty * (ONE + mmr) / denom
+                else:
+                    denom = qty / pos.entry_price - eq_before
+                    if denom <= ZERO:
+                        continue
+                    liq_px = qty * (ONE - mmr) / denom
+            else:
+                # 线性合约：eq_before + signed_qty * (P - entry) <= qty * P * mmr
+                if is_long:
+                    denom = qty * (ONE - mmr)
+                    if denom <= ZERO:
+                        continue
+                    liq_px = (qty * pos.entry_price - eq_before) / denom
+                else:
+                    denom = qty * (ONE + mmr)
+                    if denom <= ZERO:
+                        continue
+                    liq_px = (qty * pos.entry_price + eq_before) / denom
+
+            if liq_px > ZERO:
+                if best_px is None:
+                    best_px = liq_px
+                elif is_long:
+                    best_px = max(best_px, liq_px)
+                else:
+                    best_px = min(best_px, liq_px)
+        return best_px
+
+    def _other_positions_upnl(
+        self,
+        exclude_symbol: str,
+        exclude_ps: Optional[str],
+        settle: str,
+    ) -> Decimal:
         other_upnl = ZERO
-        for other_sym, other_pos in self.positions.items():
-            if other_sym == symbol or other_pos.signed_contracts == ZERO:
+        for other_sym, other_ps, other_pos in self._iter_futures_positions():
+            if other_sym == exclude_symbol and other_ps == exclude_ps:
+                continue
+            if other_pos.signed_contracts == ZERO:
                 continue
             other_inst = self._inst(other_sym)
             if (other_inst.settle_currency or self.config.quote_currency) != settle:
@@ -1393,83 +1955,223 @@ class SimulatedBroker:
             px = self.last_prices.get(other_sym)
             if px is not None:
                 other_upnl += self._unrealized_pnl(other_pos.signed_contracts, other_pos.entry_price, px, other_inst)
+        return other_upnl
 
-        worst_upnl = self._unrealized_pnl(pos.signed_contracts, pos.entry_price, worst_px, inst)
-        notional_worst = self._notional(pos.signed_contracts, worst_px, inst)
-        mmr = inst.mmr_for_notional(notional_worst)
-        maint_margin = notional_worst * mmr
+    def _check_liquidation_segment(
+        self,
+        symbol: str,
+        p_start: Decimal,
+        p_end: Decimal,
+        bar_ts: int,
+        *,
+        direction: Optional[str] = None,
+    ) -> List[Fill]:
+        """在价格子段 ``(p_start, p_end)`` 内检查强平，生成正式 Fill/RoundTrip 并处理全仓穿仓负债。"""
+        inst = self._inst(symbol)
+        settle = inst.settle_currency or self.config.quote_currency
+        lo, hi = (p_end, p_start) if p_end <= p_start else (p_start, p_end)
+        liq_fills: List[Fill] = []
 
-        if inst.margin_mode is MarginMode.ISOLATED:
-            pos_im = self._notional(pos.signed_contracts, pos.entry_price, inst) / inst.leverage
-            worst_equity = pos_im + worst_upnl
-            equity_before = pos_im
-        else:
-            worst_equity = wallet + other_upnl + worst_upnl
-            equity_before = wallet + other_upnl
+        for _, ps, pos in self._iter_futures_positions(symbol):
+            if pos.signed_contracts == ZERO:
+                continue
+            is_long = pos.signed_contracts > ZERO
+            if direction == "long" and not is_long:
+                continue
+            if direction == "short" and is_long:
+                continue
 
-        if worst_equity <= maint_margin:
-            # 强平：撤掉该标的全部挂单，按最坏价强平
-            self.cancel_all(symbol)
-            close_side = Side.SELL if pos.signed_contracts > ZERO else Side.BUY
-            qty = abs(pos.signed_contracts)
-            fee = notional_worst * self.config.fee_schedule.taker_rate
-            realized = worst_upnl
-            bal = self._balance(settle)
+            worst_px = lo if is_long else hi
+            wallet = self._balance(settle).total
+            other_upnl = self._other_positions_upnl(symbol, ps, settle)
+
+            worst_upnl = self._unrealized_pnl(pos.signed_contracts, pos.entry_price, worst_px, inst)
+            notional_worst = self._notional(pos.signed_contracts, worst_px, inst)
+            mmr = inst.mmr_for_notional(notional_worst)
+            maint_margin = notional_worst * mmr
 
             if inst.margin_mode is MarginMode.ISOLATED:
-                # 逐仓模式最大亏损不超过该仓位分配的初始保证金（当账户余额大于 IM 时）
                 pos_im = self._notional(pos.signed_contracts, pos.entry_price, inst) / inst.leverage
-                net_loss = -(realized - fee)
-                if bal.total > pos_im and net_loss > pos_im:
-                    bal.total -= pos_im
-                else:
-                    bal.total = max(ZERO, bal.total + realized - fee)
+                worst_equity = pos_im + worst_upnl
+                equity_before = pos_im
             else:
-                bal.total = bal.total + realized - fee
-            bal.free = bal.total - bal.used
+                worst_equity = wallet + other_upnl + worst_upnl
+                equity_before = wallet + other_upnl
 
-            self.total_fees_quote += fee
-            self.realized_pnl_total += realized
-            pos.realized_pnl += realized
-            pos.signed_contracts = ZERO
-            pos.entry_price = ZERO
-            self._lots[symbol].clear()
+            if worst_equity <= maint_margin:
+                # 强平：撤掉该标的（双向模式下对应方向）全部挂单，按最坏价强平
+                self.cancel_all(symbol, position_side=ps if self.hedge_mode else None)
+                close_side = Side.SELL if is_long else Side.BUY
+                qty = abs(pos.signed_contracts)
+                fee = notional_worst * self.config.fee_schedule.taker_rate
+                realized = worst_upnl
+                bal = self._balance(settle)
+                deficit = ZERO
 
-            self.liquidations.append(
-                LiquidationEvent(
-                    ts=bar.ts,
+                if inst.margin_mode is MarginMode.ISOLATED:
+                    pos_im = self._notional(pos.signed_contracts, pos.entry_price, inst) / inst.leverage
+                    net_loss = -(realized - fee)
+                    if bal.total > pos_im and net_loss > pos_im:
+                        bal.total -= pos_im
+                    else:
+                        bal.total = max(ZERO, bal.total + realized - fee)
+                else:
+                    new_total = bal.total + realized - fee
+                    if new_total < ZERO:
+                        deficit = -new_total
+                        self.bankruptcy_deficit += deficit
+                        self.bankruptcy_deficit_by_currency[settle] = (
+                            self.bankruptcy_deficit_by_currency.get(settle, ZERO) + deficit
+                        )
+                        bal.total = ZERO
+                    else:
+                        bal.total = new_total
+                bal.used = min(bal.used, bal.total)
+                bal.free = max(ZERO, bal.total - bal.used)
+
+                self._record_fee_stats(fee, settle, inst)
+                if settle == self.config.quote_currency:
+                    self.turnover_quote += notional_worst
+                self.realized_pnl_total += realized
+                pos.realized_pnl += realized
+
+                # 生成正式 FIFO RoundTrip（使 metrics 胜率/盈亏比/平均亏损包含爆仓）
+                lots = self._get_lots(symbol, ps)
+                fee_per_unit = fee / qty if qty > ZERO else ZERO
+                first_strat_id: Optional[str] = None
+                rem = qty
+                while rem > ZERO and lots:
+                    lot = lots[0]
+                    if first_strat_id is None and lot.strategy_id:
+                        first_strat_id = lot.strategy_id
+                    matched = min(rem, lot.qty)
+                    lot_signed = matched if lot.side is Side.BUY else -matched
+                    gross = self._unrealized_pnl(lot_signed, lot.price, worst_px, inst)
+                    rt_fees = (lot.fee_per_unit + fee_per_unit) * matched
+                    self._record_round_trip(
+                        RoundTrip(
+                            symbol=symbol,
+                            side=lot.side,
+                            entry_ts=lot.ts,
+                            exit_ts=bar_ts,
+                            entry_price=lot.price,
+                            exit_price=worst_px,
+                            qty=matched,
+                            gross_pnl=gross,
+                            fees=rt_fees,
+                            net_pnl=gross - rt_fees,
+                            strategy_id=lot.strategy_id,
+                            account_id=lot.account_id or self.account_id,
+                            position_side=ps or lot.position_side,
+                        )
+                    )
+                    lot.qty -= matched
+                    rem -= matched
+                    if lot.qty <= ZERO:
+                        lots.popleft()
+                lots.clear()
+
+                # 生成正式强平 Fill，供引擎触发 on_fill 回调
+                liq_oid = self._next_order_id()
+                liq_fill = Fill(
+                    trade_id=self._next_trade_id(),
+                    order_id=liq_oid,
                     symbol=symbol,
-                    side="long" if close_side is Side.SELL else "short",
-                    contracts=qty,
-                    liquidation_price=worst_px,
-                    equity_before=equity_before,
-                    maintenance_margin=maint_margin,
-                    loss=abs(realized) + fee,
+                    side=close_side,
+                    price=worst_px,
+                    amount=qty,
+                    fee_cost=fee,
+                    fee_currency=settle,
+                    timestamp=bar_ts,
                 )
-            )
+                self._index_fill(
+                    liq_fill,
+                    strategy_id=first_strat_id,
+                    account_id=self.account_id,
+                    position_side=ps,
+                    notional=notional_worst,
+                )
+                liq_fills.append(liq_fill)
+
+                pos.signed_contracts = ZERO
+                pos.entry_price = ZERO
+                if self.hedge_mode:
+                    self._sync_net_position(symbol)
+
+                self.liquidations.append(
+                    LiquidationEvent(
+                        ts=bar_ts,
+                        symbol=symbol,
+                        side="long" if close_side is Side.SELL else "short",
+                        contracts=qty,
+                        liquidation_price=worst_px,
+                        equity_before=equity_before,
+                        maintenance_margin=maint_margin,
+                        loss=abs(realized) + fee,
+                        bankruptcy_deficit=deficit,
+                        position_side=ps,
+                        strategy_id=first_strat_id,
+                        account_id=self.account_id,
+                    )
+                )
+        return liq_fills
+
+    def _check_liquidation(self, symbol: str, bar: Bar) -> List[Fill]:
+        """兼容保留的整根 bar 强平入口（委托给子段强平判定）。"""
+        return self._check_liquidation_segment(symbol, bar.high, bar.low, bar.ts)
 
     # ------------------------------------------------------------------ #
-    # 账户查询与净值计算
+    # 账户查询、净值计算与虚拟账本归因
     # ------------------------------------------------------------------ #
 
-    def _futures_available_margin(self, settle: str) -> Decimal:
-        bal = self._balance(settle)
-        equity = bal.total
+    def _futures_used_margin(self, settle: str) -> Decimal:
+        """计算某结算币种下合约持仓与活动非减仓挂单占用的初始保证金总和。"""
         used_im = ZERO
-        for sym, pos in self.positions.items():
+        for sym, _, pos in self._iter_futures_positions():
             inst = self._inst(sym)
             if (inst.settle_currency or self.config.quote_currency) != settle:
                 continue
             px = self.last_prices.get(sym) or pos.entry_price
             if pos.signed_contracts != ZERO and px > ZERO:
-                equity += self._unrealized_pnl(pos.signed_contracts, pos.entry_price, px, inst)
                 used_im += self._notional(pos.signed_contracts, px, inst) / inst.leverage
         for o in self.orders.values():
             if o.status is OrderStatus.OPEN and not o.reduce_only:
                 inst = self._inst(o.symbol)
                 if inst.is_futures and (inst.settle_currency or self.config.quote_currency) == settle:
                     used_im += self._notional(o.remaining, o.price, inst) / inst.leverage
+        return used_im
+
+    def _futures_available_margin(self, settle: str) -> Decimal:
+        bal = self._balance(settle)
+        equity = bal.total
+        for sym, _, pos in self._iter_futures_positions():
+            inst = self._inst(sym)
+            if (inst.settle_currency or self.config.quote_currency) != settle:
+                continue
+            px = self.last_prices.get(sym) or pos.entry_price
+            if pos.signed_contracts != ZERO and px > ZERO:
+                equity += self._unrealized_pnl(pos.signed_contracts, pos.entry_price, px, inst)
+        used_im = self._futures_used_margin(settle)
         return equity - used_im
+
+    def get_balance_snapshot(self, currency: str) -> Balance:
+        """返回包含合约冻结保证金 ``used`` 与可用 ``free`` 的实时余额快照（P1-08）。"""
+        bal = self._balance(currency)
+        futures_im = self._futures_used_margin(currency)
+        total_used = bal.used + futures_im
+        if bal.total > ZERO:
+            total_used = min(bal.total, total_used)
+            free_amt = max(ZERO, bal.total - total_used)
+        else:
+            total_used = ZERO
+            free_amt = ZERO
+        return Balance(
+            currency=bal.currency,
+            free=free_amt,
+            used=total_used,
+            total=bal.total,
+            debt=bal.debt,
+        )
 
     def total_equity(self, currency: Optional[str] = None) -> Decimal:
         """计算账户总净值（默认按 ``config.quote_currency`` 计价，已扣除借币负债）。"""
@@ -1489,7 +2191,7 @@ class SimulatedBroker:
                 eq += b_bal.net * px
 
         # 合约未实现盈亏
-        for sym, pos in self.positions.items():
+        for sym, _, pos in self._iter_futures_positions():
             if pos.signed_contracts == ZERO:
                 continue
             inst = self._inst(sym)
@@ -1503,7 +2205,7 @@ class SimulatedBroker:
     def total_unrealized_pnl(self, currency: Optional[str] = None) -> Decimal:
         q = currency or self.config.quote_currency
         upnl = ZERO
-        for sym, pos in self.positions.items():
+        for sym, _, pos in self._iter_futures_positions():
             if pos.signed_contracts == ZERO:
                 continue
             inst = self._inst(sym)
@@ -1514,16 +2216,12 @@ class SimulatedBroker:
                 upnl += self._unrealized_pnl(pos.signed_contracts, pos.entry_price, px, inst)
         return upnl
 
-    def get_position(self, symbol: str) -> Optional[Position]:
-        inst = self._inst(symbol)
-        if not inst.is_futures:
-            return None
-        pos = self.positions[symbol]
+    def _build_position_obj(self, symbol: str, pos: _PositionState, inst: InstrumentConfig) -> Position:
         px = self.last_prices.get(symbol)
         if pos.signed_contracts == ZERO:
             return Position(
                 symbol=symbol,
-                side="net",
+                side=pos.position_side or "net",
                 contracts=ZERO,
                 contract_size=inst.precision.contract_size,
                 leverage=inst.leverage,
@@ -1531,9 +2229,10 @@ class SimulatedBroker:
             )
         notional = self._notional(pos.signed_contracts, px, inst) if px else None
         upnl = self._unrealized_pnl(pos.signed_contracts, pos.entry_price, px, inst) if px else None
+        side_str = pos.position_side or ("long" if pos.signed_contracts > ZERO else "short")
         return Position(
             symbol=symbol,
-            side="long" if pos.signed_contracts > ZERO else "short",
+            side=side_str,
             contracts=abs(pos.signed_contracts),
             contract_size=inst.precision.contract_size,
             notional=notional,
@@ -1544,6 +2243,72 @@ class SimulatedBroker:
             margin_mode=inst.margin_mode,
         )
 
+    def get_position(self, symbol: str, *, position_side: Optional[str] = None) -> Optional[Position]:
+        inst = self._inst(symbol)
+        if not inst.is_futures:
+            return None
+        pos = self._get_pos_state(symbol, position_side)
+        return self._build_position_obj(symbol, pos, inst)
+
+    def get_positions(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        include_zero: bool = False,
+    ) -> List[Position]:
+        """查询合约持仓列表（双向模式下分别返回 long/short；默认过滤零持仓对齐实盘）。"""
+        out: List[Position] = []
+        for sym, _, pos in self._iter_futures_positions(symbol):
+            inst = self._inst(sym)
+            p_obj = self._build_position_obj(sym, pos, inst)
+            if include_zero or p_obj.contracts > ZERO:
+                out.append(p_obj)
+        return out
+
+    def get_bar_history(
+        self,
+        symbol: str,
+        *,
+        since: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> List[Bar]:
+        """返回截至当前 ``now_ts`` 的已收盘历史 K 线（严格无前视）。"""
+        self._inst(symbol)
+        bars = self._bar_history.get(symbol, [])
+        if since is not None:
+            ts_list = [b.ts for b in bars]
+            start = bisect.bisect_left(ts_list, since)
+            sliced = bars[start:]
+            if limit is not None:
+                return [] if limit <= 0 else sliced[:limit]
+            return list(sliced)
+        if limit is not None:
+            return [] if limit <= 0 else list(bars[-limit:])
+        return list(bars)
+
+    def get_fills_indexed(
+        self,
+        symbol: str,
+        *,
+        since: Optional[int] = None,
+        order_id: Optional[str] = None,
+    ) -> List[Fill]:
+        """按 ``order_id`` / ``symbol`` 索引与二分时间戳查询成交，消除 O(N^2) 扫描。"""
+        if order_id is not None:
+            fills = self._fills_by_order_id.get(order_id, [])
+            return [
+                f for f in fills
+                if f.symbol == symbol and (since is None or (f.timestamp or 0) >= since)
+            ]
+        fills = self._fills_by_symbol.get(symbol, [])
+        if not fills:
+            return []
+        if since is None:
+            return list(fills)
+        ts_list = self._fill_ts_by_symbol.get(symbol, [])
+        idx = bisect.bisect_left(ts_list, since)
+        return list(fills[idx:])
+
     def get_open_orders(self, symbol: Optional[str] = None) -> List[OrderResult]:
         return [
             self._to_order_result(o)
@@ -1552,7 +2317,7 @@ class SimulatedBroker:
         ]
 
     def get_funding_rate(self, symbol: str) -> FundingRate:
-        inst = self._inst(symbol)
+        self._inst(symbol)
         events = self.funding_events.get(symbol) or []
         latest: Optional[FundingEvent] = None
         for evt in events:
@@ -1572,14 +2337,16 @@ class SimulatedBroker:
         settle = inst.settle_currency or self.config.quote_currency
         equity = self.total_equity(settle)
         ratio: Optional[Decimal] = None
-        if inst.is_futures and symbol in self.positions:
-            pos = self.positions[symbol]
+        if inst.is_futures:
             px = self.last_prices.get(symbol)
-            if pos.signed_contracts != ZERO and px is not None:
-                notional = self._notional(pos.signed_contracts, px, inst)
-                mm = notional * inst.mmr_for_notional(notional)
-                if mm > ZERO:
-                    ratio = (equity / mm) * Decimal("100")
+            if px is not None:
+                total_mm = ZERO
+                for _, _, pos in self._iter_futures_positions(symbol):
+                    if pos.signed_contracts != ZERO:
+                        notional = self._notional(pos.signed_contracts, px, inst)
+                        total_mm += notional * inst.mmr_for_notional(notional)
+                if total_mm > ZERO:
+                    ratio = (equity / total_mm) * Decimal("100")
         base_ccy = inst.base_currency or ""
         quote_ccy = inst.quote_currency or self.config.quote_currency
         base_debt = self.balances[base_ccy].debt if base_ccy in self.balances else ZERO
@@ -1592,3 +2359,40 @@ class SimulatedBroker:
             debt_base=base_debt,
             debt_quote=quote_debt,
         )
+
+    def strategy_attribution(self) -> Dict[str, StrategyAttribution]:
+        """按 ``strategy_id`` 汇总虚拟账本绩效归因（P2-08）。"""
+        sids = sorted(
+            set(self._strategy_fills.keys())
+            | set(self._strategy_round_trips.keys())
+            | set(self._strategy_fees.keys())
+        )
+        out: Dict[str, StrategyAttribution] = {}
+        for sid in sids:
+            fills = self._strategy_fills.get(sid, [])
+            rts = self._strategy_round_trips.get(sid, [])
+            fees = self._strategy_fees.get(sid, ZERO)
+            realized_gross = self._strategy_realized_pnl.get(sid, ZERO)
+            turnover = self._strategy_turnover.get(sid, ZERO)
+            wins = [rt.net_pnl for rt in rts if rt.net_pnl > ZERO]
+            losses = [rt.net_pnl for rt in rts if rt.net_pnl < ZERO]
+            win_rate: Optional[Decimal] = None
+            profit_factor: Optional[Decimal] = None
+            if rts:
+                win_rate = Decimal(len(wins)) / Decimal(len(rts))
+                loss_abs = abs(sum(losses, ZERO))
+                if loss_abs > ZERO:
+                    profit_factor = sum(wins, ZERO) / loss_abs
+            out[sid] = StrategyAttribution(
+                strategy_id=sid,
+                account_id=self.account_id,
+                total_fills=len(fills),
+                total_round_trips=len(rts),
+                realized_pnl=realized_gross,
+                fees_paid=fees,
+                net_pnl=realized_gross - fees,
+                turnover_quote=turnover,
+                win_rate=win_rate,
+                profit_factor=profit_factor,
+            )
+        return out

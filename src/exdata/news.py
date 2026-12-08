@@ -14,36 +14,31 @@
 
 同一个「黄金与股票同跌」的表象，结论和操作完全相反。所以行情与新闻必须**互相校验**。
 
-## 数据源（实测可用性 2026-11-21）
-
-| 源 | 状态 | 用途 |
-|---|---|---|
-| Google News RSS search | 可用，100 条/次，带 pubDate | 主搜索 |
-| CoinTelegraph RSS | 可用 | 加密补充 |
-| CNBC / WSJ / FT / Bloomberg / SeekingAlpha RSS | 可用 | 财经补充 |
-| Yahoo Finance chart | 可用 | 现货报价交叉验证 |
-| ForexFactory 周历 XML | 可用 | 事件日历（前瞻） |
-| Binance 公告 API | 可用 | 交易所层面事件 |
-| FRED CSV | 超时 | 不可用，利率请走新闻源 |
-| Reuters 旧 RSS / Investing.com | 404 / 403 | 不可用，已弃用 |
-
-**本模块不解析网页正文**（脆且慢），只取 RSS/JSON 的结构化字段：标题、来源、时间、链接。
+**本模块不解析网页正文**（脆且慢），只取 RSS/Atom/XML 的结构化字段：标题、来源、时间、链接。
 标题足够判断「有没有这件事」，细节由 agent 按需打开链接。
 """
+from collections import OrderedDict
+from datetime import datetime, timezone
 import html
 import re
+import threading
 import time
 import urllib.parse
-import urllib.request
+import xml.etree.ElementTree as ET
 
 from . import errors
+from . import transport
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
-# 进程内缓存：新闻源普遍有硬限流（ForexFactory 约每分钟数次就 429），
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5MB 响应体上限，防超大/恶意流 OOM
+
+# 进程内线程安全 LRU 缓存：新闻源普遍有硬限流（ForexFactory 约每分钟数次就 429），
 # 同一 URL 在 TTL 内直接复用，避免 agent 连续调用把自己打挂。
-_CACHE = {}
+_CACHE = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAXSIZE = 64
 _TTL = {
     "calendar": 600,   # 周历一天只变几次，10 分钟足够
     "feeds": 180,      # 固定源 3 分钟
@@ -52,22 +47,39 @@ _TTL = {
 
 
 def _cache_get(key):
-    hit = _CACHE.get(key)
-    if hit is None:
-        return None
-    ts, val, ttl = hit
-    if time.monotonic() - ts > ttl:
-        _CACHE.pop(key, None)
-        return None
-    return val
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit is None:
+            return None
+        ts, val, ttl = hit
+        if now - ts > ttl:
+            _CACHE.pop(key, None)
+            return None
+        _CACHE.move_to_end(key)
+        return val
 
 
 def _cache_put(key, val, ttl):
-    # 简单容量控制：超过 64 条就清最旧的
-    if len(_CACHE) > 64:
-        oldest = min(_CACHE.items(), key=lambda kv: kv[1][0])[0]
-        _CACHE.pop(oldest, None)
-    _CACHE[key] = (time.monotonic(), val, ttl)
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if key in _CACHE:
+            _CACHE[key] = (now, val, ttl)
+            _CACHE.move_to_end(key)
+            return
+        if len(_CACHE) >= _CACHE_MAXSIZE:
+            expired = [k for k, (ts, _, t) in _CACHE.items() if now - ts > t]
+            for k in expired:
+                _CACHE.pop(k, None)
+        while len(_CACHE) >= _CACHE_MAXSIZE:
+            _CACHE.popitem(last=False)
+        _CACHE[key] = (now, val, ttl)
+
+
+def clear_cache():
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
 
 # Google News 搜索：可当通用新闻搜索用
 _GNEWS = ("https://news.google.com/rss/search?q={q}"
@@ -99,23 +111,19 @@ PRESETS = {
 _FF_CAL = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
 
 
-def _get(url, timeout=15):
-    """取回 RSS/XML 文本。统一解码成 str——下游全部用 str 正则，
-    返回 bytes 会在 re.findall 处报 "cannot use a string pattern on a bytes-like object"。"""
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-    # RSS 常见编码：utf-8 / windows-1252 / gb18030。先试 utf-8，再退回声明编码。
-    for enc in ("utf-8", "windows-1252", "gb18030"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "replace")
+def _get(url, timeout=15, max_bytes=MAX_RESPONSE_BYTES):
+    """取回 RSS/XML 文本：接入 transport 统一限频、重试与 5MB 响应体上限。"""
+    return transport.request_text(
+        "news_rss",
+        url,
+        timeout=timeout,
+        headers={"User-Agent": UA, "Accept": "application/xml, application/rss+xml, text/xml, */*"},
+        max_bytes=max_bytes,
+    )
 
 
 def _get_cached(url, ttl, timeout=15):
-    """带 TTL 缓存的取数。新闻源限流很硬，重复调用必须走缓存。"""
+    """带线程安全 TTL 缓存的取数。新闻源限流很硬，重复调用必须走缓存。"""
     key = ("GET", url)
     hit = _cache_get(key)
     if hit is not None:
@@ -140,52 +148,195 @@ def _clean(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _parse_rss(body):
-    """极简 RSS/Atom 解析：只取 item 的 title / link / pubDate / source。
+def _local_tag(tag):
+    """剥离 XML 命名空间前缀，如 `{http://www.w3.org/2005/Atom}entry` -> `entry`。"""
+    if not isinstance(tag, str):
+        return ""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
 
-    不引入 feedparser 依赖（它要装包，且对本用途过度）。字段都做存在性检查，
-    任何一条解析失败都跳过而不是抛错——新闻源结构随时会变，不能因此整份失败。
+
+def _parse_xml_root(body):
+    """使用 xml.etree.ElementTree 解析 XML；容忍少量未转义 `&` 字符。"""
+    if not body or not isinstance(body, str):
+        return None
+    text = body.strip()
+    if not text:
+        return None
+    try:
+        return ET.fromstring(text)
+    except ET.ParseError:
+        # 容忍部分源未转义孤立的 `&`
+        sanitized = re.sub(r"&(?!#?\w+;)", "&amp;", text)
+        try:
+            return ET.fromstring(sanitized)
+        except ET.ParseError:
+            return None
+
+
+def _child_text(elem, *names):
+    wanted = {n.lower() for n in names}
+    for child in elem:
+        if _local_tag(child.tag).lower() in wanted:
+            return _clean("".join(child.itertext()))
+    return ""
+
+
+def _parse_rss(body):
+    """使用 xml.etree.ElementTree 解析 RSS 2.0 (`<item>`) 与 Atom (`<entry>`)。
+
+    字段都做存在性检查，缺少标题的条目跳过而不是整份失败。
     """
+    root = _parse_xml_root(body)
+    if root is None:
+        return []
     out = []
-    for item in re.findall(r"<item>(.*?)</item>", body, re.S):
-        def field(tag):
-            m = re.search(r"<%s[^>]*>(.*?)</%s>" % (tag, tag), item, re.S)
-            return _clean(m.group(1)) if m else ""
-        title = field("title")
-        if not title:
-            continue
-        src = field("source")
-        link = field("link")
-        out.append({
-            "title": title,
-            "link": link,
-            "published": field("pubDate"),
-            "source": src,
-        })
+    for elem in root.iter():
+        ltag = _local_tag(elem.tag).lower()
+        if ltag == "item":
+            title = _child_text(elem, "title")
+            if not title:
+                continue
+            link = _child_text(elem, "link")
+            published = _child_text(elem, "pubDate", "published", "updated", "date")
+            src = _child_text(elem, "source", "author")
+            out.append({
+                "title": title,
+                "link": link,
+                "published": published,
+                "source": src,
+            })
+        elif ltag == "entry":
+            title = _child_text(elem, "title")
+            if not title:
+                continue
+            link = ""
+            for child in elem:
+                if _local_tag(child.tag).lower() == "link":
+                    href = child.attrib.get("href")
+                    rel = child.attrib.get("rel", "alternate")
+                    if href and (not link or rel == "alternate"):
+                        link = href.strip()
+                    elif not link and child.text:
+                        link = _clean(child.text)
+            published = _child_text(elem, "published", "updated")
+            src = ""
+            for child in elem:
+                ctag = _local_tag(child.tag).lower()
+                if ctag == "source":
+                    src = _child_text(child, "title") or _clean("".join(child.itertext()))
+                    if src:
+                        break
+                elif ctag == "author" and not src:
+                    src = _child_text(child, "name") or _clean("".join(child.itertext()))
+            out.append({
+                "title": title,
+                "link": link,
+                "published": published,
+                "source": src,
+            })
     return out
+
+
+def _parse_ff_datetime_utc(date_str, time_str):
+    """把 ForexFactory 的 date/time 解析为显式 UTC 的 (timestamp_ms, datetime_utc)。"""
+    d = (date_str or "").strip()
+    if not d:
+        return None, None
+    parsed_date = None
+    for fmt in ("%m-%d-%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            parsed_date = datetime.strptime(d, fmt)
+            break
+        except ValueError:
+            continue
+    if parsed_date is None:
+        return None, None
+
+    t = (time_str or "").strip().lower()
+    hour, minute = 0, 0
+    if t and t not in ("all day", "tentative", "day 1", "day 2", "day 3"):
+        m = re.match(r"^(\d{1,2}):(\d{2})\s*(am|pm)?$", t)
+        if m:
+            hour = int(m.group(1))
+            minute = int(m.group(2))
+            ampm = m.group(3)
+            if ampm == "pm" and hour < 12:
+                hour += 12
+            elif ampm == "am" and hour == 12:
+                hour = 0
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                return None, None
+        else:
+            return None, None
+
+    dt = datetime(
+        parsed_date.year, parsed_date.month, parsed_date.day,
+        hour, minute, 0, tzinfo=timezone.utc,
+    )
+    return int(dt.timestamp() * 1000), dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_ff_calendar(body):
-    """ForexFactory 周历：取本周宏观事件。时间字段是本地表时间（无时区）。"""
+    """使用 xml.etree.ElementTree 解析 ForexFactory 周历，并附带显式 UTC 时间字段。"""
+    root = _parse_xml_root(body)
+    if root is None:
+        return []
     out = []
-    for ev in re.findall(r"<event>(.*?)</event>", body, re.S):
-        def f(tag):
-            m = re.search(r"<%s>(.*?)</%s>" % (tag, tag), ev, re.S)
-            return _clean(m.group(1)) if m else ""
-        title = f("title")
+    for elem in root.iter():
+        if _local_tag(elem.tag).lower() != "event":
+            continue
+        title = _child_text(elem, "title")
         if not title:
             continue
+        date_str = _child_text(elem, "date")
+        time_str = _child_text(elem, "time")
+        ts_ms, dt_utc = _parse_ff_datetime_utc(date_str, time_str)
         out.append({
-            "date": f("date"),
-            "time": f("time"),
-            "country": f("country"),
-            "impact": f("impact"),
+            "date": date_str,
+            "time": time_str,
+            "timezone": "UTC",
+            "timestamp_ms": ts_ms,
+            "datetime_utc": dt_utc,
+            "country": _child_text(elem, "country"),
+            "impact": _child_text(elem, "impact"),
             "title": title,
-            "actual": f("actual"),
-            "forecast": f("forecast"),
-            "previous": f("previous"),
+            "actual": _child_text(elem, "actual"),
+            "forecast": _child_text(elem, "forecast"),
+            "previous": _child_text(elem, "previous"),
         })
     return out
+
+
+_UNIT_MULTIPLIERS = {
+    "K": 1_000.0,
+    "M": 1_000_000.0,
+    "B": 1_000_000_000.0,
+    "T": 1_000_000_000_000.0,
+}
+
+
+def _parse_econ_number(x):
+    """解析宏观指标数值，支持 `%`、千分位逗号、货币符号以及 `K/M/B/T` 后缀。"""
+    if x is None:
+        return None
+    s = str(x).strip()
+    if not s:
+        return None
+    s = s.replace(",", "").replace("%", "").strip()
+    s = re.sub(r"^([+-]?)\s*[\$€£¥]", r"\1", s).strip()
+    if not s:
+        return None
+    mult = 1.0
+    last = s[-1].upper()
+    if last in _UNIT_MULTIPLIERS:
+        mult = _UNIT_MULTIPLIERS[last]
+        s = s[:-1].strip()
+    try:
+        return float(s) * mult
+    except (TypeError, ValueError):
+        return None
 
 
 def _dedup(items, key="title"):
@@ -209,25 +360,7 @@ def news_search(
     include_feeds=True,
     dedup=True,
 ):
-    """新闻搜索：走 Google News RSS，可用 preset 或自由 query。
-
-    参数
-    ----
-    query : str | None
-        自由查询词。支持 Google News 语法（如 `"rate hike"`、`fed OR fomc`）。
-    preset : str | None
-        预设主题，见 PRESETS。与 query 二选一（都给则合并）。
-    locale : {"us", "cn", "hk", "jp", "uk"}
-        地区/语言。us=英文美国，cn=简体中文，hk=繁体香港。
-    include_feeds : bool
-        是否并入固定主题源（CoinTelegraph/CNBC/WSJ/FT 等）。
-        自由查询时应设 False，否则结果混杂。
-
-    返回
-    ----
-    `{"ok": true, "queries": [...], "count": N, "items": [{title, link, published, source}]}`
-    注意：**没有正文**。标题用于判断「有没有这件事」，细节自行打开 link。
-    """
+    """新闻搜索：走 Google News RSS，可用 preset 或自由 query。"""
     loc = {
         "us": ("en-US", "US", "en"),
         "uk": ("en-GB", "GB", "en"),
@@ -300,14 +433,7 @@ def news_search(
 
 
 def econ_calendar(country=None, impact=None, limit=60):
-    """本周宏观事件日历（ForexFactory 周历）。
-
-    这是**前瞻**信息：`ex_macro_regime` 告诉你现在处于什么状态，
-    本工具告诉你接下来几天有哪些能改变状态的事件（议息、CPI、非农）。
-
-    impact 过滤：High / Medium / Low / Holiday。
-    country 过滤：USD / EUR / JPY / CNY / GBP 等。
-    """
+    """本周宏观事件日历（ForexFactory 周历），带 K/M/B 数值解析与显式 UTC 时间戳。"""
     try:
         rows = _parse_ff_calendar(_get_cached(_FF_CAL, _TTL["calendar"]))
     except Exception as exc:  # noqa: BLE001
@@ -327,25 +453,20 @@ def econ_calendar(country=None, impact=None, limit=60):
     limit = max(1, min(int(limit or 60), 300))
     rows = rows[:limit]
 
-    def _num(x):
-        try:
-            return float(str(x).replace("%", "").replace(",", "").strip())
-        except (TypeError, ValueError):
-            return None
-
     for r in rows:
-        # 实际值 vs 预期：正数表示超预期。文本型（如 "0.25%"）先尝试转数
-        a, f = _num(r.get("actual")), _num(r.get("forecast"))
+        # 实际值 vs 预期：正数表示超预期。支持 % 与 K/M/B/T 后缀
+        a, f = _parse_econ_number(r.get("actual")), _parse_econ_number(r.get("forecast"))
         r["surprise"] = None if a is None or f is None else round(a - f, 4)
 
     return {
         "ok": True,
         "count": len(rows),
+        "timezone": "UTC",
         "events": rows,
         "_meta": {
             "source": "ForexFactory weekly calendar XML",
-            "time_note": "date/time 为日历原始字段，无时区标注，按源站本地时间理解。",
-            "surprise": "actual - forecast，仅两者都能转成数字时有值。",
+            "time_note": "已解析为显式 UTC（timezone='UTC', timestamp_ms, datetime_utc）；同时保留原始 date/time 字段。",
+            "surprise": "actual - forecast，支持 % 与 K/M/B/T 数值后缀，仅两者都能转成数字时有值。",
             "no_fetch_of_past": "只覆盖本周；历史已公布事件请用 news_search 回溯。",
         },
     }

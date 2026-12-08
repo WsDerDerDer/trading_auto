@@ -1,23 +1,18 @@
-﻿# -*- coding: utf-8 -*-
-"""与交易所无关的纯函数工具：Decimal 量化、最小名义金额、client order id。
+# -*- coding: utf-8 -*-
+"""与交易所无关的纯函数工具：Decimal 量化、最小名义金额、client order id、日志脱敏与异常翻译。
 
-本模块**无 IO、无状态**，必须可以离线单测。适配器与策略都调用它，
-任何"价格/数量进交易所前必须量化"的不变量都在这里落地。
-
-为什么不用 ``float``
---------------------
-``Decimal(0.1)`` 会得到 ``0.1000000000000000055511151231257827...``，
-``float`` 在 tick 对齐判断上会随机失败。本模块所有入口都要求
-:class:`decimal.Decimal` 或字符串，内部用 :func:`exexec.models.to_decimal`
-转换，并在需要时显式拒绝 ``float``。
+本模块**无 IO、无状态**（除有界缓存容器与日志过滤器），必须可以离线单测。
 """
 
 from __future__ import annotations
 
+import asyncio
+from collections import OrderedDict
 import hashlib
+import logging
 import re
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..models import (
     ZERO,
@@ -27,21 +22,30 @@ from ..models import (
     OrderResult,
     OrderStatus,
     Side,
+    calc_notional_quote,
     to_decimal,
 )
 
 if TYPE_CHECKING:  # 仅类型注解：避免 common -> base 的运行期循环导入
-    from .base import Secrets
+    from .base import GridExchangeError, Secrets
 
 __all__ = [
     # 契约要求的纯函数
     "quantize_to_step",
     "floor_to_step",
     "ceil_to_step",
+    "calc_notional_quote",
     "check_min_notional",
     "check_min_amount",
     "make_client_id",
+    "derive_fallback_client_id",
     "CLIENT_ID_MAX_LEN",
+    # 缓存与脱敏
+    "BoundedOrderCache",
+    "CcxtSecretLogScrubber",
+    "_CcxtSecretLogScrubber",
+    "attach_secret_log_guard",
+    "_attach_secret_log_guard",
     # 适配器共用的纯函数 / 解析器
     "decimal_str",
     "quantize_order",
@@ -62,19 +66,79 @@ __all__ = [
     "first_present",
 ]
 
-#: client order id 的最大长度。取两家交易所的**交集**：OKX ``clOrdId`` 上限 32、
-#: Binance ``newClientOrderId`` 上限 36，因此统一按 32。
+#: client order id 的最大长度。取两家交易所的交集：OKX 32、Binance 36 -> 32。
 CLIENT_ID_MAX_LEN = 32
 
-#: 两家都接受的字符集 = **纯字母数字**。
-#:
-#: Binance ``newClientOrderId`` 允许 ``^[\.A-Z\:/a-z0-9_-]{1,36}$``，但 OKX
-#: ``clOrdId`` 只接受 "A combination of case-sensitive alphanumerics, all
-#: numbers, or all letters of up to 32 characters"（OKX docs-v5，POST / Place
-#: order 与 Get order details 的字段说明）——**连字符不被接受**。因此交集里
-#: 不能有 ``-``/``_``：只生成字母数字，两家都能用。
+#: 两家都接受的字符集 = 纯字母数字。
 _ALLOWED_CHARS = re.compile(r"[^A-Za-z0-9]")
 
+
+# --------------------------------------------------------------------------- #
+# 有界 LRU 订单缓存（P1-01）
+# --------------------------------------------------------------------------- #
+
+class BoundedOrderCache:
+    """有界 LRU 订单缓存（默认上限 2000 条），防止 7x24 运行内存泄漏。"""
+
+    def __init__(self, maxsize: int = 2000) -> None:
+        if maxsize <= 0:
+            raise ValueError(f"maxsize 必须 > 0，当前 {maxsize}")
+        self._maxsize = int(maxsize)
+        self._data: "OrderedDict[str, OrderResult]" = OrderedDict()
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    def get(self, key: str, default: Optional[OrderResult] = None) -> Optional[OrderResult]:
+        k = str(key)
+        if k not in self._data:
+            return default
+        self._data.move_to_end(k)
+        return self._data[k]
+
+    def put(self, key: str, value: OrderResult) -> OrderResult:
+        k = str(key)
+        if k in self._data:
+            self._data.move_to_end(k)
+            self._data[k] = value
+        else:
+            self._data[k] = value
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+        return value
+
+    def __setitem__(self, key: str, value: OrderResult) -> None:
+        self.put(key, value)
+
+    def __getitem__(self, key: str) -> OrderResult:
+        k = str(key)
+        val = self._data[k]
+        self._data.move_to_end(k)
+        return val
+
+    def __contains__(self, key: object) -> bool:
+        return str(key) in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def pop(self, key: str, default: Any = None) -> Any:
+        return self._data.pop(str(key), default)
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def values(self):
+        return self._data.values()
+
+    def items(self):
+        return self._data.items()
+
+
+# --------------------------------------------------------------------------- #
+# Decimal 量化与最小下单校验
+# --------------------------------------------------------------------------- #
 
 def _as_decimal(value: Any, name: str) -> Decimal:
     """严格转 Decimal；``float`` 输入被视为调用方 bug，直接抛 ``TypeError``。"""
@@ -99,25 +163,7 @@ def _as_step(step: Any) -> Decimal:
 
 def quantize_to_step(value: Any, step: Any,
                      rounding: str = ROUND_HALF_UP) -> Decimal:
-    """把 ``value`` 对齐到 ``step`` 的整数倍。
-
-    :param value: 待量化的值（``Decimal`` 或字符串；**拒绝 float**）。
-    :param step: 步长/tick（``Decimal`` 或字符串），必须 > 0。
-    :param rounding: :mod:`decimal` 的舍入常量，默认 ``ROUND_HALF_UP``。
-        下单价格通常用 ``ROUND_HALF_UP``，数量用 :func:`floor_to_step`。
-    :returns: 量化后的 ``Decimal``，精度与 ``step`` 一致。
-
-    实现用 ``(value / step).to_integral_value(rounding) * step``，
-    **不是** ``value.quantize(step)``——后者把 step 当指数，对 ``0.1`` 这类
-    非 10 的幂会抛 ``InvalidOperation``。
-
-    示例::
-
-        >>> quantize_to_step("123.456789", "0.001")
-        Decimal('123.457')
-        >>> quantize_to_step("123.456789", "0.001", ROUND_DOWN)
-        Decimal('123.456')
-    """
+    """把 ``value`` 对齐到 ``step`` 的整数倍。"""
     dec_value = _as_decimal(value, "value")
     dec_step = _as_step(step)
     try:
@@ -128,68 +174,37 @@ def quantize_to_step(value: Any, step: Any,
 
 
 def floor_to_step(value: Any, step: Any) -> Decimal:
-    """**向下**取整到 ``step`` 的整数倍。
-
-    数量必须向下取整：宁可少买一点，也不能超过可用余额或让名义金额越界。
-    """
+    """向下取整到 ``step`` 的整数倍。"""
     return quantize_to_step(value, step, rounding=ROUND_DOWN)
 
 
 def ceil_to_step(value: Any, step: Any) -> Decimal:
-    """**向上**取整到 ``step`` 的整数倍（补单时保证数量不低于成交数量）。"""
+    """向上取整到 ``step`` 的整数倍。"""
     return quantize_to_step(value, step, rounding=ROUND_UP)
 
 
-def check_min_notional(price: Any, qty: Any,
-                       min_notional: Optional[Any]) -> bool:
-    """校验 ``price * qty >= min_notional``。
-
-    :param min_notional: ``None`` 表示交易所未提供该限制——此时**放行**并返回
-        ``True``。实测 OKX ``BTC/USDT`` 的 ``limits.cost.min`` 为 ``None``，
-        不能因此判定所有订单非法。
-    :returns: 是否满足；调用方（strategy/grid.py::build_plan）在返回 ``False``
-        时必须**报错而不是静默丢弃该格**。
-
-    示例::
-
-        >>> check_min_notional("50000", "0.0001", "5")
-        True
-        >>> check_min_notional("50000", "0.00001", "5")
-        False
-        >>> check_min_notional("50000", "0.00001", None)
-        True
-    """
+def check_min_notional(
+    price: Any,
+    qty: Any,
+    min_notional: Optional[Any],
+    *,
+    contract_size: Any = Decimal("1"),
+    is_inverse: bool = False,
+) -> bool:
+    """校验名义金额 ``calc_notional_quote(price, qty, contract_size, is_inverse) >= min_notional``。"""
     dec_price = _as_decimal(price, "price")
     dec_qty = _as_decimal(qty, "qty")
-    if dec_price <= 0 or dec_qty <= 0:
+    dec_csize = _as_decimal(contract_size, "contract_size")
+    if dec_price <= 0 or dec_qty <= 0 or dec_csize <= 0:
         return False
     if min_notional is None:
         return True
     dec_min = _as_decimal(min_notional, "min_notional")
-    return dec_price * dec_qty >= dec_min
+    return calc_notional_quote(dec_price, dec_qty, dec_csize, is_inverse=is_inverse) >= dec_min
 
 
 def check_min_amount(qty: Any, min_amount: Optional[Any]) -> bool:
-    """校验 ``qty >= min_amount``（交易所最小下单数量，OKX 的 ``minSz``）。
-
-    :param min_amount: ``None`` 表示交易所未提供该限制——此时**放行**并返回
-        ``True``（不得编造数值）。
-    :returns: 是否满足；调用方（strategy/grid.py::build_plan）在返回 ``False``
-        时必须**报错而不是静默丢弃该格**。
-
-    与 :func:`check_min_notional` 的关系：两个限制互相独立，交易所可能只给
-    其中一个（实测 OKX BTC/USDT 的 ``limits.cost.min`` 为 ``None``、
-    ``limits.amount.min`` 为 ``0.00002``），必须分别校验。
-
-    示例::
-
-        >>> check_min_amount("0.00002", "0.00002")
-        True
-        >>> check_min_amount("0.00001", "0.00002")
-        False
-        >>> check_min_amount("0.00001", None)
-        True
-    """
+    """校验 ``qty >= min_amount``（交易所最小下单数量）。"""
     dec_qty = _as_decimal(qty, "qty")
     if dec_qty <= 0:
         return False
@@ -200,42 +215,7 @@ def check_min_amount(qty: Any, min_amount: Optional[Any]) -> bool:
 
 def make_client_id(prefix: str, symbol: str, level: int,
                    *, extra: Optional[str] = None) -> str:
-    """生成确定性的 client order id（幂等键）。
-
-    形状：``<prefix><symbol 摘要>l<level>[x<extra>]``，总长 <= 32，**只含
-    字母数字**。
-
-    为什么不再是 ``prefix-digest-level``：OKX ``clOrdId`` 只接受
-    "case-sensitive alphanumerics, all numbers, or all letters"（OKX
-    docs-v5，POST / Place order），连字符会让**每一笔 OKX 订单**被拒；
-    Binance 的 ``newClientOrderId`` 才允许 ``-``。交集只能是纯字母数字。
-
-    去掉 ``-`` 后，用**字段内标记**保证可区分（而不是靠分隔符）：
-
-    * ``l`` 后面紧跟十进制 ``level``，``x`` 后面紧跟 ``extra``；
-    * ``l``/``x`` 都不是十六进制字符，因此不会与 sha1 摘要混淆；
-    * ``(level=1, extra="2")`` -> ``...l1x2``，``(level=12)`` -> ``...l12``，
-      两者不同——朴素拼接 ``1|2`` 与 ``12`` 才会撞号。
-
-    性质（必须保持，对账与重试都依赖）：
-
-    * **确定性**：同样入参永远得到同样结果——重启后能把交易所回报认回本格；
-    * **合法性**：只含 ``[A-Za-z0-9]``，长度 <= 32（两家交易所交集）；
-    * **可区分**：不同 ``symbol`` 用 sha1 前 8 位摘要区分，不同 ``level`` /
-      ``extra`` 用带标记的十进制/后缀区分。
-
-    :param prefix: 通常 ``"gb"``；非法字符会被剔除。
-    :param symbol: 统一符号，如 ``"BTC/USDT"``。
-    :param level: 价位索引（0-based）。
-    :param extra: 可选后缀（如同一格的重试序号）。
-
-    示例::
-
-        >>> make_client_id("gb", "BTC/USDT", 3)  # doctest: +SKIP
-        'gb7ba5aa66l3'
-        >>> make_client_id("gb", "BTC/USDT", 3, extra="r2")  # doctest: +SKIP
-        'gb7ba5aa66l3xr2'
-    """
+    """生成确定性的 client order id（幂等键），纯字母数字且总长 <= 32。"""
     safe_prefix = _ALLOWED_CHARS.sub("", str(prefix))[:8] or "gb"
     digest = hashlib.sha1(str(symbol).encode("utf-8")).hexdigest()[:8]
     if not isinstance(level, int) or level < 0:
@@ -248,36 +228,52 @@ def make_client_id(prefix: str, symbol: str, level: int,
     client_id = "".join(parts)
     if len(client_id) <= CLIENT_ID_MAX_LEN:
         return client_id
-    # 超长：整体摘要成固定长度，**绝不截断**——截断可能把两个不同入参压成
-    # 同一个 id，撞号会让交易所判重（OKX 51016）或对账错配。
     head = safe_prefix[:2]
     return head + hashlib.sha1(client_id.encode("utf-8")).hexdigest()[
         : CLIENT_ID_MAX_LEN - len(head)
     ]
 
 
+def derive_fallback_client_id(
+    client_id: Optional[str],
+    *,
+    suffix: str = "xf",
+) -> Optional[str]:
+    """为 Post-Only 回退普通限价单派生不重复的新 ``client_id``（P0-06，防止撞 OKX 51016）。
+
+    保证：
+    * 若原 ``client_id`` 为空则返回 ``None``；
+    * 结果严格纯字母数字、长度 <= 32、确定性且绝不等于原 ``client_id``。
+    """
+    if not client_id:
+        return None
+    raw = str(client_id).strip()
+    if not raw:
+        return None
+    safe_base = _ALLOWED_CHARS.sub("", raw) or "gb"
+    safe_suffix = _ALLOWED_CHARS.sub("", str(suffix)) or "xf"
+    candidate = f"{safe_base}{safe_suffix}"
+    if len(candidate) <= CLIENT_ID_MAX_LEN and candidate != raw:
+        return candidate
+    head = safe_base[:2]
+    digest = hashlib.sha1(f"{raw}:{safe_suffix}".encode("utf-8")).hexdigest()
+    derived = head + digest[: CLIENT_ID_MAX_LEN - len(head)]
+    if derived == raw:  # pragma: no cover - sha1 碰撞防御
+        derived = head + hashlib.sha1(f"{derived}:2".encode("utf-8")).hexdigest()[
+            : CLIENT_ID_MAX_LEN - len(head)
+        ]
+    return derived
+
+
 # --------------------------------------------------------------------------- #
 # 适配器共用的 Decimal / 解析工具
 # --------------------------------------------------------------------------- #
 
-#: 浮点转字符串时最多保留的有效位数。ccxt 的 ``precision``/``limits`` 是 float，
-#: ``Decimal(str(1e-05))`` 已足够精确；这里再加一道规整，避免出现
-#: ``0.000010000000000000001`` 这类尾巴（见 CONTRACT.md 的 Decimal(float) 实测）。
 _DECIMAL_MAX_SIGNIFICANT = 28
 
 
 def decimal_str(value: Any, default: Optional[Decimal] = None) -> Optional[Decimal]:
-    """把交易所返回的数值转成 :class:`Decimal`，**永远走 ``str``**。
-
-    与 :func:`exexec.models.to_decimal` 的差别只有两点，都是为适配器服务的：
-
-    * ``float`` 先 ``str()`` 再 ``Decimal()``（G2，禁止 ``Decimal(float)``）；
-    * 其它不可解析输入返回 ``default``（交易所字段缺失/为 ``""`` 时很常见），
-      而不是抛 :class:`decimal.InvalidOperation`——适配器的解析必须容错。
-
-    解析失败**不返回 0**：返回 ``default``（默认 ``None``），让调用方明确
-    区分"交易所给了 0"与"交易所没给"。
-    """
+    """把交易所返回的数值转成 :class:`Decimal`，永远走 ``str``。"""
     if value is None:
         return default
     if isinstance(value, Decimal):
@@ -299,7 +295,7 @@ def decimal_str(value: Any, default: Optional[Decimal] = None) -> Optional[Decim
 
 
 def coerce_int_ts(value: Any) -> Optional[int]:
-    """把毫秒时间戳归一化成 ``int``；缺失/不可解析返回 ``None``（G3）。"""
+    """把毫秒时间戳归一化成 ``int``；缺失/不可解析返回 ``None``。"""
     if value is None or value == "":
         return None
     if isinstance(value, bool):
@@ -362,14 +358,7 @@ def first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
 
 
 def quantize_order(price: Any, qty: Any, precision: MarketPrecision) -> Tuple[Decimal, Decimal]:
-    """下单前的最后一道量化保险（不变量 2）。
-
-    * 价格：对齐 ``precision.price_tick``，用 ``ROUND_HALF_UP``；
-    * 数量：对齐 ``precision.amount_step``，用 ``ROUND_DOWN``（宁可少买）。
-
-    两步都返回 ``Decimal``；任一结果 ``<= 0`` 抛 ``ValueError``——把这交给
-    交易所只会换来一条更难懂的报错。
-    """
+    """下单前的最后一道量化保险。"""
     from .base import GridOrderRejected  # 局部导入，避免模块级循环
 
     try:
@@ -401,17 +390,17 @@ def quantize_order(price: Any, qty: Any, precision: MarketPrecision) -> Tuple[De
 
 
 # --------------------------------------------------------------------------- #
-# 配置解析：适配器构造时不得联网，也不得假设调用方传的是完整 cfg
+# 配置解析
 # --------------------------------------------------------------------------- #
 
 def resolve_exchange_name(exchange_cfg: Any, default: str) -> str:
-    """从 ``exchange_cfg``（或 ``BotConfig.market``）里取交易所名，取不到用 ``default``。"""
-    for attr in ("name", "exchange_name", "id"):
+    """从 ``exchange_cfg``（或 ``BotConfig.market`` / ``AccountProfile``）里取交易所名。"""
+    for attr in ("name", "exchange_name", "exchange", "id"):
         raw = getattr(exchange_cfg, attr, None)
         if isinstance(raw, str) and raw.strip():
             return raw.strip().lower()
     exchange = getattr(exchange_cfg, "exchange", None)
-    if exchange is not None:
+    if exchange is not None and not isinstance(exchange, str):
         raw = getattr(exchange, "name", None)
         if isinstance(raw, str) and raw.strip():
             return raw.strip().lower()
@@ -419,14 +408,7 @@ def resolve_exchange_name(exchange_cfg: Any, default: str) -> str:
 
 
 def resolve_margin_mode(source: Any, default: MarginMode = MarginMode.SPOT) -> MarginMode:
-    """从 ``ExchangeConfig`` / ``MarketConfig`` / ``BotConfig`` 里解析保证金模式。
-
-    CONTRACT §4.3 只说"实例属性 ``margin_mode`` 在构造时按 ``exchange_cfg``
-    设定"，但 ``ExchangeConfig`` 本身没有该字段——真正持有它的是
-    ``BotConfig.market``。因此这里按 ``source`` 自身的 ``margin_mode`` →
-    ``source.market.margin_mode`` 的顺序解析；完全没有时退回 ``default``
-    （纯现货），而不是猜一个杠杆模式。
-    """
+    """从 ``ExchangeConfig`` / ``MarketConfig`` / ``BotConfig`` / ``AccountProfile`` 解析保证金模式。"""
     candidates: List[Any] = []
     raw = getattr(source, "margin_mode", None)
     if raw is not None:
@@ -447,13 +429,14 @@ def resolve_margin_mode(source: Any, default: MarginMode = MarginMode.SPOT) -> M
 
 
 def resolve_default_symbol(source: Any, default: str = "") -> str:
-    """取配置里的标的（``source.symbol`` 或 ``source.market.symbol``）。"""
+    """取配置里的标的（``source.symbol`` / ``source.default_symbol`` / ``source.market.symbol``）。"""
     for holder in (source, getattr(source, "market", None)):
         if holder is None:
             continue
-        raw = getattr(holder, "symbol", None)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
+        for attr in ("symbol", "default_symbol"):
+            raw = getattr(holder, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
     return default
 
 
@@ -475,35 +458,133 @@ def resolve_leverage(source: Any, default: int = 1) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# 密钥掩码与异常翻译
+# 密钥掩码、统一日志脱敏过滤器（P0-11）与异常翻译（P0-06）
 # --------------------------------------------------------------------------- #
 
-#: 与 ``engine/events.py`` 的 ``SECRET_KEY_PATTERN`` 保持一致的字段名模式。
 _SECRET_KEY_PATTERN = re.compile(
     r"api[_-]?key|secret|password|passphrase|private[_-]?key", re.IGNORECASE
 )
 _MASK = "***"
 
+#: 敏感请求头/参数/Token 脱敏正则集合（P0-11）：
+#: - OKX: ``OK-ACCESS-KEY`` / ``OK-ACCESS-SIGN`` / ``OK-ACCESS-PASSPHRASE``
+#: - Binance: ``X-MBX-APIKEY``、查询串/表单 ``signature=...``
+#: - Telegram: ``bot<digits>:<token>``
+_SECRET_TEXT_PATTERNS: Tuple[Tuple[re.Pattern[str], Any], ...] = (
+    (
+        re.compile(
+            r"(OK-ACCESS-(?:KEY|SIGN|PASSPHRASE))(\s*['\"]?\s*[:=]\s*['\"]?)([^'\"\}\]\s,]+)",
+            re.IGNORECASE,
+        ),
+        lambda m: m.group(1) + m.group(2) + _MASK,
+    ),
+    (
+        re.compile(
+            r"(X-MBX-APIKEY)(\s*['\"]?\s*[:=]\s*['\"]?)([^'\"\}\]\s,]+)",
+            re.IGNORECASE,
+        ),
+        lambda m: m.group(1) + m.group(2) + _MASK,
+    ),
+    (
+        re.compile(
+            r"(\bsignature)(\s*['\"]?\s*[:=]\s*['\"]?)([^'\"\}\]\s,&]+)",
+            re.IGNORECASE,
+        ),
+        lambda m: m.group(1) + m.group(2) + _MASK,
+    ),
+    (
+        re.compile(
+            r"(https?://api\.telegram\.org/bot|\bbot)(\d{5,}:[A-Za-z0-9_-]{10,})",
+            re.IGNORECASE,
+        ),
+        lambda m: m.group(1) + _MASK,
+    ),
+)
+
+
+class _CcxtSecretLogScrubber(logging.Filter):
+    """统一日志密钥脱敏过滤器（P0-11）。
+
+    同时脱敏：
+    1. 注册的密钥字面量（``api_key`` / ``secret`` / ``password``，长串优先）；
+    2. ``OK-ACCESS-(KEY|SIGN|PASSPHRASE)``；
+    3. ``X-MBX-APIKEY``；
+    4. ``signature=...``；
+    5. Telegram ``bot<token>``。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._literals: List[str] = []
+
+    def add_literals(self, literals: Iterable[Optional[str]]) -> None:
+        for value in literals:
+            if isinstance(value, str) and len(value) >= 4 and value not in self._literals:
+                self._literals.append(value)
+
+    def _scrub(self, text: str) -> str:
+        # 先跑结构化正则（避免短字面量破坏 header/signature 关键字），再做字面量替换
+        for pattern, repl in _SECRET_TEXT_PATTERNS:
+            text = pattern.sub(repl, text)
+        for literal in sorted(self._literals, key=len, reverse=True):
+            if literal in text:
+                text = text.replace(literal, _MASK)
+        return text
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            text = record.getMessage()
+        except Exception:  # noqa: BLE001 - 掩码失败绝不能阻断日志与业务
+            return True
+        scrubbed = self._scrub(text)
+        if scrubbed != text:
+            record.msg = scrubbed
+            record.args = None
+        return True
+
+
+#: 公开别名
+CcxtSecretLogScrubber = _CcxtSecretLogScrubber
+
+
+def _ensure_scrubber_on_logger(logger: Any, secrets: Optional["Secrets"]) -> None:
+    if logger is None or not hasattr(logger, "addFilter"):
+        return
+    scrubber = getattr(logger, "_gridbot_secret_scrubber", None)
+    if scrubber is None:
+        scrubber = _CcxtSecretLogScrubber()
+        logger.addFilter(scrubber)
+        logger._gridbot_secret_scrubber = scrubber  # type: ignore[attr-defined]
+    if secrets is not None:
+        scrubber.add_literals(
+            [
+                getattr(secrets, "api_key", None),
+                getattr(secrets, "secret", None),
+                getattr(secrets, "password", None),
+            ]
+        )
+
+
+def _attach_secret_log_guard(client: Any, secrets: Optional["Secrets"] = None) -> None:
+    """在 ccxt client.logger 及公共 ``ccxt.base.exchange`` logger 上幂等挂载脱敏过滤器。"""
+    _ensure_scrubber_on_logger(logging.getLogger("ccxt.base.exchange"), secrets)
+    client_logger = getattr(client, "logger", None) if client is not None else None
+    if client_logger is not None:
+        _ensure_scrubber_on_logger(client_logger, secrets)
+
+
+#: 公开别名
+attach_secret_log_guard = _attach_secret_log_guard
+
 
 def scrub_secrets(value: Any, secrets: Optional["Secrets"] = None) -> Any:
-    """递归地把密钥**值**替换成 ``***``（G5 / 不变量 6）。
-
-    做两件事，缺一不可：
-
-    1. 字段名命中 ``api_key|secret|password|passphrase|private_key`` 的，值一律掩码；
-    2. 无论字段名是什么，只要值里**逐字包含**已知密钥（``secrets`` 提供的
-       api_key / secret / password），就把该子串替换掉——交易所报错常常把
-       请求参数原样回显（例如签名/头校验失败），只按字段名掩码会漏。
-
-    返回新结构；``dict``/``list``/``tuple`` 递归处理，其余原样返回。
-    """
+    """递归地把密钥值与敏感模式替换成 ``***``。"""
     literals: List[str] = []
     if secrets is not None:
         for attr in ("api_key", "secret", "password"):
             raw = getattr(secrets, attr, None)
             if isinstance(raw, str) and raw:
                 literals.append(raw)
-    # 长的先替换，避免短密钥是长密钥前缀时残留尾巴。
     literals.sort(key=len, reverse=True)
     return _scrub(value, literals, secret_key=(secrets is not None))
 
@@ -522,6 +603,8 @@ def _scrub(value: Any, literals: Sequence[str], *, secret_key: bool) -> Any:
         return [_scrub(item, literals, secret_key=secret_key) for item in value]
     if isinstance(value, str):
         text = value
+        for pattern, repl in _SECRET_TEXT_PATTERNS:
+            text = pattern.sub(repl, text)
         for literal in literals:
             if literal and literal in text:
                 text = text.replace(literal, _MASK)
@@ -530,11 +613,7 @@ def _scrub(value: Any, literals: Sequence[str], *, secret_key: bool) -> Any:
 
 
 class _ErrorTranslator:
-    """把 ccxt 异常翻译成 :mod:`exexec.exchanges.base` 的异常族。
-
-    单独抽成一个类只是为了把"哪些 ccxt 异常映射到哪个本地方异常"集中在一处，
-    两家适配器共用，避免各写一份而分叉。
-    """
+    """把 ccxt 异常翻译成 :mod:`exexec.exchanges.base` 的异常族。"""
 
     __slots__ = ("exchange", "operation", "secrets")
 
@@ -549,42 +628,36 @@ class _ErrorTranslator:
                                secrets=self.secrets, post_only=post_only)
 
 
+def _is_ccxt_instance(exc: BaseException, ccxt_mod: Any, *names: str) -> bool:
+    if ccxt_mod is not None:
+        for name in names:
+            cls = getattr(ccxt_mod, name, None)
+            if isinstance(cls, type) and isinstance(exc, cls):
+                return True
+    # 兼容无 ccxt 环境下的轻量 mock 异常（按类名/MRO 匹配）
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    return any(name in mro_names for name in names)
+
+
 def translate_error(exc: BaseException, exchange: str, operation: str,
                     *, secrets: Optional["Secrets"] = None,
                     post_only: bool = False) -> "GridExchangeError":
-    """ccxt 异常 -> :class:`GridExchangeError` 子类（消息已掩码）。
-
-    :param post_only: 本次调用是否带 post-only 语义。为真且底层是
-        "会被立即吃掉"类错误时，返回 :class:`GridOrderRejected` 并置
-        ``payload["reason"] == "post_only"``，供调用方按 ``order.fallback`` 回退。
-
-    分类原则（决定引擎是否累计熔断，见 ``runner.py`` 的
-    ``_reject_level`` / ``_fail_level``）：
-
-    * **业务性拒绝** -> :class:`GridOrderRejected`：这笔业务因为"当前账户
-      状态/额度不允许"被拒（余额不足、超持仓上限、无可用借币额度、达到最大
-      挂单数、参数被交易所校验拒绝）。这是"这一格现在下不了"，
-      ``runner.py:1184-1191`` 明确要求**不得**计入熔断器连续错误；
-    * **基础设施故障** -> :class:`GridExchangeError`：网络、限频、交易所内部
-      错误、未知响应。这些才应该累计熔断。
-
-    ccxt 把 ``InsufficientFunds`` / ``OperationRejected`` 都挂在
-    ``ExchangeError`` 下、且**不是** ``InvalidOrder`` 的子类（实测 ccxt
-    4.5.93 的 MRO：``InsufficientFunds -> ExchangeError``、
-    ``OperationRejected -> ExchangeError``），所以必须显式映射，否则"余额
-    不足"会走熔断路径、5 次就把整机停摆。
-    ``BadRequest``/``BadSymbol`` 刻意**不**并入：它们通常意味着我们发出的
-    请求形态有 bug（代码缺陷），继续按故障累计才能被及时发现。
-    """
-    # 局部导入：base 在模块级导入 models，common 在模块级导入 models，
-    # 但 base 不导入 common，因此这里只在函数内部依赖，彻底避开循环导入。
+    """ccxt / 网络异常 -> :class:`GridExchangeError` 精确子类（消息已掩码，P0-06）。"""
     from .base import (
         GridAuthError,
         GridExchangeError,
+        GridNetworkTimeoutError,
         GridNotSupported,
+        GridOrderNotFoundError,
         GridOrderRejected,
+        GridRateLimitError,
+        GridTemporaryNetworkError,
     )
-    import ccxt  # 局部导入：保持 common 的纯函数可离线单测
+
+    try:
+        import ccxt as ccxt_mod  # 局部导入：保持纯函数可离线单测
+    except ImportError:
+        ccxt_mod = None
 
     detail = str(exc)
     if exc.args and isinstance(exc.args[0], str):
@@ -595,39 +668,44 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
         "detail": message,
     }
 
-    # ---- 克隆 CCXT 异常族到本地异常族 ---------------------------------- #
-    if isinstance(exc, (ccxt.AuthenticationError, ccxt.PermissionDenied)):
+    # 1. 认证与不支持
+    if _is_ccxt_instance(exc, ccxt_mod, "AuthenticationError", "PermissionDenied"):
         return GridAuthError(exchange, operation, str(message), payload=payload)
-    if isinstance(exc, ccxt.NotSupported):
+    if _is_ccxt_instance(exc, ccxt_mod, "NotSupported"):
         return GridNotSupported(exchange, operation, str(message), payload=payload)
 
-    post_only_types = tuple(
-        cls for cls in (
-            getattr(ccxt, "OrderImmediatelyFillable", None),
-            getattr(ccxt, "OrderNotFillable", None),
-        ) if isinstance(cls, type)
-    )
-    # ---- 业务性拒绝（不是基础设施故障，不得累计熔断） ------------------- #
-    # 注意这些类**不是** InvalidOrder 的子类，必须单独列出来：
-    #   InsufficientFunds  -> ExchangeError   （余额/保证金不足；OKX 51008/
-    #                                            51119/51127/51131/51736、
-    #                                            Binance -2018/-2019/-2024 等）
-    #   OperationRejected  -> ExchangeError   （超持仓上限 / 无可用额度 /
-    #                                            达到最大挂单数；OKX 59410/
-    #                                            59412、Binance -2025/-2027 等）
-    # 两者都表示"这笔业务在当前账户状态下不被允许"，重试时机（价格、余额、
-    # 额度变化）到了就可能成功，与 runner._reject_level 的语义一致。
-    # 类型判定优先于下面的字符串启发式：这些类名是交易所语义的确定信号，
-    # 不该被消息里的 "post only" 之类字样改判成 maker 拒绝。
+    # 2. 限频（必须在 NetworkError 之前判定，因为 ccxt 中 RateLimitExceeded/DDoSProtection 是 NetworkError 子类）
+    if _is_ccxt_instance(exc, ccxt_mod, "RateLimitExceeded", "DDoSProtection"):
+        payload["reason"] = "rate_limit"
+        return GridRateLimitError(exchange, operation, str(message), payload=payload)
+
+    # 3. 超时（必须在 NetworkError 之前判定；状态未知，需按 client_id 对账）
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or _is_ccxt_instance(
+        exc, ccxt_mod, "RequestTimeout"
+    ):
+        payload["reason"] = "timeout"
+        return GridNetworkTimeoutError(exchange, operation, str(message), payload=payload)
+
+    # 4. 临时网络错误 / 交易所短暂不可用
+    if _is_ccxt_instance(exc, ccxt_mod, "NetworkError", "ExchangeNotAvailable", "OnMaintenance"):
+        payload["reason"] = "network"
+        return GridTemporaryNetworkError(exchange, operation, str(message), payload=payload)
+
+    # 5. 订单不存在（必须在 InvalidOrder 之前判定，因为 ccxt 中 OrderNotFound 是 InvalidOrder 子类）
+    if _is_ccxt_instance(exc, ccxt_mod, "OrderNotFound"):
+        payload["reason"] = "order_not_found"
+        return GridOrderNotFoundError(exchange, operation, str(message), payload=payload)
+
+    # 6. 业务性拒绝（InsufficientFunds / OperationRejected）
     for name, reason in (
         ("InsufficientFunds", "insufficient_funds"),
         ("OperationRejected", "operation_rejected"),
     ):
-        cls = getattr(ccxt, name, None)
-        if isinstance(cls, type) and isinstance(exc, cls):
+        if _is_ccxt_instance(exc, ccxt_mod, name):
             payload.setdefault("reason", reason)
             return GridOrderRejected(exchange, operation, str(message), payload=payload)
 
+    # 7. Post-Only 被拒
     text = str(message).lower()
     looks_post_only = (
         "post only" in text
@@ -636,26 +714,34 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
         or ("maker" in text and "reject" in text)
         or "immediately match and take" in text
     )
-    if post_only and post_only_types and isinstance(exc, post_only_types):
+    if post_only and _is_ccxt_instance(exc, ccxt_mod, "OrderImmediatelyFillable", "OrderNotFillable"):
         payload["reason"] = "post_only"
         return GridOrderRejected(exchange, operation, str(message), payload=payload)
     if post_only and looks_post_only:
         payload["reason"] = "post_only"
         return GridOrderRejected(exchange, operation, str(message), payload=payload)
 
-    invalid_order = getattr(ccxt, "InvalidOrder", None)
-    if isinstance(invalid_order, type) and isinstance(exc, invalid_order):
+    # 8. 其余无效订单
+    if _is_ccxt_instance(exc, ccxt_mod, "InvalidOrder"):
         return GridOrderRejected(exchange, operation, str(message), payload=payload)
+
+    # 9. 文本特征兜底：限频码（429 / 418 / OKX 50011）
+    if (
+        "50011" in text
+        or "too many requests" in text
+        or "rate limit" in text
+        or " 429" in text
+        or "http 418" in text
+        or "status 418" in text
+    ):
+        payload["reason"] = "rate_limit"
+        return GridRateLimitError(exchange, operation, str(message), payload=payload)
 
     return GridExchangeError(exchange, operation, str(message), payload=payload)
 
 
 def is_post_only_rejection(exc: BaseException) -> bool:
-    """判断异常是否是"post-only 会被立即成交"（决定是否回退普通限价）。
-
-    只看 ``payload["reason"]``——由 :func:`translate_error` 统一判定，避免
-    每家适配器各写一套字符串匹配。
-    """
+    """判断异常是否是"post-only 会被立即成交"（决定是否回退普通限价）。"""
     from .base import GridOrderRejected
 
     if not isinstance(exc, GridOrderRejected):
@@ -667,30 +753,36 @@ def is_post_only_rejection(exc: BaseException) -> bool:
 # ccxt 结构 -> 本地模型
 # --------------------------------------------------------------------------- #
 
+_CREATE_OPERATIONS = frozenset(
+    {
+        "create_order",
+        "create_stop_market_order",
+        "create_stop_limit_order",
+        "create_market_order",
+    }
+)
+
+
 def parse_order_result(order: Mapping[str, Any], *,
                        exchange: str = "", operation: str = "parse_order",
                        fallback_symbol: Optional[str] = None,
                        fallback_side: Optional[Side] = None,
                        fallback_price: Optional[Decimal] = None,
                        fallback_amount: Optional[Decimal] = None) -> OrderResult:
-    """把 ccxt 的 ``order`` 结构归一化成 :class:`OrderResult`。
-
-    容错要点（都来自实测的交易所响应差异）：
-
-    * OKX 下单响应只有 ``ordId``/``clOrdId``/``sCode``，没有 ``px``/``sz``/
-      ``status``——此时用 ``fallback_*`` 补上请求里我们本就知道的值，
-      ``status`` 落 ``UNKNOWN``（由调用方按"已受理"处理）；
-    * ``remaining`` 在 ccxt 里常为 ``None``：用 ``amount - filled`` 兜底，
-      保证 ``filled + remaining == amount``（``OrderResult`` 的契约）；
-    * 空字符串的 ``clientOrderId`` 视为缺失（ccxt 对 OKX 已做，这里再保险）。
-    """
+    """把 ccxt 的 ``order`` 结构归一化成 :class:`OrderResult`。"""
     info = order.get("info") if isinstance(order.get("info"), Mapping) else {}
     order_id = first_present(order, "id")
+    if order_id is None and info:
+        order_id = first_present(info, "ordId", "algoId", "orderId")
     client_id = first_present(order, "clientOrderId")
+    if (client_id is None or (isinstance(client_id, str) and not client_id.strip())) and info:
+        client_id = first_present(info, "clOrdId", "algoClOrdId", "clientOrderId", "origClientOrderId")
     if isinstance(client_id, str) and not client_id.strip():
         client_id = None
 
     side_raw = first_present(order, "side")
+    if side_raw is None and info:
+        side_raw = first_present(info, "side")
     if side_raw is None:
         if fallback_side is None:
             raise ValueError(f"{exchange}.{operation}: 订单既无 side 也无 fallback_side")
@@ -703,7 +795,7 @@ def parse_order_result(order: Mapping[str, Any], *,
         price = fallback_price
     stop_price = decimal_str(first_present(order, "stopPrice", "triggerPrice"))
     if stop_price is None and info:
-        stop_price = decimal_str(first_present(info, "stopPrice", "triggerPrice"))
+        stop_price = decimal_str(first_present(info, "stopPrice", "triggerPrice", "slTriggerPx", "tpTriggerPx"))
     if stop_price is not None and stop_price <= ZERO:
         stop_price = None
     amount = decimal_str(first_present(order, "amount"))
@@ -722,10 +814,34 @@ def parse_order_result(order: Mapping[str, Any], *,
 
     status = OrderStatus.from_ccxt(first_present(order, "status"))
     if status is OrderStatus.UNKNOWN and info:
-        # OKX 在 data[0].sCode 里给单笔订单结果，'0' 表示受理成功。
-        scode = first_present(info, "sCode")
-        if scode is not None and str(scode).strip() == "0":
-            status = OrderStatus.OPEN
+        # 先检查原始 state/status 字段（如 OKX live/canceled/filled）
+        raw_state = first_present(info, "state", "status")
+        if raw_state is not None:
+            status = OrderStatus.from_ccxt(raw_state)
+        elif operation in _CREATE_OPERATIONS:
+            # 仅在下单受理响应（且无 state 字段）时，OKX sCode=="0" 视为受理 OPEN；
+            # 查单/撤单/通用解析绝不把未知状态 + sCode=="0" 误判为 OPEN（P1-04）。
+            scode = first_present(info, "sCode")
+            if scode is not None and str(scode).strip() == "0":
+                status = OrderStatus.OPEN
+
+    symbol_raw = first_present(order, "symbol") or fallback_symbol
+    order_type_raw = first_present(order, "type")
+    if order_type_raw is None and info:
+        order_type_raw = first_present(info, "ordType", "type", "origType")
+    tif_raw = first_present(order, "timeInForce")
+    if tif_raw is None and info:
+        tif_raw = first_present(info, "timeInForce")
+    reduce_only_raw = order.get("reduceOnly")
+    if reduce_only_raw is None and info:
+        reduce_only_raw = info.get("reduceOnly")
+    reduce_only: Optional[bool]
+    if reduce_only_raw is None:
+        reduce_only = None
+    elif isinstance(reduce_only_raw, bool):
+        reduce_only = reduce_only_raw
+    else:
+        reduce_only = str(reduce_only_raw).strip().lower() in ("true", "1", "yes")
 
     return OrderResult(
         id=str(order_id) if order_id is not None else None,
@@ -741,19 +857,18 @@ def parse_order_result(order: Mapping[str, Any], *,
         fee_cost=fee_cost,
         fee_currency=str(fee_currency) if fee_currency else None,
         timestamp=coerce_int_ts(first_present(order, "timestamp")),
+        symbol=str(symbol_raw) if symbol_raw is not None else None,
+        order_type=str(order_type_raw).strip().lower() if order_type_raw is not None else None,
+        time_in_force=str(tif_raw).strip().upper() if tif_raw is not None else None,
+        reduce_only=reduce_only,
+        raw=dict(order),
     )
 
 
 def parse_fill(trade: Mapping[str, Any], *, exchange: str = "",
                operation: str = "parse_fill",
                fallback_symbol: Optional[str] = None) -> Fill:
-    """把 ccxt 的 ``trade`` 结构归一化成 :class:`Fill`。
-
-    ``trade_id`` 是幂等键（状态库以它做唯一约束），必须稳定：
-    优先 ``trade['id']``（ccxt 统一字段），其次原始结构里的
-    ``tradeId``/``id``/``tranId``；全都取不到时抛 ``ValueError``——
-    编一个 id 会让重复回放被当成新成交，比直接失败更危险。
-    """
+    """把 ccxt 的 ``trade`` 结构归一化成 :class:`Fill`。"""
     info = trade.get("info") if isinstance(trade.get("info"), Mapping) else {}
     raw_id = first_present(trade, "id")
     if raw_id is None and info:
@@ -796,16 +911,7 @@ def parse_fill(trade: Mapping[str, Any], *, exchange: str = "",
 
 def ensure_okx_response_ok(response: Any, *, operation: str,
                            symbol: str = "") -> Mapping[str, Any]:
-    """校验 OKX 原生调用的 ``code`` 字段；非 ``0`` 抛 :class:`GridExchangeError`。
-
-    OKX 的**私有 REST** 响应形如 ``{"code": "0", "data": [...], "msg": ""}``，
-    ``code != "0"`` 是失败。"2" 表示批量操作部分成功——``private_post_trade_batch_orders``
-    在 ccxt 里正是走批量端点，因此 ``2`` 也要检查 ``data[*].sCode``。
-    ``code == "1"`` 表示全部失败（ccxt 会先抛，但裸调用不会）。
-
-    这里只做**结构校验**，不推测业务含义：``data`` 为空时视为成功，
-    由调用方决定是否容错。
-    """
+    """校验 OKX 原生调用的 ``code`` 字段；非 ``0`` 抛 :class:`GridExchangeError`。"""
     from .base import GridExchangeError
 
     if not isinstance(response, Mapping):

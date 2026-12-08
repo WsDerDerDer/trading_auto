@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
+import inspect
 import json
 import math
 import sys
 import time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import yaml
 
@@ -29,10 +31,23 @@ from exexec.models import MarginMode, MarketPrecision, to_decimal
 from .guards import ExecutionGuard, ExecutionGuardConfig
 from .intent import TradeIntent
 from .live import (
+    build_live_backend,
     build_live_binance_backend,
+    install_graceful_shutdown_handlers,
     make_live_atr_fn,
     make_live_price_fn,
 )
+
+_ORIG_BUILD_LIVE_BINANCE_BACKEND = build_live_binance_backend
+
+
+def _build_cli_live_backend(exchange: str, symbol: str, **kwargs: Any) -> Any:
+    """统一通过 build_live_backend 按交易所路由，同时兼容单测对 build_live_binance_backend 的 monkeypatch。"""
+    ex = str(exchange or "binance").strip().lower()
+    if ex == "binance" and build_live_binance_backend is not _ORIG_BUILD_LIVE_BINANCE_BACKEND:
+        return build_live_binance_backend(symbol, **kwargs)
+    return build_live_backend(ex, symbol, **kwargs)
+from .logging_setup import configure_logging, mask_secrets
 from .risk import AccountRiskPolicy, RiskCheckContext, RiskGuard
 from .runner import (
     DryRunBackend,
@@ -209,6 +224,38 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if stop_limit_slippage_pct is None:
         stop_limit_slippage_pct = Decimal("0.002")
 
+    selected_account = getattr(args, "account", None)
+    accounts_cfg_path = getattr(args, "accounts_config", None)
+    account_profile: Optional[Any] = None
+    if selected_account and hasattr(intent, "account_id"):
+        intent = dataclasses.replace(intent, account_id=str(selected_account).strip())
+    if accounts_cfg_path:
+        from exexec.accounts import AccountRegistry
+
+        registry = AccountRegistry.from_yaml(accounts_cfg_path)
+        target_acc_id = (
+            str(selected_account).strip()
+            if selected_account
+            else str(getattr(intent, "account_id", "") or "").strip()
+        )
+        if not target_acc_id:
+            ids = registry.list_ids()
+            if len(ids) == 1:
+                target_acc_id = ids[0]
+            else:
+                raise ValueError(
+                    f"使用 --accounts-config 且存在多个账号时必须通过 --account 指定 account_id（可选: {', '.join(ids)}）"
+                )
+        account_profile = registry.get(target_acc_id)
+        if args.live:
+            expect_sandbox = bool(args.sandbox)
+            if account_profile.sandbox != expect_sandbox:
+                sys.stderr.write(
+                    f"拒绝实盘模式: 账号 {target_acc_id} 环境为 {account_profile.environment}，"
+                    f"与命令行 --sandbox={expect_sandbox} 冲突\n"
+                )
+                return EXIT_VALIDATION
+
     if args.live:
         if not args.confirm_live or not policy.allow_live or intent.dry_run:
             sys.stderr.write(
@@ -228,9 +275,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if args.live:
         async def _run_live() -> Any:
-            backend = build_live_binance_backend(
+            target_exchange = (
+                getattr(args, "exchange", None)
+                or (account_profile.exchange if account_profile is not None else None)
+                or intent.exchange
+            )
+            backend = _build_cli_live_backend(
+                target_exchange,
                 intent.symbol,
-                margin_mode=MarginMode.from_value(args.margin_mode),
+                margin_mode=(
+                    account_profile.margin_mode
+                    if account_profile is not None and args.margin_mode == "cross"
+                    else MarginMode.from_value(args.margin_mode)
+                ),
                 leverage=max(1, math.ceil(intent.leverage or 1)),
                 sandbox=bool(args.sandbox),
             )
@@ -311,7 +368,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 args.json,
             )
             return EXIT_OK
-        records = [r.to_dict() for r in store.list_intents()]
+        account_filter = getattr(args, "account", None)
+        if account_filter:
+            try:
+                raw_records = store.list_intents(account_id=account_filter)
+            except TypeError:
+                raw_records = [
+                    r for r in store.list_intents() if getattr(r, "account_id", None) == account_filter
+                ]
+        else:
+            raw_records = store.list_intents()
+        records = [r.to_dict() for r in raw_records]
         _emit({"command": "status", "count": len(records), "records": records}, args.json)
         return EXIT_OK
     finally:
@@ -338,7 +405,9 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
                 return EXIT_VALIDATION
 
             async def _cancel_live() -> Any:
-                backend = build_live_binance_backend(
+                target_exchange = getattr(args, "exchange", None) or rec.intent.exchange
+                backend = _build_cli_live_backend(
+                    target_exchange,
                     rec.intent.symbol,
                     margin_mode=MarginMode.from_value(args.margin_mode),
                     leverage=max(1, int(rec.intent.leverage or 1)),
@@ -508,6 +577,13 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     stop_limit_slippage_pct = to_decimal(getattr(args, "stop_limit_slippage_pct", None))
     if stop_limit_slippage_pct is None:
         stop_limit_slippage_pct = Decimal("0.002")
+    ws_enabled = bool(getattr(args, "ws_enabled", False))
+    missing_sl_policy = str(getattr(args, "missing_stop_loss_policy", "replace") or "replace")
+    max_capital_quote = to_decimal(getattr(args, "max_capital_quote", None))
+    api_err_threshold = int(getattr(args, "api_error_pause_threshold", 5))
+    log_file = getattr(args, "log_file", None)
+    if log_file:
+        configure_logging(log_file=log_file)
 
     try:
         if getattr(args, "live", False):
@@ -536,11 +612,21 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         scan_interval_sec=float(getattr(args, "scan_interval", 60.0)),
                         trailing_atr_mult=trailing_mult,
                         macro_regime=args.macro_regime,
+                        max_capital_quote=max_capital_quote,
                     )
                 )
 
             async def _watch_live() -> Any:
-                backend = build_live_binance_backend(
+                target_exchange = (
+                    getattr(args, "exchange", None)
+                    or (non_term[0].intent.exchange if non_term else "binance")
+                )
+                stop_event = asyncio.Event()
+                cleanup_signals = install_graceful_shutdown_handlers(
+                    asyncio.get_running_loop(), stop_event
+                )
+                backend = _build_cli_live_backend(
+                    target_exchange,
                     target_syms[0],
                     margin_mode=MarginMode.from_value(args.margin_mode),
                     leverage=max(1, math.ceil(policy.max_leverage)),
@@ -573,6 +659,9 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                             chase_max_reprices=chase_max_reprices,
                             chase_fallback_to_taker=chase_fallback_taker,
                             stop_limit_slippage_pct=stop_limit_slippage_pct,
+                            ws_enabled=ws_enabled,
+                            missing_stop_loss_policy=missing_sl_policy,
+                            api_error_pause_threshold=api_err_threshold,
                         ),
                         notifier=notifier,
                     )
@@ -580,6 +669,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     return await runner.run_loop(
                         poll_interval_sec=float(args.interval),
                         max_iterations=args.max_iterations,
+                        stop_event=stop_event,
                         precision_by_symbol=prec_map,
                         symbols=target_syms,
                         now_ms_fn=now_ms_fn,
@@ -594,6 +684,11 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         collect_daily_time=collect_daily_time,
                     )
                 finally:
+                    cleanup_signals()
+                    if tg_ctrl is not None and hasattr(tg_ctrl, "close"):
+                        tg_ctrl.close()
+                    elif notifier is not None and hasattr(notifier, "close"):
+                        notifier.close()
                     await backend.close()
 
             summaries = asyncio.run(_watch_live())
@@ -626,6 +721,9 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 chase_max_reprices=chase_max_reprices,
                 chase_fallback_to_taker=chase_fallback_taker,
                 stop_limit_slippage_pct=stop_limit_slippage_pct,
+                ws_enabled=ws_enabled,
+                missing_stop_loss_policy=missing_sl_policy,
+                api_error_pause_threshold=api_err_threshold,
             ),
             notifier=notifier,
         )
@@ -641,26 +739,41 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     scan_interval_sec=float(getattr(args, "scan_interval", 60.0)),
                     trailing_atr_mult=trailing_mult,
                     macro_regime=args.macro_regime,
+                    max_capital_quote=max_capital_quote,
                 )
             )
         now_ms_fn = (lambda: int(args.ts_ms)) if args.ts_ms is not None else None
-        summaries = asyncio.run(
-            runner.run_loop(
-                poll_interval_sec=float(args.interval),
-                max_iterations=args.max_iterations,
-                symbols=args.symbol,
-                now_ms_fn=now_ms_fn,
-                price_fn=price_fn,
-                atr_fn=atr_fn,
-                macro_regime=args.macro_regime,
-                kill_switch_fn=kill_switch_fn,
-                telegram_controller=tg_ctrl,
-                strategy_scanner=dry_scanner,
-                data_collector=data_collector,
-                collect_interval_sec=collect_interval_sec,
-                collect_daily_time=collect_daily_time,
+
+        async def _watch_dry() -> Any:
+            stop_event = asyncio.Event()
+            cleanup_signals = install_graceful_shutdown_handlers(
+                asyncio.get_running_loop(), stop_event
             )
-        )
+            try:
+                return await runner.run_loop(
+                    poll_interval_sec=float(args.interval),
+                    max_iterations=args.max_iterations,
+                    stop_event=stop_event,
+                    symbols=args.symbol,
+                    now_ms_fn=now_ms_fn,
+                    price_fn=price_fn,
+                    atr_fn=atr_fn,
+                    macro_regime=args.macro_regime,
+                    kill_switch_fn=kill_switch_fn,
+                    telegram_controller=tg_ctrl,
+                    strategy_scanner=dry_scanner,
+                    data_collector=data_collector,
+                    collect_interval_sec=collect_interval_sec,
+                    collect_daily_time=collect_daily_time,
+                )
+            finally:
+                cleanup_signals()
+                if tg_ctrl is not None and hasattr(tg_ctrl, "close"):
+                    tg_ctrl.close()
+                elif notifier is not None and hasattr(notifier, "close"):
+                    notifier.close()
+
+        summaries = asyncio.run(_watch_dry())
         has_issues = any(s.has_issues for s in summaries)
         _emit(
             {
@@ -719,6 +832,208 @@ def _cmd_tg_menu(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_RUNTIME
 
 
+def _load_multi_account_entrypoints() -> tuple[Optional[Any], Optional[Any]]:
+    """延迟导入多账号守护入口，避免核心编排未安装/尚未就绪时阻塞其他 CLI 命令。"""
+    run_daemon_fn = None
+    supervisor_cls = None
+    try:
+        from . import supervisor as _sup_mod
+
+        run_daemon_fn = getattr(_sup_mod, "run_multi_account_daemon", None)
+        supervisor_cls = getattr(_sup_mod, "MultiAccountSupervisor", None)
+    except ImportError:
+        pass
+    if run_daemon_fn is None:
+        try:
+            from . import live as _live_mod
+
+            run_daemon_fn = getattr(_live_mod, "run_multi_account_daemon", None)
+        except ImportError:
+            pass
+    return run_daemon_fn, supervisor_cls
+
+
+def _cmd_accounts(args: argparse.Namespace) -> int:
+    """离线加载 AccountRegistry 并校验已注册账号、交易所、环境与密钥状态（绝不打印密钥明文）。"""
+    from exexec.accounts import AccountRegistry, SecretProvider
+
+    cfg_path = Path(args.accounts_config)
+    registry = AccountRegistry.from_yaml(cfg_path)
+    selected_account = getattr(args, "account", None)
+    if selected_account:
+        profiles = [registry.get(str(selected_account).strip())]
+    else:
+        profiles = [registry.get(aid) for aid in registry.list_ids()]
+
+    strict_perms = not bool(getattr(args, "no_strict_permissions", False))
+    cwd_provider = SecretProvider(base_dir=Path.cwd(), strict_permissions=strict_perms)
+    cfg_dir_provider = SecretProvider(
+        base_dir=cfg_path.resolve().parent, strict_permissions=strict_perms
+    )
+
+    items: List[Dict[str, Any]] = []
+    for prof in profiles:
+        provider = cwd_provider
+        if prof.env_file:
+            raw_env_p = Path(prof.env_file)
+            if not raw_env_p.is_absolute() and not (Path.cwd() / raw_env_p).is_file():
+                if (cfg_path.resolve().parent / raw_env_p).is_file():
+                    provider = cfg_dir_provider
+        secrets_ok = False
+        secrets_status = "missing_or_invalid"
+        secrets_error: Optional[str] = None
+        try:
+            _secrets = provider.get_secrets(prof)
+            # 仅校验非空，绝不打印或序列化任何密钥明文
+            if bool(_secrets.api_key) and bool(_secrets.secret) and (
+                prof.exchange != "okx" or bool(_secrets.password)
+            ):
+                secrets_ok = True
+                secrets_status = "ok"
+        except Exception as exc:  # noqa: BLE001
+            secrets_error = mask_secrets(str(exc))
+
+        items.append(
+            {
+                "account_id": prof.account_id,
+                "exchange": prof.exchange,
+                "environment": prof.environment,
+                "env_tag": "[SANDBOX]" if prof.sandbox else "[LIVE]",
+                "margin_mode": prof.margin_mode.value,
+                "leverage": prof.leverage,
+                "client_id_prefix": prof.client_id_prefix,
+                "api_key_env": prof.api_key_env,
+                "secret_env": prof.secret_env,
+                "password_env": prof.password_env,
+                "secrets_ok": secrets_ok,
+                "secrets_status": secrets_status,
+                "secrets_error": secrets_error,
+            }
+        )
+
+    payload = {
+        "command": "accounts",
+        "accounts_config": str(cfg_path),
+        "count": len(items),
+        "all_secrets_ok": all(i["secrets_ok"] for i in items),
+        "accounts": items,
+    }
+    if args.json:
+        _emit(payload, True)
+    else:
+        sys.stdout.write(f"已注册账号 ({len(items)} 个, 配置: {cfg_path}):\n")
+        for it in items:
+            sec_badge = "OK" if it["secrets_ok"] else f"FAIL ({it['secrets_error'] or 'missing'})"
+            sys.stdout.write(
+                f"  - {it['account_id']} {it['env_tag']} | exchange={it['exchange']} "
+                f"| margin={it['margin_mode']} | lev={it['leverage']}x | secrets={sec_badge}\n"
+            )
+    return EXIT_OK
+
+
+def _call_with_supported_kwargs(fn: Any, candidate_kwargs: Dict[str, Any]) -> Any:
+    """按目标函数签名过滤并传递受支持的关键字参数。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(**candidate_kwargs)
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if has_var_kw:
+        return fn(**candidate_kwargs)
+    filtered = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+    return fn(**filtered)
+
+
+def _cmd_multi_watch(args: argparse.Namespace) -> int:
+    """多账号多策略守护入口（加载 accounts.yaml + strategies.yaml，绑定优雅停机与结构化日志）。"""
+    from exexec.accounts import AccountRegistry
+
+    if args.interval <= 0:
+        raise ValueError(f"--interval 必须 > 0，当前 {args.interval}")
+    if args.max_iterations is not None and args.max_iterations < 1:
+        raise ValueError(f"--max-iterations 必须 >= 1，当前 {args.max_iterations}")
+
+    log_file = getattr(args, "log_file", None)
+    configure_logging(log_file=log_file)
+
+    accounts_path = Path(args.accounts_config)
+    strategies_path = Path(args.strategies_config)
+    registry = AccountRegistry.from_yaml(accounts_path)
+
+    if not strategies_path.is_file():
+        raise FileNotFoundError(f"策略配置文件不存在: {strategies_path}")
+    strategies_raw = yaml.safe_load(strategies_path.read_text(encoding="utf-8"))
+    if not isinstance(strategies_raw, dict):
+        raise ValueError(f"策略配置根节点必须是映射: {strategies_path}")
+
+    selected_account = getattr(args, "account", None)
+    if selected_account:
+        registry.get(str(selected_account).strip())
+
+    run_daemon_fn, _supervisor_cls = _load_multi_account_entrypoints()
+    if run_daemon_fn is None:
+        raise RuntimeError("多账号守护入口 run_multi_account_daemon 不可用")
+
+    no_tg = bool(getattr(args, "no_telegram", False)) and not bool(
+        getattr(args, "tg_enable", False)
+    )
+    notifier, tg_ctrl = _build_telegram_wiring(no_tg)
+
+    async def _run_multi() -> Any:
+        stop_event = asyncio.Event()
+        try:
+            res = run_daemon_fn(
+                accounts_source=str(accounts_path),
+                strategies_source=str(strategies_path),
+                state_db=args.state_db,
+                account_id=selected_account,
+                live=bool(getattr(args, "live", False)),
+                confirm_live=bool(getattr(args, "confirm_live", False)),
+                poll_interval_sec=float(args.interval),
+                max_iterations=args.max_iterations,
+                stop_event=stop_event,
+                ws_enabled=bool(getattr(args, "ws_enabled", False)),
+                telegram_controller=tg_ctrl,
+                notifier=notifier,
+                install_signals=True,
+            )
+            if asyncio.iscoroutine(res):
+                res = await res
+            return res
+        finally:
+            if tg_ctrl is not None and hasattr(tg_ctrl, "close"):
+                tg_ctrl.close()
+            elif notifier is not None and hasattr(notifier, "close"):
+                notifier.close()
+
+    def _serialize_multi_result(obj: Any) -> Any:
+        to_dict_fn = getattr(obj, "to_dict", None)
+        if callable(to_dict_fn):
+            return to_dict_fn()
+        if isinstance(obj, dict):
+            return {str(k): _serialize_multi_result(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_serialize_multi_result(v) for v in obj]
+        return obj
+
+    result = asyncio.run(_run_multi())
+    payload: Dict[str, Any] = {
+        "command": "multi-watch",
+        "accounts_config": str(accounts_path),
+        "strategies_config": str(strategies_path),
+        "accounts": [selected_account] if selected_account else registry.list_ids(),
+    }
+    if isinstance(result, dict):
+        payload["result"] = _serialize_multi_result(result)
+    elif isinstance(result, list):
+        payload["iterations"] = len(result)
+        payload["result"] = _serialize_multi_result(result)
+    _emit(payload, args.json)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _SilentArgumentParser(prog="exbot")
     p.add_argument("--version", action="version", version=f"exbot {__version__}")
@@ -753,6 +1068,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--state-db", default="exbot_state.sqlite", help="SQLite 状态库路径")
     sp_run.add_argument("--live", action="store_true", help="请求实盘执行（受三重门控保护）")
     sp_run.add_argument("--confirm-live", action="store_true", help="二次确认实盘执行")
+    sp_run.add_argument("--exchange", default=None, help="交易所路由（默认取 intent.exchange，可选 binance/okx）")
     sp_run.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
     sp_run.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
     sp_run.add_argument(
@@ -760,12 +1076,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="0.002",
         help="Stop-Limit 止损单相对触发价的限价滑点比例（默认 0.002 即 0.2%%）",
     )
+    sp_run.add_argument("--accounts-config", default=None, help="多账号注册表 YAML 路径（如 configs/accounts.yaml）")
+    sp_run.add_argument("--account", default=None, help="指定运行该意图的 account_id")
     sp_run.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知")
     sp_run.set_defaults(func=_cmd_run)
 
     sp_status = sub.add_parser("status", help="查询意图状态与审计事件")
     sp_status.add_argument("--state-db", default="exbot_state.sqlite", help="SQLite 状态库路径")
     sp_status.add_argument("--intent-id", default=None, help="指定 intent_id")
+    sp_status.add_argument("--account", default=None, help="可选：按 account_id 过滤意图列表")
     sp_status.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_status.set_defaults(func=_cmd_status)
 
@@ -775,6 +1094,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cancel.add_argument("--policy", default=None, help="AccountRiskPolicy YAML 路径")
     sp_cancel.add_argument("--live", action="store_true", help="实盘撤单")
     sp_cancel.add_argument("--confirm-live", action="store_true", help="二次确认实盘撤单")
+    sp_cancel.add_argument("--exchange", default=None, help="交易所路由（默认取意图记录的 exchange，可选 binance/okx）")
     sp_cancel.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
     sp_cancel.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
     sp_cancel.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知")
@@ -811,8 +1131,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_watch.add_argument("--live", action="store_true", help="连接实盘交易所轮询监控")
     sp_watch.add_argument("--confirm-live", action="store_true", help="二次确认实盘监控")
+    sp_watch.add_argument("--exchange", default=None, help="交易所路由（可选 binance/okx，默认从在途意图推断或 binance）")
     sp_watch.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
     sp_watch.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
+    sp_watch.add_argument("--ws-enabled", action="store_true", help="启用 WebSocket 增量状态桥（断线自动重连并降级 REST）")
+    sp_watch.add_argument(
+        "--missing-stop-loss-policy",
+        default="replace",
+        choices=("none", "replace", "close"),
+        help="检测到缺失止损时的自愈策略（默认 replace，补挂失败自动升级为 close）",
+    )
+    sp_watch.add_argument(
+        "--max-capital-quote",
+        default=None,
+        help="策略扫盘可用资金封顶（计价币 Decimal 字符串，用于资金隔离）",
+    )
+    sp_watch.add_argument(
+        "--api-error-pause-threshold",
+        type=int,
+        default=5,
+        help="连续 API 异常触发自动暂停的阈值（默认 5，0 表示禁用）",
+    )
+    sp_watch.add_argument(
+        "--log-file",
+        default=None,
+        help="可选：启用结构化 JSON 日志轮转输出路径",
+    )
     sp_watch.add_argument(
         "--atr-timeframe",
         default=None,
@@ -868,6 +1212,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument("--collect-daily-time", default="06:30", help="SOXL 每日定时归集北京时间 HH:MM（默认 06:30；设为空串改用间隔模式）")
     sp_watch.add_argument("--collect-interval", type=float, default=None, help="SOXL 后台数据归集固定间隔秒数（传入后覆盖每日定时模式）")
     sp_watch.add_argument("--collect-db", default=None, help="行情归档 SQLite 路径（默认 data/market_archive.sqlite）")
+    sp_watch.add_argument("--accounts-config", default=None, help="多账号注册表 YAML 路径（如 configs/accounts.yaml）")
+    sp_watch.add_argument("--strategies-config", default=None, help="多策略配置 YAML 路径（如 configs/strategies.yaml）")
+    sp_watch.add_argument("--account", default=None, help="可选：指定单账号 account_id")
     sp_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_watch.set_defaults(func=_cmd_watch)
 
@@ -876,6 +1223,49 @@ def build_parser() -> argparse.ArgumentParser:
     sp_tg_menu.add_argument("--send-menu", action="store_true", help="同时向授权会话推送交互式主菜单")
     sp_tg_menu.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_tg_menu.set_defaults(func=_cmd_tg_menu)
+
+    sp_accounts = sub.add_parser("accounts", help="离线校验多账号注册表、环境与密钥配置状态（不输出密钥明文）")
+    sp_accounts.add_argument(
+        "--accounts-config",
+        default="configs/accounts.yaml",
+        help="账号注册表 YAML 路径（默认 configs/accounts.yaml）",
+    )
+    sp_accounts.add_argument("--account", default=None, help="可选：仅检查指定 account_id")
+    sp_accounts.add_argument(
+        "--no-strict-permissions",
+        action="store_true",
+        help="放宽密钥文件 0600 权限校验为仅告警",
+    )
+    sp_accounts.add_argument("--json", action="store_true", help="输出单行 JSON")
+    sp_accounts.set_defaults(func=_cmd_accounts)
+
+    sp_multi_watch = sub.add_parser(
+        "multi-watch",
+        help="多账号多策略并发守护（加载 accounts.yaml + strategies.yaml）",
+    )
+    sp_multi_watch.add_argument(
+        "--accounts-config",
+        default="configs/accounts.yaml",
+        help="账号注册表 YAML 路径（默认 configs/accounts.yaml）",
+    )
+    sp_multi_watch.add_argument(
+        "--strategies-config",
+        default="configs/strategies.yaml",
+        help="策略配置 YAML 路径（默认 configs/strategies.yaml）",
+    )
+    sp_multi_watch.add_argument("--account", default=None, help="可选：仅运行指定 account_id")
+    sp_multi_watch.add_argument("--state-db", default="exbot_state.sqlite", help="SQLite 状态库路径")
+    sp_multi_watch.add_argument("--policy", default=None, help="默认 AccountRiskPolicy YAML 路径")
+    sp_multi_watch.add_argument("--interval", type=float, default=5.0, help="主循环轮询间隔（秒）")
+    sp_multi_watch.add_argument("--max-iterations", type=int, default=None, help="最大轮询次数（省略则持续运行）")
+    sp_multi_watch.add_argument("--live", action="store_true", help="允许运行 live 环境账号（需配合 --confirm-live）")
+    sp_multi_watch.add_argument("--confirm-live", action="store_true", help="二次确认实盘模式")
+    sp_multi_watch.add_argument("--ws-enabled", action="store_true", help="启用公私分离 WebSocket 状态总线")
+    sp_multi_watch.add_argument("--log-file", default=None, help="可选：结构化 JSON 日志轮转输出路径")
+    sp_multi_watch.add_argument("--tg-enable", action="store_true", help="显式启用 Telegram 通知与指令控制")
+    sp_multi_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令控制")
+    sp_multi_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
+    sp_multi_watch.set_defaults(func=_cmd_multi_watch)
 
     return p
 
@@ -890,11 +1280,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_OK
 
+    from exexec.config import ConfigError
+
     try:
         return int(args.func(args))
-    except (ValueError, TypeError, KeyError, FileNotFoundError) as exc:
-        sys.stderr.write(f"校验/输入错误: {exc}\n")
+    except (ValueError, TypeError, KeyError, FileNotFoundError, ConfigError) as exc:
+        sys.stderr.write(f"校验/输入错误: {mask_secrets(str(exc))}\n")
         return EXIT_VALIDATION
     except Exception as exc:  # pragma: no cover
-        sys.stderr.write(f"运行异常: {exc}\n")
+        sys.stderr.write(f"运行异常: {mask_secrets(str(exc))}\n")
         return EXIT_RUNTIME

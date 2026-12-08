@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """exexec —— 基于 ccxt 的 OKX / Binance 统一交易所执行底座（现货 / 杠杆 / 永续及交割合约）。
 
 模块入口

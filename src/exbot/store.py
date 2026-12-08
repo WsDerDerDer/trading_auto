@@ -2,7 +2,8 @@
 """exbot SQLite 状态与审计持久化（IntentStore）。
 
 记录每个 :class:`TradeIntent` 的生命周期状态、关联订单（入场单 / 原生 Stop-Market 止损单 /
-分批止盈单）与不可变审计事件，支持断线恢复与 CLI ``status`` 查询。
+分批止盈单 / 独立强平单）、幂等 ``client_order_ids`` 与不可变审计事件，
+支持多账号隔离查询、老库自动迁移、WAL 检查点与旧审计事件归档（P2-04）。
 """
 
 from __future__ import annotations
@@ -10,10 +11,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .intent import IntentStatus, TradeIntent
 
@@ -21,6 +22,8 @@ __all__ = [
     "IntentRecord",
     "IntentStore",
 ]
+
+_VALID_WAL_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
 
 
 @dataclass
@@ -35,7 +38,7 @@ class IntentRecord:
     effective_leverage: str
     entry_order_id: Optional[str] = None
     stop_order_id: Optional[str] = None
-    tp_order_ids: List[str] = None  # type: ignore[assignment]
+    tp_order_ids: List[str] = field(default_factory=list)
     filled_qty: str = "0"
     avg_entry_price: Optional[str] = None
     realized_pnl: str = "0"
@@ -43,10 +46,68 @@ class IntentRecord:
     activated_ts_ms: Optional[int] = None
     created_ts_ms: int = 0
     updated_ts_ms: int = 0
+    # P0-07 / P2-04 结构化与多账号字段
+    client_order_ids: Dict[str, Any] = field(default_factory=dict)
+    entry_order_ids: List[str] = field(default_factory=list)
+    close_order_id: Optional[str] = None
+    account_id: str = "default"
+    strategy_id: Optional[str] = None
+    version: int = 0
 
     def __post_init__(self) -> None:
         if self.tp_order_ids is None:
-            self.tp_order_ids = []
+            object.__setattr__(self, "tp_order_ids", [])
+        if self.client_order_ids is None:
+            object.__setattr__(self, "client_order_ids", {})
+        if self.entry_order_ids is None:
+            object.__setattr__(self, "entry_order_ids", [])
+        if not self.entry_order_ids and self.entry_order_id:
+            object.__setattr__(
+                self,
+                "entry_order_ids",
+                [oid for oid in str(self.entry_order_id).split(",") if oid],
+            )
+        elif self.entry_order_ids and not self.entry_order_id:
+            object.__setattr__(self, "entry_order_id", ",".join(self.entry_order_ids))
+
+        intent_acc = getattr(self.intent, "account_id", "default") or "default"
+        if (not self.account_id or self.account_id == "default") and intent_acc != "default":
+            object.__setattr__(self, "account_id", str(intent_acc))
+        elif not self.account_id:
+            object.__setattr__(self, "account_id", "default")
+
+        if self.strategy_id is None:
+            intent_strat = getattr(self.intent, "strategy_id", None)
+            if intent_strat:
+                object.__setattr__(self, "strategy_id", str(intent_strat))
+
+        object.__setattr__(self, "_initialized", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__setattr__(self, name, value)
+        if not self.__dict__.get("_initialized", False):
+            return
+        if name == "entry_order_id":
+            cleaned = [oid for oid in str(value).split(",") if oid] if value else []
+            object.__setattr__(self, "entry_order_ids", cleaned)
+        elif name == "entry_order_ids":
+            cleaned = [str(oid) for oid in (value or []) if oid]
+            object.__setattr__(self, "entry_order_ids", cleaned)
+            object.__setattr__(self, "entry_order_id", ",".join(cleaned) if cleaned else None)
+
+    def sync_entry_order_ids(self, ids: Sequence[str]) -> None:
+        """同步结构化 ``entry_order_ids`` 与向后兼容的 ``entry_order_id`` 字段。"""
+        cleaned = [str(oid) for oid in ids if oid]
+        self.entry_order_ids = cleaned
+        self.entry_order_id = ",".join(cleaned) if cleaned else None
+
+    def get_entry_order_ids(self) -> List[str]:
+        """返回结构化入场单 ID 列表（兼容老数据逗号拼接字段）。"""
+        if self.entry_order_ids:
+            return list(self.entry_order_ids)
+        if self.entry_order_id:
+            return [oid for oid in str(self.entry_order_id).split(",") if oid]
+        return []
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -60,8 +121,11 @@ class IntentRecord:
             "suggested_qty": self.suggested_qty,
             "effective_leverage": self.effective_leverage,
             "entry_order_id": self.entry_order_id,
+            "entry_order_ids": self.get_entry_order_ids(),
             "stop_order_id": self.stop_order_id,
             "tp_order_ids": list(self.tp_order_ids),
+            "close_order_id": self.close_order_id,
+            "client_order_ids": dict(self.client_order_ids),
             "filled_qty": self.filled_qty,
             "avg_entry_price": self.avg_entry_price,
             "realized_pnl": self.realized_pnl,
@@ -69,6 +133,9 @@ class IntentRecord:
             "activated_ts_ms": self.activated_ts_ms,
             "created_ts_ms": self.created_ts_ms,
             "updated_ts_ms": self.updated_ts_ms,
+            "account_id": self.account_id,
+            "strategy_id": self.strategy_id,
+            "version": self.version,
         }
 
 
@@ -85,11 +152,7 @@ class IntentStore:
         self._init_schema()
 
     def _configure_connection(self) -> None:
-        """启用 WAL 与 busy_timeout，避免 CLI / 只读工具与守护进程并发访问时 ``database is locked``。
-
-        ``busy_timeout`` 与 ``connect(timeout=)`` 语义重叠，PRAGMA 生效后实际
-        锁等待上限以 PRAGMA 为准（5s），因此两边统一成同一个值。
-        """
+        """启用 WAL 与 busy_timeout，避免 CLI / 只读工具与守护进程并发访问时 ``database is locked``。"""
         if self.db_path == ":memory:":
             return
         with self._conn:
@@ -120,7 +183,13 @@ class IntentStore:
                     reject_reason TEXT,
                     activated_ts_ms INTEGER,
                     created_ts_ms INTEGER NOT NULL,
-                    updated_ts_ms INTEGER NOT NULL
+                    updated_ts_ms INTEGER NOT NULL,
+                    client_order_ids_json TEXT NOT NULL DEFAULT '{}',
+                    entry_order_ids_json TEXT NOT NULL DEFAULT '[]',
+                    close_order_id TEXT,
+                    account_id TEXT NOT NULL DEFAULT 'default',
+                    strategy_id TEXT,
+                    version INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -128,8 +197,21 @@ class IntentStore:
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(intents)").fetchall()
             }
-            if "activated_ts_ms" not in cols:
-                self._conn.execute("ALTER TABLE intents ADD COLUMN activated_ts_ms INTEGER")
+            migrations: List[Tuple[str, str]] = [
+                ("activated_ts_ms", "INTEGER"),
+                ("client_order_ids_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("entry_order_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("close_order_id", "TEXT"),
+                ("account_id", "TEXT NOT NULL DEFAULT 'default'"),
+                ("strategy_id", "TEXT"),
+                ("version", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    self._conn.execute(
+                        f"ALTER TABLE intents ADD COLUMN {col_name} {col_def}"
+                    )
+
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_events (
@@ -137,10 +219,26 @@ class IntentStore:
                     ts_ms INTEGER NOT NULL,
                     intent_id TEXT NOT NULL,
                     event_type TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+                    payload_json TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT 'default',
+                    strategy_id TEXT
                 )
                 """
             )
+            audit_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(audit_events)").fetchall()
+            }
+            audit_migrations: List[Tuple[str, str]] = [
+                ("account_id", "TEXT NOT NULL DEFAULT 'default'"),
+                ("strategy_id", "TEXT"),
+            ]
+            for col_name, col_def in audit_migrations:
+                if col_name not in audit_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE audit_events ADD COLUMN {col_name} {col_def}"
+                    )
+
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS macro_events (
@@ -155,6 +253,74 @@ class IntentStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_macro_events_ts ON macro_events (ts_ms)"
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_intents_acc_status ON intents (account_id, status)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_intents_acc_pnl ON intents (account_id, dry_run, updated_ts_ms)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_intent_id ON audit_events (intent_id, id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_acc_ts ON audit_events (account_id, ts_ms)"
+            )
+
+    # -- WAL 维护与旧审计归档（P2-04）-------------------------------------- #
+
+    def wal_checkpoint(self, mode: str = "TRUNCATE") -> Tuple[int, int, int]:
+        """执行 ``PRAGMA wal_checkpoint`` 收缩 WAL 日志；返回 ``(busy, log_frames, checkpointed_frames)``。"""
+        norm = str(mode or "TRUNCATE").strip().upper()
+        if norm not in _VALID_WAL_MODES:
+            raise ValueError(
+                f"无效的 WAL checkpoint 模式: {mode!r}，可选: {', '.join(sorted(_VALID_WAL_MODES))}"
+            )
+        if self.db_path == ":memory:":
+            return (0, 0, 0)
+        row = self._conn.execute(f"PRAGMA wal_checkpoint({norm});").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+
+    def archive_old_audit_events(
+        self,
+        older_than_ts_ms: int,
+        *,
+        archive_path: Optional[Union[str, Path]] = None,
+    ) -> int:
+        """归档并清理早于 ``older_than_ts_ms`` 的 ``audit_events`` 记录，返回清理条数。"""
+        cutoff = int(older_than_ts_ms)
+        rows = self._conn.execute(
+            "SELECT * FROM audit_events WHERE ts_ms < ? ORDER BY id ASC",
+            (cutoff,),
+        ).fetchall()
+        if not rows:
+            return 0
+
+        if archive_path is not None:
+            out_path = Path(archive_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with out_path.open("a", encoding="utf-8") as fh:
+                for row in rows:
+                    keys = set(row.keys())
+                    entry = {
+                        "id": int(row["id"]),
+                        "ts_ms": int(row["ts_ms"]),
+                        "intent_id": row["intent_id"],
+                        "event_type": row["event_type"],
+                        "payload": json.loads(row["payload_json"]),
+                        "account_id": str(row["account_id"]) if "account_id" in keys and row["account_id"] else "default",
+                        "strategy_id": row["strategy_id"] if "strategy_id" in keys else None,
+                    }
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM audit_events WHERE ts_ms < ?",
+                (cutoff,),
+            )
+            deleted = int(cur.rowcount if cur.rowcount is not None else len(rows))
+        return deleted
 
     # -- 宏观事件缓存 ------------------------------------------------------ #
 
@@ -191,53 +357,126 @@ class IntentStore:
             )
         return [(str(r["name"]), int(r["ts_ms"]), int(r["fetched_ts_ms"])) for r in cur.fetchall()]
 
-    def upsert_intent(self, rec: IntentRecord) -> None:
-        now_ms = int(time.time() * 1000)
+    def _execute_upsert_intent(self, rec: IntentRecord, now_ms: int) -> None:
         created = rec.created_ts_ms or now_ms
         updated = rec.updated_ts_ms or now_ms
+        entry_ids = rec.get_entry_order_ids()
+        entry_order_id_str = ",".join(entry_ids) if entry_ids else rec.entry_order_id
+        rec.entry_order_ids = entry_ids
+        rec.entry_order_id = entry_order_id_str
+        next_version = int(rec.version) + 1
+        rec.version = next_version
+        self._conn.execute(
+            """
+            INSERT INTO intents (
+                intent_id, status, dry_run, intent_json, suggested_qty,
+                effective_leverage, entry_order_id, stop_order_id,
+                tp_order_ids_json, filled_qty, avg_entry_price,
+                realized_pnl, reject_reason, activated_ts_ms, created_ts_ms, updated_ts_ms,
+                client_order_ids_json, entry_order_ids_json, close_order_id,
+                account_id, strategy_id, version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(intent_id) DO UPDATE SET
+                status=excluded.status,
+                dry_run=excluded.dry_run,
+                intent_json=excluded.intent_json,
+                suggested_qty=excluded.suggested_qty,
+                effective_leverage=excluded.effective_leverage,
+                entry_order_id=excluded.entry_order_id,
+                stop_order_id=excluded.stop_order_id,
+                tp_order_ids_json=excluded.tp_order_ids_json,
+                filled_qty=excluded.filled_qty,
+                avg_entry_price=excluded.avg_entry_price,
+                realized_pnl=excluded.realized_pnl,
+                reject_reason=excluded.reject_reason,
+                activated_ts_ms=excluded.activated_ts_ms,
+                updated_ts_ms=excluded.updated_ts_ms,
+                client_order_ids_json=excluded.client_order_ids_json,
+                entry_order_ids_json=excluded.entry_order_ids_json,
+                close_order_id=excluded.close_order_id,
+                account_id=excluded.account_id,
+                strategy_id=excluded.strategy_id,
+                version=excluded.version
+            """,
+            (
+                rec.intent_id,
+                str(rec.status),
+                1 if rec.dry_run else 0,
+                json.dumps(rec.intent.to_dict(), ensure_ascii=False),
+                rec.suggested_qty,
+                rec.effective_leverage,
+                entry_order_id_str,
+                rec.stop_order_id,
+                json.dumps(rec.tp_order_ids, ensure_ascii=False),
+                rec.filled_qty,
+                rec.avg_entry_price,
+                rec.realized_pnl,
+                rec.reject_reason,
+                rec.activated_ts_ms,
+                created,
+                updated,
+                json.dumps(rec.client_order_ids or {}, ensure_ascii=False, default=str),
+                json.dumps(entry_ids, ensure_ascii=False),
+                rec.close_order_id,
+                rec.account_id or "default",
+                rec.strategy_id,
+                next_version,
+            ),
+        )
+
+    def _execute_record_event(
+        self,
+        intent_id: str,
+        event_type: str,
+        payload: Optional[Dict[str, Any]],
+        ts_ms: int,
+        *,
+        account_id: str = "default",
+        strategy_id: Optional[str] = None,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO audit_events (ts_ms, intent_id, event_type, payload_json, account_id, strategy_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts_ms,
+                intent_id,
+                event_type,
+                json.dumps(payload or {}, ensure_ascii=False, default=str),
+                str(account_id or "default"),
+                strategy_id,
+            ),
+        )
+
+    def upsert_intent(self, rec: IntentRecord) -> None:
+        now_ms = int(time.time() * 1000)
         with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO intents (
-                    intent_id, status, dry_run, intent_json, suggested_qty,
-                    effective_leverage, entry_order_id, stop_order_id,
-                    tp_order_ids_json, filled_qty, avg_entry_price,
-                    realized_pnl, reject_reason, activated_ts_ms, created_ts_ms, updated_ts_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(intent_id) DO UPDATE SET
-                    status=excluded.status,
-                    dry_run=excluded.dry_run,
-                    intent_json=excluded.intent_json,
-                    suggested_qty=excluded.suggested_qty,
-                    effective_leverage=excluded.effective_leverage,
-                    entry_order_id=excluded.entry_order_id,
-                    stop_order_id=excluded.stop_order_id,
-                    tp_order_ids_json=excluded.tp_order_ids_json,
-                    filled_qty=excluded.filled_qty,
-                    avg_entry_price=excluded.avg_entry_price,
-                    realized_pnl=excluded.realized_pnl,
-                    reject_reason=excluded.reject_reason,
-                    activated_ts_ms=excluded.activated_ts_ms,
-                    updated_ts_ms=excluded.updated_ts_ms
-                """,
-                (
-                    rec.intent_id,
-                    str(rec.status),
-                    1 if rec.dry_run else 0,
-                    json.dumps(rec.intent.to_dict(), ensure_ascii=False),
-                    rec.suggested_qty,
-                    rec.effective_leverage,
-                    rec.entry_order_id,
-                    rec.stop_order_id,
-                    json.dumps(rec.tp_order_ids, ensure_ascii=False),
-                    rec.filled_qty,
-                    rec.avg_entry_price,
-                    rec.realized_pnl,
-                    rec.reject_reason,
-                    rec.activated_ts_ms,
-                    created,
-                    updated,
-                ),
+            self._execute_upsert_intent(rec, now_ms)
+
+    def upsert_intent_with_event(
+        self,
+        rec: IntentRecord,
+        event_type: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        ts_ms: Optional[int] = None,
+        account_id: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+    ) -> None:
+        """在单个 SQLite 事务中原子写入意图快照与审计事件（P0-07）。"""
+        now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
+        eff_acc = str(account_id or rec.account_id or "default")
+        eff_strat = strategy_id if strategy_id is not None else rec.strategy_id
+        with self._conn:
+            self._execute_upsert_intent(rec, now_ms)
+            self._execute_record_event(
+                rec.intent_id,
+                event_type,
+                payload,
+                now_ms,
+                account_id=eff_acc,
+                strategy_id=eff_strat,
             )
 
     def record_event(
@@ -247,24 +486,42 @@ class IntentStore:
         payload: Optional[Dict[str, Any]] = None,
         *,
         ts_ms: Optional[int] = None,
+        account_id: str = "default",
+        strategy_id: Optional[str] = None,
     ) -> None:
         now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
         with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO audit_events (ts_ms, intent_id, event_type, payload_json)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    now_ms,
-                    intent_id,
-                    event_type,
-                    json.dumps(payload or {}, ensure_ascii=False, default=str),
-                ),
+            self._execute_record_event(
+                intent_id,
+                event_type,
+                payload,
+                now_ms,
+                account_id=account_id,
+                strategy_id=strategy_id,
             )
 
     def _row_to_record(self, row: sqlite3.Row) -> IntentRecord:
         intent = TradeIntent.from_dict(json.loads(row["intent_json"]))
+        keys = set(row.keys())
+        raw_cids = row["client_order_ids_json"] if "client_order_ids_json" in keys else "{}"
+        raw_eids = row["entry_order_ids_json"] if "entry_order_ids_json" in keys else "[]"
+        try:
+            cids = json.loads(raw_cids) if raw_cids else {}
+            if not isinstance(cids, dict):
+                cids = {}
+        except Exception:  # noqa: BLE001
+            cids = {}
+        try:
+            eids = json.loads(raw_eids) if raw_eids else []
+            if not isinstance(eids, list):
+                eids = []
+        except Exception:  # noqa: BLE001
+            eids = []
+        entry_order_id = row["entry_order_id"]
+        if not eids and entry_order_id:
+            eids = [oid for oid in str(entry_order_id).split(",") if oid]
+        elif eids and not entry_order_id:
+            entry_order_id = ",".join(str(x) for x in eids if x)
         return IntentRecord(
             intent_id=row["intent_id"],
             status=IntentStatus.from_value(row["status"]),
@@ -272,7 +529,7 @@ class IntentStore:
             dry_run=bool(row["dry_run"]),
             suggested_qty=row["suggested_qty"],
             effective_leverage=row["effective_leverage"],
-            entry_order_id=row["entry_order_id"],
+            entry_order_id=entry_order_id,
             stop_order_id=row["stop_order_id"],
             tp_order_ids=json.loads(row["tp_order_ids_json"]),
             filled_qty=row["filled_qty"],
@@ -282,6 +539,12 @@ class IntentStore:
             activated_ts_ms=int(row["activated_ts_ms"]) if row["activated_ts_ms"] is not None else None,
             created_ts_ms=int(row["created_ts_ms"]),
             updated_ts_ms=int(row["updated_ts_ms"]),
+            client_order_ids=cids,
+            entry_order_ids=[str(x) for x in eids if x],
+            close_order_id=row["close_order_id"] if "close_order_id" in keys else None,
+            account_id=str(row["account_id"]) if ("account_id" in keys and row["account_id"]) else "default",
+            strategy_id=row["strategy_id"] if "strategy_id" in keys else None,
+            version=int(row["version"]) if ("version" in keys and row["version"] is not None) else 0,
         )
 
     def get_intent(self, intent_id: str) -> Optional[IntentRecord]:
@@ -292,42 +555,72 @@ class IntentStore:
         return self._row_to_record(row) if row is not None else None
 
     def list_intents(
-        self, status: Optional[IntentStatus] = None
+        self,
+        status: Optional[IntentStatus] = None,
+        *,
+        dry_run: Optional[bool] = None,
+        account_id: Optional[str] = None,
     ) -> List[IntentRecord]:
+        sql = "SELECT * FROM intents WHERE 1 = 1"
+        params: List[Any] = []
         if status is not None:
-            cur = self._conn.execute(
-                "SELECT * FROM intents WHERE status = ? ORDER BY created_ts_ms DESC",
-                (str(status),),
-            )
-        else:
-            cur = self._conn.execute(
-                "SELECT * FROM intents ORDER BY created_ts_ms DESC"
-            )
+            sql += " AND status = ?"
+            params.append(str(status))
+        if dry_run is not None:
+            sql += " AND dry_run = ?"
+            params.append(1 if dry_run else 0)
+        if account_id is not None:
+            sql += " AND account_id = ?"
+            params.append(str(account_id))
+        sql += " ORDER BY created_ts_ms DESC"
+        cur = self._conn.execute(sql, tuple(params))
         return [self._row_to_record(r) for r in cur.fetchall()]
 
-    def list_non_terminal_intents(self) -> List[IntentRecord]:
-        cur = self._conn.execute(
-            "SELECT * FROM intents WHERE status NOT IN (?, ?, ?) ORDER BY created_ts_ms DESC",
-            (
-                str(IntentStatus.CLOSED),
-                str(IntentStatus.REJECTED),
-                str(IntentStatus.EXPIRED),
-            ),
-        )
+    def list_non_terminal_intents(
+        self,
+        *,
+        dry_run: Optional[bool] = None,
+        account_id: Optional[str] = None,
+    ) -> List[IntentRecord]:
+        sql = "SELECT * FROM intents WHERE status NOT IN (?, ?, ?)"
+        params: List[Any] = [
+            str(IntentStatus.CLOSED),
+            str(IntentStatus.REJECTED),
+            str(IntentStatus.EXPIRED),
+        ]
+        if dry_run is not None:
+            sql += " AND dry_run = ?"
+            params.append(1 if dry_run else 0)
+        if account_id is not None:
+            sql += " AND account_id = ?"
+            params.append(str(account_id))
+        sql += " ORDER BY created_ts_ms DESC"
+        cur = self._conn.execute(sql, tuple(params))
         return [self._row_to_record(r) for r in cur.fetchall()]
 
-    def list_events(self, intent_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_events(
+        self,
+        intent_id: Optional[str] = None,
+        *,
+        account_id: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM audit_events WHERE 1 = 1"
+        params: List[Any] = []
         if intent_id is not None:
-            cur = self._conn.execute(
-                "SELECT * FROM audit_events WHERE intent_id = ? ORDER BY id ASC",
-                (intent_id,),
-            )
-        else:
-            cur = self._conn.execute(
-                "SELECT * FROM audit_events ORDER BY id ASC"
-            )
+            sql += " AND intent_id = ?"
+            params.append(intent_id)
+        if account_id is not None:
+            sql += " AND account_id = ?"
+            params.append(str(account_id))
+        if strategy_id is not None:
+            sql += " AND strategy_id = ?"
+            params.append(str(strategy_id))
+        sql += " ORDER BY id ASC"
+        cur = self._conn.execute(sql, tuple(params))
         out: List[Dict[str, Any]] = []
         for row in cur.fetchall():
+            keys = set(row.keys())
             out.append(
                 {
                     "id": int(row["id"]),
@@ -335,6 +628,10 @@ class IntentStore:
                     "intent_id": row["intent_id"],
                     "event_type": row["event_type"],
                     "payload": json.loads(row["payload_json"]),
+                    "account_id": str(row["account_id"])
+                    if ("account_id" in keys and row["account_id"])
+                    else "default",
+                    "strategy_id": row["strategy_id"] if "strategy_id" in keys else None,
                 }
             )
         return out
@@ -344,21 +641,17 @@ class IntentStore:
         *,
         since_ts_ms: Optional[int] = None,
         dry_run: Optional[bool] = None,
+        account_id: Optional[str] = None,
     ) -> Decimal:
-        """累计已实现盈亏。
-
-        * ``since_ts_ms`` —— 只统计 ``updated_ts_ms >= since_ts_ms`` 的意图。
-          日内亏损熔断必须传当日日界时间戳，否则跨日历史盈亏会永久累加进
-          "日内亏损"（P0-1）。
-        * ``dry_run`` —— 只统计模拟（``True``）或实盘（``False``）意图。
-          同一 SQLite 库里跑过演练时，实盘熔断不能被演练盈亏污染（P0-1）。
-          ``None`` 表示不过滤（累计盈亏展示用）。
-        """
+        """累计已实现盈亏。"""
         sql = "SELECT realized_pnl FROM intents WHERE 1 = 1"
         params: List[Any] = []
         if dry_run is not None:
             sql += " AND dry_run = ?"
             params.append(1 if dry_run else 0)
+        if account_id is not None:
+            sql += " AND account_id = ?"
+            params.append(str(account_id))
         if since_ts_ms is not None:
             sql += " AND updated_ts_ms >= ?"
             params.append(int(since_ts_ms))
@@ -368,14 +661,25 @@ class IntentStore:
             total += Decimal(row["realized_pnl"])
         return total
 
-    def active_count(self) -> int:
-        cur = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM intents WHERE status IN (?, ?, ?)",
-            (
-                str(IntentStatus.ENTERING),
-                str(IntentStatus.ACTIVE),
-                str(IntentStatus.CLOSING),
-            ),
-        )
+    def active_count(
+        self,
+        *,
+        dry_run: Optional[bool] = None,
+        account_id: Optional[str] = None,
+    ) -> int:
+        """统计活跃在途意图数量，支持按 ``dry_run`` 与 ``account_id`` 严格隔离（P1-03）。"""
+        sql = "SELECT COUNT(*) AS cnt FROM intents WHERE status IN (?, ?, ?)"
+        params: List[Any] = [
+            str(IntentStatus.ENTERING),
+            str(IntentStatus.ACTIVE),
+            str(IntentStatus.CLOSING),
+        ]
+        if dry_run is not None:
+            sql += " AND dry_run = ?"
+            params.append(1 if dry_run else 0)
+        if account_id is not None:
+            sql += " AND account_id = ?"
+            params.append(str(account_id))
+        cur = self._conn.execute(sql, tuple(params))
         row = cur.fetchone()
         return int(row["cnt"]) if row is not None else 0

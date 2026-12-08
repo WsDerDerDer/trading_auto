@@ -14,12 +14,17 @@ import hashlib
 import json
 import logging
 import os
-from dataclasses import dataclass
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 import requests
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
 from dotenv import dotenv_values
 
 __all__ = [
@@ -53,9 +58,16 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
 
 
 def _redact_token(text: str, token: str) -> str:
-    if not token:
-        return text
-    return text.replace(token, "***")
+    out = text
+    if token:
+        out = out.replace(token, "***")
+    try:
+        from .logging_setup import mask_secrets
+
+        out = mask_secrets(out)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
 def _read_env_map(env_path: Optional[Path] = None) -> Dict[str, str]:
@@ -66,7 +78,12 @@ def _read_env_map(env_path: Optional[Path] = None) -> Dict[str, str]:
         for k, v in raw.items():
             if v is not None:
                 merged[str(k)] = str(v)
-    for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALLOWED_CHAT_IDS"):
+    for k in (
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "TELEGRAM_ALLOWED_CHAT_IDS",
+        "TELEGRAM_ALLOWED_USER_IDS",
+    ):
         val = os.environ.get(k)
         if val is not None and val != "":
             merged[k] = val
@@ -80,6 +97,7 @@ class TelegramConfig:
     bot_token: str
     chat_id: str
     allowed_chat_ids: Tuple[str, ...] = ()
+    allowed_user_ids: Any = field(default_factory=frozenset)
     poll_timeout_sec: int = 15
     request_timeout_sec: float = 10.0
     allowed_updates: Tuple[str, ...] = ("message", "edited_message", "callback_query")
@@ -92,18 +110,45 @@ class TelegramConfig:
             raise ValueError("TELEGRAM_CHAT_ID 不能为空")
         if not self.allowed_chat_ids:
             object.__setattr__(self, "allowed_chat_ids", (str(self.chat_id).strip(),))
+        raw_uids = self.allowed_user_ids
+        if raw_uids:
+            normalized_uids = frozenset(int(u) for u in raw_uids)
+        else:
+            normalized_uids = frozenset()
+        object.__setattr__(self, "allowed_user_ids", normalized_uids)
 
     def __repr__(self) -> str:
         return (
             f"TelegramConfig(bot_token='***', chat_id={self.chat_id!r}, "
-            f"allowed_chat_ids={self.allowed_chat_ids!r})"
+            f"allowed_chat_ids={self.allowed_chat_ids!r}, "
+            f"allowed_user_ids={sorted(self.allowed_user_ids)!r})"
         )
 
     __str__ = __repr__
 
-    def is_authorized(self, chat_id: str | int) -> bool:
+    def is_user_authorized(self, user_id: Optional[str | int]) -> bool:
+        if not self.allowed_user_ids:
+            return True
+        if user_id is None:
+            return False
+        try:
+            return int(user_id) in self.allowed_user_ids
+        except (TypeError, ValueError):
+            return False
+
+    def is_authorized(
+        self,
+        chat_id: str | int,
+        user_id: Optional[str | int] = None,
+        *,
+        require_user: bool = False,
+    ) -> bool:
         cid = str(chat_id).strip()
-        return cid in self.allowed_chat_ids
+        if cid not in self.allowed_chat_ids:
+            return False
+        if self.allowed_user_ids and (require_user or user_id is not None):
+            return self.is_user_authorized(user_id)
+        return True
 
 
 def load_telegram_config(env_path: Optional[Path] = None) -> Optional[TelegramConfig]:
@@ -120,10 +165,18 @@ def load_telegram_config(env_path: Optional[Path] = None) -> Optional[TelegramCo
             s = item.strip()
             if s and s not in allowed:
                 allowed.append(s)
+    raw_users = env.get("TELEGRAM_ALLOWED_USER_IDS", "").strip()
+    allowed_users = set()
+    if raw_users:
+        for item in raw_users.split(","):
+            s = item.strip()
+            if s:
+                allowed_users.add(int(s))
     return TelegramConfig(
         bot_token=token,
         chat_id=chat_id,
         allowed_chat_ids=tuple(allowed),
+        allowed_user_ids=allowed_users,
     )
 
 
@@ -447,10 +500,19 @@ class TelegramNotifier:
         self._edit_fn = edit_fn
         self._answer_cb_fn = answer_cb_fn
         self.last_error: Optional[str] = None
+        self._session: requests.Session = requests.Session()
+
+    def close(self) -> None:
+        """关闭底层复用的 HTTP 连接池。"""
+        try:
+            self._session.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _post_api(self, method: str, payload: Mapping[str, Any]) -> Any:
         url = f"https://api.telegram.org/bot{self.config.bot_token}/{method}"
-        resp = requests.post(
+        post_fn = requests.post if requests.post is not _ORIG_REQUESTS_POST else self._session.post
+        resp = post_fn(
             url,
             json=dict(payload),
             timeout=self.config.request_timeout_sec,
@@ -617,6 +679,8 @@ class TelegramBotController:
         config: TelegramConfig,
         *,
         notifier: Optional[TelegramNotifier] = None,
+        supervisor: Optional[Any] = None,
+        runners_by_account: Optional[Mapping[str, Any]] = None,
         send_fn: Optional[Callable[[str, str], Any]] = None,
         send_markup_fn: Optional[Callable[[str, str, Optional[Mapping[str, Any]]], Any]] = None,
         edit_fn: Optional[Callable[[str, int, str, Optional[Mapping[str, Any]]], Any]] = None,
@@ -625,6 +689,10 @@ class TelegramBotController:
         menu_sync_fn: Optional[Callable[[Sequence[Mapping[str, str]]], Any]] = None,
     ) -> None:
         self.config = config
+        self.supervisor: Optional[Any] = supervisor
+        self.runners_by_account: Optional[Dict[str, Any]] = (
+            dict(runners_by_account) if runners_by_account is not None else None
+        )
         self.notifier = notifier or TelegramNotifier(
             config,
             send_fn=send_fn,
@@ -636,26 +704,46 @@ class TelegramBotController:
         self._menu_sync_fn = menu_sync_fn
         self._offset: Optional[int] = None
         self.last_error: Optional[str] = None
-        self._intent_id_by_token: Dict[str, str] = {}
+        self._max_intent_tokens: int = 2_000
+        self._intent_id_by_token: "OrderedDict[str, str]" = OrderedDict()
+        self._poll_session: requests.Session = requests.Session()
+
+    def close(self) -> None:
+        """停机关闭长轮询与通知连接池（P1-05）。"""
+        try:
+            self._poll_session.close()
+        except Exception:  # noqa: BLE001
+            pass
+        close_fn = getattr(self.notifier, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def _remember_intent_token(self, short_key: str, intent_id: str) -> None:
+        if short_key in self._intent_id_by_token:
+            self._intent_id_by_token.move_to_end(short_key)
+        self._intent_id_by_token[short_key] = intent_id
+        while len(self._intent_id_by_token) > self._max_intent_tokens:
+            self._intent_id_by_token.popitem(last=False)
 
     def _encode_intent_cb(self, prefix: str, intent_id: str) -> str:
         encoded = _encode_intent_callback(prefix, intent_id)
         if encoded.startswith(f"{prefix}:#"):
             short_key = encoded.split(":#", 1)[1]
-            self._intent_id_by_token[short_key] = intent_id
+            self._remember_intent_token(short_key, intent_id)
         return encoded
 
     def _resolve_intent_cb(self, raw_id: str, runner: Any = None) -> str:
         if raw_id.startswith("#"):
             key = raw_id[1:]
             if key in self._intent_id_by_token:
+                self._intent_id_by_token.move_to_end(key)
                 return self._intent_id_by_token[key]
             store = getattr(runner, "store", None)
             if store is not None:
                 for rec in store.list_intents():
                     h = hashlib.sha1(rec.intent_id.encode("utf-8")).hexdigest()[:12]
                     if h == key:
-                        self._intent_id_by_token[key] = rec.intent_id
+                        self._remember_intent_token(key, rec.intent_id)
                         return rec.intent_id
         return raw_id
 
@@ -697,7 +785,8 @@ class TelegramBotController:
         }
         if offset is not None:
             params["offset"] = offset
-        resp = requests.get(
+        get_fn = requests.get if requests.get is not _ORIG_REQUESTS_GET else self._poll_session.get
+        resp = get_fn(
             url,
             params=params,
             timeout=float(timeout_sec) + self.config.request_timeout_sec,
@@ -738,6 +827,596 @@ class TelegramBotController:
         if store is None:
             return []
         return list(store.list_intents())
+
+    # ------------------------------------------------------------------
+    # P2-07: 多账号聚合控制面（兼容 supervisor 鸭子类型与 runners_by_account）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_supervisor(obj: Any) -> bool:
+        return (
+            obj is not None
+            and callable(getattr(obj, "list_account_ids", None))
+            and (
+                callable(getattr(obj, "get_context", None))
+                or callable(getattr(obj, "get_status_snapshot", None))
+            )
+        )
+
+    def _resolve_supervisor(self, runner: Any) -> Optional[Any]:
+        if self._is_supervisor(runner):
+            return runner
+        if self._is_supervisor(self.supervisor):
+            return self.supervisor
+        return None
+
+    def _resolve_runners_map(self, runner: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(runner, Mapping):
+            return dict(runner)
+        if self.runners_by_account is not None:
+            return dict(self.runners_by_account)
+        return None
+
+    def _is_multi_account(self, runner: Any) -> bool:
+        return self._resolve_supervisor(runner) is not None or self._resolve_runners_map(runner) is not None
+
+    def _list_account_ids(self, runner: Any) -> List[str]:
+        sup = self._resolve_supervisor(runner)
+        if sup is not None:
+            return [str(aid) for aid in sup.list_account_ids()]
+        rmap = self._resolve_runners_map(runner)
+        if rmap is not None:
+            return sorted(str(k) for k in rmap.keys())
+        return []
+
+    def _get_account_ctx_and_runner(
+        self, runner: Any, account_id: str
+    ) -> Tuple[Optional[Any], Optional[Any]]:
+        sup = self._resolve_supervisor(runner)
+        if sup is not None:
+            get_ctx = getattr(sup, "get_context", None)
+            if callable(get_ctx):
+                try:
+                    ctx = get_ctx(account_id)
+                except Exception:  # noqa: BLE001
+                    return None, None
+                if ctx is None:
+                    return None, None
+                acct_runner = getattr(ctx, "runner", ctx)
+                return ctx, acct_runner
+            return None, None
+        rmap = self._resolve_runners_map(runner)
+        if rmap is not None:
+            entry = rmap.get(account_id)
+            if entry is None:
+                return None, None
+            return entry, getattr(entry, "runner", entry)
+        return None, None
+
+    @staticmethod
+    def _detect_env_tag(
+        ctx: Any,
+        acct_runner: Any,
+        snap_item: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        def _from_env_str(raw: Any) -> Optional[str]:
+            if raw is None:
+                return None
+            val = str(raw).strip().lower()
+            if val == "live":
+                return "[LIVE]"
+            if val in ("sandbox", "testnet", "demo", "dry_run", "dry-run", "paper"):
+                return "[SANDBOX]"
+            return None
+
+        if isinstance(snap_item, Mapping):
+            tag = _from_env_str(snap_item.get("environment"))
+            if tag:
+                return tag
+            if snap_item.get("sandbox") is not None:
+                return "[SANDBOX]" if bool(snap_item.get("sandbox")) else "[LIVE]"
+            if snap_item.get("live") is not None:
+                return "[LIVE]" if bool(snap_item.get("live")) else "[SANDBOX]"
+
+        for obj in (
+            getattr(ctx, "profile", None),
+            ctx,
+            getattr(acct_runner, "profile", None),
+            acct_runner,
+        ):
+            if obj is None:
+                continue
+            tag = _from_env_str(getattr(obj, "environment", None))
+            if tag:
+                return tag
+            sbx = getattr(obj, "sandbox", None)
+            if isinstance(sbx, bool):
+                return "[SANDBOX]" if sbx else "[LIVE]"
+            live_flag = getattr(obj, "live", None)
+            if isinstance(live_flag, bool):
+                return "[LIVE]" if live_flag else "[SANDBOX]"
+
+        cfg = getattr(acct_runner, "config", None)
+        pol = getattr(acct_runner, "policy", None)
+        backend = getattr(acct_runner, "backend", None)
+        adapter = getattr(backend, "_adapter", None) or getattr(backend, "adapter", None)
+        if adapter is not None and isinstance(getattr(adapter, "sandbox", None), bool):
+            return "[SANDBOX]" if adapter.sandbox else "[LIVE]"
+        if bool(getattr(cfg, "confirm_live", False)) and bool(getattr(pol, "allow_live", False)):
+            return "[LIVE]"
+        return "[SANDBOX]"
+
+    @staticmethod
+    def _detect_exchange(
+        ctx: Any,
+        acct_runner: Any,
+        snap_item: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        if isinstance(snap_item, Mapping) and snap_item.get("exchange"):
+            return str(snap_item["exchange"])
+        for obj in (getattr(ctx, "profile", None), ctx, acct_runner):
+            if obj is not None and getattr(obj, "exchange", None):
+                return str(getattr(obj, "exchange"))
+        return ""
+
+    def _account_non_terminal_intents(
+        self,
+        runner: Any,
+        account_id: str,
+        ctx: Any,
+        acct_runner: Any,
+    ) -> List[Any]:
+        store = getattr(acct_runner, "store", None) or getattr(ctx, "store", None)
+        if store is None:
+            return []
+        try:
+            recs = list(store.list_non_terminal_intents(account_id=account_id))
+        except TypeError:
+            all_recs = list(store.list_non_terminal_intents())
+            recs = [r for r in all_recs if getattr(r, "account_id", None) == account_id]
+            if not recs and all_recs:
+                # 独立 store 且记录为默认 account_id="default" 时允许回退展示，共享 store 严禁串号
+                all_ids = self._list_account_ids(runner)
+                shared = False
+                for other_id in all_ids:
+                    if other_id == account_id:
+                        continue
+                    o_ctx, o_runner = self._get_account_ctx_and_runner(runner, other_id)
+                    o_store = getattr(o_runner, "store", None) or getattr(o_ctx, "store", None)
+                    if o_store is store:
+                        shared = True
+                        break
+                if not shared:
+                    recs = all_recs
+            return recs
+
+        if not recs:
+            # 同样处理单账号独享 store 但意图以默认 account_id='default' 落库的情况
+            all_ids = self._list_account_ids(runner)
+            shared = False
+            for other_id in all_ids:
+                if other_id == account_id:
+                    continue
+                o_ctx, o_runner = self._get_account_ctx_and_runner(runner, other_id)
+                o_store = getattr(o_runner, "store", None) or getattr(o_ctx, "store", None)
+                if o_store is store:
+                    shared = True
+                    break
+            if not shared:
+                recs = list(store.list_non_terminal_intents())
+        return recs
+
+    async def _fetch_supervisor_snapshot(self, sup: Any) -> Dict[str, Any]:
+        snap_fn = getattr(sup, "get_status_snapshot", None)
+        if not callable(snap_fn):
+            return {}
+        try:
+            raw = snap_fn()
+            if asyncio.iscoroutine(raw):
+                raw = await raw
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("获取 supervisor 状态快照失败: %s", _redact_token(str(exc), self.config.bot_token))
+            return {}
+        if not isinstance(raw, Mapping):
+            return {}
+        accounts_block = raw.get("accounts")
+        if isinstance(accounts_block, Mapping):
+            return {str(k): v for k, v in accounts_block.items() if isinstance(v, Mapping)}
+        return {str(k): v for k, v in raw.items() if isinstance(v, Mapping)}
+
+    @staticmethod
+    async def _call_account_action(
+        sup: Any,
+        method_name: str,
+        account_id: str,
+        *,
+        reason: str = "telegram",
+    ) -> Any:
+        fn = getattr(sup, method_name, None)
+        if not callable(fn):
+            return None
+        try:
+            res = fn(account_id, reason=reason)
+        except TypeError:
+            res = fn(account_id)
+        if asyncio.iscoroutine(res):
+            res = await res
+        return res
+
+    async def _build_multi_status_view_async(
+        self,
+        runner: Any,
+        account_filter: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        if account_filter:
+            if account_filter not in all_ids:
+                return (
+                    f"⚠️ 未找到账号: {account_filter}（已注册: {', '.join(all_ids) or '无'}）",
+                    {"inline_keyboard": [[{"text": "📊 全部账号状态", "callback_data": "menu:status"}]]},
+                )
+            target_ids = [account_filter]
+        else:
+            target_ids = all_ids
+
+        sup = self._resolve_supervisor(runner)
+        snapshot = await self._fetch_supervisor_snapshot(sup) if sup is not None else {}
+
+        if not target_ids:
+            return (
+                "📊 exbot 多账号状态概览: 当前未注册任何账号。",
+                {"inline_keyboard": [[{"text": "🔄 刷新状态", "callback_data": "menu:status"}]]},
+            )
+
+        title = (
+            f"📊 exbot 账号状态: {account_filter}"
+            if account_filter
+            else f"📊 exbot 多账号状态概览 ({len(target_ids)} 个账号):"
+        )
+        lines = [title]
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            snap_item = snapshot.get(aid) if isinstance(snapshot.get(aid), Mapping) else None
+            env_tag = self._detect_env_tag(ctx, acct_runner, snap_item)
+            exchange = self._detect_exchange(ctx, acct_runner, snap_item)
+            ex_txt = f" ({exchange})" if exchange else ""
+            if isinstance(snap_item, Mapping) and "paused" in snap_item:
+                paused = bool(snap_item["paused"])
+            else:
+                paused = bool(getattr(ctx, "paused", False)) or self._runner_paused(acct_runner)
+            state_badge = "⏸️ PAUSED" if paused else "🟢 RUNNING"
+            recs = self._account_non_terminal_intents(runner, aid, ctx, acct_runner)
+            if isinstance(snap_item, Mapping) and not recs:
+                snap_intents = snap_item.get(
+                    "active_intents", snap_item.get("non_terminal_intents")
+                )
+                if snap_intents is None:
+                    snap_intents = snap_item.get("active_positions", 0)
+                active_cnt = int(snap_intents or 0)
+            else:
+                active_cnt = len(recs)
+            pos_suffix = ""
+            if isinstance(snap_item, Mapping) and snap_item.get("active_positions") is not None:
+                pos_suffix = f" | 持仓: {int(snap_item['active_positions'])}"
+            lines.append(
+                f"\n🔹 {aid} {env_tag}{ex_txt} | {state_badge} | 在途意图: {active_cnt}{pos_suffix}"
+            )
+            for rec in recs[:5]:
+                tps = ", ".join(f"{tp.price}({tp.ratio})" for tp in rec.intent.take_profits) or "-"
+                entry_px = rec.avg_entry_price or rec.intent.entry_price or "-"
+                lines.append(
+                    f"  • {rec.intent_id} | {rec.intent.symbol} {rec.intent.direction} "
+                    f"| status={rec.status} | qty={rec.filled_qty}/{rec.suggested_qty} "
+                    f"| entry={entry_px} | SL={rec.intent.stop_loss} | TP=[{tps}]"
+                )
+        cb_refresh = f"menu:status:{account_filter}" if account_filter else "menu:status"
+        rows: List[List[Dict[str, str]]] = [
+            [
+                {"text": "🔄 刷新状态", "callback_data": cb_refresh},
+                {"text": "📦 在途意图", "callback_data": "menu:positions"},
+            ],
+            [
+                {"text": "⏸️ 全部暂停", "callback_data": "action:pause"},
+                {"text": "▶️ 全部恢复", "callback_data": "action:resume"},
+            ],
+        ]
+        return "\n".join(lines), {"inline_keyboard": rows}
+
+    def _build_multi_positions_view(
+        self,
+        runner: Any,
+        account_filter: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        if account_filter:
+            if account_filter not in all_ids:
+                return (
+                    f"⚠️ 未找到账号: {account_filter}（已注册: {', '.join(all_ids) or '无'}）",
+                    {"inline_keyboard": [[{"text": "📦 全部账号意图", "callback_data": "menu:positions"}]]},
+                )
+            target_ids = [account_filter]
+        else:
+            target_ids = all_ids
+
+        grouped: List[Tuple[str, str, List[Any]]] = []
+        total_count = 0
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            recs = self._account_non_terminal_intents(runner, aid, ctx, acct_runner)
+            grouped.append((aid, env_tag, recs))
+            total_count += len(recs)
+
+        header = (
+            f"📦 账号 {account_filter} 在途/活跃意图 ({total_count} 笔):"
+            if account_filter
+            else f"📦 多账号在途/活跃意图 (共 {total_count} 笔):"
+        )
+        lines = [header]
+        for aid, env_tag, recs in grouped:
+            lines.append(f"\n🔹 {aid} {env_tag} ({len(recs)} 笔):")
+            if not recs:
+                lines.append("  • 暂无在途意图")
+                continue
+            for rec in recs[:10]:
+                lines.append(
+                    f"  • {env_tag} {rec.intent_id} | {rec.intent.symbol} {rec.intent.direction} "
+                    f"| {rec.status} | qty={rec.filled_qty}/{rec.suggested_qty} | SL={rec.intent.stop_loss}"
+                )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 刷新列表", "callback_data": "menu:positions"},
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                ]
+            ]
+        }
+        return "\n".join(lines), markup
+
+    async def _pause_accounts_async(
+        self,
+        runner: Any,
+        account_id: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        is_all = not account_id or account_id.lower() == "all"
+        if not is_all and account_id not in all_ids:
+            return (
+                f"⚠️ 未找到账号: {account_id}（已注册: {', '.join(all_ids) or '无'}）",
+                {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]},
+            )
+        target_ids = all_ids if is_all else [account_id]  # type: ignore[list-item]
+        sup = self._resolve_supervisor(runner)
+        paused_labels: List[str] = []
+        errors: List[str] = []
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            try:
+                if sup is not None and callable(getattr(sup, "pause_account", None)):
+                    await self._call_account_action(sup, "pause_account", aid, reason="telegram")
+                elif acct_runner is not None:
+                    pause_locked_fn = getattr(acct_runner, "pause_locked", None)
+                    if callable(pause_locked_fn):
+                        await pause_locked_fn(reason="telegram")
+                    elif callable(getattr(acct_runner, "pause", None)):
+                        acct_runner.pause(reason="telegram")
+                paused_labels.append(f"{aid} {env_tag}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{aid}: {_redact_token(str(exc), self.config.bot_token)}")
+
+        if len(target_ids) == 1 and not is_all:
+            aid = target_ids[0]
+            label = paused_labels[0] if paused_labels else aid
+            reply = f"⏸️ 已手动暂停账号 {label}（停止轮询对账与新单提交）。发送 /resume {aid} 恢复。"
+            resume_cb = f"action:resume:{aid}" if len(f"action:resume:{aid}".encode("utf-8")) <= 64 else "action:resume"
+        else:
+            reply = f"⏸️ 已手动暂停全部账号 ({len(paused_labels)}): {', '.join(paused_labels) or '无'}。发送 /resume 恢复。"
+            resume_cb = "action:resume"
+        if errors:
+            reply += "\n⚠️ 部分异常: " + "; ".join(errors[:3])
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "▶️ 恢复运行", "callback_data": resume_cb},
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                ]
+            ]
+        }
+        return reply, markup
+
+    async def _resume_accounts_async(
+        self,
+        runner: Any,
+        account_id: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        is_all = not account_id or account_id.lower() == "all"
+        if not is_all and account_id not in all_ids:
+            return (
+                f"⚠️ 未找到账号: {account_id}（已注册: {', '.join(all_ids) or '无'}）",
+                {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]},
+            )
+        target_ids = all_ids if is_all else [account_id]  # type: ignore[list-item]
+        sup = self._resolve_supervisor(runner)
+        resumed_labels: List[str] = []
+        errors: List[str] = []
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            try:
+                if sup is not None and callable(getattr(sup, "resume_account", None)):
+                    await self._call_account_action(sup, "resume_account", aid, reason="telegram")
+                elif acct_runner is not None and callable(getattr(acct_runner, "resume", None)):
+                    acct_runner.resume(reason="telegram")
+                resumed_labels.append(f"{aid} {env_tag}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{aid}: {_redact_token(str(exc), self.config.bot_token)}")
+
+        if len(target_ids) == 1 and not is_all:
+            aid = target_ids[0]
+            label = resumed_labels[0] if resumed_labels else aid
+            reply = f"▶️ 已手动恢复账号 {label} 运行。"
+        else:
+            reply = f"▶️ 已手动恢复全部账号 ({len(resumed_labels)}): {', '.join(resumed_labels) or '无'}。"
+        if errors:
+            reply += "\n⚠️ 部分异常: " + "; ".join(errors[:3])
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                    {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                ]
+            ]
+        }
+        return reply, markup
+
+    def _build_multi_panic_confirm_view(
+        self,
+        runner: Any,
+        target: str,
+    ) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        norm_target = (target or "all").strip()
+        is_all = norm_target.lower() == "all"
+        if not is_all and norm_target not in all_ids:
+            return (
+                f"⚠️ 未找到账号: {norm_target}（已注册: {', '.join(all_ids) or '无'}）",
+                {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]},
+            )
+        target_ids = all_ids if is_all else [norm_target]
+        total_intents = 0
+        labels: List[str] = []
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            recs = self._account_non_terminal_intents(runner, aid, ctx, acct_runner)
+            total_intents += len(recs)
+            labels.append(f"{aid} {env_tag}")
+        if is_all:
+            scope_desc = f"全部账号 ({', '.join(labels) or '无'})"
+            cb_data = "action:panic_exec:all"
+        else:
+            scope_desc = f"账号 {labels[0]}"
+            raw_cb = f"action:panic_exec:{norm_target}"
+            cb_data = raw_cb if len(raw_cb.encode("utf-8")) <= 64 else self._encode_intent_cb("px", norm_target)
+        reply = (
+            f"⚠️ 确认对 {scope_desc} 执行紧急暂停并清理共 {total_intents} 笔在途意图吗？\n"
+            "此操作将立即暂停目标账号、撤销挂单并市价平掉已有持仓。"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🛑 确认执行紧急清理", "callback_data": cb_data},
+                    {"text": "↩️ 取消", "callback_data": "menu:status"},
+                ]
+            ]
+        }
+        return reply, markup
+
+    async def _execute_multi_panic_async(
+        self,
+        runner: Any,
+        target: str,
+    ) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        norm_target = (target or "all").strip()
+        is_all = norm_target.lower() == "all"
+        if not is_all and norm_target not in all_ids:
+            return (
+                f"⚠️ 未找到账号: {norm_target}（已注册: {', '.join(all_ids) or '无'}）",
+                {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]},
+            )
+        target_ids = all_ids if is_all else [norm_target]
+        sup = self._resolve_supervisor(runner)
+        lines = [
+            f"🛑 已执行多账号紧急暂停与清理 (范围: {'ALL' if is_all else norm_target}):"
+        ]
+        errors: List[str] = []
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            try:
+                if sup is not None and callable(getattr(sup, "panic_account", None)):
+                    res = await self._call_account_action(
+                        sup, "panic_account", aid, reason="telegram_panic"
+                    )
+                    if isinstance(res, Mapping):
+                        canceled_val = res.get("canceled")
+                        exited_val = res.get("exited")
+                        res_errors: List[str] = []
+                        raw_top_errs = res.get("errors")
+                        if isinstance(raw_top_errs, (list, tuple)):
+                            for e in raw_top_errs:
+                                if isinstance(e, Mapping):
+                                    iid = e.get("intent_id") or ""
+                                    emsg = e.get("error") or str(e)
+                                    res_errors.append(f"{iid}: {emsg}" if iid else str(emsg))
+                                elif e:
+                                    res_errors.append(str(e))
+                        raw_results = res.get("results")
+                        handled_fallback = 0
+                        if isinstance(raw_results, Mapping):
+                            sub = raw_results.get(aid)
+                            if isinstance(sub, Mapping):
+                                if canceled_val is None and sub.get("canceled") is not None:
+                                    canceled_val = sub.get("canceled")
+                                if exited_val is None and sub.get("exited") is not None:
+                                    exited_val = sub.get("exited")
+                                if isinstance(sub.get("handled_intents"), (list, tuple)):
+                                    handled_fallback = len(sub["handled_intents"])
+                                if not res_errors and isinstance(sub.get("errors"), (list, tuple)):
+                                    for e in sub["errors"]:
+                                        if isinstance(e, Mapping):
+                                            iid = e.get("intent_id") or ""
+                                            emsg = e.get("error") or str(e)
+                                            res_errors.append(f"{iid}: {emsg}" if iid else str(emsg))
+                                        elif e:
+                                            res_errors.append(str(e))
+                        canceled_num = int(canceled_val or 0)
+                        exited_num = int(exited_val or 0)
+                        if canceled_val is None and exited_val is None and handled_fallback > 0:
+                            detail = f"已处理={handled_fallback} | 撤单={canceled_num} | 强平={exited_num}"
+                        else:
+                            detail = f"撤单={canceled_num} | 强平={exited_num}"
+                        if res_errors:
+                            redacted_errs = [
+                                _redact_token(str(e), self.config.bot_token) for e in res_errors
+                            ]
+                            for re_msg in redacted_errs:
+                                errors.append(f"{aid}: {re_msg}")
+                            detail += f" | ⚠️ 异常({len(redacted_errs)}): " + "; ".join(redacted_errs[:3])
+                    elif res:
+                        detail = _redact_token(str(res), self.config.bot_token)
+                    else:
+                        detail = "PAUSED & CLEANED"
+                    lines.append(f"- {aid} {env_tag}: {detail}")
+                elif acct_runner is not None:
+                    sub_txt, _ = await self._execute_panic(acct_runner)
+                    summary_line = " | ".join(sub_txt.splitlines()[1:3])
+                    lines.append(f"- {aid} {env_tag}: {summary_line}")
+                else:
+                    lines.append(f"- {aid} {env_tag}: ⚠️ 无可用执行上下文")
+            except Exception as exc:  # noqa: BLE001
+                err_msg = _redact_token(str(exc), self.config.bot_token)
+                errors.append(f"{aid}: {err_msg}")
+                lines.append(f"- {aid} {env_tag}: 🚨 异常 ({err_msg})")
+        if errors:
+            lines.append(f"- 异常汇总 ({len(errors)}): " + "; ".join(errors[:3]))
+        resume_cb = (
+            f"action:resume:{norm_target}"
+            if (not is_all and len(f"action:resume:{norm_target}".encode("utf-8")) <= 64)
+            else "action:resume"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "▶️ 恢复运行", "callback_data": resume_cb},
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                ]
+            ]
+        }
+        return "\n".join(lines), markup
 
     @classmethod
     def _calc_pnl_stats(cls, runner: Any) -> Dict[str, Any]:
@@ -1398,22 +2077,27 @@ class TelegramBotController:
         rows: List[List[Dict[str, str]]] = []
         status_val = str(rec.status)
         if status_val in ("pending", "validated", "entering", "active", "paused", "closing"):
-            action_row: List[Dict[str, str]] = [
-                {
-                    "text": "❎ 撤单关闭",
-                    "callback_data": self._encode_intent_cb("ica", rec.intent_id),
-                }
-            ]
-            if status_val in ("active", "closing") or (
+            has_position = status_val in ("active", "closing") or (
                 status_val == "entering" and _safe_decimal(rec.filled_qty) > Decimal("0")
-            ):
+            )
+            action_row: List[Dict[str, str]] = []
+            # P0-03: ACTIVE/CLOSING 或已有成交持仓隐藏“撤单关闭”按钮，仅展示平仓按钮
+            if not has_position:
+                action_row.append(
+                    {
+                        "text": "❎ 撤单关闭",
+                        "callback_data": self._encode_intent_cb("ica", rec.intent_id),
+                    }
+                )
+            if has_position:
                 action_row.append(
                     {
                         "text": "🏁 限价平仓",
                         "callback_data": self._encode_intent_cb("iea", rec.intent_id),
                     }
                 )
-            rows.append(action_row)
+            if action_row:
+                rows.append(action_row)
         rows.append(
             [
                 {"text": "🔄 刷新", "callback_data": self._encode_intent_cb("iv", rec.intent_id)},
@@ -1634,19 +2318,20 @@ class TelegramBotController:
             "🤖 exbot 控制指令与菜单说明:\n"
             "/menu - 打开交互式主控菜单\n"
             "/livepos - 查看实时持仓、浮动损益与目标损益\n"
-            "/status - 查看运行状态与止盈止损点位\n"
-            "/positions - 查看与管理在途/持仓意图\n"
+            "/status [account_id] - 查看运行状态与止盈止损点位（多账号按账号分组）\n"
+            "/positions [account_id] - 查看与管理在途/持仓意图\n"
+            "/intents [account_id] - 查看在途意图列表（同 /positions）\n"
             "/pnl - 查看已实现与浮动盈亏及风控配额\n"
             "/reconcile - 立即执行一次对账巡检\n"
-            "/pause - 手动暂停监控与新单\n"
-            "/resume - 手动恢复运行\n"
+            "/pause [account_id] - 手动暂停监控与新单\n"
+            "/resume [account_id] - 手动恢复运行\n"
             "/autoscan [on|off] - 开关或查看自动策略扫盘\n"
             "/signal - 查看当前信号状态与目标触发条件\n"
             "/datastatus - 查看 SOXL/QQQ 数据归档状态\n"
             "/collect - 立即手动执行一次数据归集\n"
             "/cancel <intent_id> - 撤销指定意图挂单\n"
             "/exit <intent_id> - 限价平仓指定活跃意图\n"
-            "/panic - 暂停并全撤/强平所有在途意图（需二次确认）\n"
+            "/panic [account_id|all] - 暂停并全撤/强平在途意图（需二次确认）\n"
             "/help - 显示帮助"
         )
         markup = {
@@ -1667,7 +2352,20 @@ class TelegramBotController:
                 {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
             )
         try:
-            summary = await reconcile_fn()
+            reconcile_kw: Dict[str, Any] = {}
+            cached_prec = getattr(runner, "_cached_precision_by_symbol", None)
+            if isinstance(cached_prec, Mapping) and cached_prec:
+                reconcile_kw["precision_by_symbol"] = dict(cached_prec)
+            cached_syms = getattr(runner, "_cached_symbols", None)
+            if cached_syms:
+                reconcile_kw["symbols"] = list(cached_syms)
+            if reconcile_kw:
+                try:
+                    summary = await reconcile_fn(**reconcile_kw)
+                except TypeError:
+                    summary = await reconcile_fn()
+            else:
+                summary = await reconcile_fn()
             text = (
                 f"🔍 对账巡检完成 ({'⚠️ 发现异常' if summary.has_issues else '✅ 正常'})\n"
                 f"- 检查意图: {summary.checked_intents} | 对账更新: {summary.reconciled_intents} | 已平仓: {summary.closed_intents}\n"
@@ -1688,29 +2386,36 @@ class TelegramBotController:
         return text, markup
 
     async def _execute_panic(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
-        if hasattr(runner, "pause"):
-            runner.pause(reason="telegram_panic")
-        records = self._safe_list_non_terminal(runner)
+        @asynccontextmanager
+        async def _noop_lock() -> Any:
+            yield
+
+        exclusive_fn = getattr(runner, "_exclusive", None)
+        lock_cm = exclusive_fn() if callable(exclusive_fn) else _noop_lock()
         canceled = 0
         exited = 0
         errors: List[str] = []
-        for rec in records:
-            status_val = str(rec.status)
-            try:
-                if status_val in ("active", "closing") or (
-                    status_val == "entering" and _safe_decimal(rec.filled_qty) > Decimal("0")
-                ):
-                    await runner.force_exit_intent(
-                        rec.intent_id,
-                        reason="telegram_panic",
-                        emergency=True,
-                    )
-                    exited += 1
-                else:
-                    await runner.cancel_intent(rec.intent_id)
-                    canceled += 1
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{rec.intent_id}: {exc}")
+        async with lock_cm:
+            if hasattr(runner, "pause"):
+                runner.pause(reason="telegram_panic")
+            records = self._safe_list_non_terminal(runner)
+            for rec in records:
+                status_val = str(rec.status)
+                try:
+                    if status_val in ("active", "closing") or (
+                        status_val == "entering" and _safe_decimal(rec.filled_qty) > Decimal("0")
+                    ):
+                        await runner.force_exit_intent(
+                            rec.intent_id,
+                            reason="telegram_panic",
+                            emergency=True,
+                        )
+                        exited += 1
+                    else:
+                        await runner.cancel_intent(rec.intent_id)
+                        canceled += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{rec.intent_id}: {exc}")
         lines = [
             "🛑 已执行紧急暂停与清理:",
             "- runner 状态: PAUSED",
@@ -1815,8 +2520,15 @@ class TelegramBotController:
         }
         return reply, markup
 
-    async def handle_command(self, runner: Any, chat_id: str | int, text: str) -> Optional[str]:
-        if not self.config.is_authorized(chat_id):
+    async def handle_command(
+        self,
+        runner: Any,
+        chat_id: str | int,
+        text: str,
+        *,
+        user_id: Optional[str | int] = None,
+    ) -> Optional[str]:
+        if not self.config.is_authorized(chat_id, user_id=user_id):
             return None
         parts = text.strip().split()
         if not parts:
@@ -1824,12 +2536,30 @@ class TelegramBotController:
         cmd = parts[0].split("@")[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
+        # P1-05 / P2-07: 敏感指令同时校验 chat_id 与 from.id（当 allowed_user_ids 非空时强制要求）
+        if cmd in ("/panic", "/exit", "/cancel", "/pause", "/resume"):
+            if not self.config.is_authorized(chat_id, user_id=user_id, require_user=True):
+                return None
+
+        is_multi = self._is_multi_account(runner)
+
         if cmd in ("/start", "/menu"):
-            reply, markup = self.build_main_menu(runner)
+            if is_multi:
+                reply, markup = await self._build_multi_status_view_async(runner)
+            else:
+                reply, markup = self.build_main_menu(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/pause":
-            runner.pause(reason="telegram")
+            if is_multi:
+                reply, markup = await self._pause_accounts_async(runner, account_id=arg or None)
+                await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+                return reply
+            pause_locked_fn = getattr(runner, "pause_locked", None)
+            if callable(pause_locked_fn):
+                await pause_locked_fn(reason="telegram")
+            else:
+                runner.pause(reason="telegram")
             reply = "⏸️ 已手动暂停 exbot（停止轮询对账与新单提交）。发送 /resume 恢复。"
             markup = {
                 "inline_keyboard": [
@@ -1842,6 +2572,10 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/resume":
+            if is_multi:
+                reply, markup = await self._resume_accounts_async(runner, account_id=arg or None)
+                await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+                return reply
             runner.resume(reason="telegram")
             reply = "▶️ 已手动恢复 exbot 运行。"
             markup = {
@@ -1855,7 +2589,12 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/status":
-            reply, markup = self._build_status_view(runner)
+            if is_multi:
+                reply, markup = await self._build_multi_status_view_async(
+                    runner, account_filter=arg or None
+                )
+            else:
+                reply, markup = self._build_status_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd in ("/livepos", "/pos"):
@@ -1863,7 +2602,12 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd in ("/positions", "/intents"):
-            reply, markup = self._build_positions_view(runner)
+            if is_multi:
+                reply, markup = self._build_multi_positions_view(
+                    runner, account_filter=arg or None
+                )
+            else:
+                reply, markup = self._build_positions_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/pnl":
@@ -1893,6 +2637,10 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/panic":
+            if is_multi:
+                reply, markup = self._build_multi_panic_confirm_view(runner, arg or "all")
+                await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+                return reply
             records = self._safe_list_non_terminal(runner)
             reply = (
                 f"⚠️ 确认执行紧急暂停并清理全部 {len(records)} 笔在途意图吗？\n"
@@ -1979,12 +2727,41 @@ class TelegramBotController:
         data: str,
         *,
         callback_query_id: Optional[str] = None,
+        user_id: Optional[str | int] = None,
     ) -> Optional[str]:
-        if not self.config.is_authorized(chat_id):
+        is_sensitive_cb = data in (
+            "action:panic_exec",
+            "action:pause",
+            "action:resume",
+            "menu:panic_confirm",
+        ) or data.startswith((
+            "action:panic_exec:",
+            "action:pause:",
+            "action:resume:",
+            "menu:panic_confirm:",
+            "px:",
+            "ica:",
+            "icd:",
+            "iea:",
+            "ied:",
+        ))
+        if not self.config.is_authorized(chat_id, user_id=user_id):
             if callback_query_id:
                 await self.notifier.answer_callback_query(
                     callback_query_id,
                     text="未授权会话",
+                    show_alert=True,
+                )
+            return None
+        if is_sensitive_cb and not self.config.is_authorized(
+            chat_id,
+            user_id=user_id,
+            require_user=True,
+        ):
+            if callback_query_id:
+                await self.notifier.answer_callback_query(
+                    callback_query_id,
+                    text="未授权用户",
                     show_alert=True,
                 )
             return None
@@ -1993,17 +2770,32 @@ class TelegramBotController:
         reply: Optional[str] = None
         markup: Optional[Dict[str, Any]] = None
 
+        is_multi = self._is_multi_account(runner)
+
         if data == "menu:home":
-            reply, markup = self.build_main_menu(runner)
+            if is_multi:
+                reply, markup = await self._build_multi_status_view_async(runner)
+            else:
+                reply, markup = self.build_main_menu(runner)
             cb_notice = "主菜单"
         elif data == "menu:status":
-            reply, markup = self._build_status_view(runner)
+            if is_multi:
+                reply, markup = await self._build_multi_status_view_async(runner)
+            else:
+                reply, markup = self._build_status_view(runner)
+            cb_notice = "状态已刷新"
+        elif data.startswith("menu:status:") and is_multi:
+            acct_filter = data.split(":", 2)[2].strip() or None
+            reply, markup = await self._build_multi_status_view_async(runner, account_filter=acct_filter)
             cb_notice = "状态已刷新"
         elif data == "menu:live_positions":
             reply, markup = await self._build_live_positions_view_async(runner)
             cb_notice = "实时仓位已刷新"
         elif data == "menu:positions":
-            reply, markup = self._build_positions_view(runner, page=0)
+            if is_multi:
+                reply, markup = self._build_multi_positions_view(runner)
+            else:
+                reply, markup = self._build_positions_view(runner, page=0)
             cb_notice = "列表已刷新"
         elif data.startswith("menu:positions:"):
             try:
@@ -2047,27 +2839,52 @@ class TelegramBotController:
             reply, markup = self._build_help_view()
             cb_notice = "帮助"
         elif data == "menu:panic_confirm":
-            records = self._safe_list_non_terminal(runner)
-            reply = (
-                f"⚠️ 确认执行紧急暂停并清理全部 {len(records)} 笔在途意图吗？\n"
-                "此操作将立即暂停 runner、撤销挂单并市价平掉已有持仓。"
-            )
-            markup = {
-                "inline_keyboard": [
-                    [
-                        {"text": "🛑 确认执行紧急清理", "callback_data": "action:panic_exec"},
-                        {"text": "↩️ 取消返回", "callback_data": "menu:home"},
+            if is_multi:
+                reply, markup = self._build_multi_panic_confirm_view(runner, "all")
+            else:
+                records = self._safe_list_non_terminal(runner)
+                reply = (
+                    f"⚠️ 确认执行紧急暂停并清理全部 {len(records)} 笔在途意图吗？\n"
+                    "此操作将立即暂停 runner、撤销挂单并市价平掉已有持仓。"
+                )
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🛑 确认执行紧急清理", "callback_data": "action:panic_exec"},
+                            {"text": "↩️ 取消返回", "callback_data": "menu:home"},
+                        ]
                     ]
-                ]
-            }
+                }
+            cb_notice = "请确认"
+        elif data.startswith("menu:panic_confirm:") and is_multi:
+            target = data.split(":", 2)[2].strip() or "all"
+            reply, markup = self._build_multi_panic_confirm_view(runner, target)
             cb_notice = "请确认"
         elif data == "action:pause":
-            runner.pause(reason="telegram")
-            reply, markup = self.build_main_menu(runner)
+            if is_multi:
+                reply, markup = await self._pause_accounts_async(runner, account_id=None)
+            else:
+                pause_locked_fn = getattr(runner, "pause_locked", None)
+                if callable(pause_locked_fn):
+                    await pause_locked_fn(reason="telegram")
+                else:
+                    runner.pause(reason="telegram")
+                reply, markup = self.build_main_menu(runner)
+            cb_notice = "⏸️ 已暂停运行"
+        elif data.startswith("action:pause:") and is_multi:
+            target = data.split(":", 2)[2].strip() or None
+            reply, markup = await self._pause_accounts_async(runner, account_id=target)
             cb_notice = "⏸️ 已暂停运行"
         elif data == "action:resume":
-            runner.resume(reason="telegram")
-            reply, markup = self.build_main_menu(runner)
+            if is_multi:
+                reply, markup = await self._resume_accounts_async(runner, account_id=None)
+            else:
+                runner.resume(reason="telegram")
+                reply, markup = self.build_main_menu(runner)
+            cb_notice = "▶️ 已恢复运行"
+        elif data.startswith("action:resume:") and is_multi:
+            target = data.split(":", 2)[2].strip() or None
+            reply, markup = await self._resume_accounts_async(runner, account_id=target)
             cb_notice = "▶️ 已恢复运行"
         elif data == "action:toggle_scan":
             scanner = getattr(runner, "strategy_scanner", None)
@@ -2082,7 +2899,18 @@ class TelegramBotController:
                 cb_notice = "未挂载自动策略"
             reply, markup = self.build_main_menu(runner)
         elif data == "action:panic_exec":
-            reply, markup = await self._execute_panic(runner)
+            if is_multi:
+                reply, markup = await self._execute_multi_panic_async(runner, "all")
+            else:
+                reply, markup = await self._execute_panic(runner)
+            cb_notice = "🛑 已执行紧急清理"
+        elif data.startswith("action:panic_exec:") and is_multi:
+            target = data.split(":", 2)[2].strip() or "all"
+            reply, markup = await self._execute_multi_panic_async(runner, target)
+            cb_notice = "🛑 已执行紧急清理"
+        elif data.startswith("px:") and is_multi:
+            target = self._resolve_intent_cb(data[3:], runner)
+            reply, markup = await self._execute_multi_panic_async(runner, target)
             cb_notice = "🛑 已执行紧急清理"
         elif data.startswith("iv:"):
             intent_id = self._resolve_intent_cb(data[3:], runner)
@@ -2177,10 +3005,10 @@ class TelegramBotController:
                         cb_chat_id = chat["id"]
                     if isinstance(cb_msg.get("message_id"), int):
                         cb_msg_id = cb_msg["message_id"]
-                if cb_chat_id is None:
-                    frm = cb.get("from")
-                    if isinstance(frm, Mapping) and "id" in frm:
-                        cb_chat_id = frm["id"]
+                cb_from = cb.get("from")
+                cb_user_id = cb_from.get("id") if isinstance(cb_from, Mapping) else None
+                if cb_chat_id is None and cb_user_id is not None:
+                    cb_chat_id = cb_user_id
                 if cb_chat_id is not None and isinstance(cb_data, str):
                     await self.handle_callback(
                         runner,
@@ -2188,6 +3016,7 @@ class TelegramBotController:
                         cb_msg_id,
                         cb_data,
                         callback_query_id=cb_id or None,
+                        user_id=cb_user_id,
                     )
                     processed += 1
                 continue
@@ -2198,10 +3027,12 @@ class TelegramBotController:
             chat = msg.get("chat")
             if not isinstance(chat, Mapping) or "id" not in chat:
                 continue
+            msg_from = msg.get("from")
+            msg_user_id = msg_from.get("id") if isinstance(msg_from, Mapping) else None
             text = msg.get("text")
             if not isinstance(text, str) or not text.strip().startswith("/"):
                 continue
-            res = await self.handle_command(runner, chat["id"], text)
+            res = await self.handle_command(runner, chat["id"], text, user_id=msg_user_id)
             if res is not None:
                 processed += 1
         return processed
@@ -2230,18 +3061,27 @@ class TelegramBotController:
                 pass
         return self._offset
 
-    async def run_polling(self, runner: Any, stop_event: asyncio.Event) -> None:
+    async def run_polling(
+        self,
+        runner: Any = None,
+        stop_event: Optional[asyncio.Event] = None,
+    ) -> None:
         """持续轮询 Telegram 指令与回调直到 ``stop_event`` 被置位。"""
+        eff_runner = runner if runner is not None else self.supervisor
+        eff_stop = stop_event if stop_event is not None else asyncio.Event()
         if self.config.auto_sync_menu and self._poll_fn is None:
             await self.sync_menu()
         if self._poll_fn is None:
             await self.drain_stale_updates()
-        while not stop_event.is_set():
-            await self.poll_once(runner)
-            if stop_event.is_set():
-                break
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=0.5)
-                break
-            except asyncio.TimeoutError:
-                continue
+        try:
+            while not eff_stop.is_set():
+                await self.poll_once(eff_runner)
+                if eff_stop.is_set():
+                    break
+                try:
+                    await asyncio.wait_for(eff_stop.wait(), timeout=0.5)
+                    break
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            self.close()

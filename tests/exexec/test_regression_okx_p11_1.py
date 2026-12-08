@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归：OKX 借/还端点必须按保证金模式分派（isolated=quick-margin，cross=manual）。
 
 审计缺陷（P11-1）：``OkxAdapter._quick_margin`` 完全不看 ``self._margin_mode``，

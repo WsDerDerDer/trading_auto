@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归：OKX set-leverage 请求体不得带 ``posSide``。
 
 审计缺陷（P11-2）：``OkxAdapter.prepare_margin`` 逐仓时走 ccxt 的

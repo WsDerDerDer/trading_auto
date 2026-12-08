@@ -341,12 +341,12 @@ def test_futures_linear_funding_and_flip():
         funding_events={sym: funding},
     ).run(S(), {sym: bars})
 
-    # bar 1 结算资金费：多头 2 * 110 * 0.01 = 2.2
+    # bar 1 结算资金费（P0-13: evt.ts == bar.ts 使用 bar.open=100 消除 1 根 K 线前视）：多头 2 * 100 * 0.01 = 2.0
     # bar 1 平多赚 (110 - 100) * 2 = 20
     # bar 2 收盘 100，空头 1 @ 110 浮盈 (110 - 100) * 1 = 10
-    # 总权益 = 1000 - 2.2 + 20 + 10 = 1027.8
-    assert res.metrics.total_funding_quote == Decimal("2.20")
-    assert res.metrics.final_equity == Decimal("1027.80")
+    # 总权益 = 1000 - 2.0 + 20 + 10 = 1028.0
+    assert res.metrics.total_funding_quote == Decimal("2.00")
+    assert res.metrics.final_equity == Decimal("1028.00")
 
 
 def test_futures_inverse_coinm_pnl():

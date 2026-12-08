@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from exexec.models import ZERO, Fill
 
-from .models import EquityPoint, LiquidationEvent, RoundTrip
+from .models import EquityPoint, LiquidationEvent, RoundTrip, StrategyAttribution
 
 __all__ = [
     "BacktestMetrics",
@@ -19,7 +19,22 @@ __all__ = [
     "infer_periods_per_year",
 ]
 
-MS_PER_YEAR = 365 * 24 * 3600 * 1000
+MS_PER_DAY = 24 * 3600 * 1000
+MS_PER_YEAR = 365 * MS_PER_DAY
+
+_TF_BARS_PER_DAY: Dict[str, float] = {
+    "1m": 1440.0,
+    "3m": 480.0,
+    "5m": 288.0,
+    "15m": 96.0,
+    "30m": 48.0,
+    "1h": 24.0,
+    "2h": 12.0,
+    "4h": 6.0,
+    "6h": 4.0,
+    "12h": 2.0,
+    "1d": 1.0,
+}
 
 _TF_PERIODS: Dict[str, int] = {
     "1m": 525_600,
@@ -40,11 +55,22 @@ _TF_PERIODS: Dict[str, int] = {
 def infer_periods_per_year(
     equity_curve: Sequence[EquityPoint],
     timeframe: str = "",
+    *,
+    trading_days_per_year: int = 365,
 ) -> int:
-    """按时间周期或净值曲线中位间隔推算每年 bar 数（加密 7x24 口径）。"""
+    """按时间周期或净值曲线中位间隔推算每年 bar 数。
+
+    默认按加密 7x24（365 天/年）；传入 ``trading_days_per_year=252`` 时按美股等
+    交易日历口径换算（例如 ``1d`` 返回 252）。
+    """
+    days = max(1, int(trading_days_per_year))
     tf = (timeframe or "").strip().lower()
-    if tf in _TF_PERIODS:
-        return _TF_PERIODS[tf]
+    if tf == "1w":
+        return 52
+    if tf in _TF_BARS_PER_DAY:
+        if days == 365 and tf in _TF_PERIODS:
+            return _TF_PERIODS[tf]
+        return max(1, int(round(_TF_BARS_PER_DAY[tf] * days)))
     if len(equity_curve) >= 2:
         diffs = sorted(
             equity_curve[i].ts - equity_curve[i - 1].ts
@@ -54,8 +80,9 @@ def infer_periods_per_year(
         if diffs:
             median_ms = diffs[len(diffs) // 2]
             if median_ms > 0:
-                return max(1, int(round(MS_PER_YEAR / median_ms)))
-    return 365
+                ms_year = days * MS_PER_DAY
+                return max(1, int(round(ms_year / median_ms)))
+    return days
 
 
 @dataclass(frozen=True)
@@ -90,6 +117,9 @@ class BacktestMetrics:
     liquidation_count: int
     bars_processed: int
     periods_per_year: int
+    bankruptcy_deficit: Decimal = ZERO
+    total_fees_base: Decimal = ZERO
+    total_funding_base: Decimal = ZERO
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -118,9 +148,12 @@ class BacktestMetrics:
             "max_consecutive_losses": self.max_consecutive_losses,
             "total_fees_quote": str(self.total_fees_quote),
             "total_funding_quote": str(self.total_funding_quote),
+            "total_fees_base": str(self.total_fees_base),
+            "total_funding_base": str(self.total_funding_base),
             "total_slippage_quote": str(self.total_slippage_quote),
             "turnover_quote": str(self.turnover_quote),
             "liquidation_count": self.liquidation_count,
+            "bankruptcy_deficit": str(self.bankruptcy_deficit),
             "bars_processed": self.bars_processed,
             "periods_per_year": self.periods_per_year,
         }
@@ -135,6 +168,9 @@ class BacktestResult:
     fills: List[Fill] = field(default_factory=list)
     round_trips: List[RoundTrip] = field(default_factory=list)
     liquidations: List[LiquidationEvent] = field(default_factory=list)
+    strategy_attributions: Dict[str, StrategyAttribution] = field(default_factory=dict)
+    total_fees_by_currency: Dict[str, Decimal] = field(default_factory=dict)
+    total_funding_by_currency: Dict[str, Decimal] = field(default_factory=dict)
 
     def summary(self) -> Dict[str, Any]:
         return self.metrics.to_dict()
@@ -154,6 +190,15 @@ def compute_metrics(
     turnover_quote: Decimal,
     timeframe: str = "",
     periods_per_year: Optional[int] = None,
+    trading_days_per_year: Optional[int] = None,
+    bars_processed: Optional[int] = None,
+    max_drawdown: Optional[Decimal] = None,
+    max_drawdown_pct: Optional[Decimal] = None,
+    max_drawdown_duration_bars: Optional[int] = None,
+    max_drawdown_duration_ms: Optional[int] = None,
+    bankruptcy_deficit: Decimal = ZERO,
+    total_fees_base: Decimal = ZERO,
+    total_funding_base: Decimal = ZERO,
 ) -> BacktestMetrics:
     total_return = final_equity - initial_equity
     total_return_pct = (
@@ -162,37 +207,50 @@ def compute_metrics(
         else ZERO
     )
 
-    ppy = periods_per_year or infer_periods_per_year(equity_curve, timeframe=timeframe)
+    tdpy = trading_days_per_year if trading_days_per_year is not None else 365
+    ppy = periods_per_year or infer_periods_per_year(
+        equity_curve,
+        timeframe=timeframe,
+        trading_days_per_year=tdpy,
+    )
 
-    # 回撤统计
-    peak = initial_equity
-    peak_idx = -1
-    peak_ts = equity_curve[0].ts if equity_curve else 0
-    max_dd = ZERO
-    max_dd_pct = ZERO
-    max_dd_bars = 0
-    max_dd_ms = 0
-    cur_dd_bars = 0
+    # 回撤统计（record_equity_curve=False 时复用引擎增量维护的回撤统计）
+    if equity_curve:
+        peak = initial_equity
+        peak_idx = -1
+        peak_ts = equity_curve[0].ts
+        max_dd = ZERO
+        max_dd_pct = ZERO
+        max_dd_bars = 0
+        max_dd_ms = 0
+        cur_dd_bars = 0
 
-    for idx, pt in enumerate(equity_curve):
-        if pt.equity >= peak:
-            peak = pt.equity
-            peak_idx = idx
-            peak_ts = pt.ts
-            cur_dd_bars = 0
-        else:
-            dd = peak - pt.equity
-            dd_pct = (dd / peak * Decimal("100")) if peak > ZERO else ZERO
-            cur_dd_bars = idx - peak_idx if peak_idx >= 0 else idx + 1
-            cur_dd_ms = max(0, pt.ts - peak_ts)
-            if dd > max_dd:
-                max_dd = dd
-            if dd_pct > max_dd_pct:
-                max_dd_pct = dd_pct
-            if cur_dd_bars > max_dd_bars:
-                max_dd_bars = cur_dd_bars
-            if cur_dd_ms > max_dd_ms:
-                max_dd_ms = cur_dd_ms
+        for idx, pt in enumerate(equity_curve):
+            if pt.equity >= peak:
+                peak = pt.equity
+                peak_idx = idx
+                peak_ts = pt.ts
+                cur_dd_bars = 0
+            else:
+                dd = peak - pt.equity
+                dd_pct = (dd / peak * Decimal("100")) if peak > ZERO else ZERO
+                cur_dd_bars = idx - peak_idx if peak_idx >= 0 else idx + 1
+                cur_dd_ms = max(0, pt.ts - peak_ts)
+                if dd > max_dd:
+                    max_dd = dd
+                if dd_pct > max_dd_pct:
+                    max_dd_pct = dd_pct
+                if cur_dd_bars > max_dd_bars:
+                    max_dd_bars = cur_dd_bars
+                if cur_dd_ms > max_dd_ms:
+                    max_dd_ms = cur_dd_ms
+        eff_bars_processed = bars_processed if bars_processed is not None else len(equity_curve)
+    else:
+        max_dd = max_drawdown if max_drawdown is not None else ZERO
+        max_dd_pct = max_drawdown_pct if max_drawdown_pct is not None else ZERO
+        max_dd_bars = max_drawdown_duration_bars if max_drawdown_duration_bars is not None else 0
+        max_dd_ms = max_drawdown_duration_ms if max_drawdown_duration_ms is not None else 0
+        eff_bars_processed = bars_processed if bars_processed is not None else 0
 
     # 年化收益
     ann_ret_pct: Optional[Decimal] = None
@@ -306,6 +364,9 @@ def compute_metrics(
         total_slippage_quote=total_slippage_quote,
         turnover_quote=turnover_quote,
         liquidation_count=len(liquidations),
-        bars_processed=len(equity_curve),
+        bars_processed=eff_bars_processed,
         periods_per_year=ppy,
+        bankruptcy_deficit=bankruptcy_deficit,
+        total_fees_base=total_fees_base,
+        total_funding_base=total_funding_base,
     )

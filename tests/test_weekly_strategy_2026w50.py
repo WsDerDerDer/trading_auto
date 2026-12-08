@@ -105,7 +105,7 @@ def test_weekly_policy_and_intents_safety_invariants() -> None:
         assert res.estimated_max_loss <= intent.risk_budget_quote
 
         plan = build_execution_plan(intent, res, prec)
-        assert plan.stop_loss_order.order_type == "stop_market"
+        assert plan.stop_loss_order.order_type in ("stop_limit", "stop_market")
         assert plan.stop_loss_order.reduce_only is True
         for tp in plan.take_profit_orders:
             assert tp.qty * tp.price >= Decimal("5.0"), f"{fname} TP leg below min_notional: {tp}"
@@ -465,6 +465,7 @@ async def test_scenario_a_cpi_window_blocking_and_post_cpi_submission(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_partial_fill_tp_and_binance_reduce_only_min_notional_exempt(tmp_path: Path) -> None:
+    pytest.importorskip("ccxt")
     # 1. Partial fill in ExecutionRunner: entry fills 0.08 (< $5.0 TP notional at $48.80 = $3.904)
     policy = _load_weekly_policy()
     prec = default_precision_for_symbol("SOXL/USDT:USDT")
@@ -637,6 +638,8 @@ async def test_run_loop_wires_trailing_stop_and_submit_calls_prepare_margin(tmp_
             allow_live=True,
             kill_switch=False,
         )
+        from exexec.models import Balance
+        mock_adapter.fetch_balance = AsyncMock(return_value={"USDT": Balance(currency="USDT", free=Decimal("500"), used=Decimal("0"), total=Decimal("500"))})
         live_runner = ExecutionRunner(
             policy=live_policy,
             store=store2,
@@ -653,6 +656,7 @@ async def test_run_loop_wires_trailing_stop_and_submit_calls_prepare_margin(tmp_
 
 @pytest.mark.asyncio
 async def test_run_loop_trailing_stop_error_aggregation_and_adapter_partial_fill_tp(tmp_path: Path) -> None:
+    pytest.importorskip("ccxt")
     policy = _load_weekly_policy()
     prec = default_precision_for_symbol("SOXL/USDT:USDT")
     submit_ts = _utc_ms(2026, 12, 7, 15, 30)

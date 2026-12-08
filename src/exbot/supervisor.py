@@ -1,0 +1,524 @@
+# -*- coding: utf-8 -*-
+"""多账号多策略并发编排器（MultiAccountSupervisor，P2-04 / P2-05）。
+
+职责：
+1. 并发驱动多个 :class:`~exbot.account_context.AccountContext` 与多条
+   :class:`~exbot.strategy_scanner.StrategyScanner`，单账号异常/阻塞绝不拖垮其它账号；
+2. 强制校验 ``strategy.account_id`` 已注册且 ``strategy.environment == context.environment``；
+3. 维护跨账号 :class:`~exbot.risk.PortfolioRiskGuard` 与共享 :class:`~exbot.ws_state.PublicMarketWsPool`；
+4. 向 ``telegram.py`` 与 ``cli.py`` 提供按 ``account_id`` 精准控制接口：
+   ``list_account_ids()``、``get_context(account_id)``、``get_status_snapshot()``、
+   ``pause_account(account_id)``、``resume_account(account_id)``、``panic_account(account_id)``。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import yaml
+
+from exexec.models import MarketPrecision
+
+from .account_context import AccountContext
+from .intent import IntentStatus
+from .reconciler import ReconcileSummary
+from .risk import PortfolioRiskGuard, PortfolioRiskPolicy
+from .store import IntentStore
+from .strategy_scanner import StrategyScanner
+from .ws_state import PublicMarketWsPool
+
+__all__ = [
+    "StrategyBinding",
+    "load_strategies_config",
+    "MultiAccountSupervisor",
+]
+
+logger = logging.getLogger(__name__)
+
+_VALID_ENVIRONMENTS = frozenset({"live", "sandbox"})
+
+
+@dataclass(frozen=True)
+class StrategyBinding:
+    """``configs/strategies.yaml`` 中的单条策略绑定配置。"""
+
+    strategy_id: str
+    account_id: str
+    environment: str
+    strategy_name: str
+    symbol: str
+    enabled: bool = True
+    max_capital_quote: Optional[Decimal] = None
+    scan_interval_sec: float = 60.0
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        sid = str(self.strategy_id or "").strip()
+        if not sid:
+            raise ValueError("StrategyBinding.strategy_id 不能为空")
+        object.__setattr__(self, "strategy_id", sid)
+        acc = str(self.account_id or "").strip()
+        if not acc:
+            raise ValueError(f"strategies[{sid}].account_id 不能为空")
+        object.__setattr__(self, "account_id", acc)
+        env = str(self.environment or "").strip().lower()
+        if env not in _VALID_ENVIRONMENTS:
+            raise ValueError(
+                f"strategies[{sid}].environment 必须为 live 或 sandbox，当前 {self.environment!r}"
+            )
+        object.__setattr__(self, "environment", env)
+        if not str(self.strategy_name or "").strip():
+            raise ValueError(f"strategies[{sid}].strategy_name 不能为空")
+        if not str(self.symbol or "").strip():
+            raise ValueError(f"strategies[{sid}].symbol 不能为空")
+        if float(self.scan_interval_sec) <= 0:
+            raise ValueError(f"strategies[{sid}].scan_interval_sec 必须 > 0")
+        object.__setattr__(self, "scan_interval_sec", float(self.scan_interval_sec))
+        if self.max_capital_quote is not None:
+            cap = Decimal(str(self.max_capital_quote))
+            if cap <= Decimal("0"):
+                raise ValueError(f"strategies[{sid}].max_capital_quote 必须 > 0")
+            object.__setattr__(self, "max_capital_quote", cap)
+
+
+def load_strategies_config(
+    source: Union[str, Path, Mapping[str, Any]],
+) -> Tuple[PortfolioRiskPolicy, List[StrategyBinding]]:
+    """解析 ``configs/strategies.yaml`` 或等价字典，返回 ``(PortfolioRiskPolicy, List[StrategyBinding])``。"""
+    if isinstance(source, Mapping):
+        raw = dict(source)
+    else:
+        path = Path(source)
+        if not path.is_file():
+            raise FileNotFoundError(f"策略配置文件不存在: {path}")
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, Mapping):
+            raise ValueError(f"策略配置顶层必须是映射: {path}")
+        raw = dict(loaded)
+
+    portfolio_policy = PortfolioRiskPolicy.from_dict(raw.get("portfolio_risk"))
+    raw_list = raw.get("strategies") or []
+    if not isinstance(raw_list, list):
+        raise ValueError("strategies 配置字段必须是列表")
+
+    bindings: List[StrategyBinding] = []
+    seen_ids: set[str] = set()
+    known_keys = {
+        "strategy_id",
+        "enabled",
+        "account_id",
+        "environment",
+        "strategy_name",
+        "symbol",
+        "max_capital_quote",
+        "scan_interval_sec",
+    }
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"strategies[{idx}] 必须是映射")
+        extra = {k: v for k, v in item.items() if k not in known_keys}
+        binding = StrategyBinding(
+            strategy_id=str(item.get("strategy_id") or ""),
+            enabled=bool(item.get("enabled", True)),
+            account_id=str(item.get("account_id") or ""),
+            environment=str(item.get("environment") or "sandbox"),
+            strategy_name=str(item.get("strategy_name") or ""),
+            symbol=str(item.get("symbol") or ""),
+            max_capital_quote=Decimal(str(item["max_capital_quote"]))
+            if item.get("max_capital_quote") is not None
+            else None,
+            scan_interval_sec=float(item.get("scan_interval_sec", 60.0)),
+            extra=extra,
+        )
+        if binding.strategy_id in seen_ids:
+            raise ValueError(f"重复的 strategy_id: {binding.strategy_id!r}")
+        seen_ids.add(binding.strategy_id)
+        bindings.append(binding)
+    return portfolio_policy, bindings
+
+
+class MultiAccountSupervisor:
+    """并发管理多个 :class:`AccountContext` 与多条 :class:`StrategyScanner` 的顶层编排器。"""
+
+    def __init__(
+        self,
+        *,
+        contexts: Mapping[str, AccountContext],
+        store: Optional[IntentStore] = None,
+        portfolio_risk_guard: Optional[PortfolioRiskGuard] = None,
+        public_ws_pool: Optional[PublicMarketWsPool] = None,
+        scanners: Optional[Sequence[StrategyScanner]] = None,
+    ) -> None:
+        if not contexts:
+            raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
+        self._contexts: Dict[str, AccountContext] = {}
+        for acc_id, ctx in contexts.items():
+            if not isinstance(ctx, AccountContext):
+                raise TypeError(f"contexts[{acc_id!r}] 必须是 AccountContext")
+            if ctx.account_id != acc_id:
+                raise ValueError(
+                    f"contexts 键名 {acc_id!r} 与 ctx.account_id {ctx.account_id!r} 不一致"
+                )
+            if portfolio_risk_guard is not None and ctx.runner.portfolio_risk_guard is None:
+                ctx.runner.portfolio_risk_guard = portfolio_risk_guard
+            self._contexts[acc_id] = ctx
+
+        first_ctx = next(iter(self._contexts.values()))
+        self.store: IntentStore = store if store is not None else first_ctx.runner.store
+        self.portfolio_risk_guard: Optional[PortfolioRiskGuard] = portfolio_risk_guard
+        self.public_ws_pool: Optional[PublicMarketWsPool] = public_ws_pool
+        self._scanners_by_account: Dict[str, List[StrategyScanner]] = {
+            acc_id: [] for acc_id in self._contexts
+        }
+        self._scanners_by_id: Dict[str, StrategyScanner] = {}
+
+        for scanner in scanners or ():
+            self.register_scanner(scanner)
+
+    # -- 注册与查询接口（供 telegram.py 与 cli.py 调用）--------------------- #
+
+    def register_scanner(self, scanner: StrategyScanner) -> None:
+        """注册一条策略扫描器并强校验账号存在性与环境一致性。"""
+        cfg = scanner.config
+        acc_id = str(cfg.account_id or "").strip()
+        if acc_id not in self._contexts:
+            raise ValueError(
+                f"策略 {cfg.strategy_id!r} 绑定了未注册账号 {acc_id!r}，"
+                f"已注册账号: {', '.join(self.list_account_ids())}"
+            )
+        ctx = self._contexts[acc_id]
+        strat_env = str(cfg.environment or "").strip().lower()
+        if strat_env != ctx.environment:
+            raise ValueError(
+                f"策略 {cfg.strategy_id!r} 环境 ({strat_env!r}) 与绑定账号 {acc_id!r} "
+                f"环境 ({ctx.environment!r}) 不一致（防串台拒启）"
+            )
+        if cfg.strategy_id in self._scanners_by_id:
+            raise ValueError(f"重复注册 strategy_id: {cfg.strategy_id!r}")
+        self._scanners_by_id[cfg.strategy_id] = scanner
+        self._scanners_by_account[acc_id].append(scanner)
+        if cfg.symbol not in ctx.symbols:
+            ctx.symbols.append(cfg.symbol)
+
+    def list_account_ids(self) -> List[str]:
+        """返回所有已注册账号 ID（升序）。"""
+        return sorted(self._contexts.keys())
+
+    def get_context(self, account_id: str) -> AccountContext:
+        """按 ``account_id`` 获取独立 :class:`AccountContext`，不存在抛 ``KeyError``。"""
+        key = str(account_id or "").strip()
+        if key not in self._contexts:
+            raise KeyError(
+                f"未知 account_id: {account_id!r}（可选: {', '.join(self.list_account_ids())}）"
+            )
+        return self._contexts[key]
+
+    def list_scanners(self, account_id: Optional[str] = None) -> List[StrategyScanner]:
+        if account_id is not None:
+            ctx = self.get_context(account_id)
+            return list(self._scanners_by_account.get(ctx.account_id, ()))
+        out: List[StrategyScanner] = []
+        for acc_id in self.list_account_ids():
+            out.extend(self._scanners_by_account.get(acc_id, ()))
+        return out
+
+    def get_status_snapshot(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """聚合全账号、组合风控、公共 WS 与策略扫描器状态快照。"""
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        accounts_snap: Dict[str, Dict[str, Any]] = {}
+        total_active = 0
+        for acc_id in self.list_account_ids():
+            ctx = self._contexts[acc_id]
+            snap = ctx.status_snapshot(ts)
+            snap["strategies"] = [
+                {
+                    "strategy_id": s.config.strategy_id,
+                    "strategy_name": s.config.strategy_name,
+                    "symbol": s.config.symbol,
+                    "enabled": s.enabled,
+                    "environment": s.config.environment,
+                }
+                for s in self._scanners_by_account.get(acc_id, ())
+            ]
+            accounts_snap[acc_id] = snap
+            total_active += int(snap["active_positions"])
+
+        portfolio_snap: Optional[Dict[str, Any]] = None
+        if self.portfolio_risk_guard is not None:
+            portfolio_snap = {
+                "max_total_open_positions": self.portfolio_risk_guard.policy.max_total_open_positions,
+                "max_total_daily_loss_quote": str(
+                    self.portfolio_risk_guard.policy.max_total_daily_loss_quote
+                ),
+                "kill_switch_active": self.portfolio_risk_guard.kill_switch_active,
+                "kill_switch_reason": self.portfolio_risk_guard.kill_switch_reason,
+                "total_active_positions": total_active,
+            }
+
+        return {
+            "ts_ms": ts,
+            "account_ids": self.list_account_ids(),
+            "accounts": accounts_snap,
+            "portfolio_risk": portfolio_snap,
+            "public_ws": self.public_ws_pool.status(ts) if self.public_ws_pool is not None else None,
+        }
+
+    def status(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
+        """``get_status_snapshot`` 简写别名。"""
+        return self.get_status_snapshot(now_ms)
+
+    # -- 按账号精准控制（pause / resume / panic）--------------------------- #
+
+    def pause_account(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
+        """仅暂停指定账号（支持 ``account_id="all"`` 暂停全部账号）。"""
+        target_ids = (
+            self.list_account_ids()
+            if str(account_id).strip().lower() == "all"
+            else [self.get_context(account_id).account_id]
+        )
+        for acc_id in target_ids:
+            self._contexts[acc_id].pause(reason=reason)
+        return {"action": "pause", "account_ids": target_ids, "paused": True, "reason": reason}
+
+    def pause(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
+        return self.pause_account(account_id, reason=reason)
+
+    def resume_account(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
+        """仅恢复指定账号（支持 ``account_id="all"`` 恢复全部账号）。"""
+        target_ids = (
+            self.list_account_ids()
+            if str(account_id).strip().lower() == "all"
+            else [self.get_context(account_id).account_id]
+        )
+        for acc_id in target_ids:
+            self._contexts[acc_id].resume(reason=reason)
+        return {"action": "resume", "account_ids": target_ids, "paused": False, "reason": reason}
+
+    def resume(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
+        return self.resume_account(account_id, reason=reason)
+
+    async def panic_account(
+        self,
+        account_id: str,
+        *,
+        reason: str = "panic",
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """按账号执行急停：暂停该账号并在其独立锁内撤单/市价强平全部非终态意图。
+
+        支持 ``account_id="all"`` 对全部账号并发急停；指定单个账号时绝不影响其它账号。
+        """
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        target_ids = (
+            self.list_account_ids()
+            if str(account_id).strip().lower() == "all"
+            else [self.get_context(account_id).account_id]
+        )
+        results: Dict[str, Any] = {}
+        total_canceled = 0
+        total_exited = 0
+        top_errors: List[str] = []
+        for acc_id in target_ids:
+            ctx = self._contexts[acc_id]
+            async with ctx.op_lock:  # type: ignore[union-attr]
+                ctx.pause(reason=reason)
+                non_term = ctx.runner.store.list_non_terminal_intents(account_id=acc_id)
+                closed_ids: List[str] = []
+                errors: List[Dict[str, str]] = []
+                acc_canceled = 0
+                acc_exited = 0
+                for rec in non_term:
+                    try:
+                        filled = Decimal(rec.filled_qty)
+                        if filled > Decimal("0") or rec.status in (
+                            IntentStatus.ACTIVE,
+                            IntentStatus.CLOSING,
+                        ):
+                            await ctx.runner.force_exit_intent(
+                                rec.intent_id,
+                                reason=reason,
+                                ts_ms=ts,
+                            )
+                            acc_exited += 1
+                        else:
+                            await ctx.runner.cancel_intent(rec.intent_id)
+                            acc_canceled += 1
+                        closed_ids.append(rec.intent_id)
+                    except Exception as exc:  # noqa: BLE001
+                        err_text = str(exc)
+                        errors.append({"intent_id": rec.intent_id, "error": err_text})
+                        top_errors.append(f"{acc_id}/{rec.intent_id}: {err_text}")
+                total_canceled += acc_canceled
+                total_exited += acc_exited
+                results[acc_id] = {
+                    "paused": True,
+                    "canceled": acc_canceled,
+                    "exited": acc_exited,
+                    "handled_intents": closed_ids,
+                    "errors": errors,
+                }
+        return {
+            "action": "panic",
+            "account_ids": target_ids,
+            "canceled": total_canceled,
+            "exited": total_exited,
+            "errors": top_errors,
+            "results": results,
+        }
+
+    async def panic(
+        self,
+        account_id: str,
+        *,
+        reason: str = "panic",
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self.panic_account(account_id, reason=reason, now_ms=now_ms)
+
+    # -- 并发调度循环 ------------------------------------------------------ #
+
+    async def step_account(
+        self,
+        account_id: str,
+        *,
+        now_ms: Optional[int] = None,
+        precision_by_symbol: Optional[Mapping[str, MarketPrecision]] = None,
+        default_precision: Optional[MarketPrecision] = None,
+    ) -> ReconcileSummary:
+        """执行单个账号的一轮对账与所属策略扫描（按账号独立加锁）。"""
+        ctx = self.get_context(account_id)
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+
+        async with ctx.op_lock:  # type: ignore[union-attr]
+            if ctx.paused or ctx.runner.paused:
+                return ReconcileSummary(
+                    checked_intents=0,
+                    reconciled_intents=0,
+                    closed_intents=0,
+                )
+            try:
+                summary = await ctx.runner.reconcile_all(
+                    precision_by_symbol=precision_by_symbol,
+                    default_precision=default_precision,
+                    symbols=ctx.symbols or None,
+                    ts_ms=ts,
+                )
+                ctx.api_error_breaker.record_ok()
+            except Exception as exc:  # noqa: BLE001
+                tripped = ctx.api_error_breaker.record_error("reconcile_all", str(exc))
+                if tripped:
+                    ctx.pause(reason=f"api_error_breaker:{exc}")
+                logger.warning("账号 %s 对账异常: %s", acc_id_safe(account_id), exc)
+                return ReconcileSummary(
+                    checked_intents=0,
+                    reconciled_intents=0,
+                    closed_intents=0,
+                    errors=({"account_id": account_id, "stage": "reconcile_all", "error": str(exc)},),
+                )
+
+            for scanner in self._scanners_by_account.get(ctx.account_id, ()):
+                if not scanner.enabled or ctx.paused or ctx.runner.paused:
+                    continue
+                try:
+                    await scanner.scan_and_submit(
+                        ctx.runner,
+                        now_ms=ts,
+                        precision_by_symbol=precision_by_symbol,
+                        default_precision=default_precision,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "账号 %s 策略 %s 扫盘异常: %s",
+                        ctx.account_id,
+                        scanner.config.strategy_id,
+                        exc,
+                    )
+            return summary
+
+    async def run(
+        self,
+        *,
+        poll_interval_sec: float = 5.0,
+        max_iterations: Optional[int] = None,
+        stop_event: Optional[asyncio.Event] = None,
+        now_ms_fn: Optional[Callable[[], int]] = None,
+        precision_by_symbol: Optional[Mapping[str, MarketPrecision]] = None,
+        default_precision: Optional[MarketPrecision] = None,
+        wal_checkpoint_interval_sec: float = 300.0,
+    ) -> Dict[str, List[ReconcileSummary]]:
+        """并发启动所有 ``AccountContext`` 循环与共享 WS，支持优雅停机。"""
+        if poll_interval_sec <= 0:
+            raise ValueError("poll_interval_sec 必须 > 0")
+        if max_iterations is not None and max_iterations < 1:
+            raise ValueError("max_iterations 必须 >= 1")
+
+        eff_stop = stop_event if stop_event is not None else asyncio.Event()
+        results: Dict[str, Any] = {
+            acc_id: (deque(maxlen=200) if max_iterations is None else [])
+            for acc_id in self.list_account_ids()
+        }
+
+        if self.public_ws_pool is not None:
+            await self.public_ws_pool.start()
+        for ctx in self._contexts.values():
+            if ctx.private_ws is not None:
+                await ctx.private_ws.start()
+
+        async def _account_loop(acc_id: str) -> None:
+            iters = 0
+            while not eff_stop.is_set():
+                iters += 1
+                ts = now_ms_fn() if now_ms_fn is not None else int(time.time() * 1000)
+                summary = await self.step_account(
+                    acc_id,
+                    now_ms=ts,
+                    precision_by_symbol=precision_by_symbol,
+                    default_precision=default_precision,
+                )
+                results[acc_id].append(summary)
+                if max_iterations is not None and iters >= max_iterations:
+                    break
+                try:
+                    await asyncio.wait_for(eff_stop.wait(), timeout=poll_interval_sec)
+                    break
+                except asyncio.TimeoutError:
+                    continue
+
+        async def _wal_loop() -> None:
+            if wal_checkpoint_interval_sec <= 0 or max_iterations is not None:
+                return
+            while not eff_stop.is_set():
+                try:
+                    await asyncio.wait_for(eff_stop.wait(), timeout=wal_checkpoint_interval_sec)
+                    break
+                except asyncio.TimeoutError:
+                    try:
+                        self.store.wal_checkpoint("TRUNCATE")
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("定期 WAL checkpoint 失败: %s", exc)
+
+        tasks = [asyncio.create_task(_account_loop(acc_id)) for acc_id in self.list_account_ids()]
+        wal_task = asyncio.create_task(_wal_loop())
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            wal_task.cancel()
+            await asyncio.gather(wal_task, return_exceptions=True)
+            for ctx in self._contexts.values():
+                if ctx.private_ws is not None:
+                    await ctx.private_ws.stop()
+            if self.public_ws_pool is not None:
+                await self.public_ws_pool.stop()
+
+        return {acc_id: list(buf) for acc_id, buf in results.items()}
+
+
+def acc_id_safe(account_id: str) -> str:
+    return str(account_id or "default")

@@ -1,11 +1,10 @@
 # 2026-W50 (2026-12-07 ~ 2026-12-11) AccountRiskPolicy
 # Scope: Binance USD-M Perpetual Futures (SOXL/USDT:USDT, One-Way Mode)
-# Mode: Full Compounding (15% Risk/Trade) + Dynamic Leverage (1.0x-2.3x) | Live Enabled
+# Safety Baseline: Dry-Run default (live overrides belong in configs/local/, ignored by git)
 
-max_single_risk_quote: "500.00"
-max_single_risk_pct: "0.15"
-max_daily_loss_quote: "30.00"
+max_single_risk_quote: "1.00"
+max_daily_loss_quote: "2.00"
 max_open_positions: 1
-max_leverage: "2.3"
-allow_live: true
+max_leverage: "1.5"
+allow_live: false
 kill_switch: false

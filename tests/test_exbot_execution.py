@@ -264,8 +264,34 @@ def test_cli_check_plan_run_status_and_safety(tmp_path: Path, capsys: pytest.Cap
     assert rc_live == 1
     assert capsys.readouterr().out == ""
 
-    # 6. cancel --json
-    rc_cancel = cli_main(["cancel", "--state-db", str(db_path), "--intent-id", "cli-001", "--json"])
+    # 6. cancel --json: P0-03 ACTIVE 已有持仓禁止直接 cancel_intent 撤止损，应拒绝并返回非 0
+    rc_cancel_active = cli_main(["cancel", "--state-db", str(db_path), "--intent-id", "cli-001", "--json"])
+    assert rc_cancel_active == 2
+    captured_active = capsys.readouterr()
+    assert "force_exit_intent" in captured_active.err or "严禁撤销止损单" in captured_active.err
+
+    # 未成交 ENTERING 意图允许通过 cancel --json 正常撤单关闭
+    from exbot.store import IntentRecord
+
+    store_cli = IntentStore(db_path)
+    try:
+        store_cli.upsert_intent(
+            IntentRecord(
+                intent_id="cli-002",
+                status=IntentStatus.ENTERING,
+                intent=_sample_soxl_intent(intent_id="cli-002"),
+                dry_run=True,
+                suggested_qty="100.00",
+                effective_leverage="3.00",
+                entry_order_id="dry-open-002",
+                filled_qty="0",
+                created_ts_ms=int(ts_mid),
+                updated_ts_ms=int(ts_mid),
+            )
+        )
+    finally:
+        store_cli.close()
+    rc_cancel = cli_main(["cancel", "--state-db", str(db_path), "--intent-id", "cli-002", "--json"])
     assert rc_cancel == 0
     out_cancel = json.loads(capsys.readouterr().out)
     assert out_cancel["record"]["status"] == "closed"
@@ -367,6 +393,7 @@ async def test_adapter_backend_and_exchange_stop_market_offline(tmp_path: Path) 
     from exexec.exchanges.okx import OkxAdapter
     from exexec.models import MarginMode, Side
 
+    pytest.importorskip("ccxt")
     # 1. OkxAdapter.create_stop_market_order with mocked ccxt
     okx_cfg = ExchangeConfig(name="okx", sandbox=True)
     okx = OkxAdapter(okx_cfg, Secrets("k", "s", "p"), sandbox=True)
@@ -1037,9 +1064,20 @@ async def test_submit_intent_rollback_on_mid_submit_failure(tmp_path: Path) -> N
 
     # Case B: Entry filled immediately, SL placement fails on AdapterBackend -> emergency reduce-only market close
     mock_adapter = MagicMock()
+    from exexec.models import Balance
+
     mock_adapter.load_markets = AsyncMock()
     mock_adapter.prepare_margin = AsyncMock()
-    mock_adapter.fetch_balance = AsyncMock(return_value={})
+    mock_adapter.fetch_balance = AsyncMock(
+        return_value={
+            "USDT": Balance(
+                currency="USDT",
+                free=Decimal("10000"),
+                used=Decimal("0"),
+                total=Decimal("10000"),
+            )
+        }
+    )
     mock_adapter.create_order = AsyncMock(
         return_value=OrderResult(
             id="ex-ent-1",
@@ -1147,6 +1185,7 @@ async def test_fill_driven_sl_tp_no_reduce_only_at_zero_position(tmp_path: Path)
 async def test_adapter_backend_lifecycle_no_fallback_and_stop_price_parsing(tmp_path: Path) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
+    pytest.importorskip("ccxt")
     import ccxt
 
     from exbot.runner import AdapterBackend, PlannedOrder
@@ -2302,6 +2341,7 @@ async def test_adapter_backend_ioc_propagates_time_in_force_to_binance_params() 
     assert captured[0].time_in_force == "IOC"
     assert captured[0].fallback == "none"
 
+    pytest.importorskip("ccxt")
     cfg = SimpleNamespace(
         name="binance",
         sandbox=True,
@@ -2893,6 +2933,7 @@ async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path
     with pytest.raises(ValueError, match="stop_limit_slippage_pct"):
         RunnerConfig(stop_limit_slippage_pct=Decimal("-0.001"))
 
+    pytest.importorskip("ccxt")
     # 1. BinanceAdapter.create_stop_limit_order (contract -> STOP, spot/margin -> STOP_LOSS_LIMIT)
     bn_cfg = ExchangeConfig(name="binance", sandbox=True)
     bn = BinanceAdapter(bn_cfg, Secrets("k", "s"), sandbox=True)
@@ -3288,7 +3329,8 @@ async def test_closing_preserves_partial_tp_pnl_and_skips_retrigger_until_kill_s
     rec = store.get_intent("closing-tp-001")
     assert rec is not None
     assert rec.status == IntentStatus.CLOSING
-    assert rec.tp_order_ids == ["tp-1", "lim-exit-2"]
+    assert rec.tp_order_ids == ["tp-1"]
+    assert rec.close_order_id == "lim-exit-2"
     assert mock_adapter.create_order.await_count == 1
     assert mock_adapter.create_order.call_args[0][0].qty == Decimal("5.00")
 
@@ -3321,7 +3363,8 @@ async def test_closing_preserves_partial_tp_pnl_and_skips_retrigger_until_kill_s
             effective_leverage="2.85",
             entry_order_id="e-1",
             stop_order_id="sl-1",
-            tp_order_ids=["tp-1", "lim-exit-2"],
+            tp_order_ids=["tp-1"],
+            close_order_id="lim-exit-2",
             filled_qty="10.00",
             avg_entry_price="30.00",
             created_ts_ms=1000,

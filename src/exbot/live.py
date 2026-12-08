@@ -1,37 +1,44 @@
 # -*- coding: utf-8 -*-
-"""exbot 受控实盘入口与实时行情/ATR 适配器工厂。
+"""exbot 受控实盘入口、多账号后端路由与实时行情/ATR 适配器工厂（P0-10 / P2-04）。
 
-从 ``.env`` 或进程环境变量加载 ``BINANCE_API_KEY`` / ``BINANCE_API_SECRET``，
-构造 ``BinanceAdapter`` -> :class:`~exbot.runner.AdapterBackend`，并提供
-实时 ``price_fn`` / ``atr_fn`` 以及受控实盘守护循环 :func:`run_live_daemon`。
-
-安全约定：
-* 绝不打印或记录密钥明文（统一使用 :class:`exexec.exchanges.base.Secrets` 掩码）；
-* 实盘启动前仍强制执行 ``policy.allow_live`` 与 ``confirm_live`` 门控。
+* 单账号入口：:func:`build_live_backend`、:func:`run_live_daemon`（100% 向后兼容）；
+* 多账号路由（P2-04）：:class:`AccountBackendRouter` 整合 :class:`exexec.accounts.AccountRegistry`
+  与 :class:`exexec.exchanges.AdapterPool`，提供环境强校验的 ``get_backend(account_id, expect_sandbox=...)``
+  与按交易所共享的公共行情客户端，以及多账号守护入口 :func:`run_multi_account_daemon`。
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import math
 import os
+import signal
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Dict, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from dotenv import dotenv_values
 
 from exdata.technicals import atr as compute_wilder_atr
+from exexec.accounts import AccountProfile, AccountRegistry, SecretProvider
+from exexec.exchanges import AdapterPool, DualLayerRateLimiter
 from exexec.exchanges.base import Secrets
 from exexec.exchanges.binance import BinanceAdapter
 from exexec.models import MarginMode, MarketPrecision, to_decimal
 
+from .account_context import AccountContext, ApiErrorBreaker
 from .guards import ExecutionGuard, ExecutionGuardConfig
-from .risk import AccountRiskPolicy
+from .health import HealthMetricsServer
+from .risk import AccountRiskPolicy, PortfolioRiskGuard
 from .runner import AdapterBackend, ExecutionRunner, ReconcileSummary, RunnerConfig
 from .store import IntentStore
+from .strategy_scanner import StrategyScanner, StrategyScannerConfig
+from .supervisor import MultiAccountSupervisor, load_strategies_config
 from .telegram import TelegramBotController, TelegramNotifier, load_telegram_config
+from .ws_state import PrivateAccountWsBridge, PublicMarketWsPool
 
 __all__ = [
     "load_binance_secrets",
@@ -39,10 +46,15 @@ __all__ = [
     "build_live_binance_backend",
     "build_live_okx_backend",
     "build_live_backend",
+    "AccountBackendRouter",
     "make_live_price_fn",
     "make_live_atr_fn",
+    "install_graceful_shutdown_handlers",
     "run_live_daemon",
+    "run_multi_account_daemon",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 def load_binance_secrets(
@@ -183,6 +195,109 @@ def build_live_backend(
     raise ValueError(f"不支持的交易所: {exchange!r}（可选 binance / okx）")
 
 
+# --------------------------------------------------------------------------- #
+# 多账号后端路由器（P2-04）
+# --------------------------------------------------------------------------- #
+
+
+class AccountBackendRouter:
+    """整合 :class:`AccountRegistry` 与 :class:`AdapterPool` 的多账号后端路由器（P2-04）。
+
+    * 按 ``account_id`` 隔离私有 :class:`AdapterBackend`（底层复用 :class:`AdapterPool`）；
+    * 强制透传 ``expect_sandbox`` 防实盘/沙盒串台；
+    * 按 ``exchange`` 维护共享的公共行情客户端，避免同交易所多账号重复拉取公共行情。
+    """
+
+    def __init__(
+        self,
+        registry: AccountRegistry,
+        secret_provider: Optional[SecretProvider] = None,
+        *,
+        adapter_pool: Optional[AdapterPool] = None,
+        adapter_factory: Optional[Callable[[Any, Secrets, bool], Any]] = None,
+        rate_limiter: Optional[DualLayerRateLimiter] = None,
+        public_client_factory: Optional[Callable[[str], Any]] = None,
+    ) -> None:
+        self._registry = registry
+        self._pool = adapter_pool or AdapterPool(
+            registry,
+            secret_provider=secret_provider,
+            adapter_factory=adapter_factory,
+            rate_limiter=rate_limiter,
+        )
+        self._public_client_factory = public_client_factory
+        self._backends: Dict[Tuple[str, str], AdapterBackend] = {}
+        self._public_clients: Dict[str, Any] = {}
+
+    @property
+    def registry(self) -> AccountRegistry:
+        return self._registry
+
+    @property
+    def adapter_pool(self) -> AdapterPool:
+        return self._pool
+
+    def list_account_ids(self) -> List[str]:
+        return self._registry.list_ids()
+
+    def get_profile(self, account_id: str) -> AccountProfile:
+        return self._registry.get(account_id)
+
+    def get_backend(
+        self,
+        account_id: str,
+        *,
+        expect_sandbox: Optional[bool] = None,
+        default_type: Optional[str] = None,
+    ) -> AdapterBackend:
+        """获取或创建指定账号的 :class:`AdapterBackend`（支持环境强校验防串台）。"""
+        profile = self._registry.get(account_id)
+        eff_expect = profile.sandbox if expect_sandbox is None else bool(expect_sandbox)
+        adapter = self._pool.get_adapter(
+            profile.account_id,
+            expect_sandbox=eff_expect,
+            default_type=default_type,
+        )
+        resolved_type = self._pool._resolve_default_type(profile, default_type)
+        key = (profile.account_id, resolved_type)
+        backend = self._backends.get(key)
+        if backend is None:
+            backend = AdapterBackend(adapter)
+            setattr(backend, "account_id", profile.account_id)
+            setattr(backend, "exchange", profile.exchange)
+            setattr(backend, "environment", profile.environment)
+            self._backends[key] = backend
+        if profile.exchange not in self._public_clients and self._public_client_factory is None:
+            self._public_clients[profile.exchange] = backend
+        return backend
+
+    def get_public_market_client(self, exchange: str) -> Any:
+        """返回按 ``exchange`` 共享的公共行情客户端。"""
+        ex = str(exchange or "").strip().lower()
+        if not ex:
+            raise ValueError("exchange 不能为空")
+        client = self._public_clients.get(ex)
+        if client is not None:
+            return client
+        if self._public_client_factory is not None:
+            client = self._public_client_factory(ex)
+            self._public_clients[ex] = client
+            return client
+        # 回退到该交易所下已注册的首个账号后端（只读公共行情）
+        for acc_id in self._registry.list_ids():
+            prof = self._registry.get(acc_id)
+            if prof.exchange == ex:
+                client = self.get_backend(acc_id, expect_sandbox=prof.sandbox)
+                self._public_clients[ex] = client
+                return client
+        raise KeyError(f"未找到交易所 {ex!r} 的可用公共行情客户端")
+
+    async def close_all(self) -> None:
+        self._backends.clear()
+        self._public_clients.clear()
+        await self._pool.close_all()
+
+
 def make_live_price_fn(
     backend: AdapterBackend,
 ) -> Callable[[str], Awaitable[Decimal]]:
@@ -244,6 +359,59 @@ def make_live_atr_fn(
     return _atr_fn
 
 
+def install_graceful_shutdown_handlers(
+    loop: asyncio.AbstractEventLoop,
+    stop_event: asyncio.Event,
+) -> Callable[[], None]:
+    """注册 SIGTERM/SIGINT 优雅停机处理器（P0-10），返回清理回调。"""
+    installed_loop_sigs: list[signal.Signals] = []
+    prev_handlers: Dict[signal.Signals, Any] = {}
+
+    def _trigger(sig_name: str) -> None:
+        logger.info("收到停机信号 %s，等待当前在途原子操作完成后优雅退出", sig_name)
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _trigger, sig.name)
+            installed_loop_sigs.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(
+                    sig,
+                    lambda _s, _f, _name=sig.name: loop.call_soon_threadsafe(_trigger, _name),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _cleanup() -> None:
+        for sig in installed_loop_sigs:
+            try:
+                loop.remove_signal_handler(sig)
+            except Exception:  # noqa: BLE001
+                pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except Exception:  # noqa: BLE001
+                pass
+
+    return _cleanup
+
+
+def _resolve_health_port(health_port: Optional[int]) -> Optional[int]:
+    """解析健康检查端口：显式参数优先，否则读取 EXBOT_HEALTH_PORT 环境变量。"""
+    if health_port is not None:
+        port_val = int(health_port)
+        return port_val if port_val >= 0 else None
+    raw = os.environ.get("EXBOT_HEALTH_PORT", "").strip()
+    if not raw or raw.lower() in {"false", "off", "none", "disabled"}:
+        return None
+    port_val = int(raw)
+    return port_val if port_val >= 0 else None
+
+
 async def run_live_daemon(
     *,
     policy: AccountRiskPolicy,
@@ -272,10 +440,13 @@ async def run_live_daemon(
     ws_enabled: bool = False,
     ws_poll_interval_sec: float = 30.0,
     ws_stale_ms: int = 5_000,
-    missing_stop_loss_policy: str = "none",
+    missing_stop_loss_policy: str = "replace",
     api_error_pause_threshold: int = 5,
+    health_port: Optional[int] = None,
+    health_host: Optional[str] = None,
+    install_signals: bool = True,
 ) -> list[ReconcileSummary]:
-    """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram -> 执行 run_loop。"""
+    """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram/健康服务 -> 执行 run_loop。"""
     if not confirm_live or not policy.allow_live:
         raise PermissionError(
             "拒绝启动实盘守护: 必须同时满足 confirm_live=True 且 policy.allow_live=True"
@@ -299,7 +470,23 @@ async def run_live_daemon(
             notifier = TelegramNotifier(tg_cfg)
             tg_ctrl = TelegramBotController(tg_cfg, notifier=notifier)
 
+    eff_stop_event = stop_event if stop_event is not None else asyncio.Event()
+    cleanup_signals: Optional[Callable[[], None]] = None
+    if install_signals:
+        cleanup_signals = install_graceful_shutdown_handlers(
+            asyncio.get_running_loop(), eff_stop_event
+        )
+    resolved_health_port = _resolve_health_port(health_port)
+    health_server: Optional[HealthMetricsServer] = None
     try:
+        if resolved_health_port is not None:
+            health_server = HealthMetricsServer(
+                host=health_host,
+                port=resolved_health_port,
+                sqlite_path=state_db,
+            )
+            await health_server.start()
+            health_server.record_heartbeat()
         await backend.load_markets()
         target_symbols = sorted(
             {symbol}
@@ -363,7 +550,7 @@ async def run_live_daemon(
         return await runner.run_loop(
             poll_interval_sec=poll_interval_sec,
             max_iterations=max_iterations,
-            stop_event=stop_event,
+            stop_event=eff_stop_event,
             precision_by_symbol=precision_by_symbol,
             symbols=target_symbols,
             price_fn=price_fn,
@@ -375,5 +562,233 @@ async def run_live_daemon(
             strategy_scanner=strategy_scanner,
         )
     finally:
+        if cleanup_signals is not None:
+            cleanup_signals()
+        if notifier is not None and eff_stop_event.is_set():
+            try:
+                await notifier.notify(
+                    "runner_paused",
+                    "exbot 实盘守护已优雅停机",
+                    {"symbol": symbol, "exchange": exchange},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        if health_server is not None:
+            await health_server.stop()
+        if tg_ctrl is not None and hasattr(tg_ctrl, "close"):
+            tg_ctrl.close()
+        elif notifier is not None and hasattr(notifier, "close"):
+            notifier.close()
         await backend.close()
+        store.close()
+
+
+def _policy_from_profile(profile: AccountProfile) -> AccountRiskPolicy:
+    raw = profile.policy or {}
+    return AccountRiskPolicy(
+        max_single_risk_quote=Decimal(str(raw.get("max_single_risk_quote", "100"))),
+        max_daily_loss_quote=Decimal(str(raw.get("max_daily_loss_quote", "100"))),
+        max_open_positions=int(raw.get("max_open_positions", 1)),
+        max_leverage=Decimal(str(raw.get("max_leverage", "2"))),
+        allow_live=bool(raw.get("allow_live", False)),
+        kill_switch=bool(raw.get("kill_switch", False)),
+        max_single_risk_pct=Decimal(str(raw["max_single_risk_pct"]))
+        if raw.get("max_single_risk_pct") is not None
+        else None,
+    )
+
+
+async def run_multi_account_daemon(
+    *,
+    accounts_source: Optional[Union[str, Path, AccountRegistry]] = None,
+    strategies_source: Optional[Union[str, Path, Mapping[str, Any]]] = None,
+    accounts_config: Optional[Union[str, Path, AccountRegistry]] = None,
+    strategies_config: Optional[Union[str, Path, Mapping[str, Any]]] = None,
+    state_db: str | Path = "exbot_state.sqlite",
+    account_id: Optional[str] = None,
+    live: bool = False,
+    confirm_live: bool = False,
+    poll_interval_sec: float = 15.0,
+    max_iterations: Optional[int] = None,
+    stop_event: Optional[asyncio.Event] = None,
+    router_override: Optional[AccountBackendRouter] = None,
+    secret_provider: Optional[SecretProvider] = None,
+    ws_enabled: bool = False,
+    missing_stop_loss_policy: str = "replace",
+    api_error_pause_threshold: int = 5,
+    telegram_controller: Optional[Any] = None,
+    notifier: Optional[Any] = None,
+    health_port: Optional[int] = None,
+    health_host: Optional[str] = None,
+    install_signals: bool = True,
+) -> Dict[str, List[ReconcileSummary]]:
+    """多账号多策略并发守护入口（P2-04 / P2-05 / P2-06 / P2-09）。"""
+    resolved_accounts = accounts_source if accounts_source is not None else accounts_config
+    if resolved_accounts is None:
+        raise ValueError("必须提供 accounts_source 或 accounts_config")
+    resolved_strategies = strategies_source if strategies_source is not None else strategies_config
+    if resolved_strategies is None:
+        raise ValueError("必须提供 strategies_source 或 strategies_config")
+
+    registry = (
+        resolved_accounts
+        if isinstance(resolved_accounts, AccountRegistry)
+        else AccountRegistry.from_yaml(resolved_accounts)
+    )
+    portfolio_policy, all_bindings = load_strategies_config(resolved_strategies)
+
+    selected_account = str(account_id).strip() if account_id else None
+    if selected_account:
+        registry.get(selected_account)
+        target_account_ids = [selected_account]
+        bindings = [b for b in all_bindings if b.account_id == selected_account]
+    else:
+        target_account_ids = registry.list_ids()
+        bindings = list(all_bindings)
+
+    portfolio_guard = PortfolioRiskGuard(portfolio_policy)
+    router = router_override or AccountBackendRouter(registry, secret_provider=secret_provider)
+    store = IntentStore(state_db)
+
+    eff_stop = stop_event if stop_event is not None else asyncio.Event()
+    cleanup_signals: Optional[Callable[[], None]] = None
+    if install_signals:
+        cleanup_signals = install_graceful_shutdown_handlers(
+            asyncio.get_running_loop(), eff_stop
+        )
+
+    public_ws_pool = PublicMarketWsPool() if ws_enabled else None
+    resolved_health_port = _resolve_health_port(health_port)
+    health_server: Optional[HealthMetricsServer] = None
+    tg_task: Optional[asyncio.Task[Any]] = None
+    tg_stop_event = asyncio.Event()
+    try:
+        if resolved_health_port is not None:
+            health_server = HealthMetricsServer(
+                host=health_host,
+                port=resolved_health_port,
+                sqlite_path=state_db,
+            )
+            await health_server.start()
+            health_server.record_heartbeat()
+
+        contexts: Dict[str, AccountContext] = {}
+        symbols_by_acc: Dict[str, List[str]] = {acc_id: [] for acc_id in target_account_ids}
+        for b in bindings:
+            if b.account_id in symbols_by_acc and b.symbol not in symbols_by_acc[b.account_id]:
+                symbols_by_acc[b.account_id].append(b.symbol)
+
+        for acc_id in target_account_ids:
+            profile = registry.get(acc_id)
+            acc_policy = _policy_from_profile(profile)
+            if not profile.sandbox and (not live or not confirm_live or not acc_policy.allow_live):
+                raise PermissionError(
+                    f"账号 {acc_id!r} 配置为 live，必须同时满足 live=True、confirm_live=True 且 policy.allow_live=True"
+                )
+            backend = router.get_backend(acc_id, expect_sandbox=profile.sandbox)
+            if hasattr(backend, "load_markets") and callable(backend.load_markets):
+                await backend.load_markets()
+
+            acc_symbols = list(symbols_by_acc.get(acc_id, ()))
+            private_ws = (
+                PrivateAccountWsBridge(acc_id, backend, acc_symbols)
+                if ws_enabled and acc_symbols
+                else None
+            )
+            if public_ws_pool is not None:
+                public_ws_pool.register_backend(profile.exchange, backend)
+                for sym in acc_symbols:
+                    public_ws_pool.subscribe(profile.exchange, sym, backend=backend)
+
+            runner = ExecutionRunner(
+                policy=acc_policy,
+                store=store,
+                backend=backend,
+                config=RunnerConfig(
+                    confirm_live=bool(live and confirm_live and not profile.sandbox),
+                    ws_enabled=bool(ws_enabled),
+                    missing_stop_loss_policy=missing_stop_loss_policy,
+                    api_error_pause_threshold=int(api_error_pause_threshold),
+                ),
+                notifier=notifier,
+                account_id=acc_id,
+                client_id_prefix=profile.client_id_prefix or None,
+                portfolio_risk_guard=portfolio_guard,
+                public_ws_pool=public_ws_pool,
+                private_ws_bridge=private_ws,
+            )
+            contexts[acc_id] = AccountContext(
+                account_id=acc_id,
+                exchange=profile.exchange,
+                environment=profile.environment,
+                runner=runner,
+                risk_guard=runner.risk_guard,
+                private_ws=private_ws,
+                api_error_breaker=ApiErrorBreaker(threshold=int(api_error_pause_threshold)),
+                client_id_prefix=profile.client_id_prefix,
+                symbols=acc_symbols,
+            )
+            if health_server is not None:
+                health_server.set_account_status(acc_id, "ok", exchange=profile.exchange)
+
+        scanners: List[StrategyScanner] = []
+        for b in bindings:
+            profile = registry.get(b.account_id)
+            sc_cfg = StrategyScannerConfig(
+                strategy_id=b.strategy_id,
+                account_id=b.account_id,
+                environment=b.environment,
+                strategy_name=b.strategy_name,
+                symbol=b.symbol,
+                exchange=profile.exchange,
+                market_type=profile.margin_mode,
+                live=not profile.sandbox,
+                enabled=b.enabled,
+                scan_interval_sec=b.scan_interval_sec,
+                max_capital_quote=b.max_capital_quote,
+            )
+            scanners.append(StrategyScanner(sc_cfg))
+
+        supervisor = MultiAccountSupervisor(
+            contexts=contexts,
+            store=store,
+            portfolio_risk_guard=portfolio_guard,
+            public_ws_pool=public_ws_pool,
+            scanners=scanners,
+        )
+
+        if telegram_controller is not None:
+            if hasattr(telegram_controller, "supervisor"):
+                telegram_controller.supervisor = supervisor
+            run_polling_fn = getattr(telegram_controller, "run_polling", None)
+            if callable(run_polling_fn):
+                try:
+                    sig = inspect.signature(run_polling_fn)
+                    params = list(sig.parameters.values())
+                    has_var_pos = any(
+                        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+                    )
+                    if "runner" in sig.parameters or has_var_pos or len(params) >= 2:
+                        tg_coro = run_polling_fn(supervisor, tg_stop_event)
+                    else:
+                        tg_coro = run_polling_fn(stop_event=tg_stop_event)
+                except (TypeError, ValueError):
+                    tg_coro = run_polling_fn(supervisor, tg_stop_event)
+                tg_task = asyncio.create_task(tg_coro)
+
+        return await supervisor.run(
+            poll_interval_sec=poll_interval_sec,
+            max_iterations=max_iterations,
+            stop_event=eff_stop,
+        )
+    finally:
+        if tg_task is not None:
+            tg_stop_event.set()
+            tg_task.cancel()
+            await asyncio.gather(tg_task, return_exceptions=True)
+        if health_server is not None:
+            await health_server.stop()
+        if cleanup_signals is not None:
+            cleanup_signals()
+        await router.close_all()
         store.close()

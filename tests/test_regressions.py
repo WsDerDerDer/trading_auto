@@ -3,6 +3,7 @@
 
 这些不是"假如可能错"的理论风险，是**曾经真的错了**的地方。改动相关代码前先跑这个文件。
 每条注释写明当时的实测证据，避免后人以为可以在没有证据的情况下"简化"掉。
+所有用例均为确定性离线测试，不触碰外部网络。
 """
 import os
 import sys
@@ -11,9 +12,79 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
-from exdata import api, errors  # noqa: E402
+from exdata import api, errors, transport  # noqa: E402
 from exdata import exchanges as ex  # noqa: E402
 from exdata import symbols as sym  # noqa: E402
+
+
+def _make_binance_fut_entry(native, base, quote="USDT", ctype="PERPETUAL"):
+    return {
+        "symbol": native,
+        "status": "TRADING",
+        "baseAsset": base,
+        "quoteAsset": quote,
+        "marginAsset": quote,
+        "contractType": ctype,
+        "filters": [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+            {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001", "maxQty": "1000"},
+            {"filterType": "MIN_NOTIONAL", "notional": "5"},
+        ],
+    }
+
+
+def _make_binance_spot_entry(native, base, quote="USDT"):
+    return {
+        "symbol": native,
+        "status": "TRADING",
+        "isSpotTradingAllowed": True,
+        "baseAsset": base,
+        "quoteAsset": quote,
+        "filters": [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+            {"filterType": "LOT_SIZE", "stepSize": "0.00001", "minQty": "0.00001", "maxQty": "9000"},
+            {"filterType": "NOTIONAL", "minNotional": "5"},
+        ],
+    }
+
+
+def _offline_binance_catalog_mock(monkeypatch):
+    """提供确定性离线币安合约/现货目录，替代真实触网请求。"""
+    fut_payload = {
+        "symbols": [
+            _make_binance_fut_entry("BTCUSDT", "BTC", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("BTCUSDT_261225", "BTC", "USDT", "CURRENT_QUARTER"),
+            _make_binance_fut_entry("ARUSDT", "AR", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("ARBUSDT", "ARB", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("ONUSDT", "ON", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("ONTUSDT", "ONT", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("XAUUSDT", "XAU", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("XAUTUSDT", "XAUT", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("MEUSDT", "ME", "USDT", "PERPETUAL"),
+            _make_binance_fut_entry("METUSDT", "MET", "USDT", "PERPETUAL"),
+        ]
+    }
+    spot_payload = {
+        "symbols": [
+            _make_binance_spot_entry("BTCUSDT", "BTC", "USDT"),
+        ]
+    }
+    fake = _Fake({
+        "/fapi/v1/exchangeInfo": fut_payload,
+        "/dapi/v1/exchangeInfo": {"symbols": []},
+        "/api/v3/exchangeInfo": spot_payload,
+    })
+    monkeypatch.setattr(ex, "request_json", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def _isolate_caches():
+    ex._CATALOG_CACHE.clear()
+    transport.clear_cache()
+    yield
+    ex._CATALOG_CACHE.clear()
+    transport.clear_cache()
 
 
 # ---------------------------------------------------------------- 缺陷 1：静默换标的
@@ -23,12 +94,13 @@ from exdata import symbols as sym  # noqa: E402
     ("XAUTUSD", "XAU"),
     ("METUSD", "ME"),
 ])
-def test_does_not_silently_resolve_to_a_different_coin(bad, real_coin):
+def test_does_not_silently_resolve_to_a_different_coin(bad, real_coin, monkeypatch):
     """审计实测：旧版把 ARBUSD 解析成 AR 的规格/行情，还返回 ok:true。
 
     根因是 _split_pair 把结尾的 TUSD/BUSD 当计价币，加上"单标的 base 兜底"。
     现在必须报错并给出候选，绝不能让调用方拿到另一个币的数据。
     """
+    _offline_binance_catalog_mock(monkeypatch)
     with pytest.raises(errors.ExDataError) as ei:
         ex.find_instrument("binance", "futures", bad)
     assert ei.value.code == "not_found"
@@ -37,31 +109,35 @@ def test_does_not_silently_resolve_to_a_different_coin(bad, real_coin):
     assert real_coin in hint, "错误提示应指出 %s 存在，实际: %s" % (real_coin, hint)
 
 
-def test_find_instrument_prefers_single_candidate_on_exact_match():
+def test_find_instrument_prefers_single_candidate_on_exact_match(monkeypatch):
     """正常标的仍要能解析出来，别因为修 bug 把正常路径也堵死。"""
+    _offline_binance_catalog_mock(monkeypatch)
     inst = ex.find_instrument("binance", "futures", "BTCUSDT")
     assert inst["base"] == "BTC" and inst["quote"] == "USDT"
     assert inst["contract_type"] == "PERPETUAL"
 
 
-def test_find_instrument_prefers_perpetual_over_quarterly():
+def test_find_instrument_prefers_perpetual_over_quarterly(monkeypatch):
     """币安有 BTCUSDT 与 BTCUSDT_261225 同时映射到同一 base/quote，优先永续。"""
+    _offline_binance_catalog_mock(monkeypatch)
     inst = ex.find_instrument("binance", "futures", "BTC/USDT:USDT")
     assert inst["contract_type"] == "PERPETUAL"
 
 
 # ---------------------------------------------------------------- 缺陷 2：现货查衍生数据
-def test_funding_rejects_spot():
+def test_funding_rejects_spot(monkeypatch):
     """审计实测：旧版 funding("BTCUSDT", market_type="spot") 返回 ok:true，
     但 funding_rate 与永续逐位相等（-2.551e-05），symbol 却标成 BTC/USDT。
     agent 会拿根本不属于现货的费率做 carry 判断。"""
+    _offline_binance_catalog_mock(monkeypatch)
     with pytest.raises(errors.ExDataError) as ei:
         api.funding("BTCUSDT", market_type="spot")
     assert ei.value.code == "unsupported"
 
 
-def test_open_interest_rejects_spot():
+def test_open_interest_rejects_spot(monkeypatch):
     """审计实测：旧版现货 OI 返回 97441.272，与永续完全相等。"""
+    _offline_binance_catalog_mock(monkeypatch)
     with pytest.raises(errors.ExDataError) as ei:
         api.open_interest("BTCUSDT", market_type="spot")
     assert ei.value.code == "unsupported"
@@ -291,10 +367,12 @@ def test_list_instruments_raises_when_catalog_unavailable(monkeypatch):
     assert ei.value.code == "upstream_error"
 
 
-def test_instrument_spec_all_failed_raises_instead_of_empty_ok():
+def test_instrument_spec_all_failed_raises_instead_of_empty_ok(monkeypatch):
     """审计实测：旧版全部标的失败时返回 ok:true/count:0。"""
-    with pytest.raises(errors.ExDataError):
+    _offline_binance_catalog_mock(monkeypatch)
+    with pytest.raises(errors.ExDataError) as ei:
         api.instrument_spec(["NOTAREALCOIN1", "NOTAREALCOIN2"])
+    assert ei.value.code == "not_found"
 
 
 # ---------------------------------------------------------------- 缺陷 10：单项失败不可见

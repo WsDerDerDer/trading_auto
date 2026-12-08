@@ -1,0 +1,433 @@
+# -*- coding: utf-8 -*-
+"""交易执行计划构建器（P2-02）。
+
+从 ``runner.py`` 拆分而来，负责：
+* :class:`PlannedOrder` 与 :class:`ExecutionPlan` 结构定义；
+* 拆单数量分配、Stop-Limit 保护价计算、止损/分批止盈单构造；
+* 含账号前缀的确定性 ``client_id`` 派生；
+* 离线/启动对账兜底精度查询 :func:`default_precision_for_symbol`。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from exexec.exchanges.common import floor_to_step, make_client_id, quantize_to_step
+from exexec.models import ZERO, MarketPrecision, Side
+
+from .intent import ExecutionMode, TradeDirection, TradeIntent
+from .risk import RiskCheckResult
+
+__all__ = [
+    "DEFAULT_STOP_LIMIT_SLIPPAGE_PCT",
+    "PlannedOrder",
+    "ExecutionPlan",
+    "default_precision_for_symbol",
+    "_split_qty",
+    "_stop_limit_price",
+    "_build_sl_order",
+    "_build_tp_orders",
+    "build_execution_plan",
+]
+
+ONE = Decimal("1")
+
+#: 默认 Stop-Limit 止损限价滑点保护（0.20%）。
+DEFAULT_STOP_LIMIT_SLIPPAGE_PCT = Decimal("0.002")
+
+#: 兜底精度配置表（供离线测试/无市场元数据时的回退查询）。
+_PRECISION_PROFILE_BY_PREFIX: Dict[str, MarketPrecision] = {
+    "SOXL": MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    ),
+}
+
+_FALLBACK_GENERIC_PRECISION = MarketPrecision(
+    amount_step=Decimal("0.0001"),
+    price_tick=Decimal("0.1"),
+    min_notional=Decimal("10"),
+    min_amount=Decimal("0.0001"),
+)
+
+
+@dataclass(frozen=True)
+class PlannedOrder:
+    """待执行的单笔结构化订单。"""
+
+    role: str  # "entry" | "stop_loss" | "take_profit" | "force_exit" | "emergency_close"
+    symbol: str
+    side: Side
+    order_type: str  # "limit" | "market" | "stop_limit" | "stop_market"
+    qty: Decimal
+    price: Optional[Decimal]
+    stop_price: Optional[Decimal] = None
+    post_only: bool = False
+    reduce_only: bool = False
+    margin: bool = False
+    client_id: Optional[str] = None
+    time_in_force: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "role": self.role,
+            "symbol": self.symbol,
+            "side": str(self.side),
+            "order_type": self.order_type,
+            "qty": str(self.qty),
+            "price": str(self.price) if self.price is not None else None,
+            "stop_price": str(self.stop_price) if self.stop_price is not None else None,
+            "post_only": self.post_only,
+            "reduce_only": self.reduce_only,
+            "margin": self.margin,
+            "client_id": self.client_id,
+        }
+        if self.time_in_force is not None:
+            out["time_in_force"] = self.time_in_force
+        return out
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """由 TradeIntent + RiskCheckResult 生成的完整执行计划。"""
+
+    intent_id: str
+    symbol: str
+    direction: TradeDirection
+    execution_mode: ExecutionMode
+    effective_leverage: Decimal
+    us_open_capped: bool
+    total_qty: Decimal
+    entry_orders: Tuple[PlannedOrder, ...]
+    stop_loss_order: PlannedOrder
+    take_profit_orders: Tuple[PlannedOrder, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "intent_id": self.intent_id,
+            "symbol": self.symbol,
+            "direction": str(self.direction),
+            "execution_mode": str(self.execution_mode),
+            "effective_leverage": str(self.effective_leverage),
+            "us_open_capped": self.us_open_capped,
+            "total_qty": str(self.total_qty),
+            "entry_orders": [o.to_dict() for o in self.entry_orders],
+            "stop_loss_order": self.stop_loss_order.to_dict(),
+            "take_profit_orders": [o.to_dict() for o in self.take_profit_orders],
+        }
+
+
+def default_precision_for_symbol(
+    symbol: str,
+    *,
+    overrides: Optional[Mapping[str, MarketPrecision]] = None,
+) -> MarketPrecision:
+    """按标的名称提供离线/启动对账兜底精度。"""
+    if overrides and symbol in overrides:
+        return overrides[symbol]
+    sym_u = str(symbol or "").upper()
+    for prefix, prec in _PRECISION_PROFILE_BY_PREFIX.items():
+        if prefix in sym_u:
+            return prec
+    return _FALLBACK_GENERIC_PRECISION
+
+
+def _split_qty(total_qty: Decimal, n: int, step: Decimal) -> List[Decimal]:
+    """把总数量均匀切成 n 份并按 step 向下取整，余数归入最后一笔。"""
+    if n <= 1:
+        return [total_qty]
+    per = floor_to_step(total_qty / Decimal(n), step)
+    if per <= ZERO:
+        return [total_qty]
+    slices = [per] * (n - 1)
+    rem = total_qty - per * Decimal(n - 1)
+    if rem > ZERO:
+        slices.append(rem)
+    return slices
+
+
+def _stop_limit_price(
+    direction: TradeDirection,
+    stop_price: Decimal,
+    tick: Decimal,
+    slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
+) -> Decimal:
+    """根据触发价与允许滑点比例计算 Stop-Limit 的限价委托价格。"""
+    q_stop = quantize_to_step(stop_price, tick)
+    if slippage_pct <= ZERO or q_stop <= ZERO:
+        return q_stop
+    if direction == TradeDirection.LONG:
+        q_lim = floor_to_step(q_stop * (ONE - slippage_pct), tick)
+        return q_lim if q_lim > ZERO else q_stop
+    raw_lim = q_stop * (ONE + slippage_pct)
+    q_lim = quantize_to_step(raw_lim, tick)
+    if q_lim < raw_lim:
+        q_lim = q_lim + tick
+    return q_lim
+
+
+def _scoped_prefix(default_prefix: str, account_prefix: Optional[str]) -> str:
+    """若账号配置了唯一 ``client_id_prefix``，将其拼入角色前缀以防跨账号碰撞。"""
+    clean = str(account_prefix or "").strip()
+    if not clean:
+        return default_prefix
+    role_tag = default_prefix[-2:] if len(default_prefix) >= 2 else default_prefix
+    return f"{clean}{role_tag}"
+
+
+def _build_sl_order(
+    intent: TradeIntent,
+    qty: Decimal,
+    stop_price: Decimal,
+    precision: MarketPrecision,
+    *,
+    suffix: Optional[str] = None,
+    stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
+    client_id_prefix: Optional[str] = None,
+) -> PlannedOrder:
+    exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
+    q_qty = floor_to_step(qty, precision.amount_step)
+    q_stop = quantize_to_step(stop_price, precision.price_tick)
+    q_limit = _stop_limit_price(
+        intent.direction, q_stop, precision.price_tick, stop_limit_slippage_pct
+    )
+    extra = f"{intent.intent_id[:5]}{suffix}" if suffix else intent.intent_id[:8]
+    prefix = _scoped_prefix("exsl", client_id_prefix)
+    return PlannedOrder(
+        role="stop_loss",
+        symbol=intent.symbol,
+        side=exit_side,
+        order_type="stop_limit",
+        qty=q_qty,
+        price=q_limit,
+        stop_price=q_stop,
+        post_only=False,
+        reduce_only=True,
+        margin=intent.market_type.is_margin,
+        client_id=make_client_id(prefix, intent.symbol, 0, extra=extra),
+    )
+
+
+def _build_tp_orders(
+    intent: TradeIntent,
+    qty: Decimal,
+    precision: MarketPrecision,
+    *,
+    suffix: Optional[str] = None,
+    client_id_prefix: Optional[str] = None,
+) -> Tuple[PlannedOrder, ...]:
+    exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
+    step = precision.amount_step
+    tick = precision.price_tick
+    min_amt = precision.min_amount or step
+    q_total = floor_to_step(qty, step)
+    tp_orders: List[PlannedOrder] = []
+    allocated = ZERO
+    total_ratio = sum((t.ratio for t in intent.take_profits), ZERO)
+    prefix = _scoped_prefix("extp", client_id_prefix)
+    for idx, tp in enumerate(intent.take_profits):
+        is_last = idx == len(intent.take_profits) - 1
+        if is_last and total_ratio == ONE:
+            q_tp = q_total - allocated
+        else:
+            q_tp = floor_to_step(q_total * tp.ratio, step)
+        if q_tp < min_amt:
+            continue
+        allocated += q_tp
+        q_tp_px = quantize_to_step(tp.price, tick)
+        extra = f"{intent.intent_id[:4]}{suffix}" if suffix else intent.intent_id[:6]
+        tp_orders.append(
+            PlannedOrder(
+                role="take_profit",
+                symbol=intent.symbol,
+                side=exit_side,
+                order_type="limit",
+                qty=q_tp,
+                price=q_tp_px,
+                post_only=False,
+                reduce_only=True,
+                margin=intent.market_type.is_margin,
+                client_id=make_client_id(prefix, intent.symbol, idx, extra=extra),
+            )
+        )
+    return tuple(tp_orders)
+
+
+def build_execution_plan(
+    intent: TradeIntent,
+    risk_res: RiskCheckResult,
+    precision: MarketPrecision,
+    *,
+    slices: int = 3,
+    stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
+    client_id_prefix: Optional[str] = None,
+) -> ExecutionPlan:
+    """根据通过风控预检的 :class:`RiskCheckResult` 构建确定性执行计划。"""
+    if stop_limit_slippage_pct < ZERO:
+        raise ValueError("stop_limit_slippage_pct 必须 >= 0")
+    if not risk_res.approved or risk_res.suggested_qty <= ZERO:
+        raise ValueError("风控预检未通过，无法生成 ExecutionPlan")
+
+    entry_side = Side.BUY if intent.direction == TradeDirection.LONG else Side.SELL
+    exit_side = entry_side.opposite
+    is_margin = intent.market_type.is_margin
+    total_qty = risk_res.suggested_qty
+    step = precision.amount_step
+    tick = precision.price_tick
+    min_amt = precision.min_amount or step
+
+    entry_prefix = _scoped_prefix("exbot", client_id_prefix)
+    sl_prefix = _scoped_prefix("exsl", client_id_prefix)
+    tp_prefix = _scoped_prefix("extp", client_id_prefix)
+
+    entry_orders: List[PlannedOrder] = []
+    if intent.execution_mode == ExecutionMode.MARKET:
+        entry_orders.append(
+            PlannedOrder(
+                role="entry",
+                symbol=intent.symbol,
+                side=entry_side,
+                order_type="market",
+                qty=total_qty,
+                price=risk_res.quantized_entry,
+                post_only=False,
+                reduce_only=False,
+                margin=is_margin,
+                client_id=make_client_id(entry_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+            )
+        )
+    elif intent.execution_mode == ExecutionMode.IOC:
+        entry_orders.append(
+            PlannedOrder(
+                role="entry",
+                symbol=intent.symbol,
+                side=entry_side,
+                order_type="limit",
+                qty=total_qty,
+                price=risk_res.quantized_entry,
+                post_only=False,
+                reduce_only=False,
+                margin=is_margin,
+                time_in_force="IOC",
+                client_id=make_client_id(entry_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+            )
+        )
+    elif intent.execution_mode == ExecutionMode.BRACKET:
+        entry_orders.append(
+            PlannedOrder(
+                role="entry",
+                symbol=intent.symbol,
+                side=entry_side,
+                order_type="limit",
+                qty=total_qty,
+                price=risk_res.quantized_entry,
+                post_only=True,
+                reduce_only=False,
+                margin=is_margin,
+                client_id=make_client_id(entry_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+            )
+        )
+    elif intent.execution_mode == ExecutionMode.DCA and intent.entry_zone is not None:
+        low, high = intent.entry_zone
+        parts = _split_qty(total_qty, max(1, slices), step)
+        n = len(parts)
+        for idx, q in enumerate(parts):
+            frac = Decimal(idx) / Decimal(max(1, n - 1)) if n > 1 else Decimal("0.5")
+            raw_px = (high - (high - low) * frac) if entry_side is Side.BUY else (low + (high - low) * frac)
+            q_px = quantize_to_step(raw_px, tick)
+            entry_orders.append(
+                PlannedOrder(
+                    role="entry",
+                    symbol=intent.symbol,
+                    side=entry_side,
+                    order_type="limit",
+                    qty=q,
+                    price=q_px,
+                    post_only=True,
+                    reduce_only=False,
+                    margin=is_margin,
+                    client_id=make_client_id(entry_prefix, intent.symbol, idx, extra=intent.intent_id[:6]),
+                )
+            )
+    else:
+        parts = _split_qty(total_qty, max(1, slices), step)
+        for idx, q in enumerate(parts):
+            entry_orders.append(
+                PlannedOrder(
+                    role="entry",
+                    symbol=intent.symbol,
+                    side=entry_side,
+                    order_type="limit",
+                    qty=q,
+                    price=risk_res.quantized_entry,
+                    post_only=False,
+                    reduce_only=False,
+                    margin=is_margin,
+                    client_id=make_client_id(entry_prefix, intent.symbol, idx, extra=intent.intent_id[:6]),
+                )
+            )
+
+    sl_limit = _stop_limit_price(
+        intent.direction,
+        risk_res.quantized_stop_loss,
+        tick,
+        stop_limit_slippage_pct,
+    )
+    sl_order = PlannedOrder(
+        role="stop_loss",
+        symbol=intent.symbol,
+        side=exit_side,
+        order_type="stop_limit",
+        qty=total_qty,
+        price=sl_limit,
+        stop_price=risk_res.quantized_stop_loss,
+        post_only=False,
+        reduce_only=True,
+        margin=is_margin,
+        client_id=make_client_id(sl_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+    )
+
+    tp_orders: List[PlannedOrder] = []
+    allocated = ZERO
+    total_tp_ratio = sum((t.ratio for t in intent.take_profits), ZERO)
+    for idx, tp in enumerate(intent.take_profits):
+        is_last = idx == len(intent.take_profits) - 1
+        if is_last and total_tp_ratio == ONE:
+            q_tp = total_qty - allocated
+        else:
+            q_tp = floor_to_step(total_qty * tp.ratio, step)
+        if q_tp < min_amt:
+            continue
+        allocated += q_tp
+        q_tp_px = quantize_to_step(tp.price, tick)
+        tp_orders.append(
+            PlannedOrder(
+                role="take_profit",
+                symbol=intent.symbol,
+                side=exit_side,
+                order_type="limit",
+                qty=q_tp,
+                price=q_tp_px,
+                post_only=False,
+                reduce_only=True,
+                margin=is_margin,
+                client_id=make_client_id(tp_prefix, intent.symbol, idx, extra=intent.intent_id[:6]),
+            )
+        )
+
+    return ExecutionPlan(
+        intent_id=intent.intent_id,
+        symbol=intent.symbol,
+        direction=intent.direction,
+        execution_mode=intent.execution_mode,
+        effective_leverage=risk_res.effective_leverage,
+        us_open_capped=risk_res.us_open_capped,
+        total_qty=total_qty,
+        entry_orders=tuple(entry_orders),
+        stop_loss_order=sl_order,
+        take_profit_orders=tuple(tp_orders),
+    )

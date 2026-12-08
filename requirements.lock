@@ -1,0 +1,36 @@
+# ==============================================================================
+# trading-auto Dependency Lockfile (P0-14)
+#
+# Generated from: pyproject.toml (requires-python >= 3.10, Python 3.11 baseline)
+# Reproduction:
+#   pip install -r requirements.lock
+#   # Or refresh with uv:
+#   # uv pip compile pyproject.toml --extra dev -o requirements.lock
+# ==============================================================================
+
+# --- Core Production Dependencies (pyproject.toml [project.dependencies]) ---
+ccxt==4.5.92
+mcp==1.9.4
+PyYAML==6.0
+python-dotenv==1.2.4
+requests==2.32.5
+websockets==15.0.1
+
+# --- Key Transitive Production Dependencies ---
+aiohttp==3.11.18
+anyio==3.6.2
+certifi==2026.1.4
+charset-normalizer==3.4.4
+cryptography==44.0.3
+httpx==0.27.2
+idna==3.11
+pydantic==2.11.5
+urllib3==2.6.3
+
+# --- Development, Testing & CI Gate Dependencies ([project.optional-dependencies].dev) ---
+pytest==9.2.0
+pytest-asyncio==1.5.0
+ruff==0.11.13
+mypy==1.16.0
+types-PyYAML==6.0.12.20250516
+types-requests==2.32.0.20250602

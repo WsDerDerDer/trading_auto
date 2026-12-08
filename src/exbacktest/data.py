@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import bisect
 import csv
 import json
 from decimal import Decimal
@@ -25,6 +26,7 @@ __all__ = [
     "funding_from_exdata",
     "instrument_from_exdata",
     "align_bars_by_ts",
+    "align_bars_cross_exchange",
     "bars_from_csv",
     "bars_from_json",
     "bars_to_json",
@@ -39,7 +41,10 @@ def bars_from_exdata(
     timeframe: str = "",
     include_unclosed: bool = False,
 ) -> List[Bar]:
-    """把 ``exdata.api.klines()`` 返回的列表转换成严格排序的 :class:`Bar` 序列。"""
+    """把 ``exdata.api.klines()`` 返回的列表转换成严格排序的 :class:`Bar` 序列。
+
+    优先读取 ``volume``，缺失时回退 ``base_volume``（修复与 ``exdata.klines`` 的字段桥接断层）。
+    """
     by_ts: Dict[int, Bar] = {}
     for row in rows:
         closed = row.get("closed", True)
@@ -49,13 +54,19 @@ def bars_from_exdata(
         if ts_raw is None:
             raise ValueError(f"K 线缺少 ts 字段: {row!r}")
         ts = int(ts_raw)
+        raw_vol = row.get("volume")
+        if raw_vol is None:
+            raw_vol = row.get("base_volume", 0)
+        vol = to_decimal(raw_vol)
+        if vol is None:
+            vol = Decimal("0")
         bar = Bar(
             ts=ts,
             open=to_decimal(row["open"]),  # type: ignore[arg-type]
             high=to_decimal(row["high"]),  # type: ignore[arg-type]
             low=to_decimal(row["low"]),  # type: ignore[arg-type]
             close=to_decimal(row["close"]),  # type: ignore[arg-type]
-            volume=to_decimal(row.get("volume", 0)) or Decimal("0"),
+            volume=vol,
             closed=bool(closed),
             symbol=str(row.get("symbol") or symbol),
             timeframe=str(row.get("timeframe") or timeframe),
@@ -94,14 +105,18 @@ def funding_from_exdata(
 
 
 def _to_ccxt_symbol(inst: Mapping[str, Any]) -> str:
-    """将 exdata 的 instrument 字典转换为 exexec 统一的 ccxt symbol。"""
-    base = str(inst.get("base") or "").strip()
-    quote = str(inst.get("quote") or "").strip()
+    """将 exdata 的 instrument 字典转换为 exexec 统一的 ccxt symbol。
+
+    优先读取显式 ``ccxt_symbol``；缺失时复用 :func:`exdata.symbols.to_ccxt_symbol`，
+    确保交割合约保留 ``-YYMMDD`` 后缀且反向合约正确以 ``base`` 作为结算币种。
+    """
+    explicit = inst.get("ccxt_symbol")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    from exdata.symbols import to_ccxt_symbol
+
     market_type = str(inst.get("market_type") or "spot").strip().lower()
-    if market_type == "spot":
-        return f"{base}/{quote}"
-    settle = str(inst.get("settle") or quote).strip()
-    return f"{base}/{quote}:{settle}"
+    return to_ccxt_symbol(dict(inst), market_type=market_type)
 
 
 def instrument_from_exdata(
@@ -143,13 +158,30 @@ def instrument_from_exdata(
     if margin_mode is None:
         margin_mode = MarginMode.CROSS if market_type == "futures" else MarginMode.SPOT
 
+    is_inverse_val: Optional[bool]
+    if spec.get("is_inverse") is not None:
+        is_inverse_val = bool(spec.get("is_inverse"))
+    elif spec.get("contract_type"):
+        ctype = str(spec.get("contract_type")).strip().lower()
+        if "inverse" in ctype:
+            is_inverse_val = True
+        elif "linear" in ctype:
+            is_inverse_val = False
+        else:
+            is_inverse_val = None
+    else:
+        is_inverse_val = None
+
+    max_lev = to_decimal(spec.get("max_leverage")) if spec.get("max_leverage") is not None else None
+
     return InstrumentConfig(
         symbol=symbol,
         exchange=exchange,
         market_type=market_type,
         precision=precision,
-        is_inverse=(spec.get("contract_type") == "inverse") if spec.get("contract_type") else None,
+        is_inverse=is_inverse_val,
         leverage=leverage,
+        max_leverage=max_lev,
         margin_mode=margin_mode,
         maintenance_margin_rate=mmr,
         tiers=tiers,
@@ -181,6 +213,115 @@ def align_bars_by_ts(series_by_symbol: Mapping[str, Sequence[Bar]]) -> Dict[str,
     return {sym: [maps[sym][t] for t in ordered_ts] for sym in series_by_symbol}
 
 
+def align_bars_cross_exchange(
+    series_by_symbol: Mapping[str, Sequence[Bar]],
+    *,
+    mode: str = "asof",
+    max_lag_ms: Optional[int] = None,
+    reference_symbol: Optional[str] = None,
+) -> Dict[str, List[Bar]]:
+    """跨所/多标的因果时间对齐（支持 ``asof`` / ``union`` / ``intersection``）。
+
+    解决 Binance 日线（00:00 UTC）与 OKX 日线（16:00 UTC）等切点不同导致
+    :func:`align_bars_by_ts` 交集为空的问题，同时严格保持无前视（仅回溯
+    ``bar.ts <= target_ts``）：
+
+    * ``intersection``：等价于 :func:`align_bars_by_ts`。
+    * ``asof``：以 ``reference_symbol``（或全标的覆盖后的公共时间轴）为基准，
+      每个时间点 ``t`` 为各标的匹配最新一根 ``bar.ts <= t`` 的已收盘 K 线；
+      若 ``bar.ts < t`` 且满足 ``t - bar.ts <= max_lag_ms``（未设上限则不限制），
+      以该最新收盘价前向填充生成对齐到 ``t`` 的平盘延续 K 线（``volume=0``），
+      保证严格无前视且时间戳一致。
+    * ``union``：取所有标的的时间戳并集；某标的在时间点 ``t`` 尚未有首根 K 线时
+      跳过该时间点（该标的仅输出已有数据后的时间点），已有历史数据时若该时间点缺失
+      则以前一根收盘价平盘延续填充（``volume=0``）。
+    """
+    norm_mode = str(mode or "asof").strip().lower()
+    if norm_mode not in ("intersection", "asof", "union"):
+        raise ValueError(f"不支持的对齐模式: {mode!r}，可选: intersection | asof | union")
+    if not series_by_symbol:
+        return {}
+    if norm_mode == "intersection":
+        return align_bars_by_ts(series_by_symbol)
+    if max_lag_ms is not None and max_lag_ms < 0:
+        raise ValueError(f"max_lag_ms 不能为负: {max_lag_ms}")
+
+    sorted_series: Dict[str, List[Bar]] = {}
+    ts_lists: Dict[str, List[int]] = {}
+    for sym, bars in series_by_symbol.items():
+        dedup: Dict[int, Bar] = {b.ts: b for b in bars}
+        ordered = [dedup[t] for t in sorted(dedup.keys())]
+        sorted_series[sym] = ordered
+        ts_lists[sym] = [b.ts for b in ordered]
+
+    if any(not v for v in sorted_series.values()):
+        if norm_mode == "asof":
+            return {sym: [] for sym in series_by_symbol}
+
+    def _make_carried_bar(src: Bar, target_ts: int, sym: str) -> Bar:
+        if src.ts == target_ts:
+            return src
+        return Bar(
+            ts=target_ts,
+            open=src.close,
+            high=src.close,
+            low=src.close,
+            close=src.close,
+            volume=Decimal("0"),
+            closed=True,
+            symbol=src.symbol or sym,
+            timeframe=src.timeframe,
+            quote_volume=Decimal("0") if src.quote_volume is not None else None,
+        )
+
+    if norm_mode == "union":
+        all_ts = sorted({t for lst in ts_lists.values() for t in lst})
+        out: Dict[str, List[Bar]] = {sym: [] for sym in series_by_symbol}
+        for sym in series_by_symbol:
+            s_bars = sorted_series[sym]
+            s_ts = ts_lists[sym]
+            if not s_bars:
+                continue
+            for t in all_ts:
+                pos = bisect.bisect_right(s_ts, t) - 1
+                if pos < 0:
+                    continue
+                src = s_bars[pos]
+                if max_lag_ms is not None and (t - src.ts) > max_lag_ms:
+                    continue
+                out[sym].append(_make_carried_bar(src, t, sym))
+        return out
+
+    # norm_mode == "asof"
+    if reference_symbol is not None:
+        if reference_symbol not in sorted_series:
+            raise KeyError(f"reference_symbol 不在 series_by_symbol 中: {reference_symbol!r}")
+        candidate_ts = list(ts_lists[reference_symbol])
+    else:
+        candidate_ts = sorted({t for lst in ts_lists.values() for t in lst})
+
+    out_asof: Dict[str, List[Bar]] = {sym: [] for sym in series_by_symbol}
+    for t in candidate_ts:
+        matched: Dict[str, Bar] = {}
+        ok = True
+        for sym in series_by_symbol:
+            s_bars = sorted_series[sym]
+            s_ts = ts_lists[sym]
+            pos = bisect.bisect_right(s_ts, t) - 1
+            if pos < 0:
+                ok = False
+                break
+            src = s_bars[pos]
+            if max_lag_ms is not None and (t - src.ts) > max_lag_ms:
+                ok = False
+                break
+            matched[sym] = _make_carried_bar(src, t, sym)
+        if ok:
+            for sym, bar in matched.items():
+                out_asof[sym].append(bar)
+    return out_asof
+
+
 def bars_from_csv(
     path: str | Path,
     *,
@@ -195,13 +336,16 @@ def bars_from_csv(
         for r in reader:
             closed_raw = r.get("closed", "true").strip().lower()
             closed = closed_raw not in ("false", "0", "no")
+            vol_raw = r.get("volume")
+            if vol_raw is None or vol_raw == "":
+                vol_raw = r.get("base_volume", "0")
             rows.append({
                 "ts": int(r["ts"]),
                 "open": r["open"],
                 "high": r["high"],
                 "low": r["low"],
                 "close": r["close"],
-                "volume": r.get("volume", "0"),
+                "volume": vol_raw,
                 "quote_volume": r.get("quote_volume") or None,
                 "closed": closed,
                 "symbol": r.get("symbol") or symbol,

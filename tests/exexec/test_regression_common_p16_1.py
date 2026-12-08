@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归：client order id 必须**只含字母数字**（OKX ``clOrdId`` 不接受 ``-``）。
 
 缺陷（``src/exexec/exchanges/common.py:68`` / :func:`make_client_id`）

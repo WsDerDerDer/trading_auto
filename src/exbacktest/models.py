@@ -36,6 +36,7 @@ __all__ = [
     "EquityPoint",
     "RoundTrip",
     "LiquidationEvent",
+    "StrategyAttribution",
 ]
 
 
@@ -175,6 +176,20 @@ class FillConfig:
                 raise ValueError(f"volume_participation_cap 必须在 (0, 1] 内: {cap}")
             object.__setattr__(self, "volume_participation_cap", cap)
 
+    @classmethod
+    def realistic(cls) -> "FillConfig":
+        """推荐的真实撮合预设：下一根开盘成交 + 2bp 价差 + 3bp Taker 滑点。"""
+        return cls(
+            market_fill_timing=MarketFillTiming.NEXT_OPEN,
+            spread_bp=Decimal("2"),
+            taker_slippage_bp=Decimal("3"),
+        )
+
+    @classmethod
+    def recommended(cls) -> "FillConfig":
+        """``realistic()`` 的别名。"""
+        return cls.realistic()
+
 
 @dataclass
 class InstrumentConfig:
@@ -194,6 +209,7 @@ class InstrumentConfig:
     )
     is_inverse: Optional[bool] = None
     leverage: Decimal = Decimal("1")
+    max_leverage: Optional[Decimal] = None
     margin_mode: MarginMode = MarginMode.SPOT
     maintenance_margin_rate: Decimal = Decimal("0.005")
     tiers: Optional[List[Dict[str, Any]]] = None
@@ -211,6 +227,11 @@ class InstrumentConfig:
         self.leverage = to_decimal(self.leverage) or Decimal("1")
         if self.leverage < Decimal("1"):
             raise ValueError(f"leverage 必须 >= 1，当前: {self.leverage}")
+        if self.max_leverage is not None:
+            ml = to_decimal(self.max_leverage)
+            if ml is None or ml < Decimal("1"):
+                raise ValueError(f"max_leverage 必须 >= 1，当前: {self.max_leverage}")
+            self.max_leverage = ml
         self.maintenance_margin_rate = to_decimal(self.maintenance_margin_rate) or Decimal("0.005")
         if self.maintenance_margin_rate <= ZERO or self.maintenance_margin_rate >= Decimal("1"):
             raise ValueError(f"maintenance_margin_rate 必须在 (0, 1) 内，当前: {self.maintenance_margin_rate}")
@@ -231,6 +252,21 @@ class InstrumentConfig:
     @property
     def is_futures(self) -> bool:
         return self.market_type == "futures"
+
+    def effective_max_leverage(self) -> Decimal:
+        """返回该标的允许的最大杠杆（优先显式配置，其次档位首档，默认 125）。"""
+        if self.max_leverage is not None:
+            return self.max_leverage
+        if self.tiers:
+            candidates = [
+                to_decimal(t.get("max_leverage"))
+                for t in self.tiers
+                if t.get("max_leverage") is not None
+            ]
+            valid = [c for c in candidates if c is not None and c >= Decimal("1")]
+            if valid:
+                return max(valid)
+        return Decimal("125")
 
     def mmr_for_notional(self, notional: Decimal) -> Decimal:
         """按持仓名义额查询维持保证金率（优先使用交易所真实档位 tiers）。"""
@@ -265,7 +301,10 @@ class BacktestConfig:
     check_liquidation: bool = True
     record_equity_curve: bool = True
     periods_per_year: Optional[int] = None
+    trading_days_per_year: Optional[int] = None
     borrow_rate_hourly: Decimal = ZERO
+    hedge_mode: bool = False
+    account_id: str = "default"
 
     def __post_init__(self) -> None:
         self.initial_cash = to_decimal(self.initial_cash) or ZERO
@@ -279,6 +318,10 @@ class BacktestConfig:
         self.borrow_rate_hourly = to_decimal(self.borrow_rate_hourly) or ZERO
         if self.borrow_rate_hourly < ZERO:
             raise ValueError(f"borrow_rate_hourly 不能为负: {self.borrow_rate_hourly}")
+        if self.periods_per_year is not None and self.periods_per_year <= 0:
+            raise ValueError(f"periods_per_year 必须为正整数: {self.periods_per_year}")
+        if self.trading_days_per_year is not None and self.trading_days_per_year <= 0:
+            raise ValueError(f"trading_days_per_year 必须为正整数: {self.trading_days_per_year}")
 
 
 @dataclass(frozen=True)
@@ -309,6 +352,9 @@ class RoundTrip:
     gross_pnl: Decimal
     fees: Decimal
     net_pnl: Decimal
+    strategy_id: Optional[str] = None
+    account_id: Optional[str] = None
+    position_side: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -323,3 +369,23 @@ class LiquidationEvent:
     equity_before: Decimal
     maintenance_margin: Decimal
     loss: Decimal
+    bankruptcy_deficit: Decimal = ZERO
+    position_side: Optional[str] = None
+    strategy_id: Optional[str] = None
+    account_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class StrategyAttribution:
+    """按策略虚拟账本汇总的绩效归因记录（P2-08）。"""
+
+    strategy_id: str
+    account_id: str
+    total_fills: int
+    total_round_trips: int
+    realized_pnl: Decimal
+    fees_paid: Decimal
+    net_pnl: Decimal
+    turnover_quote: Decimal
+    win_rate: Optional[Decimal] = None
+    profit_factor: Optional[Decimal] = None

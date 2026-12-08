@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归：ccxt 的 DEBUG 请求日志不得出现密钥明文。
 
 审计缺陷（P11-3）：``exexec run --log-level DEBUG`` 时，ccxt 在

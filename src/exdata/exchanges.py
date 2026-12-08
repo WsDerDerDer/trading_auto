@@ -23,9 +23,11 @@
 from datetime import datetime, timezone
 import math
 import re
+import threading
 import time
 
 from . import errors
+from .symbols import to_ccxt_symbol
 from .transport import request_json
 
 BINANCE_SPOT = "https://api.binance.com"
@@ -46,7 +48,7 @@ TTL_CATALOG = 300.0
 TTL_FUNDING = 5.0
 TTL_RATIO = 30.0
 TTL_TIERS = 3600.0
-TTL_KLINE_OPEN = 20.0
+TTL_KLINE_OPEN = 2.0
 
 FUNDING_INTERVAL_H = 8.0  # 两所永续默认 8 小时；币安可用 fundingInfo 覆盖
 
@@ -193,9 +195,10 @@ def _binance_spot_catalog():
         pf, lf = filters.get("PRICE_FILTER", {}), filters.get("LOT_SIZE", {})
         nf = filters.get("NOTIONAL") or filters.get("MIN_NOTIONAL") or {}
         base, quote = s.get("baseAsset", ""), s.get("quoteAsset", "")
+        sym_str = "%s/%s" % (base, quote)
         out[s["symbol"]] = {
             "exchange": "binance", "market_type": "spot",
-            "symbol": "%s/%s" % (base, quote), "native_symbol": s["symbol"],
+            "symbol": sym_str, "ccxt_symbol": sym_str, "native_symbol": s["symbol"],
             "base": base, "quote": quote, "status": s.get("status"),
             "contract_type": None, "settle": None, "is_inverse": False,
             "tick_size": _f(pf.get("tickSize")), "step_size": _f(lf.get("stepSize")),
@@ -220,9 +223,11 @@ def _binance_coinm_catalog():
         base, quote = s.get("baseAsset", ""), s.get("quoteAsset", "")
         margin = s.get("marginAsset", base)
         ct_val = _f(s.get("contractSize"), 100.0) or 100.0
+        m_exp = re.search(r"_(\d{6})$", s["symbol"])
+        sym_str = "%s/%s:%s-%s" % (base, quote, margin, m_exp.group(1)) if m_exp else "%s/%s:%s" % (base, quote, margin)
         out[s["symbol"]] = {
             "exchange": "binance", "market_type": "futures",
-            "symbol": "%s/%s:%s" % (base, quote, margin), "native_symbol": s["symbol"],
+            "symbol": sym_str, "ccxt_symbol": sym_str, "native_symbol": s["symbol"],
             "pair": s.get("pair") or (base + quote),
             "base": base, "quote": quote, "status": status,
             "contract_type": s.get("contractType"), "settle": margin, "is_inverse": True,
@@ -246,9 +251,11 @@ def _binance_futures_catalog():
         nf = filters.get("MIN_NOTIONAL", {})
         base, quote = s.get("baseAsset", ""), s.get("quoteAsset", "")
         margin = s.get("marginAsset", quote)
+        m_exp = re.search(r"_(\d{6})$", s["symbol"])
+        sym_str = "%s/%s:%s-%s" % (base, quote, margin, m_exp.group(1)) if m_exp else "%s/%s:%s" % (base, quote, margin)
         out[s["symbol"]] = {
             "exchange": "binance", "market_type": "futures",
-            "symbol": "%s/%s:%s" % (base, quote, margin), "native_symbol": s["symbol"],
+            "symbol": sym_str, "ccxt_symbol": sym_str, "native_symbol": s["symbol"],
             "base": base, "quote": quote, "status": s.get("status"),
             "contract_type": s.get("contractType"), "settle": margin, "is_inverse": False,
             "tick_size": _f(pf.get("tickSize")), "step_size": _f(lf.get("stepSize")),
@@ -299,7 +306,7 @@ def _okx_catalog(market_type):
                     ctype = "INVERSE_SWAP" if is_inverse else "SWAP"
             else:
                 base, quote, is_inverse, ctype = s.get("baseCcy", ""), s.get("quoteCcy", ""), False, None
-            out[inst_id] = {
+            entry = {
                 "exchange": "okx",
                 "market_type": "futures" if is_contract else "spot",
                 "symbol": inst_id, "native_symbol": inst_id,
@@ -313,23 +320,28 @@ def _okx_catalog(market_type):
                 "contract_value": ct_val, "contract_value_ccy": ct_ccy,
                 "max_leverage": _f(s.get("lever")) if is_contract else None,
             }
+            entry["ccxt_symbol"] = to_ccxt_symbol(entry)
+            out[inst_id] = entry
     return out
 
 
 _CATALOG_CACHE = {}
+_CATALOG_LOCK = threading.Lock()
 
 
 def catalog(exchange, market_type):
     """进程内缓存，避免重复解析大目录（币安现货 exchangeInfo 有 3751 个标的）。"""
     key = (exchange, market_type)
-    hit = _CATALOG_CACHE.get(key)
-    if hit is not None and time.monotonic() - hit[0] < 30:
-        return hit[1]
+    with _CATALOG_LOCK:
+        hit = _CATALOG_CACHE.get(key)
+        if hit is not None and time.monotonic() - hit[0] < 30:
+            return hit[1]
     if exchange == "binance":
         data = _binance_spot_catalog() if market_type == "spot" else _binance_futures_catalog()
     else:
         data = _okx_catalog(market_type)
-    _CATALOG_CACHE[key] = (time.monotonic(), data)
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE[key] = (time.monotonic(), data)
     return data
 
 
@@ -832,9 +844,16 @@ def klines(inst, timeframe, limit=200, start_time=None, end_time=None):
         out.sort(key=lambda x: x["ts"] or 0)
         return out
 
+    _tf_ms = {
+        "1m": 60_000, "3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+        "1h": 3_600_000, "2h": 7_200_000, "4h": 14_400_000, "6h": 21_600_000,
+        "12h": 43_200_000, "1d": 86_400_000, "2d": 172_800_000, "3d": 259_200_000,
+        "1w": 604_800_000, "1M": 2_592_000_000,
+    }
     by_ts = {}
     after = str(end_ms + 1) if end_ms is not None else None
     use_history = False
+    jumped_to_start = False
     for _ in range(MAX_PAGES):
         if start_ms is None and len(by_ts) >= limit:
             break
@@ -850,6 +869,7 @@ def klines(inst, timeframe, limit=200, start_time=None, end_time=None):
                 continue
             break
         oldest_ts = None
+        newest_ts = None
         for r in data:
             item = _parse_okx_kline(r, inst)
             ts = item["ts"]
@@ -857,6 +877,8 @@ def klines(inst, timeframe, limit=200, start_time=None, end_time=None):
                 continue
             if oldest_ts is None or ts < oldest_ts:
                 oldest_ts = ts
+            if newest_ts is None or ts > newest_ts:
+                newest_ts = ts
             if start_ms is not None and ts < start_ms:
                 continue
             if end_ms is not None and ts > end_ms:
@@ -866,6 +888,23 @@ def klines(inst, timeframe, limit=200, start_time=None, end_time=None):
             break
         if start_ms is not None and oldest_ts <= start_ms:
             break
+        # 远期 start_time 保护：若从当前游标反向翻页必然超过 MAX_PAGES 才到 start_ms，
+        # 直接按周期跨度跳至 start_ms 附近窗口的 history-candles，避免翻页耗尽返回空列表或错位数据。
+        if start_ms is not None and not jumped_to_start and oldest_ts > start_ms:
+            if len(data) >= 2 and newest_ts is not None and newest_ts > oldest_ts:
+                bar_span = (newest_ts - oldest_ts) / float(len(data) - 1)
+            else:
+                bar_span = float(_tf_ms.get(tf, 3_600_000))
+            gap_bars = (oldest_ts - start_ms) / max(1.0, bar_span)
+            if gap_bars > (MAX_PAGES - 2) * 100:
+                target_after = int(start_ms + max(limit, 100) * bar_span) + 1
+                if end_ms is not None:
+                    target_after = min(target_after, end_ms + 1)
+                if target_after < oldest_ts:
+                    after = str(target_after)
+                    use_history = True
+                    jumped_to_start = True
+                    continue
         if after is not None and str(oldest_ts) == after:
             break
         after = str(oldest_ts)

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归：OKX post-only "受理后立即撤销" 必须触发普通限价回退。
 
 审计缺陷（P10-2）：OKX 的 post-only 被拒有两种形态——下单即抛异常（ccxt

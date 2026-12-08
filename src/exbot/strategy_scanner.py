@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -130,6 +132,10 @@ class StrategyScannerConfig:
     atr_sl_mult: Optional[Decimal] = None
     enable_enhanced_factors: Optional[bool] = None
     smooth_leverage: Optional[bool] = None
+    # P2-05 多策略并发调度归属字段
+    strategy_id: str = "default"
+    account_id: str = "default"
+    environment: str = "sandbox"
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -159,6 +165,14 @@ class StrategyScannerConfig:
             and self.trailing_activation_atr_mult <= ZERO
         ):
             raise ValueError("trailing_activation_atr_mult 必须 > 0")
+        sid = str(self.strategy_id or "default").strip() or "default"
+        acc = str(self.account_id or "default").strip() or "default"
+        env = str(self.environment or "sandbox").strip().lower()
+        if env not in ("live", "sandbox"):
+            raise ValueError(f"environment 必须为 live 或 sandbox，当前 {self.environment!r}")
+        object.__setattr__(self, "strategy_id", sid)
+        object.__setattr__(self, "account_id", acc)
+        object.__setattr__(self, "environment", env)
 
 
 @dataclass(frozen=True)
@@ -657,18 +671,27 @@ class StrategyScanner:
         if not exec_bars:
             return self._last_signal_snapshot
         latest_bar = exec_bars[-1]
-        feed = CausalMarketFeed(
-            bars_by_tf=bars_by_tf,
-            enable_derivatives=self.config.enable_derivatives,
-            enable_funding=False,
-        )
-        snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
-        self._last_signal_snapshot = self._compute_signal_snapshot(latest_bar, snap)
+
+        def _compute_sync() -> Dict[str, Any]:
+            feed = CausalMarketFeed(
+                bars_by_tf=bars_by_tf,
+                enable_derivatives=self.config.enable_derivatives,
+                enable_funding=False,
+            )
+            snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
+            return self._compute_signal_snapshot(latest_bar, snap)
+
+        self._last_signal_snapshot = await asyncio.to_thread(_compute_sync)
         return self._last_signal_snapshot
 
     def _make_intent_id(self, bar_ts: int) -> str:
-        slug = _STRATEGY_SLUGS.get(self.config.strategy_name, "strat")
-        return f"auto-{slug}-{self.exec_timeframe}-{bar_ts}"
+        acc_slug = re.sub(r"[^a-z0-9_-]+", "", self.config.account_id.lower()) or "default"
+        if self.config.strategy_id and self.config.strategy_id != "default":
+            strat_slug = re.sub(r"[^a-z0-9_-]+", "", self.config.strategy_id.lower()) or "strat"
+        else:
+            strat_slug = _STRATEGY_SLUGS.get(self.config.strategy_name, "strat")
+        sym_slug = re.sub(r"[^a-z0-9]+", "", self.config.symbol.lower()) or "sym"
+        return f"auto-{acc_slug}-{strat_slug}-{sym_slug}-{self.exec_timeframe}-{bar_ts}"
 
     async def _fetch_ohlcv(self, runner: Any, tf: str) -> List[List[Any]]:
         if self._ohlcv_fn is not None:
@@ -714,8 +737,19 @@ class StrategyScanner:
                             if chosen is not None and chosen > ZERO:
                                 equity = Decimal(str(chosen))
         except Exception as exc:  # noqa: BLE001
+            if self.config.live:
+                rec_err = getattr(runner, "_record_api_error", None)
+                if callable(rec_err):
+                    rec_err("scanner_fetch_balance", str(exc))
+                raise RuntimeError(f"实盘余额查询失败，禁止回退 equity_fallback: {exc}") from exc
             logger.debug("获取实时余额失败，回退默认值: %s", exc)
-        if equity is None:
+        if equity is None or equity <= ZERO:
+            if self.config.live:
+                msg = f"实盘账户权益无效 ({equity})，禁止回退 equity_fallback (fail-closed)"
+                rec_err = getattr(runner, "_record_api_error", None)
+                if callable(rec_err):
+                    rec_err("scanner_fetch_balance", msg)
+                raise RuntimeError(msg)
             equity = self.config.equity_fallback
         cap = self.config.max_capital_quote
         if cap is not None and equity > cap:
@@ -904,19 +938,37 @@ class StrategyScanner:
             thesis=thesis,
             macro_regime=self.config.macro_regime,
             dry_run=not self.config.live,
+            account_id=self.config.account_id,
+            strategy_id=self.config.strategy_id,
         )
 
     def _resolve_last_exit_ts(self, runner: Any) -> Optional[int]:
-        """Resolve the latest closed-trade exit timestamp from memory and ``runner.store``."""
+        """按 ``(account_id, strategy_id, symbol)`` 解析最近平仓时间戳用于冷却期过滤（P2-05）。"""
         last_ts = self._last_exit_bar_ts
         store = getattr(runner, "store", None)
         list_fn = getattr(store, "list_intents", None)
         if callable(list_fn):
             try:
-                closed_recs = list_fn(status=IntentStatus.CLOSED)
+                closed_recs = list_fn(
+                    status=IntentStatus.CLOSED,
+                    account_id=self.config.account_id,
+                )
+            except TypeError:
+                try:
+                    closed_recs = list_fn(status=IntentStatus.CLOSED)
+                except Exception:  # noqa: BLE001
+                    closed_recs = []
             except Exception:  # noqa: BLE001
                 closed_recs = []
             for rec in closed_recs:
+                rec_acc = getattr(rec, "account_id", "default") or "default"
+                if rec_acc != self.config.account_id:
+                    continue
+                rec_strat = getattr(rec, "strategy_id", None)
+                if self.config.strategy_id != "default" and rec_strat != self.config.strategy_id:
+                    continue
+                if self.config.strategy_id == "default" and rec_strat not in (None, "default"):
+                    continue
                 intent = getattr(rec, "intent", None)
                 if getattr(intent, "symbol", None) != self.config.symbol:
                     continue
@@ -959,8 +1011,29 @@ class StrategyScanner:
         ):
             return ScanResult(status="throttled", **base_kw)
 
-        non_term = runner.store.list_non_terminal_intents()
-        if len(non_term) >= runner.policy.max_open_positions:
+        target_dry_run = not self.config.live
+        active_cnt_fn = getattr(runner.store, "active_count", None)
+        if callable(active_cnt_fn):
+            try:
+                cur_open = int(
+                    active_cnt_fn(
+                        dry_run=target_dry_run,
+                        account_id=self.config.account_id,
+                    )
+                )
+            except TypeError:
+                cur_open = sum(
+                    1
+                    for r in runner.store.list_non_terminal_intents()
+                    if bool(getattr(r, "dry_run", True)) == target_dry_run
+                )
+        else:
+            cur_open = sum(
+                1
+                for r in runner.store.list_non_terminal_intents()
+                if bool(getattr(r, "dry_run", True)) == target_dry_run
+            )
+        if cur_open >= runner.policy.max_open_positions:
             self._last_scan_ts_ms = now_ms
             return _finish(ScanResult(status="max_positions", **base_kw))
 
@@ -1016,52 +1089,68 @@ class StrategyScanner:
                 min_amount=Decimal("0.01"),
             )
         )
-        equity = await self._resolve_equity(runner)
-
-        feed = CausalMarketFeed(
-            bars_by_tf=bars_by_tf,
-            enable_derivatives=self.config.enable_derivatives,
-            enable_funding=False,
-        )
-        factory_kwargs: Dict[str, Any] = {
-            "symbol": self.config.symbol,
-            "eval_start_ts": 0,
-        }
         try:
-            sig_params = inspect.signature(self._factory).parameters
-            if "macro_regime" in sig_params:
-                factory_kwargs["macro_regime"] = self.config.macro_regime
-            if "execution_guard" in sig_params:
-                factory_kwargs["execution_guard"] = getattr(runner, "execution_guard", None)
-            if "enable_derivatives" in sig_params:
-                factory_kwargs["enable_derivatives"] = self.config.enable_derivatives
-            if self.config.cooldown_bars is not None and "cooldown_bars" in sig_params:
-                factory_kwargs["cooldown_bars"] = int(self.config.cooldown_bars)
-            if self.config.atr_sl_mult is not None and "atr_sl_mult" in sig_params:
-                factory_kwargs["atr_sl_mult"] = self.config.atr_sl_mult
-            if self.config.enable_enhanced_factors is not None and "enable_enhanced_factors" in sig_params:
-                factory_kwargs["enable_enhanced_factors"] = bool(self.config.enable_enhanced_factors)
-            if self.config.smooth_leverage is not None and "risk_budget" in sig_params:
-                from dataclasses import replace as _dc_replace
-                from strategies.soxl_common import RiskBudget
-
-                default_rb = sig_params["risk_budget"].default
-                base_rb = default_rb if isinstance(default_rb, RiskBudget) else RiskBudget()
-                factory_kwargs["risk_budget"] = _dc_replace(
-                    base_rb, smooth_leverage=bool(self.config.smooth_leverage)
+            equity = await self._resolve_equity(runner)
+        except Exception as exc:  # noqa: BLE001 - 实盘余额失败 fail-closed 拒单
+            return _finish(
+                ScanResult(
+                    status="balance_error",
+                    bar_ts=latest_bar.ts,
+                    detail=str(exc),
+                    **base_kw,
                 )
-        except (TypeError, ValueError):
-            pass
-        strategy = self._factory(feed, **factory_kwargs)
-        self._warm_prev_rsi(strategy, feed, prev_bar, self.exec_timeframe)
-        last_exit_ts = self._resolve_last_exit_ts(runner)
-        if last_exit_ts is not None and hasattr(strategy, "_last_exit_bar_ts"):
-            strategy._last_exit_bar_ts = last_exit_ts
+            )
 
-        ctx = _LiveStrategyContext(self.config.symbol, equity, prec)
-        snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
-        self._last_signal_snapshot = self._compute_signal_snapshot(latest_bar, snap)
-        plan = strategy.generate_entry(ctx, latest_bar, snap)
+        last_exit_ts = self._resolve_last_exit_ts(runner)
+        exec_guard = getattr(runner, "execution_guard", None)
+
+        def _evaluate_strategy_sync() -> Tuple[Dict[str, Any], Any]:
+            feed = CausalMarketFeed(
+                bars_by_tf=bars_by_tf,
+                enable_derivatives=self.config.enable_derivatives,
+                enable_funding=False,
+            )
+            factory_kwargs: Dict[str, Any] = {
+                "symbol": self.config.symbol,
+                "eval_start_ts": 0,
+            }
+            try:
+                sig_params = inspect.signature(self._factory).parameters
+                if "macro_regime" in sig_params:
+                    factory_kwargs["macro_regime"] = self.config.macro_regime
+                if "execution_guard" in sig_params:
+                    factory_kwargs["execution_guard"] = exec_guard
+                if "enable_derivatives" in sig_params:
+                    factory_kwargs["enable_derivatives"] = self.config.enable_derivatives
+                if self.config.cooldown_bars is not None and "cooldown_bars" in sig_params:
+                    factory_kwargs["cooldown_bars"] = int(self.config.cooldown_bars)
+                if self.config.atr_sl_mult is not None and "atr_sl_mult" in sig_params:
+                    factory_kwargs["atr_sl_mult"] = self.config.atr_sl_mult
+                if self.config.enable_enhanced_factors is not None and "enable_enhanced_factors" in sig_params:
+                    factory_kwargs["enable_enhanced_factors"] = bool(self.config.enable_enhanced_factors)
+                if self.config.smooth_leverage is not None and "risk_budget" in sig_params:
+                    from dataclasses import replace as _dc_replace
+                    from strategies.soxl_common import RiskBudget
+
+                    default_rb = sig_params["risk_budget"].default
+                    base_rb = default_rb if isinstance(default_rb, RiskBudget) else RiskBudget()
+                    factory_kwargs["risk_budget"] = _dc_replace(
+                        base_rb, smooth_leverage=bool(self.config.smooth_leverage)
+                    )
+            except (TypeError, ValueError):
+                pass
+            strategy = self._factory(feed, **factory_kwargs)
+            self._warm_prev_rsi(strategy, feed, prev_bar, self.exec_timeframe)
+            if last_exit_ts is not None and hasattr(strategy, "_last_exit_bar_ts"):
+                strategy._last_exit_bar_ts = last_exit_ts
+
+            ctx = _LiveStrategyContext(self.config.symbol, equity, prec)
+            snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
+            sig_snapshot = self._compute_signal_snapshot(latest_bar, snap)
+            plan_out = strategy.generate_entry(ctx, latest_bar, snap)
+            return sig_snapshot, plan_out
+
+        self._last_signal_snapshot, plan = await asyncio.to_thread(_evaluate_strategy_sync)
         self._last_eval_bar_ts = latest_bar.ts
 
         if plan is None:

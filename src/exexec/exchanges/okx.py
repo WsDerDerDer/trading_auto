@@ -1,40 +1,13 @@
 # -*- coding: utf-8 -*-
-"""OKX 适配器（现货 / 真借币现货杠杆）。
-
-ccxt 能力实测结论（ccxt 4.5.93，见 CONTRACT.md 的"已验证的 ccxt 事实"）：
-
-* ``ccxt.okx.borrow_isolated_margin`` / ``repay_isolated_margin`` 解析到
-  ``BaseExchange``，即 ``raise NotSupported`` 的桩函数。**本模块绝不调用它。**
-* ``private_post_account_quick_margin_borrow_repay`` 在 **async** 实例上存在
-  （实测 ``hasattr(...) is True``），对应 ``POST /api/v5/account/quick-margin-borrow-repay``；
-  实测（mock ``fetch``）发出的请求体是
-  ``{"instId": "BTC-USDT", "ccy": "USDT", "side": "borrow", "amt": "10"}``。
-* ``private_get_account_quick_margin_borrow_repay_history`` 同样存在，实测
-  生成 ``GET /api/v5/account/quick-margin-borrow-repay-history?instId=..&ccy=..``。
-* ``okx.set_margin_mode`` 的源码实际调用 ``/account/set-leverage``，因此
-  ``prepare_margin`` 只需一次 ``set_leverage``。但 ccxt 4.5.93 的
-  ``set_leverage`` 在 ``mgnMode='isolated'`` 时**无条件**塞
-  ``posSide='net'``（实测请求体
-  ``{'lever': 3, 'mgnMode': 'isolated', 'instId': 'BTC-USDT', 'posSide': 'net'}``）。
-  OKX 文档规定该字段仅适用于 FUTURES / SWAP 的逐仓多空模式（取值只有
-  ``long``/``short``），MARGIN 请求不得发送——因此适配器在传输层把
-  ``posSide`` 从 set-leverage 请求体里剥掉（见
-  ``_strip_pos_side_from_set_leverage``）：本适配器只做现货杠杆，不存在
-  需要 ``posSide`` 的场景。
-* ``set_sandbox_mode(True)`` 对 OKX 不换 URL，而是设置请求头
-  ``x-simulated-trading: 1``（实测）。
-* ``fetch_balance`` 的 ccxt 解析结果**没有 debt 字段**（``parse_trading_balance``
-  只填 total/free/used），负债必须从原始 ``info`` 的
-  ``liab``/``crossLiab``/``isoLiab`` 自行累加。
-"""
+"""OKX 适配器（现货 / 真借币现货杠杆 / 永续及交割合约）。"""
 
 from __future__ import annotations
 
 import asyncio
-import logging
-import re
+from dataclasses import replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Dict, List, Iterable, Mapping, Optional, Tuple
+import logging
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from ..models import (
     ZERO,
@@ -51,22 +24,29 @@ from ..models import (
     Position,
     Side,
     Ticker,
+    calc_notional_quote,
     to_decimal,
 )
 from .base import (
     ExchangeAdapter,
     GridExchangeError,
     GridNotSupported,
+    GridOrderNotFoundError,
     GridOrderRejected,
     Secrets,
 )
 from .common import (
+    BoundedOrderCache,
+    _CcxtSecretLogScrubber,
+    _attach_secret_log_guard,
     coerce_int_ts,
     decimal_str,
+    derive_fallback_client_id,
     ensure_okx_response_ok,
     first_present,
     floor_to_step,
     is_contract_symbol,
+    is_inverse_contract_symbol,
     is_post_only_rejection,
     parse_fill,
     parse_order_result,
@@ -82,25 +62,16 @@ from .common import (
 if TYPE_CHECKING:
     from ..config import ExchangeConfig
 
-__all__ = ["OkxAdapter"]
+__all__ = ["OkxAdapter", "_CcxtSecretLogScrubber", "_attach_secret_log_guard"]
 
 _LOG = logging.getLogger(__name__)
 
-#: OKX ``precisionMode``（实测 4 == ``ccxt.TICK_SIZE``）：``precision['amount']``
-#: 与 ``precision['price']`` 直接就是 step / tick，不是小数位数。
+#: OKX ``precisionMode``（实测 4 == ``ccxt.TICK_SIZE``）。
 _OKX_PRECISION_MODE = 4  # ccxt.TICK_SIZE
 
-#: OKX 未提供 ``limits.cost.min`` 时的最小名义金额兜底。**不用它编造数值**：
-#: 这里只是"最小下单量 × 价格"的下限判断走的是 ``limits.amount.min``，
-#: 名义金额校验留 None（见 :meth:`OkxAdapter.market_precision` 的说明）。
 _DEFAULT_AMOUNT_STEP = Decimal("0.00000001")
 _DEFAULT_PRICE_TICK = Decimal("0.00000001")
 
-#: 模拟盘 post-only "受理后异步撤销"的复查节奏：**先等再查**，最多 3 次
-#: （≈0.12s / 0.24s / 0.36s）。实测撤销在受理后 ≤0.2s 落地
-#: （``docs/OKX_SANDBOX_NOTES.md``），受理瞬间必然还是 ``open``，所以第一次
-#: 查询留到等待之后；第 3 次是给行情繁忙时的抖动留余量。正常挂单只多 3 次
-#: 单笔查询、约 0.36s 延迟，且只在模拟盘路径上。
 _POST_ONLY_RECHECK_ATTEMPTS = 3
 _POST_ONLY_RECHECK_DELAY = 0.12
 
@@ -120,33 +91,8 @@ _ALREADY_SET_HINTS = (
 _ORDER_NOT_FOUND_CODES = ("51400", "51401", "51603")
 
 
-def _allow_position_mode_switch() -> bool:
-    """是否允许自动把账户持仓模式切换为 net_mode（默认否）。
-
-    ccxt 的 ``set_position_mode`` 是**账户级**开关，会影响同账户其它策略，
-    因此必须显式授权才允许调用。
-    """
-    import os
-
-    return str(os.environ.get("OKX_ALLOW_POSITION_MODE_SWITCH", "")).strip() in (
-        "1",
-        "true",
-        "TRUE",
-        "yes",
-    )
-
-
 def _is_endpoint_gone_text(text: str) -> bool:
-    """判定错误文本是否表示"端点在服务端不存在"（HTTP 404 / Not Found）。
-
-    OKX 会下线未文档化的端点：``/account/quick-margin-borrow-repay(-history)``
-    实测（2026-11-22，demo）返回 HTTP 404，响应体
-    ``{"code":404,...,"msg":"Not Found"}``。ccxt 把它抛成 ``ExchangeError``。
-    这类错误重试没有意义，也不该当成"业务失败"——调用方应降级到文档化的
-    等价端点。
-
-    只认"端点级"特征；429（限频）、超时、5xx 的文本不含 404，自然返回 False。
-    """
+    """判定错误文本是否表示"端点在服务端不存在"（HTTP 404 / Not Found）。"""
     lowered = str(text or "").lower()
     return "404" in lowered and "not found" in lowered
 
@@ -158,106 +104,14 @@ def _is_endpoint_gone(exc: BaseException) -> bool:
         return False
     return _is_endpoint_gone_text(f"{getattr(exc, 'message', '')} {exc}")
 
-#: ccxt 的 ``fetch()`` 用 ``self.logger.debug("%s %s, Request: %s %s", ...)`` 把
-#: **请求头**原样打进日志（见 ccxt/base/exchange.py），其中含
-#: ``OK-ACCESS-KEY`` / ``OK-ACCESS-SIGN`` / ``OK-ACCESS-PASSPHRASE`` 明文。
-#: 需求 9 要求"日志不许出现密钥明文"：``scrub_secrets`` 只覆盖异常文本，
-#: 覆盖不到 ccxt 自己的 logger，因此在 client.logger 上挂掩码过滤器，
-#: 把这些头的**值**统一替换成 ``***``（``OK-ACCESS-TIMESTAMP`` 等非敏感头保留，
-#: URL 等其余内容也保留——掩码不是静音）。
-_OKX_SECRET_HEADER_PATTERN = re.compile(
-    r"(OK-ACCESS-(?:KEY|SIGN|PASSPHRASE))(\s*['\"]?\s*[:=]\s*['\"]?)"
-    r"([^'\"\}\]\s,]+)",
-    re.IGNORECASE,
-)
-
-
-class _CcxtSecretLogScrubber(logging.Filter):
-    """掩码 ccxt DEBUG 日志中的密钥（需求 9）。
-
-    ccxt 实例的 ``self.logger`` 是 ``logging.getLogger('ccxt.base.exchange')``
-    ——**全部 ccxt 实例共享的模块级 logger**，因此过滤器按进程只挂一次，
-    各适配器（含 Binance 适配器）的密钥字面量合并进同一份掩码表；
-    重复挂载幂等（以 logger 属性 ``_gridbot_secret_scrubber`` 标记）。
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._literals: List[str] = []
-
-    def add_literals(self, literals: Iterable[Optional[str]]) -> None:
-        for value in literals:
-            if isinstance(value, str) and value and value not in self._literals:
-                self._literals.append(value)
-
-    def _scrub(self, text: str) -> str:
-        # 先按字面量（长的优先，避免短密钥是长密钥前缀时留尾巴），
-        # 再按敏感头字段名掩码——OK-ACCESS-SIGN 的值不是配置字面量，只能按名。
-        for literal in sorted(self._literals, key=len, reverse=True):
-            if literal in text:
-                text = text.replace(literal, "***")
-        return _OKX_SECRET_HEADER_PATTERN.sub(
-            lambda match: match.group(1) + match.group(2) + "***", text
-        )
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            text = record.getMessage()
-        except Exception:  # noqa: BLE001 - 掩码失败绝不能阻断日志与业务
-            return True
-        scrubbed = self._scrub(text)
-        if scrubbed != text:
-            record.msg = scrubbed
-            record.args = None
-        return True
-
-
-def _attach_secret_log_guard(client: Any, secrets: "Secrets") -> None:
-    """在 ccxt client 的 logger 上挂密钥掩码过滤器（见
-    :class:`_CcxtSecretLogScrubber` 的模块注释）。"""
-    logger = getattr(client, "logger", None)
-    if logger is None:  # pragma: no cover - ccxt 总是有 logger
-        return
-    scrubber = getattr(logger, "_gridbot_secret_scrubber", None)
-    if scrubber is None:
-        scrubber = _CcxtSecretLogScrubber()
-        logger.addFilter(scrubber)
-        logger._gridbot_secret_scrubber = scrubber  # type: ignore[attr-defined]
-    scrubber.add_literals(
-        [getattr(secrets, "api_key", None),
-         getattr(secrets, "secret", None),
-         getattr(secrets, "password", None)]
-    )
-
 
 def _strip_pos_side_from_set_leverage(client: Any) -> None:
-    """在传输层把 set-leverage 请求体里的 ``posSide`` 剥掉（P11-2）。
-
-    ccxt 4.5.93 的 ``set_leverage`` 在 ``mgnMode='isolated'`` 时**无条件**
-    注入 ``posSide='net'``（源码 ``okx.py``：``request['posSide'] = posSide``，
-    默认 'net'；传非法值只会 ``BadRequest``，参数无法抑制）。OKX 文档
-    （POST /api/v5/account/set-leverage）：
-
-    * ``posSide`` 为 Conditional："Only required when margin mode is isolated
-      in long/short mode for **FUTURES / SWAP**"，取值表里只有 ``long``/
-      ``short``——``net`` 甚至不在合法值里；
-    * MARGIN 的官方示例体 ``{"instId": "BTC-USDT", "lever": "5",
-      "mgnMode": "isolated"}`` 不带该字段。
-
-    MARGIN 请求多塞该字段可能被判 51000 参数错误，让启动阶段
-    ``prepare_margin`` 直接失败。本适配器只交易现货与现货杠杆
-    （SPOT/MARGIN），永远不会出现需要 ``posSide`` 的 FUTURES/SWAP 多空
-    场景，因此在本 client 的 ``privatePostAccountSetLeverage`` 上包一层，
-    把该字段从所有 set-leverage 请求体里剥掉——无论走 ccxt 的哪个入口，
-    实际发出的请求体都是文档形态。**若未来扩展到合约，必须移除此包装。**
-    """
+    """在传输层把 set-leverage 请求体里非 long/short 的 ``posSide`` 剥掉（P11-2）。"""
     original = getattr(client, "privatePostAccountSetLeverage", None)
     if original is None:  # pragma: no cover - ccxt 总是有该端点
         return
 
     async def without_pos_side(request):
-        # 剥掉非 long/short 的 posSide（ccxt 会为 isolated 注入 posSide='net'，
-        # OKX 文档规定 MARGIN 禁止带 posSide，而 SWAP/FUTURES 仅双向持仓逐仓需传 long/short）。
         cleaned = {
             key: value
             for key, value in request.items()
@@ -269,55 +123,7 @@ def _strip_pos_side_from_set_leverage(client: Any) -> None:
 
 
 class OkxAdapter(ExchangeAdapter):
-    """OKX 现货 / 杠杆现货适配器。
-
-    构造时要做的事（**不得联网**）：
-
-    1. 按 ``margin_mode`` 选 ``defaultType``：``SPOT`` -> ``"spot"``，
-       ``ISOLATED``/``CROSS`` -> ``"margin"``；
-    2. 若 ``ccxt.pro`` 可用则实例化 ``ccxt.pro.okx``（它是
-       ``ccxt.async_support.okx`` 的超集，WS 与 REST 共用同一实例），
-       否则退回 ``ccxt.async_support.okx`` 并把 ``supports_ws_flag`` 置假；
-    3. 传入 ``apiKey``/``secret``/``password``（来自 :class:`Secrets`）；
-    4. ``sandbox=True`` 时 ``set_sandbox_mode(True)``（只改 header，不换 URL）。
-
-    OKX 杠杆的几个硬约束：
-
-    * 现货杠杆下单必须带 ``tdMode``（``cash``/``isolated``/``cross``），否则
-      OKX 报 ``Parameter tdMode error``（ccxt 错误码表里 51000）。
-    * quick-margin 的借贷是**逐币种**记账：``instId`` 只用于定位交易对，
-      借 ``USDT`` 与借 ``BTC`` 是两笔独立负债。
-    * quick-margin 借还端点**仅适用于逐仓**（"Quick Margin type ... Only
-      applicable to Quick Margin Mode of isolated margin"）；cross 全仓的
-      手动借还是 ``POST /api/v5/account/spot-manual-borrow-repay``（请求体
-      只有 ``ccy``/``side``/``amt``，没有 ``instId``）。:meth:`margin_borrow`
-      / :meth:`margin_repay` 按配置的保证金模式分派，两种模式各走各的端点。
-
-    关于 post-only 回退
-    -------------------
-    OKX 的 post-only 被拒有**两种形态**，:meth:`create_order` 两条都要回退：
-
-    1. **下单即抛异常**（ccxt ``OrderImmediatelyFillable`` 一类）：
-       ``create_order`` 抛 :class:`GridOrderRejected` 并置
-       ``payload["reason"] == "post_only"``（这是 base.py 的契约，引擎据此按
-       ``order.fallback`` 决定后续）；
-    2. **受理后立即撤销，不抛异常**（OKX 的真实行为，文档原文 "If the order
-       would have executed on placement, it will be canceled instead"）：
-       REST 返回 ``sCode=0``（受理成功）但订单 ``state`` 已是 ``canceled``。
-       这条路径只能靠**返回值**识别——``post_only`` 请求返回零成交的
-       ``CANCELED`` 即为 maker 被拒。
-
-    两种形态下，只要配置里 ``order.fallback`` 不是 ``"none"``（默认
-    ``"limit"``），适配器都会**自己再试一次**普通限价单：网格的价值就在于
-    该价位成交，maker 被拒恰恰说明价格已穿越。两次都失败才上抛/返回失败。
-    ``exchange_cfg`` 若只是一个 ``ExchangeConfig``（没有 ``order`` 段），
-    回退默认启用——这与 ``OrderConfig.fallback`` 的默认值一致。
-
-    第二形态在**模拟盘是异步落地**的（受理瞬间 ``open``、≤0.2s 才变
-    ``canceled``），所以模拟盘路径在受理后加一次短复查
-    （:meth:`_confirm_post_only_canceled`）才判形态；实盘按文档同步撤销，
-    不做复查。
-    """
+    """OKX 现货 / 杠杆现货 / 合约适配器。"""
 
     id = "okx"
 
@@ -328,62 +134,79 @@ class OkxAdapter(ExchangeAdapter):
         self._symbol: str = resolve_default_symbol(exchange_cfg)
         self._leverage: int = resolve_leverage(exchange_cfg, 1)
         self._fallback: str = self._resolve_fallback(exchange_cfg)
-        self._is_contract: bool = is_contract_symbol(self._symbol)
-
-        if self._is_contract:
-            default_type = "swap"
+        raw_default_type = getattr(exchange_cfg, "default_type", None)
+        explicit_type = (
+            str(raw_default_type).strip().lower()
+            if isinstance(raw_default_type, str) and raw_default_type.strip()
+            else None
+        )
+        if explicit_type is not None:
+            resolved_type = explicit_type
+        elif is_contract_symbol(self._symbol):
+            resolved_type = "swap"
         elif self._margin_mode is MarginMode.SPOT:
-            default_type = "spot"
+            resolved_type = "spot"
         else:
-            default_type = "margin"
+            resolved_type = "margin"
+
+        self._default_type: str = resolved_type
+        self._is_contract: bool = (
+            resolved_type in ("future", "delivery", "swap")
+            or is_contract_symbol(self._symbol)
+        )
+        # P2-03: 废弃全局 OKX_ALLOW_POSITION_MODE_SWITCH，统一读取实例配置/AccountProfile
+        self._allow_position_mode_switch: bool = bool(
+            getattr(exchange_cfg, "allow_position_mode_switch", False)
+        )
+        self._strict_precision: bool = bool(
+            getattr(exchange_cfg, "strict_precision", True)
+        )
+        recv_window = int(getattr(exchange_cfg, "recv_window_ms", 5000) or 5000)
+        timeout_ms = int(getattr(exchange_cfg, "timeout_ms", 10000) or 10000)
 
         options: Dict[str, Any] = {
-            "defaultType": default_type,
-            # 与 ccxt 的默认值一致，显式写出便于排障。
-            "fetchBalance": default_type,
+            "defaultType": resolved_type,
+            "fetchBalance": resolved_type,
+            "adjustForTimeDifference": True,
+            "recvWindow": recv_window,
         }
         config: Dict[str, Any] = {
             "apiKey": secrets.api_key,
             "secret": secrets.secret,
             "enableRateLimit": True,
+            "timeout": timeout_ms,
             "options": options,
         }
         if secrets.password:
             config["password"] = secrets.password
 
-        self._ex = self._new_client(config)
-        # 需求 9：ccxt 的 DEBUG 请求日志会原样打印密钥头（OK-ACCESS-KEY/
-        # SIGN/PASSPHRASE），在任何请求发生前先挂好掩码过滤器。
+        self._ex, ws_supported = self._new_client(config)
+        # P2-03: 仅设置实例属性，禁止污染 OkxAdapter 类属性
+        self.supports_ws_flag = ws_supported
+        # P0-11: 确保 client.logger 也挂载统一脱敏过滤器
         _attach_secret_log_guard(self._ex, self._secrets)
-        # P11-2：ccxt set_leverage 会给 MARGIN 请求塞 posSide='net'，OKX 文档
-        # 规定不得发送——在传输层剥掉（本适配器只做现货杠杆，无需该字段）。
         _strip_pos_side_from_set_leverage(self._ex)
-        #: 本进程发出的订单快照（order_id -> OrderResult）。
-        #: 只用于"撤单响应缺字段"时补全返回值，不是权威状态——权威永远在交易所。
-        self._order_cache: Dict[str, OrderResult] = {}
+        # P1-01: 有界 LRU 订单缓存（上限 2000）
+        self._order_cache: BoundedOrderCache = BoundedOrderCache(maxsize=2000)
         if self.sandbox:
             self._ex.set_sandbox_mode(True)
 
     # -- 构造辅助 ---------------------------------------------------------- #
 
     @staticmethod
-    def _new_client(config: Dict[str, Any]) -> Any:
+    def _new_client(config: Dict[str, Any]) -> Tuple[Any, bool]:
         """优先 ``ccxt.pro.okx``（REST + WS 同一实例），不可用时退回 async。"""
         try:  # pragma: no cover - import 分支在正常环境走 pro
             import ccxt.pro as ccxtpro
 
-            client = ccxtpro.okx(config)
-            OkxAdapter.supports_ws_flag = True
-            return client
+            return ccxtpro.okx(config), True
         except Exception:  # noqa: BLE001 - pro 缺失/初始化失败都退回 REST
             import ccxt.async_support as ccxtasync
 
-            OkxAdapter.supports_ws_flag = False
-            return ccxtasync.okx(config)
+            return ccxtasync.okx(config), False
 
     @staticmethod
     def _resolve_fallback(exchange_cfg: Any) -> str:
-        """读取 ``order.fallback``；读不到就用 ``OrderConfig`` 的默认值 ``"limit"``。"""
         order = getattr(exchange_cfg, "order", None)
         raw = getattr(order, "fallback", None) if order is not None else None
         text = str(raw).strip().lower() if isinstance(raw, str) else "limit"
@@ -391,7 +214,6 @@ class OkxAdapter(ExchangeAdapter):
 
     @property
     def margin_mode(self) -> MarginMode:
-        """当前账户交易模式（构造时由 ``exchange_cfg`` 解析）。"""
         return self._margin_mode
 
     # -- 内部工具 ---------------------------------------------------------- #
@@ -400,6 +222,30 @@ class OkxAdapter(ExchangeAdapter):
               post_only: bool = False) -> GridExchangeError:
         return translate_error(exc, self.id, operation,
                                secrets=self._secrets, post_only=post_only)
+
+    async def _acquire_limit(self, *, is_order: bool = False, weight: int = 1) -> None:
+        """若挂载了 ``DualLayerRateLimiter``，在 REST 请求/下单前扣减令牌。"""
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is None:
+            return
+        egress_ip = str(getattr(self, "egress_ip", "default") or "default")
+        if is_order:
+            await limiter.acquire_order(
+                self.account_id,
+                self.id,
+                egress_ip=egress_ip,
+                weight=float(weight),
+            )
+        else:
+            await limiter.acquire_weight(
+                self.id,
+                egress_ip=egress_ip,
+                weight=float(weight),
+            )
+
+    def _report_rate_headers(self) -> None:
+        """OKX 响应头权重回馈钩子（当前 OKX 无 1M 权重头，保留与 Binance 一致契约）。"""
+        return None
 
     def _is_contract_market(self, symbol: Optional[str] = None) -> bool:
         target = symbol or self._symbol
@@ -412,7 +258,22 @@ class OkxAdapter(ExchangeAdapter):
                     return bool(market.get("contract") or market.get("swap") or market.get("future"))
             except Exception:  # noqa: BLE001
                 pass
+        if symbol is not None and "/" in symbol and ":" not in symbol:
+            return False
         return self._is_contract
+
+    def _is_inverse_market(self, symbol: Optional[str] = None) -> bool:
+        target = symbol or self._symbol
+        if target and is_inverse_contract_symbol(target):
+            return True
+        if self._markets_loaded and target:
+            try:
+                market = self._ex.market(target)
+                if isinstance(market, Mapping) and market.get("inverse"):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
 
     def _contract_balance_type(self, symbol: Optional[str] = None) -> str:
         target = symbol or self._symbol
@@ -437,18 +298,13 @@ class OkxAdapter(ExchangeAdapter):
         self._require_markets(operation)
         try:
             market = self._ex.market(symbol)
-        except Exception as exc:  # noqa: BLE001 - BadSymbol -> GridExchangeError
+        except Exception as exc:  # noqa: BLE001
             raise self._fail(operation, exc) from exc
         if not isinstance(market, Mapping):  # pragma: no cover - 防御性
             raise GridExchangeError(self.id, operation, f"未知交易对 {symbol!r}")
         return market
 
     def _market_id(self, symbol: Optional[str], operation: str) -> Tuple[str, str]:
-        """返回 ``(unified_symbol, instId)``。
-
-        OKX 的 quick-margin 端点必须要 ``instId``；``symbol`` 缺省时退回配置里
-        的 ``market.symbol``，两者都没有就报错——绝不猜一个交易对。
-        """
         unified = symbol or self._symbol
         if not unified:
             raise GridExchangeError(
@@ -464,15 +320,14 @@ class OkxAdapter(ExchangeAdapter):
         return str(unified), str(market_id)
 
     def _currency_precision(self, code: str, amount: Decimal) -> str:
-        """按币种精度格式化借贷金额；拿不到精度时用原始 ``str(amount)``。"""
         try:
             return str(self._ex.currency_to_precision(code, amount))
-        except Exception:  # noqa: BLE001 - 精度未知时退回原值（Decimal 字符串）
+        except Exception:  # noqa: BLE001
             return str(amount)
 
     def _cache_order(self, order: OrderResult) -> OrderResult:
         if order.id:
-            self._order_cache[str(order.id)] = order
+            self._order_cache.put(str(order.id), order)
         return order
 
     def _order_from_payload(self, payload: Mapping[str, Any], *,
@@ -499,40 +354,48 @@ class OkxAdapter(ExchangeAdapter):
     # -- 生命周期 ---------------------------------------------------------- #
 
     async def load_markets(self) -> None:
-        """加载市场元数据（唯一允许联网的初始化步骤），幂等。"""
         if self._markets_loaded:
             return
+        await self._acquire_limit()
         try:
             await self._ex.load_markets()
         except Exception as exc:  # noqa: BLE001
             raise self._fail("load_markets", exc) from exc
+        finally:
+            self._report_rate_headers()
+        load_td = getattr(self._ex, "load_time_difference", None)
+        if callable(load_td):
+            try:
+                res = load_td()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                _LOG.debug("okx.load_time_difference 失败（忽略）: %s", exc)
         self._markets_loaded = True
         self._precision_cache.clear()
 
     async def close(self) -> None:
-        """关闭底层连接；幂等，且异常不阻止其它清理。"""
+        """关闭底层连接；幂等、不抛异常并清空缓存（P1-04 / base.py:190 契约）。"""
         client = self._ex
-        if client is None:
-            return
         try:
-            await client.close()
-        except Exception as exc:  # noqa: BLE001 - 关闭失败不应掩盖主流程异常
-            raise self._fail("close", exc) from exc
+            if client is not None and hasattr(client, "close"):
+                await client.close()
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("okx.close 清理异常（已吞并）: %s", exc)
         finally:
             self._markets_loaded = False
+            self._order_cache.clear()
+            self._precision_cache.clear()
 
     # -- 元数据 ------------------------------------------------------------ #
 
-    async def market_precision(self, symbol: str) -> MarketPrecision:
-        """返回归一化精度。
-
-        * ``precision['amount'/'price']`` 在 ``precisionMode == TICK_SIZE`` 下
-          就是 step / tick（实测 OKX BTC/USDT 为 ``1e-08`` / ``0.1``）；
-        * ``limits.cost.min`` 实测为 ``None``：**保持 ``None``**，不编造数值；
-        * ``limits.amount.min``（OKX 的 ``minSz``，实测 BTC/USDT 为 ``0.00002``）
-          填进 ``min_amount``，让策略层建格时就能拦住"数量低于最小下单量"的格，
-          而不是等下单被交易所拒绝。:meth:`min_order_amount` 仍保留，读同一个字段。
-        """
+    async def market_precision(
+        self,
+        symbol: str,
+        *,
+        strict_precision: Optional[bool] = None,
+    ) -> MarketPrecision:
+        """返回归一化精度；默认 fail-closed 拒绝缺失步长（P2-01）。"""
         if not self._markets_loaded:
             self._require_markets("market_precision")
         cached = self._precision_cache.get(symbol)
@@ -546,9 +409,27 @@ class OkxAdapter(ExchangeAdapter):
                 "step/tick；拒绝用猜测的精度下单",
                 payload={"precisionMode": getattr(self._ex, "precisionMode", None)},
             )
+        strict = self._strict_precision if strict_precision is None else bool(strict_precision)
         precision = market.get("precision") or {}
-        amount_step = decimal_str(precision.get("amount")) or _DEFAULT_AMOUNT_STEP
-        price_tick = decimal_str(precision.get("price")) or _DEFAULT_PRICE_TICK
+        amount_step = decimal_str(precision.get("amount"))
+        price_tick = decimal_str(precision.get("price"))
+        if amount_step is None or amount_step <= ZERO:
+            if strict:
+                raise GridExchangeError(
+                    self.id, "market_precision",
+                    f"交易对 {symbol!r} 缺失合法 amount_step（fail-closed）",
+                    payload={"symbol": symbol, "precision": dict(precision)},
+                )
+            amount_step = _DEFAULT_AMOUNT_STEP
+        if price_tick is None or price_tick <= ZERO:
+            if strict:
+                raise GridExchangeError(
+                    self.id, "market_precision",
+                    f"交易对 {symbol!r} 缺失合法 price_tick（fail-closed）",
+                    payload={"symbol": symbol, "precision": dict(precision)},
+                )
+            price_tick = _DEFAULT_PRICE_TICK
+
         limits = market.get("limits") or {}
         cost_limit = (limits.get("cost") or {}).get("min")
         min_notional = decimal_str(cost_limit)
@@ -565,7 +446,6 @@ class OkxAdapter(ExchangeAdapter):
         return result
 
     def min_order_amount(self, symbol: str) -> Optional[Decimal]:
-        """``limits.amount.min``（OKX 的 ``minSz``）；拿不到返回 ``None``。"""
         market = self._market(symbol, "min_order_amount")
         limits = market.get("limits") or {}
         return decimal_str((limits.get("amount") or {}).get("min"))
@@ -585,21 +465,18 @@ class OkxAdapter(ExchangeAdapter):
 
     async def fetch_ticker(self, symbol: str) -> Ticker:
         self._require_markets("fetch_ticker")
+        await self._acquire_limit()
         try:
             data = await self._ex.fetch_ticker(symbol)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_ticker", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(data, Mapping):
             raise GridExchangeError(self.id, "fetch_ticker", f"{symbol} 行情响应不是对象")
         return self._ticker_from_ccxt(data, symbol)
 
     async def fetch_balance(self, currency: Optional[str] = None) -> Dict[str, Balance]:
-        """返回 ``{currency: Balance}``，``debt`` 从原始 ``info`` 的
-        ``liab``/``crossLiab``/``isoLiab`` 累加（ccxt 解析结果不含 debt）。
-
-        * 杠杆模式用 ``params={'type': 'margin'}``；
-        * 现货模式用 ``params={'type': 'trading'}``。
-        """
         self._require_markets("fetch_balance")
         if self._is_contract_market(self._symbol):
             params = {"type": self._contract_balance_type(self._symbol)}
@@ -607,10 +484,13 @@ class OkxAdapter(ExchangeAdapter):
             params = {"type": "margin"}
         else:
             params = {"type": "trading"}
+        await self._acquire_limit()
         try:
             raw = await self._ex.fetch_balance(params)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_balance", exc) from exc
+        finally:
+            self._report_rate_headers()
         return self._balances_from_ccxt(raw, currency)
 
     @staticmethod
@@ -628,8 +508,6 @@ class OkxAdapter(ExchangeAdapter):
             ccy = str(entry.get("ccy") or "").strip().upper()
             if not ccy:
                 continue
-            # liab（全仓）与 isoLiab（逐仓）都以币种计量，可以相加；
-            # crossLiab 是 USD 计价，混入会重复计债且单位不同（见 _debt_of）。
             cross = decimal_str(entry.get("liab"))
             isolated = decimal_str(entry.get("isoLiab"))
             if cross is not None or isolated is not None:
@@ -661,16 +539,12 @@ class OkxAdapter(ExchangeAdapter):
 
     # -- 订单 -------------------------------------------------------------- #
 
-    def _order_params(self, req: OrderRequest, *, post_only: bool) -> Dict[str, Any]:
-        """把 :class:`OrderRequest` 翻译成 OKX 的订单参数。
+    def _effective_fallback(self, req: OrderRequest) -> str:
+        return req.fallback if req.fallback in ("limit", "none") else self._fallback
 
-        * ``tdMode``：现货 ``cash``；杠杆 ``isolated``/``cross``（**必须带**）；
-        * ``ordType='post_only'`` 覆盖 ccxt 的默认分支（实测最终请求体里就是
-          ``ordType: post_only``）；回退时**不写** ``ordType``，让 ccxt 用普通
-          ``limit``；
-        * ``clOrdId`` 由 ccxt 从 ``clientOrderId`` 映射。
-        """
-        if self._is_contract_market(req.symbol):
+    def _order_params(self, req: OrderRequest, *, post_only: bool) -> Dict[str, Any]:
+        is_contract = self._is_contract_market(req.symbol)
+        if is_contract:
             if not self._margin_mode.is_margin:
                 raise GridOrderRejected(
                     self.id, "create_order",
@@ -691,14 +565,23 @@ class OkxAdapter(ExchangeAdapter):
         params: Dict[str, Any] = {"tdMode": td_mode}
         if post_only:
             params["ordType"] = "post_only"
+        elif req.time_in_force:
+            # P1-04: 尊重 req.time_in_force（IOC / FOK / GTX 映射为 OKX ordType）
+            tif = req.time_in_force.upper()
+            if tif == "IOC":
+                params["ordType"] = "ioc"
+            elif tif == "FOK":
+                params["ordType"] = "fok"
+            elif tif == "GTX":
+                params["ordType"] = "post_only"
         if req.client_id:
             params["clientOrderId"] = req.client_id
-        if req.reduce_only:
+        # P0-09: 仅合约市场传递 reduceOnly
+        if req.reduce_only and is_contract:
             params["reduceOnly"] = True
         return params
 
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
-        """实际下一单（内部方法；post-only 由调用方决定）。"""
         precision = await self.market_precision(req.symbol)
         price, qty = quantize_order(req.price, req.qty, precision)
 
@@ -710,22 +593,32 @@ class OkxAdapter(ExchangeAdapter):
                 payload={"qty": str(qty), "min_amount": str(min_amount),
                          "symbol": req.symbol},
             )
-        if precision.min_notional is not None and price * qty < precision.min_notional:
+        # P0-04: 统一使用 calc_notional_quote（纳入 contract_size 与 is_inverse）
+        notional = calc_notional_quote(
+            price,
+            qty,
+            contract_size=precision.contract_size,
+            is_inverse=self._is_inverse_market(req.symbol),
+        )
+        if not req.reduce_only and precision.min_notional is not None and notional < precision.min_notional:
             raise GridOrderRejected(
                 self.id, "create_order",
-                f"名义金额 {price * qty} 小于最小名义金额 {precision.min_notional}",
-                payload={"notional": str(price * qty),
+                f"名义金额 {notional} 小于最小名义金额 {precision.min_notional}",
+                payload={"notional": str(notional),
                          "min_notional": str(precision.min_notional),
                          "symbol": req.symbol},
             )
 
         params = self._order_params(req, post_only=post_only)
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 req.symbol, "limit", str(req.side), str(qty), str(price), params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_order", exc, post_only=post_only) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id, "create_order", f"下单响应不是对象: {type(payload).__name__}",
@@ -740,39 +633,27 @@ class OkxAdapter(ExchangeAdapter):
         )
         return self._cache_order(result)
 
+    @staticmethod
+    def _fallback_request(req: OrderRequest) -> OrderRequest:
+        """构造 Post-Only 回退普通限价单请求，派生不重复的新 ``client_id``（P0-06，防撞 51016）。"""
+        new_cid = derive_fallback_client_id(req.client_id)
+        return replace(req, post_only=False, client_id=new_cid)
+
     async def create_order(self, req: OrderRequest) -> OrderResult:
-        """下 limit 单（网格唯一使用的订单类型）。
-
-        流程：量化 → 最小下单量/最小名义金额校验 → 带 ``tdMode``/``post_only``
-        下单 → 解析。post-only 被拒有**两种形态**，都要按 ``order.fallback``
-        回退一次普通限价（见类文档）：
-
-        * **下单即抛异常**：抛 :class:`GridOrderRejected`
-          （``payload["reason"] == "post_only"``），供引擎按 ``order.fallback``
-          决策；适配器先重试一次普通限价，重试成功则返回该结果；
-        * **受理后立即撤销（不抛异常）**：OKX 对"挂单即会成交"的 post-only
-          订单是 ``sCode=0`` 受理、随即撤销，订单 ``state`` 已是 ``canceled``
-          （见 :meth:`_is_post_only_placed_then_canceled`）——同样回退一次
-          普通限价。
-
-        第二形态在**模拟盘是异步落地**的（实测 2026-11-22：受理瞬间查回
-        ``state=live``，≤0.2s 才变 ``canceled``），所以受理后还要做一次短复查
-        （:meth:`_confirm_post_only_canceled`），否则"回退普通限价"这一步会
-        被漏掉、该格变成挂着一张注定被撤的 post-only 单。
-        """
         if not isinstance(req, OrderRequest):  # pragma: no cover - 防御性
             raise TypeError(f"create_order 需要 OrderRequest，收到 {type(req).__name__}")
+        effective_fallback = self._effective_fallback(req)
         try:
             result = await self._place(req, post_only=bool(req.post_only))
         except GridOrderRejected as exc:
             if not (req.post_only and is_post_only_rejection(exc)):
                 raise
-            if self._fallback == "none":
+            if effective_fallback == "none":
                 raise
-            return await self._place(req, post_only=False)
+            return await self._place(self._fallback_request(req), post_only=False)
         result = await self._confirm_post_only_canceled(req, result)
         if self._is_post_only_placed_then_canceled(req, result):
-            return await self._place(req, post_only=False)
+            return await self._place(self._fallback_request(req), post_only=False)
         return result
 
     async def create_stop_market_order(
@@ -786,7 +667,7 @@ class OkxAdapter(ExchangeAdapter):
         margin: bool = False,
         client_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交 OKX 原生 Stop-Market 条件止损单（ccxt unified ``triggerPrice`` -> algoOrder）。"""
+        """提交 OKX 原生 Stop-Market 条件止损单；仅合约市场传递 ``reduceOnly``（P0-09）。"""
         precision = await self.market_precision(symbol)
         q_stop, q_qty = quantize_order(stop_price, qty, precision)
         if q_stop <= ZERO:
@@ -804,7 +685,8 @@ class OkxAdapter(ExchangeAdapter):
                 f"数量 {q_qty} 小于交易所最小下单量 {min_amount}",
                 payload={"qty": str(q_qty), "min_amount": str(min_amount), "symbol": symbol},
             )
-        if self._is_contract_market(symbol):
+        is_contract = self._is_contract_market(symbol)
+        if is_contract:
             if not self._margin_mode.is_margin:
                 raise GridOrderRejected(
                     self.id,
@@ -828,16 +710,19 @@ class OkxAdapter(ExchangeAdapter):
             "tdMode": td_mode,
             "triggerPrice": str(q_stop),
         }
-        if reduce_only:
+        if reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:
             params["clientOrderId"] = client_id
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), str(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_market_order", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id,
@@ -866,7 +751,7 @@ class OkxAdapter(ExchangeAdapter):
         margin: bool = False,
         client_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交 OKX 原生 Stop-Limit 条件止损限价单（ccxt unified ``limit`` + ``triggerPrice`` -> algoOrder）。"""
+        """提交 OKX 原生 Stop-Limit 条件止损限价单；仅合约市场传递 ``reduceOnly``（P0-09）。"""
         precision = await self.market_precision(symbol)
         q_price, q_qty = quantize_order(price, qty, precision)
         q_stop, _ = quantize_order(stop_price, qty, precision)
@@ -892,7 +777,8 @@ class OkxAdapter(ExchangeAdapter):
                 f"数量 {q_qty} 小于交易所最小下单量 {min_amount}",
                 payload={"qty": str(q_qty), "min_amount": str(min_amount), "symbol": symbol},
             )
-        if self._is_contract_market(symbol):
+        is_contract = self._is_contract_market(symbol)
+        if is_contract:
             if not self._margin_mode.is_margin:
                 raise GridOrderRejected(
                     self.id,
@@ -916,16 +802,19 @@ class OkxAdapter(ExchangeAdapter):
             "tdMode": td_mode,
             "triggerPrice": str(q_stop),
         }
-        if reduce_only:
+        if reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:
             params["clientOrderId"] = client_id
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, "limit", str(side), str(q_qty), str(q_price), params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_limit_order", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id,
@@ -944,25 +833,8 @@ class OkxAdapter(ExchangeAdapter):
 
     async def _confirm_post_only_canceled(self, req: OrderRequest,
                                           result: OrderResult) -> OrderResult:
-        """受理后**短复查**一次，把"受理成功但异步撤销"的 post-only 认出来。
-
-        OKX 文档语义是"受理即撤"，但**模拟盘**实测撤销要等到受理后 ≤0.2s 才
-        落地（时间线 ``open@0s → canceled@0.2s``，见 ``docs/OKX_SANDBOX_NOTES.md``）。
-        因此只在 ``sandbox`` 下复查：实盘按文档是同步返回 ``canceled``（本项目的
-        实盘链路从不由 agent 验证，见 AGENTS.md 禁令），在实盘路径上给每张正常
-        挂单都多加一次查询没有证据支撑，纯粹是延迟与限频开销。
-
-        只在下述条件下复查（避免给每张 post-only 单都加一次查询）：
-
-        * 请求带 ``post_only`` 且 ``order.fallback != "none"``——否则复查也没有
-          后续动作；
-        * 受理结果是"看着还活着"（``OPEN``/``UNKNOWN`` 且零成交）。
-
-        复查失败（网络/限频）**不改变返回值**：宁可把这张单按"已受理"交给
-        引擎的对账循环，也不要在下单路径上因为一次查询失败而抛错——那会让
-        引擎以为订单没落地，可能重复下单。
-        """
-        if not self.sandbox or not req.post_only or self._fallback == "none" or not result.id:
+        effective_fallback = self._effective_fallback(req)
+        if not self.sandbox or not req.post_only or effective_fallback == "none" or not result.id:
             return result
         if result.status not in (OrderStatus.OPEN, OrderStatus.UNKNOWN):
             return result
@@ -970,14 +842,10 @@ class OkxAdapter(ExchangeAdapter):
             return result
         latest = result
         for _ in range(_POST_ONLY_RECHECK_ATTEMPTS):
-            # 模拟盘实测撤销要等 ≤0.2s 才落地，受理瞬间查只会看到 live，
-            # 因此先等再查（正常挂单的代价是 2 次查询 + 约 0.24s）。
             await asyncio.sleep(_POST_ONLY_RECHECK_DELAY)
             try:
                 latest = await self.fetch_order(str(result.id), req.symbol)
-            except Exception as exc:  # noqa: BLE001 —— 复查是增强，任何失败都退回原结果
-                # 复查是增强而非必需：对账能覆盖，下单路径不该因它失败。
-                # 只记 debug：这是预期内的降级（限频/网络/解析），不是业务错误。
+            except Exception as exc:  # noqa: BLE001
                 _LOG.debug("post-only 复查失败（交给对账兜底）: %s", exc)
                 return latest
             if latest.filled > ZERO:
@@ -988,25 +856,9 @@ class OkxAdapter(ExchangeAdapter):
 
     def _is_post_only_placed_then_canceled(self, req: OrderRequest,
                                            result: OrderResult) -> bool:
-        """识别 OKX post-only 被拒的**第二形态**：受理成功但立即被撤销。
-
-        OKX 文档（POST /trade/order，``ordType=post_only``）："Post-only order,
-        which the order can only provide liquidity to the market and be a maker.
-        If the order would have executed on placement, it will be canceled
-        instead."——REST 返回 ``sCode=0``（受理成功）、订单 ``state`` 已是
-        ``canceled``，**不抛任何异常**，只能靠返回值识别。
-
-        识别条件（全部满足才回退）：
-
-        * 请求带 post_only（普通限价被撤不是 maker 被拒，不回退）；
-        * ``order.fallback`` 不是 ``"none"``；
-        * 返回状态是 ``CANCELED`` 且**零成交**——刚挂出的 post-only 不可能有
-          成交；万一交易所回带了成交量，重发会造成双倍仓位，宁可原样返回
-          交给对账。
-        """
         return (
             req.post_only
-            and self._fallback != "none"
+            and self._effective_fallback(req) != "none"
             and result.status is OrderStatus.CANCELED
             and result.filled <= ZERO
         )
@@ -1018,13 +870,10 @@ class OkxAdapter(ExchangeAdapter):
         qty: Decimal,
         *,
         reduce_only: bool = True,
+        margin: Optional[bool] = None,
         client_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交市价单（执行层紧急平仓契约）。
-
-        ``AdapterBackend.close_position_market`` 直接调用本方法；缺失时紧急平仓会
-        抛 :class:`GridNotSupported`，留下裸仓。
-        """
+        """提交市价单；支持现货杠杆 ``tdMode``（P0-09），仅合约市场传 ``reduceOnly``。"""
         precision = await self.market_precision(symbol)
         q_qty = floor_to_step(qty, precision.amount_step)
         if q_qty <= ZERO:
@@ -1042,7 +891,8 @@ class OkxAdapter(ExchangeAdapter):
                 f"数量 {q_qty} 小于交易所最小下单量 {min_amount}",
                 payload={"qty": str(q_qty), "min_amount": str(min_amount), "symbol": symbol},
             )
-        if self._is_contract_market(symbol):
+        is_contract = self._is_contract_market(symbol)
+        if is_contract:
             if not self._margin_mode.is_margin:
                 raise GridOrderRejected(
                     self.id,
@@ -1052,20 +902,32 @@ class OkxAdapter(ExchangeAdapter):
                 )
             td_mode = str(self._margin_mode)
         else:
-            td_mode = "cash"
+            use_margin = self._margin_mode.is_margin if margin is None else bool(margin)
+            if use_margin:
+                if not self._margin_mode.is_margin:
+                    raise GridOrderRejected(
+                        self.id,
+                        "create_market_order",
+                        "请求要求杠杆下单（margin=True），但适配器配置的是 spot 模式",
+                        payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
+                    )
+                td_mode = str(self._margin_mode)
+            else:
+                td_mode = "cash"
         params: Dict[str, Any] = {"tdMode": td_mode}
-        if reduce_only and self._is_contract_market(symbol):
-            # 现货（tdMode=cash）不接受 reduceOnly，ccxt 会把它原样发给 OKX
-            # 并被判定为 51000 参数错误，导致现货紧急平仓必失败。
+        if reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:
             params["clientOrderId"] = client_id
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), str(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_market_order", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id,
@@ -1082,19 +944,16 @@ class OkxAdapter(ExchangeAdapter):
         return self._cache_order(result)
 
     async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
-        """撤单；订单已不存在时**幂等成功**。
+        """撤单（P0-05）。
 
-        OKX 的撤单响应只有 ``ordId``/``clOrdId``/``sCode``/``sMsg``（实测），
-        没有 ``side``/``price``/``amount``。因此返回值的补全顺序是：
-
-        1. 本进程的订单缓存（:attr:`_order_cache`）；
-        2. 再查一次 ``fetch_order``（撤单后短时间仍可查）；
-        3. 都没有时，``side`` 只能填 ``BUY`` 占位、数量填 0——这是唯一
-           "交易所与本地都没有信息"的路径，``payload`` 里会标明
-           ``synthesized=True``；对账路径（reconcile）不使用返回值字段。
+        * 正常返回优先解析交易所最新快照，不用旧缓存覆盖真实成交/终态；
+        * 遇 ``OrderNotFound`` 必须先调 ``fetch_order`` 核实终态再决定返回；
+        * ``_cancelled_from`` 完整保留 ``stop_price`` 等字段。
         """
         self._require_markets("cancel_order")
         not_found = False
+        payload: Any = {}
+        await self._acquire_limit()
         try:
             payload = await self._ex.cancel_order(order_id, symbol)
         except Exception as exc:  # noqa: BLE001
@@ -1104,9 +963,10 @@ class OkxAdapter(ExchangeAdapter):
                 payload = {}
             else:
                 raise translated from exc
+        finally:
+            self._report_rate_headers()
         if not_found:
-            # 条件单（algoOrder）不在普通订单簿里，必须带 trigger=True 才撤得到。
-            # 现货同样支持条件单，不按市场类型区分。
+            await self._acquire_limit()
             try:
                 payload = await self._ex.cancel_order(order_id, symbol, {"trigger": True})
                 not_found = False
@@ -1114,36 +974,53 @@ class OkxAdapter(ExchangeAdapter):
                 trigger_translated = self._fail("cancel_order", trigger_exc)
                 if not self._is_order_not_found(trigger_exc, trigger_translated):
                     raise trigger_translated from trigger_exc
+            finally:
+                self._report_rate_headers()
+
         cached = self._order_cache.get(str(order_id))
         if not_found:
+            # P0-05: 遇 OrderNotFound 必须先查 fetch_order 核实真实终态（防止撤单前全成被改写为 CANCELED(filled=0)）
+            snapshot = await self._fetch_order_quiet(order_id, symbol)
+            if snapshot is not None:
+                return self._cache_order(snapshot)
             if cached is not None:
+                if cached.is_terminal:
+                    return cached
                 return self._cancelled_from(cached, order_id=cached.id or order_id)
-            return self._synthesized_cancelled(order_id)
+            return self._synthesized_cancelled(order_id, symbol=symbol)
 
         if isinstance(payload, Mapping):
-            # 撤单响应只有 ordId/clOrdId/sCode/sMsg：side/price/amount 全都缺。
-            # 有缓存快照时优先用它的字段补全（缓存里的 side 一定是真的）。
-            if cached is not None:
-                return self._cancelled_from(cached, order_id=cached.id or order_id)
-            candidate = self._order_from_payload(
-                payload,
-                operation="cancel_order",
-                fallback_symbol=symbol,
-                fallback_side=Side.BUY,
-                fallback_amount=ZERO,
-            )
-            if candidate.amount > ZERO or candidate.price is not None:
-                return self._cache_order(candidate)
-        if cached is not None:
-            return self._cancelled_from(cached, order_id=cached.id or order_id)
+            candidate: Optional[OrderResult] = None
+            try:
+                candidate = self._order_from_payload(
+                    payload,
+                    operation="cancel_order",
+                    fallback_symbol=symbol,
+                    fallback_side=(cached.side if cached else None),
+                    fallback_price=(cached.price if cached else None),
+                    fallback_amount=(cached.amount if cached else None),
+                )
+            except GridExchangeError:
+                candidate = None
+            # 若交易所直接给出了权威终态（如 CLOSED 或带真实 filled 的 CANCELED），原样返回
+            if candidate is not None and candidate.status is not OrderStatus.UNKNOWN:
+                if candidate.is_terminal or candidate.filled > ZERO:
+                    return self._cache_order(candidate)
+        # OKX 撤单响应常仅含 ordId/clOrdId/sCode，查一次最新快照核实真实终态与成交量
         snapshot = await self._fetch_order_quiet(order_id, symbol)
         if snapshot is not None:
-            return self._cancelled_from(snapshot, order_id=snapshot.id or order_id)
-        return self._synthesized_cancelled(order_id)
+            if snapshot.is_terminal:
+                return self._cache_order(snapshot)
+            return self._cache_order(
+                self._cancelled_from(snapshot, order_id=snapshot.id or order_id)
+            )
+        if cached is not None:
+            return cached if cached.is_terminal else self._cancelled_from(cached, order_id=cached.id or order_id)
+        return self._synthesized_cancelled(order_id, symbol=symbol)
 
     @staticmethod
     def _cancelled_from(order: OrderResult, *, order_id: Optional[str]) -> OrderResult:
-        """把订单快照改写为 ``CANCELED``（字段全部沿用快照，不合成）。"""
+        """把订单快照改写为 ``CANCELED``（P0-05：补全 ``stop_price`` 与全部扩展字段拷贝）。"""
         return OrderResult(
             id=order_id if order_id is not None else order.id,
             client_id=order.client_id,
@@ -1154,18 +1031,19 @@ class OkxAdapter(ExchangeAdapter):
             filled=order.filled,
             remaining=order.remaining,
             avg_price=order.avg_price,
+            stop_price=order.stop_price,
             fee_cost=order.fee_cost,
             fee_currency=order.fee_currency,
             timestamp=order.timestamp,
+            symbol=order.symbol,
+            order_type=order.order_type,
+            time_in_force=order.time_in_force,
+            reduce_only=order.reduce_only,
+            raw=dict(order.raw),
         )
 
     @staticmethod
-    def _synthesized_cancelled(order_id: str) -> OrderResult:
-        """交易所已无此单、本地也无快照时的最小返回（见 :meth:`cancel_order`）。
-
-        ``side``/``price``/``amount`` 交易所与本地都没有，这里填占位值并把
-        ``status`` 置 ``CANCELED``（撤单幂等要求），**不声称**订单方向或数量。
-        """
+    def _synthesized_cancelled(order_id: str, *, symbol: Optional[str] = None) -> OrderResult:
         return OrderResult(
             id=str(order_id),
             client_id=None,
@@ -1176,24 +1054,26 @@ class OkxAdapter(ExchangeAdapter):
             filled=ZERO,
             remaining=ZERO,
             timestamp=None,
+            symbol=symbol,
+            raw={"synthesized": True, "not_found": True},
         )
 
     async def _fetch_order_quiet(self, order_id: str, symbol: str) -> Optional[OrderResult]:
-        """``fetch_order`` 但把"查不到"吞成 ``None``（供撤单补全用）。"""
         try:
             return await self.fetch_order(order_id, symbol)
-        except GridExchangeError:
+        except GridOrderNotFoundError:
             return None
 
     @staticmethod
     def _is_order_not_found(exc: BaseException, translated: GridExchangeError) -> bool:
-        """判定"订单不存在"：ccxt 便捷类 + OKX 文本错误码双保险。"""
+        if isinstance(translated, GridOrderNotFoundError):
+            return True
         try:
             import ccxt
 
             if isinstance(exc, ccxt.OrderNotFound):
                 return True
-        except Exception:  # pragma: no cover - ccxt 必然可导入
+        except Exception:  # pragma: no cover
             pass
         text = f"{translated.payload.get('detail', '')} {translated.message}".lower()
         return any(code in text for code in _ORDER_NOT_FOUND_CODES) or (
@@ -1201,80 +1081,133 @@ class OkxAdapter(ExchangeAdapter):
         )
 
     async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
-        """单笔查询；订单不存在抛 :class:`GridExchangeError`（区别于撤单）。
-
-        条件单（algoOrder）不在普通订单簿里，查询必须带 ``trigger=True``。
-        仅在普通查询判定为「订单不存在」时才回退 algo 查询：
-
-        * 限频/网络错误回退没有意义，反而让请求量翻倍形成正反馈；
-        * 回退失败时抛**原始**错误，保留真实判因（见 ``__cause__``）。
-        """
         self._require_markets("fetch_order")
+        await self._acquire_limit()
         try:
             payload = await self._ex.fetch_order(order_id, symbol)
         except Exception as exc:  # noqa: BLE001
+            self._report_rate_headers()
             translated = self._fail("fetch_order", exc)
             if not self._is_order_not_found(exc, translated):
                 raise translated from exc
+            await self._acquire_limit()
             try:
                 payload = await self._ex.fetch_order(order_id, symbol, {"trigger": True})
             except Exception as trigger_exc:  # noqa: BLE001
+                trigger_translated = self._fail("fetch_order", trigger_exc)
+                if not self._is_order_not_found(trigger_exc, trigger_translated):
+                    raise trigger_translated from trigger_exc
                 raise translated from trigger_exc
+            finally:
+                self._report_rate_headers()
+        else:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(self.id, "fetch_order", "订单查询响应不是对象")
         result = self._order_from_payload(payload, operation="fetch_order",
                                           fallback_symbol=symbol)
         return self._cache_order(result)
 
-    async def fetch_open_orders(self, symbol: str) -> List[OrderResult]:
-        """当前活动挂单（对账三方之一），必须含 ``client_id``。
+    async def fetch_order_by_client_id(
+        self,
+        client_id: str,
+        symbol: str,
+    ) -> Optional[OrderResult]:
+        """按 ``clOrdId`` / ``algoClOrdId`` 反查普通单与条件单（P0-06）；不存在返回 ``None``。"""
+        self._require_markets("fetch_order_by_client_id")
+        cid = str(client_id or "").strip()
+        if not cid:
+            return None
+        await self._acquire_limit()
+        try:
+            payload = await self._ex.fetch_order(
+                None, symbol, {"clientOrderId": cid, "clOrdId": cid}
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._report_rate_headers()
+            translated = self._fail("fetch_order_by_client_id", exc)
+            if not self._is_order_not_found(exc, translated):
+                raise translated from exc
+            await self._acquire_limit()
+            try:
+                payload = await self._ex.fetch_order(
+                    None, symbol, {"trigger": True, "algoClOrdId": cid, "clientOrderId": cid}
+                )
+            except Exception as trigger_exc:  # noqa: BLE001
+                trigger_translated = self._fail("fetch_order_by_client_id", trigger_exc)
+                if self._is_order_not_found(trigger_exc, trigger_translated):
+                    return None
+                raise trigger_translated from trigger_exc
+            finally:
+                self._report_rate_headers()
+        else:
+            self._report_rate_headers()
+        if not isinstance(payload, Mapping):
+            raise GridExchangeError(self.id, "fetch_order_by_client_id", "订单查询响应不是对象")
+        result = self._order_from_payload(payload, operation="fetch_order_by_client_id",
+                                          fallback_symbol=symbol)
+        return self._cache_order(result)
 
-        额外合并 ``trigger=True`` 的条件单列表，否则原生止损单在对账里会被
-        误判为"交易所上已不存在"。现货同样支持条件单，因此**不按市场类型区分**。
-        """
+    async def fetch_open_orders(self, symbol: str) -> List[OrderResult]:
         self._require_markets("fetch_open_orders")
+        await self._acquire_limit()
         try:
             payload = await self._ex.fetch_open_orders(symbol)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_open_orders", exc) from exc
+        finally:
+            self._report_rate_headers()
         if payload is None:
             payload = []
         if not isinstance(payload, (list, tuple)):
             raise GridExchangeError(self.id, "fetch_open_orders", "挂单列表响应不是数组")
         entries: List[Any] = list(payload)
+        await self._acquire_limit()
         try:
             algo_payload = await self._ex.fetch_open_orders(symbol, None, None, {"trigger": True})
-            if isinstance(algo_payload, (list, tuple)):
-                entries.extend(algo_payload)
-        except Exception as exc:  # noqa: BLE001 - algo 列表失败不应掩盖普通挂单
-            _LOG.warning("okx.fetch_open_orders algo 回退失败: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.error("okx.fetch_open_orders 查询 Algo 条件单失败: %s", exc)
+            raise self._fail("fetch_open_orders", exc) from exc
+        finally:
+            self._report_rate_headers()
+        if isinstance(algo_payload, (list, tuple)):
+            entries.extend(algo_payload)
         results: List[OrderResult] = []
+        seen_ids: set[str] = set()
         for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
             order = self._order_from_payload(entry, operation="fetch_open_orders",
                                              fallback_symbol=symbol)
             if order.client_id is None:
-                # algo 单的客户端 ID 在 info.algoClOrdId，ccxt parse_order 只读 clOrdId。
                 info = entry.get("info") if isinstance(entry.get("info"), Mapping) else None
                 algo_cid = (info or {}).get("algoClOrdId")
                 if algo_cid:
                     order.client_id = str(algo_cid)
+            # P1-04: 按 order.id 去重
+            if order.id and order.id in seen_ids:
+                continue
+            if order.id:
+                seen_ids.add(order.id)
             results.append(self._cache_order(order))
         return results
 
-    async def fetch_my_trades(self, symbol: str,
-                              since: Optional[int] = None) -> List[Fill]:
-        """成交流水（``since`` 毫秒）。``trade_id`` 必须唯一稳定。
-
-        OKX 的 ``/trade/fills`` 只保留近 3 天，带 ``since`` 时 ccxt 会切到
-        ``/trade/fills-history``（实测请求体含 ``instType=SPOT``），这里沿用。
-        """
+    async def fetch_my_trades(
+        self,
+        symbol: str,
+        since: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> List[Fill]:
         self._require_markets("fetch_my_trades")
+        await self._acquire_limit()
         try:
-            payload = await self._ex.fetch_my_trades(symbol, coerce_int_ts(since))
+            payload = await self._ex.fetch_my_trades(
+                symbol, since=coerce_int_ts(since), limit=limit
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_my_trades", exc) from exc
+        finally:
+            self._report_rate_headers()
         if payload is None:
             return []
         fills: List[Fill] = []
@@ -1297,28 +1230,6 @@ class OkxAdapter(ExchangeAdapter):
     async def _borrow_or_repay(self, operation: str, currency: str,
                                amount: Decimal, side: str,
                                symbol: Optional[str]) -> None:
-        """借/还公共入口：按保证金模式分派端点。
-
-        OKX 的两个原生借还端点**各管一种模式**，不能混用：
-
-        * ``POST /api/v5/account/quick-margin-borrow-repay`` —— 仅逐仓
-          （"Quick Margin type ... Only applicable to Quick Margin Mode of
-          **isolated** margin"；错误码 51152/51153/51154 均限定
-          "in Quick margin mode"）；
-        * ``POST /api/v5/account/spot-manual-borrow-repay`` —— 全仓
-          （"Manual borrow / repay ... Only applicable to Spot mode
-          (enabled borrowing)"；set-leverage 文档中 "Spot mode (enabled
-          borrow)" 即 MARGIN ``cross``）。
-
-        cross 配置走 quick-margin 会被交易所拒绝，卖空借币与 auto_repay
-        都会失败——必须分派。``amount <= 0`` 为幂等 no-op。
-
-        **端点下线的降级（2026-11-22 实测）**：``quick-margin-borrow-repay``
-        在 demo 上已返回 HTTP 404（ccxt 源码里它本来就被标为
-        ``# not documented``）。逐仓请求遇到 404 时自动降级到统一的
-        ``POST /api/v5/account/borrow-repay``（文档化端点，参数相同），
-        再失败才上抛——否则逐仓模式的借贷会 100% 失效。
-        """
         if self._is_contract_market(symbol):
             raise GridNotSupported(
                 self.id, operation,
@@ -1328,7 +1239,7 @@ class OkxAdapter(ExchangeAdapter):
             return
         dec_amount = to_decimal(amount)
         if dec_amount is None or dec_amount <= ZERO:
-            return  # 幂等 no-op
+            return
         ccy = str(currency or "").strip().upper()
         if not ccy:
             raise GridExchangeError(self.id, operation, "借贷币种不能为空")
@@ -1345,10 +1256,6 @@ class OkxAdapter(ExchangeAdapter):
 
     async def _quick_margin(self, operation: str, ccy: str, amount: Decimal,
                             side: str, symbol: Optional[str]) -> None:
-        """逐仓借/还：``POST /api/v5/account/quick-margin-borrow-repay``。
-
-        请求体按交易对记账（要 ``instId``）；借贷金额按币种精度格式化。
-        """
         unified, market_id = self._market_id(symbol, operation)
         request = {
             "instId": market_id,
@@ -1356,10 +1263,13 @@ class OkxAdapter(ExchangeAdapter):
             "side": side,
             "amt": self._currency_precision(ccy, amount),
         }
+        await self._acquire_limit()
         try:
             response = await self._ex.private_post_account_quick_margin_borrow_repay(request)
         except Exception as exc:  # noqa: BLE001
             raise self._fail(operation, exc) from exc
+        finally:
+            self._report_rate_headers()
         ensure_okx_response_ok(
             scrub_secrets(response, self._secrets) if isinstance(response, Mapping) else response,
             operation=operation, symbol=unified,
@@ -1368,16 +1278,6 @@ class OkxAdapter(ExchangeAdapter):
     async def _unified_borrow_repay(self, operation: str, ccy: str,
                                     amount: Decimal, side: str,
                                     symbol: Optional[str]) -> None:
-        """统一借还：``POST /api/v5/account/borrow-repay``（文档化端点）。
-
-        ``quick-margin-borrow-repay`` 在 demo 上返回 404 后，这是逐仓模式
-        唯一可用的等价端点。请求体与 quick-margin 相同（``instId`` +
-        ``ccy`` + ``side`` + ``amt``）——该端点按**交易对 × 币种**记账。
-
-        注意：实测 demo 账户返回 ``59307 you are not eligible for VIP loan``
-        （账户未开借贷 / API key 无权限时的真实回报），这类业务拒绝原样
-        上抛，由调用方（``runner`` 的 borrow 失败分支）记事件并跳过该格。
-        """
         unified, market_id = self._market_id(symbol, operation)
         request = {
             "instId": market_id,
@@ -1386,15 +1286,18 @@ class OkxAdapter(ExchangeAdapter):
             "amt": self._currency_precision(ccy, amount),
         }
         method = getattr(self._ex, "private_post_account_borrow_repay", None)
-        if method is None:  # pragma: no cover - ccxt 4.5.93 已实测存在
+        if method is None:  # pragma: no cover
             raise GridNotSupported(
                 self.id, operation,
                 "当前 ccxt 版本没有 borrow-repay 端点，逐仓借贷不可用",
             )
+        await self._acquire_limit()
         try:
             response = await method(request)
         except Exception as exc:  # noqa: BLE001
             raise self._fail(operation, exc) from exc
+        finally:
+            self._report_rate_headers()
         ensure_okx_response_ok(
             scrub_secrets(response, self._secrets) if isinstance(response, Mapping) else response,
             operation=operation, symbol=unified,
@@ -1402,18 +1305,8 @@ class OkxAdapter(ExchangeAdapter):
 
     async def _manual_borrow_repay(self, operation: str, ccy: str,
                                    amount: Decimal, side: str) -> None:
-        """全仓借/还：``POST /api/v5/account/spot-manual-borrow-repay``。
-
-        OKX 文档的请求体只有 ``ccy``/``side``/``amt`` 三个字段（**没有
-        ``instId``**——该端点按币种记账，不按交易对）：
-
-            {"ccy": "USDT", "side": "borrow", "amt": "100"}
-
-        ccxt 4.5.93 的对应方法 ``private_post_account_spot_manual_borrow_repay``
-        已实测存在（api spec ``account/spot-manual-borrow-repay``）。
-        """
         method = getattr(self._ex, "private_post_account_spot_manual_borrow_repay", None)
-        if method is None:  # pragma: no cover - ccxt 4.5.93 已实测存在
+        if method is None:  # pragma: no cover
             raise GridNotSupported(
                 self.id, operation,
                 "当前 ccxt 版本没有 spot-manual-borrow-repay 端点，"
@@ -1424,10 +1317,13 @@ class OkxAdapter(ExchangeAdapter):
             "side": side,
             "amt": self._currency_precision(ccy, amount),
         }
+        await self._acquire_limit()
         try:
             response = await method(request)
         except Exception as exc:  # noqa: BLE001
             raise self._fail(operation, exc) from exc
+        finally:
+            self._report_rate_headers()
         ensure_okx_response_ok(
             scrub_secrets(response, self._secrets) if isinstance(response, Mapping) else response,
             operation=operation, symbol=self._symbol,
@@ -1435,42 +1331,13 @@ class OkxAdapter(ExchangeAdapter):
 
     async def margin_borrow(self, currency: str, amount: Decimal,
                             symbol: Optional[str] = None) -> None:
-        """借入 ``currency``：isolated 走 quick-margin、cross 走
-        spot-manual-borrow-repay（见 :meth:`_borrow_or_repay`）。
-
-        **禁止**调用 ``self._ex.borrow_isolated_margin``——ccxt 4.5.x 里它解析到
-        ``BaseExchange`` 的 ``NotSupported`` 桩（CONTRACT §15 已实测）。
-        ``amount <= 0`` 为 no-op。
-        """
         await self._borrow_or_repay("margin_borrow", currency, amount, "borrow", symbol)
 
     async def margin_repay(self, currency: str, amount: Decimal,
                            symbol: Optional[str] = None) -> None:
-        """归还 ``currency``：同一分派逻辑，``side='repay'``。``amount <= 0`` 为 no-op。"""
         await self._borrow_or_repay("margin_repay", currency, amount, "repay", symbol)
 
     async def fetch_margin_info(self, symbol: str) -> MarginInfo:
-        """杠杆账户风险快照。
-
-        * ``margin_ratio`` 取账户级 ``mgnRatio``。OKX 文档原文（GET
-          /account/balance）："Account-level margin ratio = adjEq / mmr.
-          Values at or below 1.0 indicate the account is at or past the
-          liquidation boundary."——它是**比率**（1.0 = 强平线），不是百分比；
-          这里 ×100 归一化成契约的"百分比数值"（``1.5`` 的比率 -> ``150``，
-          与 Binance 适配器的 ``_ratio_to_pct`` 同一套约定），风控的
-          120/150/200 百分比阈值才可比。逐仓持仓的风险在 /account/positions
-          的逐仓 ``mgnRatio``（同是比率）；账户级拿不到时留 ``None``，
-          风控按 fail-closed HALT（不猜）；
-        * ``liquidation_price``：OKX 的账户余额接口不返回逐交易对强平价，
-          响应里若出现 ``liqPx``/``liqPrice`` 才采用，否则**留 ``None``**；
-        * ``debt_base``/``debt_quote`` 取两币种的 ``liab + isoLiab``（见
-          :meth:`_debt_of`，``crossLiab`` 是 USD 计价，不混加）；
-        * ``equity``：OKX 的 ``totalEq``/``adjEq`` 以 **USD** 计价，而
-          ``MarginInfo.equity`` 的使用者（``engine/risk.py:505``）拿它与计价币
-          计的 ``used_quote`` 相除。因此只有当计价币就是 USD（或 USD 计价的稳定币
-          USDT/USDC）时才采用，否则留 ``None``——由 ``risk.py`` 用 ``ctx.price``
-          从 balances 折算（那条路径单位正确）。**宁缺勿错**。
-        """
         self._require_markets("fetch_margin_info")
         base, quote = split_symbol(symbol)
         is_contract = self._is_contract_market(symbol)
@@ -1480,10 +1347,13 @@ class OkxAdapter(ExchangeAdapter):
             params = {"type": "margin"}
         else:
             params = {"type": "trading"}
+        await self._acquire_limit()
         try:
             raw = await self._ex.fetch_balance(params)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_margin_info", exc) from exc
+        finally:
+            self._report_rate_headers()
         info = raw.get("info") if isinstance(raw, Mapping) else None
         first: Mapping[str, Any] = {}
         details: List[Mapping[str, Any]] = []
@@ -1506,18 +1376,28 @@ class OkxAdapter(ExchangeAdapter):
         liquidation = self._liquidation_price(first, details)
 
         positions: List[Position] = []
+        positions_fetched = False
+        degraded = False
         if is_contract and hasattr(self._ex, "fetch_positions"):
             try:
                 positions = await self.fetch_positions(symbol)
+                positions_fetched = True
                 for pos in positions:
                     if pos.liquidation_price is not None and liquidation is None:
                         liquidation = pos.liquidation_price
                     if pos.margin_ratio is not None and margin_ratio is None:
                         margin_ratio = pos.margin_ratio
-            except GridExchangeError:
-                pass
+            except GridExchangeError as exc:
+                # P0-01: 严禁静默吞错伪造 999999，记录日志并保持 margin_ratio=None (fail-closed)
+                _LOG.warning(
+                    "okx.fetch_margin_info(%s) 查询持仓失败，保持 margin_ratio=None (fail-closed): %s",
+                    symbol,
+                    exc,
+                )
+                degraded = True
         if (
             is_contract
+            and positions_fetched
             and margin_ratio is None
             and equity is not None
             and equity > ZERO
@@ -1534,21 +1414,13 @@ class OkxAdapter(ExchangeAdapter):
             debt_base=debt_base,
             debt_quote=debt_quote,
             raw=dict(info) if isinstance(info, Mapping) else {},
+            degraded=degraded,
         )
 
-    #: OKX 的 ``totalEq``/``adjEq`` 以 USD 计价；这些计价币可近似按 1:1 采用。
     _USD_PEGGED_QUOTES = frozenset({"USD", "USDT", "USDC", "BUSD", "DAI"})
 
     @staticmethod
     def _ratio_to_pct(value: Any) -> Optional[Decimal]:
-        """OKX 的 ``mgnRatio`` 是**比率**（``adjEq / mmr``，1.0 = 强平线）；
-        统一 ×100 归一化成契约的"百分比数值"（``1.5 -> 150``）。
-
-        与 Binance 适配器 ``_ratio_to_pct``（``marginLevel`` 同是比率）共用
-        同一约定：``MarginInfo.margin_ratio`` 的单位是百分比数值，风控
-        （``engine/risk.py``）对它比较 120/150/200 一类阈值时不再乘除 100。
-        缺失/空串返回 ``None``（风控据此 fail-closed HALT），解析失败不编 0。
-        """
         ratio = decimal_str(value)
         if ratio is None:
             return None
@@ -1562,11 +1434,6 @@ class OkxAdapter(ExchangeAdapter):
 
     @staticmethod
     def _debt_of(details: List[Mapping[str, Any]], currency: str) -> Optional[Decimal]:
-        """币种负债 = ``liab`` + ``isoLiab``（两者都是**币种计量**）。
-
-        ``crossLiab`` 是同一个全仓负债的 **USD 计价**版本，不能加进去（会重复
-        计算且单位不同）；只有当两个币种计量字段都缺失时才单独用它兜底。
-        """
         if not currency:
             return None
         needle = currency.upper()
@@ -1583,7 +1450,6 @@ class OkxAdapter(ExchangeAdapter):
     @staticmethod
     def _liquidation_price(first: Mapping[str, Any],
                            details: List[Mapping[str, Any]]) -> Optional[Decimal]:
-        """只有交易所确实给了强平价才返回；否则 ``None``（不编造）。"""
         direct = decimal_str(first_present(first, "liqPx", "liqPrice"))
         if direct is not None:
             return direct
@@ -1594,20 +1460,6 @@ class OkxAdapter(ExchangeAdapter):
         return None
 
     async def fetch_borrow_interest(self, symbol: str) -> List[InterestRecord]:
-        """历史已计利息。
-
-        主数据源是契约指定的原生端点
-        ``private_get_account_quick_margin_borrow_repay_history``（逐币种查
-        ``{'instId': ..., 'ccy': ...}``），容错解析：只有响应里真的带
-        ``interest``/``intAmt``/``interestAmt`` 一类字段时才产出
-        :class:`InterestRecord`，**缺失就跳过，不拿 ``amt`` 冒充利息**。
-
-        该端点在 ccxt 源码里标为 ``# not documented``（``okx.py:617``），实际
-        返回的是"借/还动作"历史；如果本次查询没有得到任何带利息字段的记录，
-        再回退到 OKX 的**已计利息**接口（``/api/v5/account/interest-accrued``，
-        由 ccxt ``fetch_borrow_interest`` 封装），这样累计利息不会永远是 0。
-        两条来源都会去重（``(ccy, ts, amount)``）。
-        """
         self._require_markets("fetch_borrow_interest")
         if self._is_contract_market(symbol):
             return []
@@ -1621,18 +1473,17 @@ class OkxAdapter(ExchangeAdapter):
             if not ccy or not history_available:
                 continue
             request = {"instId": market_id, "ccy": ccy.upper()}
+            await self._acquire_limit()
             try:
                 response = await self._ex.private_get_account_quick_margin_borrow_repay_history(request)
             except Exception as exc:  # noqa: BLE001
                 if _is_endpoint_gone(exc):
-                    # OKX 已下线该端点（实测 demo 返回 HTTP 404 "Not Found"，
-                    # ccxt 源码里它本来就被标为 ``# not documented``）。这不是
-                    # 业务失败：降级到下面文档化的 interest-accrued，且不再
-                    # 对第二个币种重试同一个 404。
                     _LOG.debug("quick-margin-borrow-repay-history 不可用，降级到 interest-accrued: %s", exc)
                     history_available = False
                     break
                 raise self._fail("fetch_borrow_interest", exc) from exc
+            finally:
+                self._report_rate_headers()
             for row in self._rows(response):
                 record = self._interest_from_row(row, fallback_ccy=ccy)
                 if record is None:
@@ -1645,18 +1496,23 @@ class OkxAdapter(ExchangeAdapter):
         if records:
             return records
 
-        # 回退：OKX 的已计利息接口（ccxt 封装，文档化端点）。
+        # 回退：OKX 的已计利息接口（ccxt 封装）
         for ccy in (base, quote):
             if not ccy:
                 continue
+            await self._acquire_limit()
             try:
                 payload = await self._ex.fetch_borrow_interest(
                     ccy, symbol, None, None, {"marginMode": str(self._margin_mode)}
                 )
-            except GridNotSupported:
-                continue
             except Exception as exc:  # noqa: BLE001
-                raise self._fail("fetch_borrow_interest", exc) from exc
+                # P1-04: 正确捕获 ccxt.NotSupported（翻译为 GridNotSupported）并跳过
+                translated = self._fail("fetch_borrow_interest", exc)
+                if isinstance(translated, GridNotSupported):
+                    continue
+                raise translated from exc
+            finally:
+                self._report_rate_headers()
             for entry in payload or []:
                 if not isinstance(entry, Mapping):
                     continue
@@ -1710,24 +1566,6 @@ class OkxAdapter(ExchangeAdapter):
 
     async def prepare_margin(self, symbol: str, mode: MarginMode,
                              leverage: int) -> None:
-        """``SPOT`` 直接返回；杠杆模式**一次** ``set_leverage`` 同时设定模式与杠杆。
-
-        ccxt 的 ``okx.set_margin_mode`` 实际调用 ``/account/set-leverage``
-        （CONTRACT §15 已实测），因此不需要再单独调 ``set_margin_mode``。
-
-        **posSide 修正（P11-2）**：ccxt 4.5.93 的 ``set_leverage`` 在
-        ``mgnMode='isolated'`` 时无条件给请求体塞 ``posSide='net'``（源码
-        ``request['posSide'] = posSide``，无法用参数抑制）。OKX 文档规定
-        set-leverage 的 ``posSide`` 是 Conditional——"Only required when
-        margin mode is isolated in long/short mode for FUTURES / SWAP"，
-        取值只有 ``long``/``short``；MARGIN 请求多塞该字段可能被判 51000
-        参数错误，让启动阶段直接失败。本适配器只做现货杠杆（不存在需要
-        ``posSide`` 的 FUTURES/SWAP 多空场景），因此在构造时于传输层把该
-        字段剥掉（见 ``_strip_pos_side_from_set_leverage``）——无论走 ccxt
-        的哪个入口，实际发出的请求体都是文档形态。
-
-        幂等：交易所回报"已是目标状态"类消息时视为成功。
-        """
         resolved = MarginMode.from_value(mode)
         if self._is_contract_market(symbol):
             if resolved is MarginMode.SPOT:
@@ -1740,6 +1578,7 @@ class OkxAdapter(ExchangeAdapter):
             return
         self._require_markets("prepare_margin")
         params = {"marginMode": str(resolved), "lever": int(leverage)}
+        await self._acquire_limit()
         try:
             await self._ex.set_leverage(int(leverage), symbol, params)
         except Exception as exc:  # noqa: BLE001
@@ -1747,32 +1586,21 @@ class OkxAdapter(ExchangeAdapter):
             if self._is_already_set(translated):
                 return
             raise translated from exc
+        finally:
+            self._report_rate_headers()
 
     async def _ensure_net_position_mode(self, symbol: str) -> None:
-        """确保合约账户处于单向（net）持仓模式。
-
-        执行层（exbot）只做单向持仓：``reduceOnly`` 平仓与 ``posSide`` 语义都
-        依赖 net 模式。双向（long/short）模式下 ``reduceOnly`` 单会被 OKX 拒绝，
-        紧急平仓会直接失败，因此必须在 ``prepare_margin`` 阶段拦截（审计 P0-4）。
-
-        **默认只校验不切换**：ccxt 4.5.93 的 ``set_position_mode`` 忽略 symbol，
-        是**账户级**开关，静默调用会把用户整个账户从 long_short_mode 改成
-        net_mode，影响同账户的其它策略。因此：
-
-        * 先读当前模式（``privateGetAccountConfig``），已是 ``net_mode`` 直接返回；
-        * 不一致时默认抛错，要求人工切换；
-        * 只有显式设置环境变量 ``OKX_ALLOW_POSITION_MODE_SWITCH=1`` 才自动切换。
-        """
+        """确保合约账户处于单向（net_mode）持仓模式；由实例配置 ``allow_position_mode_switch`` 控制（P2-03）。"""
         self._require_markets("prepare_margin")
         current = await self._fetch_position_mode()
         if current == "net_mode":
             return
-        if not _allow_position_mode_switch():
+        if not self._allow_position_mode_switch:
             raise GridExchangeError(
                 self.id,
                 "prepare_margin",
                 f"账户持仓模式为 {current!r}，执行层要求 net_mode；"
-                "请在 OKX 手动切换，或设置 OKX_ALLOW_POSITION_MODE_SWITCH=1 允许自动切换",
+                "请在 OKX 手动切换，或显式配置 allow_position_mode_switch=True 允许自动切换",
                 payload={"pos_mode": current},
             )
         set_mode = getattr(self._ex, "set_position_mode", None)
@@ -1780,24 +1608,27 @@ class OkxAdapter(ExchangeAdapter):
             raise GridExchangeError(
                 self.id, "prepare_margin", "ccxt 实例不支持 set_position_mode"
             )
+        await self._acquire_limit()
         try:
             await set_mode(False, symbol)
         except Exception as exc:  # noqa: BLE001
             translated = self._fail("prepare_margin", exc)
-            # 只放行"已是目标状态"语义；"有持仓时不能切换"这类报错必须上抛，
-            # 否则会静默停留在双向模式，导致后续 reduceOnly 平仓被拒。
             if not self._is_already_set(translated):
                 raise translated from exc
+        finally:
+            self._report_rate_headers()
 
     async def _fetch_position_mode(self) -> Optional[str]:
-        """读取账户当前持仓模式（``net_mode`` / ``long_short_mode``）。"""
         getter = getattr(self._ex, "privateGetAccountConfig", None)
         if not callable(getter):
             return None
+        await self._acquire_limit()
         try:
             resp = await getter({})
         except Exception as exc:  # noqa: BLE001
             raise self._fail("prepare_margin", exc) from exc
+        finally:
+            self._report_rate_headers()
         data = resp.get("data") if isinstance(resp, Mapping) else None
         if isinstance(data, (list, tuple)) and data:
             first = data[0]
@@ -1815,15 +1646,17 @@ class OkxAdapter(ExchangeAdapter):
     # -- 合约扩展（永续 / 交割）-------------------------------------------- #
 
     async def fetch_positions(self, symbol: Optional[str] = None) -> List[Position]:
-        """查询 OKX 合约持仓。"""
         self._require_markets("fetch_positions")
         if not hasattr(self._ex, "fetch_positions"):
             raise GridNotSupported(self.id, "fetch_positions", "底层 ccxt 实例不支持 fetch_positions")
         symbols = [symbol] if symbol else None
+        await self._acquire_limit()
         try:
             payload = await self._ex.fetch_positions(symbols)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_positions", exc) from exc
+        finally:
+            self._report_rate_headers()
         if payload is None:
             return []
         if not isinstance(payload, (list, tuple)):
@@ -1889,14 +1722,16 @@ class OkxAdapter(ExchangeAdapter):
         return positions
 
     async def fetch_funding_rate(self, symbol: str) -> FundingRate:
-        """查询 OKX 永续合约资金费率。"""
         self._require_markets("fetch_funding_rate")
         if not hasattr(self._ex, "fetch_funding_rate"):
             raise GridNotSupported(self.id, "fetch_funding_rate", "底层 ccxt 实例不支持 fetch_funding_rate")
+        await self._acquire_limit()
         try:
             data = await self._ex.fetch_funding_rate(symbol)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_funding_rate", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(data, Mapping):
             raise GridExchangeError(self.id, "fetch_funding_rate", "资金费率响应不是对象")
         info = data.get("info") if isinstance(data.get("info"), Mapping) else {}
@@ -1921,18 +1756,16 @@ class OkxAdapter(ExchangeAdapter):
     # -- WebSocket --------------------------------------------------------- #
 
     def supports_ws(self) -> bool:
-        """是否具备 WS 能力（同步判定，不发网络请求）。"""
         if not bool(self.supports_ws_flag):
             return False
         try:
             import ccxt.pro as ccxtpro
 
             return isinstance(self._ex, ccxtpro.Exchange)
-        except Exception:  # pragma: no cover - pro 不可用
+        except Exception:  # pragma: no cover
             return False
 
     async def watch_ticker(self, symbol: str) -> Ticker:
-        """``ccxt.pro.okx.watch_ticker``（一次一条）。不支持时抛 ``GridNotSupported``。"""
         if not self.supports_ws():
             raise GridNotSupported(self.id, "watch_ticker", "当前实例不支持 WebSocket")
         self._require_markets("watch_ticker")
@@ -1945,7 +1778,6 @@ class OkxAdapter(ExchangeAdapter):
         return self._ticker_from_ccxt(data, symbol)
 
     async def watch_orders(self, symbol: str) -> List[OrderResult]:
-        """``ccxt.pro.okx.watch_orders``（一次一批）。"""
         if not self.supports_ws():
             raise GridNotSupported(self.id, "watch_orders", "当前实例不支持 WebSocket")
         self._require_markets("watch_orders")
@@ -1961,12 +1793,18 @@ class OkxAdapter(ExchangeAdapter):
         for entry in payload:
             if not isinstance(entry, Mapping):
                 continue
+            # P1-04: 缺 side 时查本地缓存，绝不盲目默认 Side.BUY
+            raw_id = first_present(entry, "id")
+            cached = self._order_cache.get(str(raw_id)) if raw_id is not None else None
             results.append(
                 self._cache_order(
-                    self._order_from_payload(entry, operation="watch_orders",
-                                             fallback_symbol=symbol,
-                                             fallback_side=Side.BUY,
-                                             fallback_amount=Decimal("0"))
+                    self._order_from_payload(
+                        entry,
+                        operation="watch_orders",
+                        fallback_symbol=symbol,
+                        fallback_side=(cached.side if cached is not None else None),
+                        fallback_amount=Decimal("0"),
+                    )
                 )
             )
         return results

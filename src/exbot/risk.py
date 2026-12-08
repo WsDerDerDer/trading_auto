@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""账户级风控与下单前预检（RiskGuard）。
+"""账户级与组合级双层风控预检（RiskGuard / PortfolioRiskGuard，P2-04）。
 
 独立于任何策略与 AI 建议之外的硬约束层：
-* 检查 Kill-Switch、实盘开关、日内亏损熔断、最大同时持仓数；
+* **账号层** (:class:`RiskGuard`)：检查 Kill-Switch、实盘开关、日内亏损熔断、
+  最大同时持仓数、同账号同标的互斥（非 ``hedge_mode`` 下最多 1 个活跃意图）；
+* **组合层** (:class:`PortfolioRiskGuard`)：聚合跨账号总持仓数、跨账号总日内亏损
+  与全局 Kill-Switch；
 * 按「单笔风险预算 / 止损距离」计算仓位，并受 ``max_notional_quote`` 封顶；
 * 复用 :mod:`exexec.exchanges.common` 的步长量化与最小名义额校验，
   确保算出的数量与价格可直接送入 :class:`exexec.exchanges.ExchangeAdapter`。
@@ -12,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import List, Optional
+from typing import Any, FrozenSet, List, Mapping, Optional
 
 from exexec.exchanges.common import (
     check_min_amount,
@@ -30,6 +33,9 @@ __all__ = [
     "RiskCheckContext",
     "RiskCheckResult",
     "RiskGuard",
+    "PortfolioRiskPolicy",
+    "PortfolioRiskCheckResult",
+    "PortfolioRiskGuard",
 ]
 
 
@@ -88,6 +94,18 @@ class RiskCheckContext:
     available_margin_quote: Optional[Decimal] = None
     #: 账户实时权益（计价币）。用于 ``max_single_risk_pct`` 复利定损。
     equity_quote: Optional[Decimal] = None
+    #: 同账号当前已有活跃意图的标的集合（P2-04 同账号同标的互斥校验）。
+    active_symbols_for_account: FrozenSet[str] = frozenset()
+    #: 账号是否启用双向持仓模式（Hedge Mode）；仅开启且提供 ``position_side`` 时放行同标的并发。
+    hedge_mode: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.active_symbols_for_account, frozenset):
+            object.__setattr__(
+                self,
+                "active_symbols_for_account",
+                frozenset(str(s) for s in (self.active_symbols_for_account or ()) if s),
+            )
 
 
 @dataclass(frozen=True)
@@ -138,13 +156,23 @@ class RiskGuard:
                 f"已达最大同时持仓数上限: {ctx.open_positions_count} >= {self.policy.max_open_positions}"
             )
 
+        # P2-04: 同账号同标的互斥校验（非 hedge_mode 下同一 (account_id, symbol) 最多 1 个活跃意图）
+        if intent.symbol in ctx.active_symbols_for_account:
+            if not ctx.hedge_mode:
+                reasons.append(
+                    f"同账号同标的互斥: 账号 {intent.account_id} 在 {intent.symbol} 已有活跃意图"
+                )
+            elif not intent.position_side:
+                reasons.append(
+                    f"双向持仓模式 (hedge_mode) 下 {intent.symbol} 并发意图必须显式指定 position_side"
+                )
+
         if intent.risk_budget_quote > self.policy.max_single_risk_quote:
             reasons.append(
                 f"单笔风险预算超限: {intent.risk_budget_quote} > {self.policy.max_single_risk_quote}"
             )
         if self.policy.max_single_risk_pct is not None:
             if ctx.equity_quote is not None and ctx.equity_quote <= ZERO:
-                # 权益为 0 或负债：复利模型下必须直接拒绝，不能静默退回固定上限。
                 reasons.append(f"账户权益无效 ({ctx.equity_quote})，禁止开仓")
             elif ctx.equity_quote is not None:
                 pct_cap = self.policy.effective_single_risk_quote(ctx.equity_quote)
@@ -214,9 +242,6 @@ class RiskGuard:
                 quantized_stop_loss=q_sl,
             )
 
-        # 以风险预算与名义额上限（受可用保证金 × effective_leverage 约束）两者取小，再按 amount_step 向下取整。
-        # 合约标的的下单数量单位是「张」，必须乘合约面值才是币数（审计 P0-4）。
-        # 风险预算还要受「权益百分比上限」约束：权益缩水时自动缩小仓位，而不是只拒单。
         effective_risk_budget = intent.risk_budget_quote
         if self.policy.max_single_risk_pct is not None and ctx.equity_quote is not None:
             effective_risk_budget = min(
@@ -270,4 +295,115 @@ class RiskGuard:
             us_open_capped=us_open_capped,
             macro_blackout_event=macro_event,
             macro_regime_capped=macro_regime_capped,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# 组合层风控（P2-04：跨账号总持仓数、跨账号总日内亏损与全局 Kill-Switch）
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class PortfolioRiskPolicy:
+    """跨账号组合级风控策略。"""
+
+    max_total_open_positions: int = 6
+    max_total_daily_loss_quote: Decimal = Decimal("300")
+    global_kill_switch_enabled: bool = True
+    global_kill_switch: bool = False
+
+    def __post_init__(self) -> None:
+        if int(self.max_total_open_positions) < 1:
+            raise ValueError("max_total_open_positions 必须 >= 1")
+        object.__setattr__(self, "max_total_open_positions", int(self.max_total_open_positions))
+        loss_dec = to_decimal(self.max_total_daily_loss_quote)
+        if loss_dec is None or loss_dec <= ZERO:
+            raise ValueError("max_total_daily_loss_quote 必须 > 0")
+        object.__setattr__(self, "max_total_daily_loss_quote", loss_dec)
+        object.__setattr__(self, "global_kill_switch_enabled", bool(self.global_kill_switch_enabled))
+        object.__setattr__(self, "global_kill_switch", bool(self.global_kill_switch))
+
+    @classmethod
+    def from_dict(cls, raw: Optional[Mapping[str, Any]]) -> "PortfolioRiskPolicy":
+        if not raw:
+            return cls()
+        return cls(
+            max_total_open_positions=int(raw.get("max_total_open_positions", 6)),
+            max_total_daily_loss_quote=Decimal(
+                str(raw.get("max_total_daily_loss_quote", "300"))
+            ),
+            global_kill_switch_enabled=bool(raw.get("global_kill_switch_enabled", True)),
+            global_kill_switch=bool(raw.get("global_kill_switch", False)),
+        )
+
+
+@dataclass(frozen=True)
+class PortfolioRiskCheckResult:
+    """组合层风控检查结果。"""
+
+    approved: bool
+    reasons: List[str] = field(default_factory=list)
+    kill_switch_triggered: bool = False
+
+
+class PortfolioRiskGuard:
+    """跨账号组合风控闸门：监控总持仓数、总日内亏损与全局 Kill-Switch。"""
+
+    def __init__(self, policy: PortfolioRiskPolicy) -> None:
+        self.policy = policy
+        self._kill_switch_active: bool = bool(policy.global_kill_switch)
+        self._kill_switch_reason: Optional[str] = (
+            "policy_initial_kill_switch" if self._kill_switch_active else None
+        )
+
+    @property
+    def kill_switch_active(self) -> bool:
+        return self._kill_switch_active
+
+    @property
+    def kill_switch_reason(self) -> Optional[str]:
+        return self._kill_switch_reason
+
+    def trigger_kill_switch(self, reason: str = "manual") -> None:
+        self._kill_switch_active = True
+        self._kill_switch_reason = str(reason or "manual")
+
+    def reset_kill_switch(self) -> None:
+        self._kill_switch_active = False
+        self._kill_switch_reason = None
+
+    def validate(
+        self,
+        *,
+        total_open_positions: int,
+        total_daily_realized_pnl: Decimal,
+    ) -> PortfolioRiskCheckResult:
+        """评估当前跨账号组合状态是否允许继续开新仓。"""
+        reasons: List[str] = []
+        triggered = False
+
+        if self._kill_switch_active:
+            reasons.append(
+                f"组合全局 Kill-Switch 已激活 ({self._kill_switch_reason or 'active'})，禁止开仓"
+            )
+
+        if total_daily_realized_pnl <= -self.policy.max_total_daily_loss_quote:
+            msg = (
+                f"触发组合总日内亏损熔断: {total_daily_realized_pnl} <= "
+                f"-{self.policy.max_total_daily_loss_quote}"
+            )
+            reasons.append(msg)
+            if self.policy.global_kill_switch_enabled and not self._kill_switch_active:
+                self.trigger_kill_switch(msg)
+                triggered = True
+
+        if total_open_positions >= self.policy.max_total_open_positions:
+            reasons.append(
+                f"已达组合总持仓上限: {total_open_positions} >= {self.policy.max_total_open_positions}"
+            )
+
+        return PortfolioRiskCheckResult(
+            approved=not reasons,
+            reasons=reasons,
+            kill_switch_triggered=triggered,
         )

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """永续/交割合约适配器离线测试（OKX & Binance）。"""
 
 from __future__ import annotations

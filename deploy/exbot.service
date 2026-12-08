@@ -1,0 +1,56 @@
+# Production systemd service unit template for exbot (P2-09)
+# Install to: /etc/systemd/system/exbot.service
+# Then run:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable exbot.service
+#   sudo systemctl start exbot.service
+
+[Unit]
+Description=exbot Quantitative Trading Daemon
+Documentation=https://github.com/WsDerDerDer/trading_auto
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=exbot
+Group=exbot
+WorkingDirectory=/opt/trading_auto
+EnvironmentFile=/opt/trading_auto/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=EXBOT_HEALTH_HOST=127.0.0.1
+Environment=EXBOT_HEALTH_PORT=9108
+
+# Single-account live watch mode (default).
+# For multi-account mode, replace with:
+# ExecStart=/opt/trading_auto/.venv/bin/exbot multi-watch --accounts-config configs/accounts.yaml --live --confirm-live
+ExecStart=/opt/trading_auto/.venv/bin/exbot watch --live --confirm-live --state-db /opt/trading_auto/data/exbot_state.sqlite
+
+# Graceful shutdown coordinated with exbot SIGTERM handler
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/trading_auto/data /opt/trading_auto/logs
+
+# Logging & file descriptors
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=exbot
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

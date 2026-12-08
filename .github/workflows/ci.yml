@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-gate:
+    name: Offline Tests, Ruff & Mypy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.lock
+
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock
+          pip install --no-deps -e .
+
+      - name: Run offline test suite
+        run: pytest -m "not network" -v
+
+      - name: Ruff static lint & silent-except gate (S110 / BLE001)
+        run: |
+          ruff check src tests --select E,F,W
+          ruff check src/exbot/health.py tests/test_health_and_ops.py --select S110,BLE001
+
+      - name: Mypy static type check
+        run: mypy src/exbot/health.py src/exexec/accounts.py --ignore-missing-imports

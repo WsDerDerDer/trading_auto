@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """配置数据类与加载/校验入口。
 
 本模块负责把 YAML 配置变成**强类型**的 :class:`BotConfig` 树，并在进入运行

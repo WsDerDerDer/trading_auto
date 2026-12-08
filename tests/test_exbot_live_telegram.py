@@ -217,6 +217,7 @@ def test_load_binance_secrets_and_build_backend(
     assert "test-secret-456" not in repr(secrets)
     assert "***" in repr(secrets)
 
+    pytest.importorskip("ccxt")
     backend = build_live_binance_backend(
         "SOXL/USDT:USDT",
         leverage=2,
@@ -336,8 +337,19 @@ def test_cli_live_run_and_watch_with_mocked_backend(
     mock_adapter = MagicMock()
     mock_adapter.load_markets = AsyncMock()
     mock_adapter.prepare_margin = AsyncMock()
+    from exexec.models import Balance
+
     mock_adapter.market_precision = AsyncMock(return_value=_soxl_precision())
-    mock_adapter.fetch_balance = AsyncMock(return_value={})
+    mock_adapter.fetch_balance = AsyncMock(
+        return_value={
+            "USDT": Balance(
+                currency="USDT",
+                free=Decimal("10000"),
+                used=Decimal("0"),
+                total=Decimal("10000"),
+            )
+        }
+    )
     mock_adapter.fetch_ticker = AsyncMock(
         return_value=Ticker(
             symbol="SOXL/USDT:USDT",

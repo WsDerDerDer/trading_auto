@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """config.py 的离线测试：解析、校验、未知键、密钥掩码、config_hash 稳定性。
 
 全部测试不联网、不读真实密钥；``resolve_secrets`` 的用例只操作

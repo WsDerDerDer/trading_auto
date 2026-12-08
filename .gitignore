@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+configs/local/
 
 # Virtual environments & caches
 .venv/

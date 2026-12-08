@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归测试 P12 缺陷 1：Binance isolated ``fetch_balance`` 必须按交易对范围查询。
 
 评审发现的缺陷（修复前 ``binance.py`` 的 ``fetch_balance``）：

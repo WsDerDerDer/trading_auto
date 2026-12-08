@@ -127,7 +127,7 @@ GS/JPM 跌得比科技核心狠 = 信用端先坏 = 挤兑；相对抗跌 = 息�
 - **当前专注范围**：中短线交易，当前专注标的为 Binance USD-M 永续合约 `SOXL/USDT:USDT`（One-Way Mode 单向持仓，`20 USDT` 子账户，策略与风控配置位于 `configs/weekly/`）。后续可能扩展标普/黄金，当前不考虑。
 - **Telegram Bot 控制**：`src/exbot/telegram.py` 对接 `@soxl_quantlab_bot`（凭据在 `.env`：`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`），支持全链路事件通知与 `/menu`、`/status`、`/positions`、`/pnl`、`/reconcile`、`/pause`、`/resume`、`/panic` 内联按钮操作；`exbot tg-menu --send-menu` 可同步菜单并推送主控面板。
 - **香港 ECS 服务器（阿里云 `workbench` CLI）**：
-  - 实例 ID：`i-j6c74844s8j8e3a1kitw`（区域 `cn-hongkong`，CentOS 7.9），本机 CLI：`C:\Program Files\workbench\workbench.exe`。
+  - 实例 ID：`<ECS_INSTANCE_ID>`（区域 `cn-hongkong`，CentOS 7.9；真实实例 ID 仅保存在本地运维环境，严禁写入仓库），本机 CLI：`<WORKBENCH_CLI_PATH>`。
   - 部署路径：`/opt/trading_auto`（通过只读 SSH Deploy Key 从 GitHub `main` 拉取；CentOS 7.9 自带 `git 1.8.3` 不支持 `git -C`，需先 `cd /opt/trading_auto`）。
   - 运行环境：`/opt/trading_auto/.venv`（基于 `/opt/miniconda3` Python `3.11.10`），`.env` 单独通过 `workbench upload` 传输并保持 `chmod 600`。
   - 守护进程：`systemd` 服务 `/etc/systemd/system/exbot.service`（状态库 `/opt/trading_auto/data/exbot_state.sqlite`）。
@@ -136,6 +136,11 @@ GS/JPM 跌得比科技核心狠 = 信用端先坏 = 挤兑；相对抗跌 = 息�
 - **实盘安全门控**：
   - `exbot watch --live --confirm-live` 仅负责实时对账、止损/追踪止损与自动退出保护，**不会自动读取 YAML 下单**。
   - 提交新意图下单（`exbot run --live --confirm-live`）前必须先确认目标 YAML 的 `dry_run: false` 与 `policy.allow_live: true`，且不得在未经用户明确授权时自动下达实盘委托。
+- **多账号管理与监控运维（P2-09）**：
+  - `exbot accounts`：列出多账号注册表配置、交易所归属与隔离凭据环境变量校验状态（环境变量模板见 `.env.example`）。
+  - `exbot multi-watch`：按账号隔离状态库并发启动受控对账、风控与自动退出守护循环，支持与单账号 `exbot watch` 一致的实盘安全门控。
+  - **健康检查与指标服务**：`src/exbot/health.py`（`HealthMetricsServer`，默认监听 `127.0.0.1:9108`，可通过 `EXBOT_HEALTH_HOST`/`EXBOT_HEALTH_PORT` 配置）提供 `GET /healthz`（返回主循环心跳年龄、SQLite 连通性、各账号与熔断器状态；降级/异常返回 HTTP `503`）与 `GET /metrics`（Prometheus 0.0.4 文本格式指标）。
+  - **部署模板**：生产 `systemd` 单元见 `deploy/exbot.service`（已配置 `KillSignal=SIGTERM`、`TimeoutStopSec=30` 与安全加固），容器化镜像见 `Dockerfile`（内置 `/healthz` `HEALTHCHECK`）。
 
 ## gridbot CLI（agent 调用）
 

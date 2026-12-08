@@ -24,6 +24,7 @@
 - `liquidity_stress`：黄金、长债类、金融股同跌 → 保证金追缴特征（卖一切换现金）。
 - `leverage_crowding`：资金费为正且下跌 = 多头扛单，下跌未完成。
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 
 from . import errors
@@ -52,6 +53,39 @@ BASKETS = {
     # 非美股票：判断是全球性还是美国局部
     "intl_equity": ["EWJUSDT", "EWYUSDT", "EWZUSDT", "IWMUSDT"],
 }
+
+# 各交易所实际在架的篮子标的映射（避免在 OKX 上盲查仅币安在架的美股 TradFi 永续）
+OKX_BASKETS = {
+    "risk_high_beta": ["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"],
+    "equity_core": [],
+    "funding_stress": [],
+    "haven": ["XAU-USDT-SWAP"],
+    "commodity": [],
+    "intl_equity": [],
+}
+
+OKX_SPOT_BASKETS = {
+    "risk_high_beta": ["BTC-USDT", "ETH-USDT", "SOL-USDT"],
+    "equity_core": [],
+    "funding_stress": [],
+    "haven": [],
+    "commodity": [],
+    "intl_equity": [],
+}
+
+
+def baskets_for_exchange(exchange="binance", market_type="futures", keys=None):
+    """按交易所与市场类型过滤篮子标的，避免对未上线的跨所标的发起无效请求。"""
+    exch = (exchange or "binance").strip().lower()
+    mtype = (market_type or "futures").strip().lower()
+    sel_keys = list(BASKETS.keys()) if keys is None else list(keys)
+    if exch == "okx":
+        mapping = OKX_SPOT_BASKETS if mtype == "spot" else OKX_BASKETS
+        filtered = {k: list(mapping.get(k, [])) for k in sel_keys}
+        if any(filtered.values()):
+            return filtered
+    return {k: list(BASKETS[k]) for k in sel_keys}
+
 
 # 判定「风险资产」与「避险资产」的成员，用于算 flight_to_quality
 _RISK_KEYS = ("risk_high_beta", "equity_core")
@@ -189,18 +223,64 @@ def _daily_returns(rows, bars=30):
     return [_pct(tail[i - 1]["close"], tail[i]["close"]) for i in range(1, len(tail))]
 
 
+def _returns_by_key(rows, by_date=True):
+    """把已收盘 K 线折成 {日期或时间戳: 收益率}，用于跨资产按时间轴内连接对齐。"""
+    closed = [r for r in rows if r.get("closed")]
+    if len(closed) < 2:
+        return {}
+    out = {}
+    for i in range(1, len(closed)):
+        cur = closed[i]
+        prev = closed[i - 1]
+        if by_date and cur.get("datetime"):
+            key = str(cur["datetime"])[:10]
+        elif cur.get("ts") is not None:
+            key = cur["ts"]
+        elif cur.get("datetime"):
+            key = str(cur["datetime"])
+        else:
+            continue
+        ret = _pct(prev.get("close"), cur.get("close"))
+        if ret is not None:
+            out[key] = ret
+    return out
+
+
+def _aligned_corr(rows_a, rows_b, bars=30, by_date=True):
+    """先按日期/时间戳内连接对齐两条收益率序列，再算皮尔逊相关系数。"""
+    map_a = _returns_by_key(rows_a, by_date=by_date)
+    map_b = _returns_by_key(rows_b, by_date=by_date)
+    common = sorted(set(map_a) & set(map_b))
+    if len(common) > bars:
+        common = common[-bars:]
+    if len(common) < 3:
+        return None
+    return _corr([map_a[k] for k in common], [map_b[k] for k in common])
+
+
 # ---------------------------------------------------------------- 取数
-def _fetch_basket(symbols_list, exchange, market_type, timeframe, limit):
-    """批量拉 K 线。单个标的失败不影响其它标的——宏观读数要尽量宽的样本。"""
+def _fetch_basket(symbols_list, exchange, market_type, timeframe, limit, max_workers=8):
+    """并发批量拉 K 线。单个标的失败不影响其它标的——宏观读数要尽量宽的样本。"""
     out = {}
     failed = []
-    for raw in symbols_list:
-        try:
-            inst = ex.find_instrument(exchange, market_type, raw)
-            rows = ex.klines(inst, timeframe, limit)
-            out[raw] = {"inst": inst, "rows": rows}
-        except errors.ExDataError as exc:
-            failed.append({"symbol": raw, "error": exc.to_dict()["error"]})
+    if not symbols_list:
+        return out, failed
+
+    def _one(raw):
+        inst = ex.find_instrument(exchange, market_type, raw)
+        rows = ex.klines(inst, timeframe, limit)
+        return raw, {"inst": inst, "rows": rows}
+
+    workers = max(1, min(int(max_workers or 8), len(symbols_list)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        fut_to_raw = {pool.submit(_one, raw): raw for raw in symbols_list}
+        for fut in as_completed(fut_to_raw):
+            raw = fut_to_raw[fut]
+            try:
+                k, payload = fut.result()
+                out[k] = payload
+            except errors.ExDataError as exc:
+                failed.append({"symbol": raw, "error": exc.to_dict()["error"]})
     return out, failed
 
 
@@ -258,10 +338,11 @@ def macro_regime(
     limit = max(30, min(int(limit or 120), 1000))
     lookback = max(1, min(int(lookback or 1), 60))
 
-    # ---- 批量取数
+    # ---- 按交易所过滤篮子标的并并发批量取数
+    active_baskets = baskets_for_exchange(exchange, market_type, keys)
     all_syms = []
     for k in keys:
-        all_syms.extend(BASKETS[k])
+        all_syms.extend(active_baskets.get(k, []))
     data, failed = _fetch_basket(all_syms, exchange, market_type, timeframe, limit)
     if not data:
         raise errors.upstream(
@@ -270,10 +351,29 @@ def macro_regime(
             hint="先用 ex_health 确认连通性；若只是个别标的缺失可以忽略 failed 列表。",
             failed=failed)
 
+    # ---- 并发拉取资金费率快照
+    funding_by_raw = {}
+    if include_funding:
+        fut_items = [
+            (raw, payload["inst"])
+            for raw, payload in data.items()
+            if payload["inst"].get("market_type") == "futures"
+        ]
+        if fut_items:
+            workers = max(1, min(8, len(fut_items)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                fut_map = {pool.submit(_funding_snapshot, inst): raw for raw, inst in fut_items}
+                for fut in as_completed(fut_map):
+                    raw = fut_map[fut]
+                    try:
+                        funding_by_raw[raw] = fut.result()
+                    except Exception:  # noqa: BLE001
+                        funding_by_raw[raw] = (None, None, None)
+
     # ---- 逐标的指标
     rows = []
     for basket_key in keys:
-        for raw in BASKETS[basket_key]:
+        for raw in active_baskets.get(basket_key, []):
             if raw not in data:
                 continue
             rows_d = data[raw]["rows"]
@@ -284,9 +384,7 @@ def macro_regime(
             chg = _window_return(rows_d, lookback)
             chg_live = _window_return(rows_d, lookback, include_unclosed=True)
             dd, high = _drawdown_from_high(rows_d, min(limit, 120))
-            fund_pct, fund_iv, fund_ann = (None, None, None)
-            if include_funding and inst["market_type"] == "futures":
-                fund_pct, fund_iv, fund_ann = _funding_snapshot(inst)
+            fund_pct, fund_iv, fund_ann = funding_by_raw.get(raw, (None, None, None))
             rows.append({
                 "symbol": inst["symbol"],
                 "base": inst["base"],
@@ -307,23 +405,30 @@ def macro_regime(
     for r in rows:
         by_basket.setdefault(r["basket"], []).append(r)
 
-    # ---- 篮子聚合
-    basket_stats = {}
-    for k in keys:
-        members = by_basket.get(k, [])
-        chgs = [m["change_pct"] for m in members if m["change_pct"] is not None]
-        dds = [m["drawdown_pct"] for m in members if m["drawdown_pct"] is not None]
-        basket_stats[k] = {
-            "count": len(members),
-            "median_change_pct": None if not chgs else round(_median(chgs), 4),
-            "mean_change_pct": None if not chgs else round(sum(chgs) / len(chgs), 4),
-            "median_drawdown_pct": None if not dds else round(_median(dds), 4),
-            "down_ratio": None if not chgs else round(sum(1 for c in chgs if c < 0) / len(chgs), 4),
-        }
+    def _agg_basket_stats(field):
+        stats = {}
+        for k in keys:
+            members = by_basket.get(k, [])
+            chgs = [m[field] for m in members if m[field] is not None]
+            dds = [m["drawdown_pct"] for m in members if m["drawdown_pct"] is not None]
+            stats[k] = {
+                "count": len(members),
+                "median_change_pct": None if not chgs else round(_median(chgs), 4),
+                "mean_change_pct": None if not chgs else round(sum(chgs) / len(chgs), 4),
+                "median_drawdown_pct": None if not dds else round(_median(dds), 4),
+                "down_ratio": None if not chgs else round(sum(1 for c in chgs if c < 0) / len(chgs), 4),
+            }
+        return stats
+
+    # ---- 篮子聚合（严格拆分收盘与盘中两套口径）
+    basket_stats = _agg_basket_stats("change_pct")
+    basket_stats_live = _agg_basket_stats("change_pct_live")
 
     # ---- 横截面广度与离散度（判断「系统性」还是「轮动」）
-    all_chg = [r["change_pct"] for r in rows if r["change_pct"] is not None]
-    live_chg = [r["change_pct_live"] for r in rows if r["change_pct_live"] is not None]
+    valid_closed_rows = [r for r in rows if r["change_pct"] is not None]
+    valid_live_rows = [r for r in rows if r["change_pct_live"] is not None]
+    all_chg = [r["change_pct"] for r in valid_closed_rows]
+    live_chg = [r["change_pct_live"] for r in valid_live_rows]
     breadth = {
         "sample": len(all_chg),
         "basis": "closed",
@@ -333,15 +438,15 @@ def macro_regime(
         "worst": None,
         "best": None,
     }
-    if all_chg:
-        worst = min(rows, key=lambda r: r["change_pct"] if r["change_pct"] is not None else 0)
-        best = max(rows, key=lambda r: r["change_pct"] if r["change_pct"] is not None else 0)
+    if valid_closed_rows:
+        worst = min(valid_closed_rows, key=lambda r: r["change_pct"])
+        best = max(valid_closed_rows, key=lambda r: r["change_pct"])
         breadth["worst"] = {"symbol": worst["symbol"], "change_pct": worst["change_pct"]}
         breadth["best"] = {"symbol": best["symbol"], "change_pct": best["change_pct"]}
 
     # 盘中口径：把未收盘 bar 算进来，反映「此刻正在发生什么」。
     breadth_live = None
-    if live_chg:
+    if valid_live_rows:
         breadth_live = {
             "basis": "live_including_unclosed_bar",
             "sample": len(live_chg),
@@ -349,10 +454,8 @@ def macro_regime(
             "median_change_pct": round(_median(live_chg), 4),
             "stdev_change_pct": None if len(live_chg) < 2 else round(_stdev(live_chg), 4),
         }
-        live_worst = min(rows, key=lambda r: r["change_pct_live"]
-                         if r["change_pct_live"] is not None else 0)
-        live_best = max(rows, key=lambda r: r["change_pct_live"]
-                        if r["change_pct_live"] is not None else 0)
+        live_worst = min(valid_live_rows, key=lambda r: r["change_pct_live"])
+        live_best = max(valid_live_rows, key=lambda r: r["change_pct_live"])
         breadth_live["worst"] = {"symbol": live_worst["symbol"],
                                  "change_pct": live_worst["change_pct_live"]}
         breadth_live["best"] = {"symbol": live_best["symbol"],
@@ -426,21 +529,18 @@ def macro_regime(
         ],
     }
 
-    # ---- 相关性（风险资产内部是否同涨同跌，即是否被同一因子驱动）
+    # ---- 相关性（先按日期/时间戳对齐再算相关性，避免股票 5 天/周与加密 7 天/周错位）
     corr_note = None
     corr_matrix = {}
-    rets_by = {}
+    rows_by_base = {}
     for raw, payload in data.items():
-        sym_ret = _daily_returns(payload["rows"], 30)
-        if len(sym_ret) >= 10:
-            rets_by[payload["inst"]["base"]] = sym_ret
-    if "QQQ" in rets_by and "BTC" in rets_by:
-        n = min(len(rets_by["QQQ"]), len(rets_by["BTC"]))
-        c = _corr(rets_by["QQQ"][-n:], rets_by["BTC"][-n:])
+        rows_by_base[payload["inst"]["base"]] = payload["rows"]
+    align_by_date = (timeframe == "1d")
+    if "QQQ" in rows_by_base and "BTC" in rows_by_base:
+        c = _aligned_corr(rows_by_base["QQQ"], rows_by_base["BTC"], bars=30, by_date=align_by_date)
         corr_matrix["QQQ_vs_BTC"] = None if c is None else round(c, 4)
-    if "QQQ" in rets_by and "XAU" in rets_by:
-        n = min(len(rets_by["QQQ"]), len(rets_by["XAU"]))
-        c = _corr(rets_by["QQQ"][-n:], rets_by["XAU"][-n:])
+    if "QQQ" in rows_by_base and "XAU" in rows_by_base:
+        c = _aligned_corr(rows_by_base["QQQ"], rows_by_base["XAU"], bars=30, by_date=align_by_date)
         corr_matrix["QQQ_vs_XAU"] = None if c is None else round(c, 4)
     qx = corr_matrix.get("QQQ_vs_XAU")
     if qx is not None:
@@ -484,7 +584,7 @@ def macro_regime(
             "reading": _onset_reading(ladder_rows, truncated),
         }
 
-    # ---- regime 判定：已收盘口径给主标签，盘中口径给「此刻」
+    # ---- regime 判定：已收盘口径给主标签，盘中口径独立用 live 避险/流动性指标判定
     regime, regime_reasons = _classify(breadth, disp_ratio, haven_works, liquidity_stress,
                                        crowding, basket_stats)
     regime_live, live_reasons = (None, [])
@@ -492,8 +592,26 @@ def macro_regime(
         live_disp = None
         if breadth_live["stdev_change_pct"] is not None and breadth_live["median_change_pct"] not in (None, 0):
             live_disp = breadth_live["stdev_change_pct"] / abs(breadth_live["median_change_pct"])
-        regime_live, live_reasons = _classify(breadth_live, live_disp, haven_works,
-                                              liquidity_stress, crowding, basket_stats)
+        risk_live_chg = [r["change_pct_live"] for r in rows
+                         if r["basket"] in _RISK_KEYS and r["change_pct_live"] is not None]
+        haven_live_chg = [r["change_pct_live"] for r in rows
+                          if r["basket"] in _HAVEN_KEYS and r["change_pct_live"] is not None]
+        risk_live_med = _median(risk_live_chg)
+        haven_live_med = _median(haven_live_chg)
+        haven_works_live = (
+            (haven_live_med - risk_live_med) >= 0
+            if (risk_live_med is not None and haven_live_med is not None)
+            else None
+        )
+        fund_live_med = basket_stats_live.get("funding_stress", {}).get("median_change_pct")
+        core_live_med = basket_stats_live.get("equity_core", {}).get("median_change_pct")
+        liquidity_stress_live = (
+            round(core_live_med - fund_live_med, 4)
+            if (fund_live_med is not None and core_live_med is not None)
+            else None
+        )
+        regime_live, live_reasons = _classify(breadth_live, live_disp, haven_works_live,
+                                              liquidity_stress_live, crowding, basket_stats_live)
 
     return {
         "ok": True,
@@ -509,6 +627,7 @@ def macro_regime(
         "breadth": breadth,
         "breadth_live": breadth_live,
         "basket_stats": basket_stats,
+        "basket_stats_live": basket_stats_live,
         "transmission_chain": transmission,
         "flight_to_quality": {
             "value_pct": flight_to_quality,

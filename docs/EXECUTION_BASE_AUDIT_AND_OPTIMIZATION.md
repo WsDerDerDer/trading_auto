@@ -1,3 +1,6 @@
+> **[已归档 / ARCHIVED]** 本文档为早期执行底座审计快照，已由最新全仓架构审计与迭代蓝图取代。  
+> 请以最新基准文档为准：[`docs/FRAMEWORK_AUDIT_AND_ITERATION_BLUEPRINT.md`](./FRAMEWORK_AUDIT_AND_ITERATION_BLUEPRINT.md)
+
 # 量化执行底座审计与优化路线图
 
 > **审计范围**：`exdata` / `exexec` / `exbot` / `exbacktest`（只读审计，未修改业务代码）  

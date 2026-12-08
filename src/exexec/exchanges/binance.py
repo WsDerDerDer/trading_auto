@@ -1,38 +1,12 @@
-﻿# -*- coding: utf-8 -*-
-"""Binance 适配器（现货 / 真借币现货杠杆）。
-
-ccxt 能力实测结论（ccxt 4.5.93）：
-
-* ``binance.borrow_isolated_margin(symbol, code, amount)`` /
-  ``repay_isolated_margin(symbol, code, amount, params={})`` 由 ``binance`` 类
-  自身实现（**不是**基类桩），走 ``sapiPostMarginBorrowRepay``，内部固定
-  ``isIsolated='TRUE'`` 且 **必须传 symbol**（实测请求体
-  ``{'asset': 'USDT', 'amount': '10', 'symbol': 'BTCUSDT', 'isIsolated': 'TRUE', 'type': 'BORROW'}``）。
-* ``borrow_cross_margin(code, amount)`` / ``repay_cross_margin(code, amount)``
-  是**跨全仓**版本，签名里没有 symbol（实测 ``isIsolated='FALSE'``）。
-* ``set_sandbox_mode(True)`` 对 Binance 会切换 ``api`` 到
-  ``https://testnet.binance.vision/api/v3``（实测）；**测试网没有杠杆借贷接口**。
-* ``-5022`` 被 ccxt 映射为 ``OrderNotFillable``（post-only 会吃单）；
-  ``"Order would immediately match and take."`` 映射为 ``OrderImmediatelyFillable``。
-* 实测 ``binance.set_margin_mode`` / ``set_leverage`` 只支持 **linear/inverse
-  合约**，对现货交易对直接 ``raise NotSupported('setMarginType() supports linear
-  and inverse contracts only')``。现货杠杆的"逐仓/全仓"是**下单参数**
-  （``isIsolated`` / ``marginMode``）而不是可切换的账户状态，因此
-  :meth:`BinanceAdapter.prepare_margin` 不调用这两个方法（见其 docstring）。
-
-关于 post-only
---------------
-契约要求 ``params={'timeInForce': 'GTX'}``。实测该参数一路透传到请求体
-（``{"type": "LIMIT", "timeInForce": "GTX", ...}``）；同时 ccxt 只会把
-``postOnly=True`` 翻译成 ``type=LIMIT_MAKER``，所以这里**显式**先传
-``timeInForce='GTX'``，被拒后回退 ``timeInForce='GTC'`` 的普通限价单。
-"""
+# -*- coding: utf-8 -*-
+"""Binance 适配器（现货 / 真借币现货杠杆 / 永续及交割合约）。"""
 
 from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional
+import logging
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ..models import (
     ZERO,
@@ -49,26 +23,30 @@ from ..models import (
     Position,
     Side,
     Ticker,
+    calc_notional_quote,
     to_decimal,
 )
 from .base import (
     ExchangeAdapter,
     GridExchangeError,
     GridNotSupported,
+    GridOrderNotFoundError,
     GridOrderRejected,
     Secrets,
 )
 from .common import (
+    BoundedOrderCache,
+    _attach_secret_log_guard,
     coerce_int_ts,
     decimal_str,
     first_present,
+    floor_to_step,
     is_contract_symbol,
     is_inverse_contract_symbol,
     is_post_only_rejection,
     parse_fill,
     parse_order_result,
     quantize_order,
-    floor_to_step,
     resolve_default_symbol,
     resolve_leverage,
     resolve_margin_mode,
@@ -81,48 +59,31 @@ if TYPE_CHECKING:
 
 __all__ = ["BinanceAdapter"]
 
+_LOG = logging.getLogger(__name__)
+
 #: Binance ``precisionMode``（实测 4 == ``ccxt.TICK_SIZE``）。
 _BINANCE_PRECISION_MODE = 4  # ccxt.TICK_SIZE
 
 _DEFAULT_AMOUNT_STEP = Decimal("0.00000001")
 _DEFAULT_PRICE_TICK = Decimal("0.00000001")
 
-#: ``prepare_margin`` 判定"已经处于目标状态"的消息片段。
+#: ``prepare_margin`` 判定"已经处于目标状态"的消息片段（P0-02：已彻底移除
+#: ``"margin type cannot be changed"``，严禁吞掉有持仓时的 ``-4048`` 错误）。
 _ALREADY_SET_HINTS = (
     "no need",
     "no need to change",
+    "no need to change margin type",
+    "-4046",
     "already",
     "not modified",
     "same margin",
-    "margin type cannot be changed",
     "无需",
     "已设置",
 )
 
 
 class BinanceAdapter(ExchangeAdapter):
-    """Binance 现货 / 杠杆现货适配器。
-
-    构造要求（**不得联网**）：
-
-    1. ``margin_mode == SPOT`` -> ``defaultType='spot'``；
-       ``ISOLATED``/``CROSS`` -> ``defaultType='margin'``；
-    2. ``sandbox=True`` -> ``set_sandbox_mode(True)``（切 testnet URL）。
-       注意 Binance **测试网没有杠杆借贷接口**（sapi 端点整体缺失），联调
-       借贷只能上真网小额度；这一点必须写进文档，不要假装 demo 能测通借贷。
-       因此 ``sandbox + margin_mode=isolated/cross`` 会在
-       :meth:`prepare_margin` 里被明确拒绝（live 启动阶段立即报错并给出
-       出路），而不是走到半路再抛一条像网络故障的 ``NotSupported``。
-
-    实测精度（``BTC/USDT`` 现货，2026-11-20）：``amount_step=1e-05``、
-    ``price_tick=0.01``、``min_notional=5.0``（``NOTIONAL.minNotional``），
-    且 ``MAX_NUM_ORDERS=200``——网格格数 + 在途单不应逼近该上限。
-
-    post-only 回退：``create_order`` 在 maker 被拒时抛
-    :class:`GridOrderRejected`（``payload["reason"] == "post_only"``）；若
-    ``order.fallback != "none"``，适配器会自己再以普通限价（``timeInForce='GTC'``）
-    重试一次，两次都失败才上抛。理由同 OKX 适配器：网格的价值在于该价位成交。
-    """
+    """Binance 现货 / 杠杆现货 / 合约适配器。"""
 
     id = "binance"
 
@@ -133,26 +94,54 @@ class BinanceAdapter(ExchangeAdapter):
         self._symbol: str = resolve_default_symbol(exchange_cfg)
         self._leverage: int = resolve_leverage(exchange_cfg, 1)
         self._fallback: str = self._resolve_fallback(exchange_cfg)
-        self._is_contract: bool = is_contract_symbol(self._symbol)
-
-        if self._is_contract:
-            default_type = "delivery" if is_inverse_contract_symbol(self._symbol) else "future"
+        raw_default_type = getattr(exchange_cfg, "default_type", None)
+        explicit_type = (
+            str(raw_default_type).strip().lower()
+            if isinstance(raw_default_type, str) and raw_default_type.strip()
+            else None
+        )
+        if explicit_type is not None:
+            resolved_type = explicit_type
+        elif is_contract_symbol(self._symbol):
+            resolved_type = "delivery" if is_inverse_contract_symbol(self._symbol) else "future"
         elif self._margin_mode is MarginMode.SPOT:
-            default_type = "spot"
+            resolved_type = "spot"
         else:
-            default_type = "margin"
+            resolved_type = "margin"
+
+        self._default_type: str = resolved_type
+        self._is_contract: bool = (
+            resolved_type in ("future", "delivery", "swap")
+            or is_contract_symbol(self._symbol)
+        )
+        self._allow_position_mode_switch: bool = bool(
+            getattr(exchange_cfg, "allow_position_mode_switch", False)
+        )
+        self._strict_precision: bool = bool(
+            getattr(exchange_cfg, "strict_precision", True)
+        )
+        recv_window = int(getattr(exchange_cfg, "recv_window_ms", 5000) or 5000)
+        timeout_ms = int(getattr(exchange_cfg, "timeout_ms", 10000) or 10000)
 
         options: Dict[str, Any] = {
-            "defaultType": default_type,
+            "defaultType": resolved_type,
+            "adjustForTimeDifference": True,
+            "recvWindow": recv_window,
         }
         config: Dict[str, Any] = {
             "apiKey": secrets.api_key,
             "secret": secrets.secret,
             "enableRateLimit": True,
+            "timeout": timeout_ms,
             "options": options,
         }
-        self._ex = self._new_client(config)
-        self._order_cache: Dict[str, OrderResult] = {}
+        self._ex, ws_supported = self._new_client(config)
+        # P2-03: 仅设置实例属性，禁止污染 BinanceAdapter 类属性
+        self.supports_ws_flag = ws_supported
+        # P0-11: 确保 client.logger 也挂载统一脱敏过滤器
+        _attach_secret_log_guard(self._ex, self._secrets)
+        # P1-01: 有界 LRU 订单缓存（上限 2000）
+        self._order_cache: BoundedOrderCache = BoundedOrderCache(maxsize=2000)
         if self.sandbox:
             if hasattr(self._ex, "enable_demo_trading"):
                 self._ex.enable_demo_trading(True)
@@ -162,18 +151,15 @@ class BinanceAdapter(ExchangeAdapter):
     # -- 构造辅助 ---------------------------------------------------------- #
 
     @staticmethod
-    def _new_client(config: Dict[str, Any]) -> Any:
+    def _new_client(config: Dict[str, Any]) -> Tuple[Any, bool]:
         try:  # pragma: no cover - 正常环境走 pro
             import ccxt.pro as ccxtpro
 
-            client = ccxtpro.binance(config)
-            BinanceAdapter.supports_ws_flag = True
-            return client
+            return ccxtpro.binance(config), True
         except Exception:  # noqa: BLE001 - pro 缺失时退回 REST
             import ccxt.async_support as ccxtasync
 
-            BinanceAdapter.supports_ws_flag = False
-            return ccxtasync.binance(config)
+            return ccxtasync.binance(config), False
 
     @staticmethod
     def _resolve_fallback(exchange_cfg: Any) -> str:
@@ -192,6 +178,48 @@ class BinanceAdapter(ExchangeAdapter):
               post_only: bool = False) -> GridExchangeError:
         return translate_error(exc, self.id, operation,
                                secrets=self._secrets, post_only=post_only)
+
+    async def _acquire_limit(self, *, is_order: bool = False, weight: int = 1) -> None:
+        """若挂载了 ``DualLayerRateLimiter``，在 REST 请求/下单前扣减令牌。"""
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is None:
+            return
+        egress_ip = str(getattr(self, "egress_ip", "default") or "default")
+        if is_order:
+            await limiter.acquire_order(
+                self.account_id,
+                self.id,
+                egress_ip=egress_ip,
+                weight=float(weight),
+            )
+        else:
+            await limiter.acquire_weight(
+                self.id,
+                egress_ip=egress_ip,
+                weight=float(weight),
+            )
+
+    def _report_rate_headers(self) -> None:
+        """把 Binance 响应头 ``X-MBX-USED-WEIGHT-1M`` 回馈给 ``DualLayerRateLimiter``。"""
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is None or self._ex is None:
+            return
+        headers = getattr(self._ex, "last_response_headers", None)
+        if not isinstance(headers, Mapping):
+            return
+        raw_val = None
+        for key, val in headers.items():
+            if str(key).strip().lower() == "x-mbx-used-weight-1m":
+                raw_val = val
+                break
+        if raw_val is None:
+            return
+        try:
+            used_weight = int(str(raw_val).strip())
+        except (TypeError, ValueError):
+            return
+        egress_ip = str(getattr(self, "egress_ip", "default") or "default")
+        limiter.report_used_weight(self.id, used_weight, egress_ip=egress_ip)
 
     def _require_markets(self, operation: str) -> None:
         if not self._markets_loaded:
@@ -222,26 +250,29 @@ class BinanceAdapter(ExchangeAdapter):
                     return bool(market.get("contract") or market.get("swap") or market.get("future"))
             except Exception:  # noqa: BLE001
                 pass
+        if symbol is not None and "/" in symbol and ":" not in symbol:
+            return False
         return self._is_contract
 
-    def _contract_type(self, symbol: Optional[str] = None) -> str:
+    def _is_inverse_market(self, symbol: Optional[str] = None) -> bool:
         target = symbol or self._symbol
         if target and is_inverse_contract_symbol(target):
-            return "delivery"
+            return True
         if self._markets_loaded and target:
             try:
                 market = self._ex.market(target)
                 if isinstance(market, Mapping) and market.get("inverse"):
-                    return "delivery"
+                    return True
             except Exception:  # noqa: BLE001
                 pass
-        return "future"
+        return False
+
+    def _contract_type(self, symbol: Optional[str] = None) -> str:
+        return "delivery" if self._is_inverse_market(symbol) else "future"
 
     def _margin_params(self, *, require_price: bool = False,
                        symbol: Optional[str] = None) -> Dict[str, Any]:
-        """杠杆相关下单参数（``marginMode`` 让 ccxt 走 ``sapiPostMarginOrder``）。
-        合约市场不传 ``marginMode``，否则 ccxt 会误路由到现货杠杆。
-        """
+        """杠杆相关下单参数（合约市场不传 ``marginMode``）。"""
         if self._is_contract_market(symbol):
             return {}
         if self._margin_mode is MarginMode.ISOLATED:
@@ -252,7 +283,7 @@ class BinanceAdapter(ExchangeAdapter):
 
     def _cache_order(self, order: OrderResult) -> OrderResult:
         if order.id:
-            self._order_cache[str(order.id)] = order
+            self._order_cache.put(str(order.id), order)
         return order
 
     def _order_from_payload(self, payload: Mapping[str, Any], *,
@@ -282,33 +313,47 @@ class BinanceAdapter(ExchangeAdapter):
     async def load_markets(self) -> None:
         if self._markets_loaded:
             return
+        await self._acquire_limit()
         try:
             await self._ex.load_markets()
         except Exception as exc:  # noqa: BLE001
             raise self._fail("load_markets", exc) from exc
+        finally:
+            self._report_rate_headers()
+        # P1-04: 校准时间偏移（若底层客户端支持）
+        load_td = getattr(self._ex, "load_time_difference", None)
+        if callable(load_td):
+            try:
+                res = load_td()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001 - 时间校准失败不阻断市场加载
+                _LOG.debug("binance.load_time_difference 失败（忽略）: %s", exc)
         self._markets_loaded = True
         self._precision_cache.clear()
 
     async def close(self) -> None:
+        """关闭底层连接；幂等、不抛异常并清空缓存（P1-04 / base.py:190 契约）。"""
         client = self._ex
-        if client is None:
-            return
         try:
-            await client.close()
+            if client is not None and hasattr(client, "close"):
+                await client.close()
         except Exception as exc:  # noqa: BLE001
-            raise self._fail("close", exc) from exc
+            _LOG.warning("binance.close 清理异常（已吞并）: %s", exc)
         finally:
             self._markets_loaded = False
+            self._order_cache.clear()
+            self._precision_cache.clear()
 
     # -- 元数据 ------------------------------------------------------------ #
 
-    async def market_precision(self, symbol: str) -> MarketPrecision:
-        """返回归一化精度；``limits.cost.min`` 实测可用（``5.0``）。
-
-        与 OKX 的差别：Binance 的 ``limits.cost.min`` 就来自
-        ``NOTIONAL.minNotional``，**直接采用**；缺失时才留 ``None``（不编造）。
-        ``limits.amount.min``（``LOT_SIZE.minQty``）填进 ``min_amount``。
-        """
+    async def market_precision(
+        self,
+        symbol: str,
+        *,
+        strict_precision: Optional[bool] = None,
+    ) -> MarketPrecision:
+        """返回归一化精度；默认 fail-closed 拒绝缺失步长（P2-01）。"""
         if not self._markets_loaded:
             self._require_markets("market_precision")
         cached = self._precision_cache.get(symbol)
@@ -322,9 +367,27 @@ class BinanceAdapter(ExchangeAdapter):
                 "step/tick；拒绝用猜测的精度下单",
                 payload={"precisionMode": getattr(self._ex, "precisionMode", None)},
             )
+        strict = self._strict_precision if strict_precision is None else bool(strict_precision)
         precision = market.get("precision") or {}
-        amount_step = decimal_str(precision.get("amount")) or _DEFAULT_AMOUNT_STEP
-        price_tick = decimal_str(precision.get("price")) or _DEFAULT_PRICE_TICK
+        amount_step = decimal_str(precision.get("amount"))
+        price_tick = decimal_str(precision.get("price"))
+        if amount_step is None or amount_step <= ZERO:
+            if strict:
+                raise GridExchangeError(
+                    self.id, "market_precision",
+                    f"交易对 {symbol!r} 缺失合法 amount_step（fail-closed）",
+                    payload={"symbol": symbol, "precision": dict(precision)},
+                )
+            amount_step = _DEFAULT_AMOUNT_STEP
+        if price_tick is None or price_tick <= ZERO:
+            if strict:
+                raise GridExchangeError(
+                    self.id, "market_precision",
+                    f"交易对 {symbol!r} 缺失合法 price_tick（fail-closed）",
+                    payload={"symbol": symbol, "precision": dict(precision)},
+                )
+            price_tick = _DEFAULT_PRICE_TICK
+
         limits = market.get("limits") or {}
         min_notional = decimal_str((limits.get("cost") or {}).get("min"))
         min_amount = decimal_str((limits.get("amount") or {}).get("min"))
@@ -360,32 +423,18 @@ class BinanceAdapter(ExchangeAdapter):
 
     async def fetch_ticker(self, symbol: str) -> Ticker:
         self._require_markets("fetch_ticker")
+        await self._acquire_limit()
         try:
             data = await self._ex.fetch_ticker(symbol)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_ticker", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(data, Mapping):
             raise GridExchangeError(self.id, "fetch_ticker", f"{symbol} 行情响应不是对象")
         return self._ticker_from_ccxt(data, symbol)
 
     async def fetch_balance(self, currency: Optional[str] = None) -> Dict[str, Balance]:
-        """``cross -> params={'type': 'margin'}``；``isolated -> 追加 marginMode``。
-
-        ccxt 的 ``parse_balance_custom`` 已经把 ``borrowed + interest`` 填进
-        ``debt``（实测：cross 与 isolated 两条分支都一样），这里只需透传。
-
-        isolated **必须按交易对范围查询**（``params={'symbols': [symbol]}``）：
-        ``sapiGetMarginIsolatedAccount`` 不带 ``symbols`` 时返回**全部**逐仓对，
-        而 ccxt 的 ``merge_balance_account`` 会把同一币种在多个逐仓对之间
-        **相加**（实测：BTCUSDT 自有 1 BTC/借 0.00101、BTCUSDC 自有 2 BTC/
-        借 0.50001 时，BTC 的 free/total/debt 被聚合成 3.0/3.0/0.50102）。
-        那样本交易对的可用量与负债就被其它逐仓对污染——借币缺口
-        （``runner.py`` 的 ``qty - free``）、可还负债（``min(debt, fill.amount)``）、
-        short_only 方向判定（``debt > 0``）全部算错。范围符号取配置里的
-        默认标的（``self._symbol``，与 :meth:`fetch_margin_info` 的
-        ``symbols=[symbol]`` 同一口径）；配置缺失时无从确定范围，退回
-        全量查询（保持旧行为，污染风险见上）。
-        """
         self._require_markets("fetch_balance")
         if self._is_contract_market(self._symbol):
             params: Dict[str, Any] = {"type": self._contract_type(self._symbol)}
@@ -397,10 +446,13 @@ class BinanceAdapter(ExchangeAdapter):
                 params["symbols"] = [self._symbol]
         else:
             params = {"type": "margin"}
+        await self._acquire_limit()
         try:
             raw = await self._ex.fetch_balance(params)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_balance", exc) from exc
+        finally:
+            self._report_rate_headers()
         return self._balances_from_ccxt(raw, currency)
 
     @staticmethod
@@ -428,7 +480,8 @@ class BinanceAdapter(ExchangeAdapter):
     # -- 订单 -------------------------------------------------------------- #
 
     def _order_params(self, req: OrderRequest, *, post_only: bool) -> Dict[str, Any]:
-        if self._is_contract_market(req.symbol) and not self._margin_mode.is_margin:
+        is_contract = self._is_contract_market(req.symbol)
+        if is_contract and not self._margin_mode.is_margin:
             raise GridOrderRejected(
                 self.id, "create_order",
                 f"合约标的 {req.symbol!r} 不支持 spot 模式，请配置 isolated 或 cross",
@@ -436,18 +489,16 @@ class BinanceAdapter(ExchangeAdapter):
             )
         params = self._margin_params(symbol=req.symbol)
         if post_only:
-            if self._is_contract_market(req.symbol):
-                # 合约（USD-M / COIN-M）post-only 用 timeInForce='GTX'。
+            if is_contract:
                 params["timeInForce"] = "GTX"
             else:
-                # 现货 / 现货杠杆不支持 timeInForce='GTX'（会报 -1115 Invalid timeInForce），
-                # 必须传 postOnly=True，由 ccxt 映射为 type='LIMIT_MAKER'（不带 timeInForce）。
                 params["postOnly"] = True
         else:
             params["timeInForce"] = req.time_in_force or "GTC"
         if req.client_id:
             params["clientOrderId"] = req.client_id
-        if req.reduce_only:
+        # P0-09: 仅合约市场传递 reduceOnly
+        if req.reduce_only and is_contract:
             params["reduceOnly"] = True
         return params
 
@@ -463,22 +514,32 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"qty": str(qty), "min_amount": str(min_amount),
                          "symbol": req.symbol},
             )
-        if not req.reduce_only and precision.min_notional is not None and price * qty < precision.min_notional:
+        # P0-04: 统一使用 calc_notional_quote（纳入 contract_size 与 is_inverse）
+        notional = calc_notional_quote(
+            price,
+            qty,
+            contract_size=precision.contract_size,
+            is_inverse=self._is_inverse_market(req.symbol),
+        )
+        if not req.reduce_only and precision.min_notional is not None and notional < precision.min_notional:
             raise GridOrderRejected(
                 self.id, "create_order",
-                f"名义金额 {price * qty} 小于最小名义金额 {precision.min_notional}",
-                payload={"notional": str(price * qty),
+                f"名义金额 {notional} 小于最小名义金额 {precision.min_notional}",
+                payload={"notional": str(notional),
                          "min_notional": str(precision.min_notional),
                          "symbol": req.symbol},
             )
 
         params = self._order_params(req, post_only=post_only)
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 req.symbol, "limit", str(req.side), str(qty), str(price), params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_order", exc, post_only=post_only) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id, "create_order", f"下单响应不是对象: {type(payload).__name__}"
@@ -494,13 +555,6 @@ class BinanceAdapter(ExchangeAdapter):
         return self._cache_order(result)
 
     async def create_order(self, req: OrderRequest) -> OrderResult:
-        """下 limit 单。
-
-        ``post_only`` -> ``params={'timeInForce': 'GTX'}``；被拒（``-5022`` /
-        ``OrderImmediatelyFillable`` / "Order would immediately match and take."）
-        时抛 :class:`GridOrderRejected`（``payload["reason"] == "post_only"``）；
-        若 ``order.fallback != "none"``，先由适配器以 ``GTC`` 普通限价重试一次。
-        """
         if not isinstance(req, OrderRequest):  # pragma: no cover - 防御性
             raise TypeError(f"create_order 需要 OrderRequest，收到 {type(req).__name__}")
         try:
@@ -524,7 +578,16 @@ class BinanceAdapter(ExchangeAdapter):
         margin: bool = False,
         client_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交 Binance 原生 Stop-Market 条件止损单（``STOP_MARKET`` + ``stopPrice``）。"""
+        """提交 Binance 原生 Stop-Market 条件止损单（仅合约支持 ``STOP_MARKET``，现货抛 ``GridNotSupported``，P0-09）。"""
+        is_contract = self._is_contract_market(symbol)
+        if not is_contract:
+            raise GridNotSupported(
+                self.id,
+                "create_stop_market_order",
+                f"Binance 现货/现货杠杆不支持 STOP_MARKET 条件单（symbol={symbol!r}），"
+                "请改用 create_stop_limit_order（STOP_LOSS_LIMIT）",
+                payload={"symbol": symbol},
+            )
         precision = await self.market_precision(symbol)
         q_stop, q_qty = quantize_order(stop_price, qty, precision)
         if q_stop <= ZERO:
@@ -542,7 +605,7 @@ class BinanceAdapter(ExchangeAdapter):
                 f"数量 {q_qty} 小于交易所最小下单量 {min_amount}",
                 payload={"qty": str(q_qty), "min_amount": str(min_amount), "symbol": symbol},
             )
-        if self._is_contract_market(symbol) and not self._margin_mode.is_margin:
+        if not self._margin_mode.is_margin:
             raise GridOrderRejected(
                 self.id,
                 "create_stop_market_order",
@@ -551,16 +614,19 @@ class BinanceAdapter(ExchangeAdapter):
             )
         params = self._margin_params(symbol=symbol)
         params["stopPrice"] = str(q_stop)
-        if reduce_only:
+        if reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:
             params["clientOrderId"] = client_id
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, "STOP_MARKET", str(side), str(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_market_order", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id,
@@ -589,7 +655,7 @@ class BinanceAdapter(ExchangeAdapter):
         margin: bool = False,
         client_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交 Binance 原生 Stop-Limit 条件止损限价单（合约 ``STOP`` / 现货 ``STOP_LOSS_LIMIT`` + ``stopPrice``）。"""
+        """提交 Binance 原生 Stop-Limit 条件止损限价单（合约 ``STOP`` / 现货 ``STOP_LOSS_LIMIT``）。"""
         precision = await self.market_precision(symbol)
         q_price, q_qty = quantize_order(price, qty, precision)
         q_stop, _ = quantize_order(stop_price, qty, precision)
@@ -623,20 +689,31 @@ class BinanceAdapter(ExchangeAdapter):
                 f"合约标的 {symbol!r} 不支持 spot 模式，请配置 isolated 或 cross",
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
+        if not is_contract and margin and not self._margin_mode.is_margin:
+            raise GridOrderRejected(
+                self.id,
+                "create_stop_limit_order",
+                "请求要求杠杆下单（margin=True），但适配器配置的是 spot 模式",
+                payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
+            )
         params = self._margin_params(symbol=symbol)
         params["stopPrice"] = str(q_stop)
         params["timeInForce"] = "GTC"
-        if reduce_only:
+        # P0-09: 仅合约市场传递 reduceOnly
+        if reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:
             params["clientOrderId"] = client_id
         ccxt_type = "STOP" if is_contract else "STOP_LOSS_LIMIT"
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, ccxt_type, str(side), str(q_qty), str(q_price), params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_limit_order", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id,
@@ -662,7 +739,7 @@ class BinanceAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         client_id: Optional[str] = None,
     ) -> OrderResult:
-        """提交市价单（用于紧急 reduce-only 平仓）。"""
+        """提交市价单（用于紧急平仓）；仅合约市场传递 ``reduceOnly``（P0-09）。"""
         precision = await self.market_precision(symbol)
         q_qty = floor_to_step(qty, precision.amount_step)
         if q_qty <= ZERO:
@@ -680,7 +757,8 @@ class BinanceAdapter(ExchangeAdapter):
                 f"数量 {q_qty} 小于交易所最小下单量 {min_amount}",
                 payload={"qty": str(q_qty), "min_amount": str(min_amount), "symbol": symbol},
             )
-        if self._is_contract_market(symbol) and not self._margin_mode.is_margin:
+        is_contract = self._is_contract_market(symbol)
+        if is_contract and not self._margin_mode.is_margin:
             raise GridOrderRejected(
                 self.id,
                 "create_market_order",
@@ -688,16 +766,19 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
-        if reduce_only:
+        if reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:
             params["clientOrderId"] = client_id
+        await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), str(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_market_order", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(
                 self.id,
@@ -713,20 +794,33 @@ class BinanceAdapter(ExchangeAdapter):
         )
         return self._cache_order(result)
 
-    async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
-        """撤单；订单已不存在时**幂等成功**。
+    async def _fetch_order_quiet(self, order_id: str, symbol: str) -> Optional[OrderResult]:
+        try:
+            return await self.fetch_order(order_id, symbol)
+        except GridOrderNotFoundError:
+            return None
 
-        isolated 撤单必须带 ``marginMode``（ccxt 会补 ``isIsolated=True``，
-        实测请求体 ``{'symbol': 'BTCUSDT', 'orderId': '1', 'isIsolated': True}``）。
+    async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
+        """撤单（P0-05 / P1-04）。
+
+        * 正常返回时直接解析交易所最新快照，保留真实 ``status``（如 ``CLOSED``）
+          与 ``filled``/``avg_price``，绝不用旧缓存覆盖或把 ``CLOSED`` 强改回 ``CANCELED``；
+        * 遇 ``OrderNotFound`` 时先调用 ``fetch_order`` 核实终态再决定返回。
         """
         self._require_markets("cancel_order")
+        is_contract = self._is_contract_market(symbol)
         params = self._margin_params(symbol=symbol)
+        not_found = False
+        payload: Any = None
+        await self._acquire_limit()
         try:
             payload = await self._ex.cancel_order(order_id, symbol, params)
         except Exception as exc:  # noqa: BLE001
+            self._report_rate_headers()
             translated = self._fail("cancel_order", exc)
             if self._is_order_not_found(exc, translated):
-                if self._is_contract:
+                if is_contract:
+                    await self._acquire_limit()
                     try:
                         payload = await self._ex.cancel_order(
                             order_id, symbol, {**params, "trigger": True}
@@ -734,21 +828,32 @@ class BinanceAdapter(ExchangeAdapter):
                     except Exception as trigger_exc:  # noqa: BLE001
                         trigger_translated = self._fail("cancel_order", trigger_exc)
                         if self._is_order_not_found(trigger_exc, trigger_translated):
-                            cached = self._order_cache.get(str(order_id))
-                            if cached is not None:
-                                return self._cancelled_from(cached)
-                            return self._synthesized_cancelled(order_id)
-                        raise trigger_translated from trigger_exc
+                            not_found = True
+                        else:
+                            raise trigger_translated from trigger_exc
+                    finally:
+                        self._report_rate_headers()
                 else:
-                    cached = self._order_cache.get(str(order_id))
-                    if cached is not None:
-                        return self._cancelled_from(cached)
-                    return self._synthesized_cancelled(order_id)
+                    not_found = True
             else:
                 raise translated from exc
+        else:
+            self._report_rate_headers()
+
+        cached = self._order_cache.get(str(order_id))
+        if not_found:
+            # P0-05: 撤单遇 OrderNotFound 时，必须先查 fetch_order 核实真实终态
+            snapshot = await self._fetch_order_quiet(order_id, symbol)
+            if snapshot is not None:
+                return self._cache_order(snapshot)
+            if cached is not None:
+                if cached.is_terminal:
+                    return cached
+                return self._cancelled_from(cached)
+            return self._synthesized_cancelled(order_id, symbol=symbol)
+
         if not isinstance(payload, Mapping):
             raise GridExchangeError(self.id, "cancel_order", "撤单响应不是对象")
-        cached = self._order_cache.get(str(order_id))
         try:
             candidate = self._order_from_payload(
                 payload,
@@ -761,10 +866,17 @@ class BinanceAdapter(ExchangeAdapter):
         except GridExchangeError:
             candidate = None
         if candidate is not None:
-            return self._cache_order(self._cancelled_from(candidate))
+            # 保留交易所返回的真实终态（例如 CLOSED / CANCELED）与真实 filled；
+            # 仅当交易所撤单响应未携带状态（UNKNOWN）时才标记为 CANCELED。
+            if candidate.status is OrderStatus.UNKNOWN:
+                candidate = self._cancelled_from(candidate)
+            return self._cache_order(candidate)
+        snapshot = await self._fetch_order_quiet(order_id, symbol)
+        if snapshot is not None:
+            return self._cache_order(snapshot)
         if cached is not None:
-            return self._cancelled_from(cached)
-        return self._synthesized_cancelled(order_id)
+            return cached if cached.is_terminal else self._cancelled_from(cached)
+        return self._synthesized_cancelled(order_id, symbol=symbol)
 
     @staticmethod
     def _cancelled_from(order: OrderResult) -> OrderResult:
@@ -782,11 +894,16 @@ class BinanceAdapter(ExchangeAdapter):
             fee_cost=order.fee_cost,
             fee_currency=order.fee_currency,
             timestamp=order.timestamp,
+            symbol=order.symbol,
+            order_type=order.order_type,
+            time_in_force=order.time_in_force,
+            reduce_only=order.reduce_only,
+            raw=dict(order.raw),
         )
 
     @staticmethod
-    def _synthesized_cancelled(order_id: str) -> OrderResult:
-        """交易所已无此单、本地也无快照时的最小返回（见 :meth:`cancel_order`）。"""
+    def _synthesized_cancelled(order_id: str, *, symbol: Optional[str] = None) -> OrderResult:
+        """交易所已无此单、本地也无快照时的最小返回。"""
         return OrderResult(
             id=str(order_id),
             client_id=None,
@@ -797,10 +914,14 @@ class BinanceAdapter(ExchangeAdapter):
             filled=ZERO,
             remaining=ZERO,
             timestamp=None,
+            symbol=symbol,
+            raw={"synthesized": True, "not_found": True},
         )
 
     @staticmethod
     def _is_order_not_found(exc: BaseException, translated: GridExchangeError) -> bool:
+        if isinstance(translated, GridOrderNotFoundError):
+            return True
         try:
             import ccxt
 
@@ -811,6 +932,7 @@ class BinanceAdapter(ExchangeAdapter):
         text = f"{translated.payload.get('detail', '')} {translated.message}".lower()
         return (
             "-2011" in text
+            or "-2013" in text
             or "does not exist" in text
             or "unknown order" in text
             or "order not found" in text
@@ -818,31 +940,42 @@ class BinanceAdapter(ExchangeAdapter):
 
     async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
         self._require_markets("fetch_order")
+        is_contract = self._is_contract_market(symbol)
         params = self._margin_params(symbol=symbol)
+        await self._acquire_limit()
         try:
             payload = await self._ex.fetch_order(order_id, symbol, params)
         except Exception as exc:  # noqa: BLE001
+            self._report_rate_headers()
             translated = self._fail("fetch_order", exc)
-            if self._is_contract and self._is_order_not_found(exc, translated):
+            if is_contract and self._is_order_not_found(exc, translated):
+                await self._acquire_limit()
                 try:
                     payload = await self._ex.fetch_order(
                         order_id, symbol, {**params, "trigger": True}
                     )
                 except Exception as trigger_exc:  # noqa: BLE001
+                    self._report_rate_headers()
                     trigger_translated = self._fail("fetch_order", trigger_exc)
                     if self._is_order_not_found(trigger_exc, trigger_translated):
-                        # 币安 Algo 条件单刚创建后约有 200-500ms 索引延迟，退避重查一次
                         await asyncio.sleep(0.5)
+                        await self._acquire_limit()
                         try:
                             payload = await self._ex.fetch_order(
                                 order_id, symbol, {**params, "trigger": True}
                             )
                         except Exception as retry_exc:  # noqa: BLE001
                             raise self._fail("fetch_order", retry_exc) from retry_exc
+                        finally:
+                            self._report_rate_headers()
                     else:
                         raise trigger_translated from trigger_exc
+                else:
+                    self._report_rate_headers()
             else:
                 raise translated from exc
+        else:
+            self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(self.id, "fetch_order", "订单查询响应不是对象")
         return self._cache_order(
@@ -850,25 +983,83 @@ class BinanceAdapter(ExchangeAdapter):
                                      fallback_symbol=symbol)
         )
 
+    async def fetch_order_by_client_id(
+        self,
+        client_id: str,
+        symbol: str,
+    ) -> Optional[OrderResult]:
+        """按 ``origClientOrderId`` 反查订单（P0-06）；不存在返回 ``None``。"""
+        self._require_markets("fetch_order_by_client_id")
+        cid = str(client_id or "").strip()
+        if not cid:
+            return None
+        is_contract = self._is_contract_market(symbol)
+        params = {
+            **self._margin_params(symbol=symbol),
+            "origClientOrderId": cid,
+            "clientOrderId": cid,
+        }
+        await self._acquire_limit()
+        try:
+            payload = await self._ex.fetch_order(None, symbol, params)
+        except Exception as exc:  # noqa: BLE001
+            self._report_rate_headers()
+            translated = self._fail("fetch_order_by_client_id", exc)
+            if self._is_order_not_found(exc, translated):
+                if is_contract:
+                    await self._acquire_limit()
+                    try:
+                        payload = await self._ex.fetch_order(
+                            None, symbol, {**params, "trigger": True, "clientAlgoId": cid}
+                        )
+                    except Exception as trigger_exc:  # noqa: BLE001
+                        trigger_translated = self._fail("fetch_order_by_client_id", trigger_exc)
+                        if self._is_order_not_found(trigger_exc, trigger_translated):
+                            return None
+                        raise trigger_translated from trigger_exc
+                    finally:
+                        self._report_rate_headers()
+                else:
+                    return None
+            else:
+                raise translated from exc
+        else:
+            self._report_rate_headers()
+        if not isinstance(payload, Mapping):
+            raise GridExchangeError(self.id, "fetch_order_by_client_id", "订单查询响应不是对象")
+        return self._cache_order(
+            self._order_from_payload(payload, operation="fetch_order_by_client_id",
+                                     fallback_symbol=symbol)
+        )
+
     async def fetch_open_orders(self, symbol: str) -> List[OrderResult]:
         self._require_markets("fetch_open_orders")
+        is_contract = self._is_contract_market(symbol)
         params = self._margin_params(symbol=symbol)
+        await self._acquire_limit()
         try:
             payload = await self._ex.fetch_open_orders(symbol, None, None, params)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_open_orders", exc) from exc
+        finally:
+            self._report_rate_headers()
         entries: List[Any] = list(payload) if isinstance(payload, (list, tuple)) else []
         if payload is not None and not isinstance(payload, (list, tuple)):
             raise GridExchangeError(self.id, "fetch_open_orders", "挂单列表响应不是数组")
-        if self._is_contract:
+        if is_contract:
+            # P0-09: 查合约 Algo 条件单失败绝不静默 pass，记错误日志并上抛 GridExchangeError
+            await self._acquire_limit()
             try:
                 algo_payload = await self._ex.fetch_open_orders(
                     symbol, None, None, {**params, "trigger": True}
                 )
-                if isinstance(algo_payload, (list, tuple)):
-                    entries.extend(algo_payload)
-            except Exception:  # noqa: BLE001 - 兼容未实现 trigger 列表或 mock 客户端
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOG.error("binance.fetch_open_orders 查询合约 Algo 条件单失败: %s", exc)
+                raise self._fail("fetch_open_orders", exc) from exc
+            finally:
+                self._report_rate_headers()
+            if isinstance(algo_payload, (list, tuple)):
+                entries.extend(algo_payload)
         results: List[OrderResult] = []
         seen_ids: set[str] = set()
         for entry in entries:
@@ -885,17 +1076,23 @@ class BinanceAdapter(ExchangeAdapter):
             results.append(parsed)
         return results
 
-    async def fetch_my_trades(self, symbol: str,
-                              since: Optional[int] = None) -> List[Fill]:
-        """成交流水；isolated 需 ``params={'marginMode': 'isolated'}``。"""
+    async def fetch_my_trades(
+        self,
+        symbol: str,
+        since: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> List[Fill]:
         self._require_markets("fetch_my_trades")
         params = self._margin_params(symbol=symbol)
+        await self._acquire_limit()
         try:
             payload = await self._ex.fetch_my_trades(
-                symbol, coerce_int_ts(since), None, params
+                symbol, since=coerce_int_ts(since), limit=limit, params=params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_my_trades", exc) from exc
+        finally:
+            self._report_rate_headers()
         if payload is None:
             return []
         fills: List[Fill] = []
@@ -932,7 +1129,7 @@ class BinanceAdapter(ExchangeAdapter):
             )
         dec_amount = to_decimal(amount)
         if dec_amount is None or dec_amount <= ZERO:
-            return  # 幂等 no-op
+            return
         ccy = str(currency or "").strip().upper()
         if not ccy:
             raise GridExchangeError(self.id, operation, "借贷币种不能为空")
@@ -945,9 +1142,17 @@ class BinanceAdapter(ExchangeAdapter):
                         "逐仓借贷必须提供 symbol（ccxt 的 borrow_isolated_margin "
                         "签名要求它，且配置里没有默认标的）",
                     )
-                await isolated_call(target, ccy, float(dec_amount))
+                await self._acquire_limit()
+                try:
+                    await isolated_call(target, ccy, float(dec_amount))
+                finally:
+                    self._report_rate_headers()
             else:
-                await cross_call(ccy, float(dec_amount))
+                await self._acquire_limit()
+                try:
+                    await cross_call(ccy, float(dec_amount))
+                finally:
+                    self._report_rate_headers()
         except GridExchangeError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -955,15 +1160,6 @@ class BinanceAdapter(ExchangeAdapter):
 
     async def margin_borrow(self, currency: str, amount: Decimal,
                             symbol: Optional[str] = None) -> None:
-        """分派：
-
-        * ``ISOLATED``：**必须**有 ``symbol`` ——
-          ``borrow_isolated_margin(symbol, code, float(amount))``；
-        * ``CROSS``：``borrow_cross_margin(code, float(amount))``；
-        * ``SPOT`` / 合约：抛 :class:`GridNotSupported`（现货/永续合约没有借贷）。
-
-        ``float(amount)`` 只发生在这一行（ccxt 签名要求），对外一律 ``Decimal``。
-        """
         if self._is_contract_market(symbol):
             raise GridNotSupported(
                 self.id, "margin_borrow",
@@ -977,8 +1173,6 @@ class BinanceAdapter(ExchangeAdapter):
 
     async def margin_repay(self, currency: str, amount: Decimal,
                            symbol: Optional[str] = None) -> None:
-        """分派同 :meth:`margin_borrow`（isolated -> ``repay_isolated_margin``，
-        cross -> ``repay_cross_margin``）。"""
         if self._is_contract_market(symbol):
             raise GridNotSupported(
                 self.id, "margin_repay",
@@ -991,14 +1185,6 @@ class BinanceAdapter(ExchangeAdapter):
         )
 
     async def fetch_margin_info(self, symbol: str) -> MarginInfo:
-        """杠杆账户风险快照。
-
-        * cross：``marginLevel`` 是**比率**（``2.5`` == 250%），这里 ×100 归一化
-          成"百分比数值"；``totalAssetOfBtc - totalLiabilityOfBtc`` 折算成权益；
-        * isolated：取 ``assets[]`` 里对应 symbol 的 ``marginLevel``（同样是比率，
-          ×100）；``liquidatePrice`` 只有交易所真的给了才用，否则 ``None``；
-        * 两币种负债取 ``borrowed + interest``。
-        """
         self._require_markets("fetch_margin_info")
         base, quote = split_symbol(symbol)
         if self._is_contract_market(symbol):
@@ -1010,10 +1196,13 @@ class BinanceAdapter(ExchangeAdapter):
                       "symbols": [symbol]}
         else:
             params = {"type": "margin"}
+        await self._acquire_limit()
         try:
             raw = await self._ex.fetch_balance(params)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_margin_info", exc) from exc
+        finally:
+            self._report_rate_headers()
         info = raw.get("info") if isinstance(raw, Mapping) else None
 
         margin_ratio: Optional[Decimal] = None
@@ -1023,7 +1212,7 @@ class BinanceAdapter(ExchangeAdapter):
         debt_quote: Optional[Decimal] = None
 
         if isinstance(info, Mapping):
-            if "assets" in info:  # isolated
+            if "assets" in info:
                 entry = self._isolated_asset(info, symbol)
                 if entry is not None:
                     margin_ratio = self._ratio_to_pct(entry.get("marginLevel"))
@@ -1033,21 +1222,15 @@ class BinanceAdapter(ExchangeAdapter):
                     debt_quote = self._iso_debt(entry, "quoteAsset", quote)
                     equity = self._isolated_equity(entry.get("baseAsset"),
                                                    entry.get("quoteAsset"))
-            else:  # cross
+            else:
                 margin_ratio = self._ratio_to_pct(first_present(info, "marginLevel"))
                 liquidation = decimal_str(first_present(info, "liquidatePrice", "liqPrice"))
-                # cross 的 totalAssetOfBtc 是 BTC 计量，不能填进 equity（见 _cross_equity）。
 
-        # 余额层面的负债是最后的兜底（cross 的 userAssets 更细，但 ccxt 已聚合）
         if isinstance(raw, Mapping):
             if debt_base is None:
                 debt_base = self._balance_debt(raw, base)
             if debt_quote is None:
                 debt_quote = self._balance_debt(raw, quote)
-        # 注意：**不**用"计价币净资产"兜底 equity。
-        # 那只是两个币种里的一条腿（base 腿的价值被丢掉），拿它与 used_quote
-        # 相除算保证金占用率会系统性高估占用。留 None，让 risk.py 用 ctx.price
-        # 从 balances 把两腿都折算进去——那条路径本来就实现了。
 
         return MarginInfo(
             symbol=symbol,
@@ -1062,7 +1245,6 @@ class BinanceAdapter(ExchangeAdapter):
 
     @staticmethod
     def _ratio_to_pct(value: Any) -> Optional[Decimal]:
-        """Binance 的 ``marginLevel`` 是比率；统一成百分比数值（``2.5 -> 250``）。"""
         ratio = decimal_str(value)
         if ratio is None:
             return None
@@ -1070,7 +1252,6 @@ class BinanceAdapter(ExchangeAdapter):
 
     @staticmethod
     def _isolated_asset(info: Mapping[str, Any], symbol: str) -> Optional[Mapping[str, Any]]:
-        """从 ``assets[]`` 里挑出本交易对的条目；只有一个条目时才无条件采用。"""
         assets = info.get("assets")
         if not isinstance(assets, list):
             return None
@@ -1097,23 +1278,6 @@ class BinanceAdapter(ExchangeAdapter):
 
     @staticmethod
     def _isolated_equity(base_entry: Any, quote_entry: Any) -> Optional[Decimal]:
-        """逐仓权益（**计价币计量**）；无法可靠折算时返回 ``None``。
-
-        为什么不做 base 腿折算
-        ----------------------
-        ``MarginInfo.equity`` 在 ``engine/risk.py`` 里与 ``used_quote`` 相除算
-        保证金占用率（``risk.py:505``），因此**必须是计价币计量**。Binance 的
-        ``baseAsset.netAsset`` 以 base 计、``quoteAsset.netAsset`` 以 quote 计。
-
-        * base 腿为 0（纯计价币敞口）时，quote 腿就是权益——直接返回；
-        * base 腿非 0 时必须有一个**当前标记价**才能折算。强平价
-          ``liquidatePrice`` 不是标记价，用它会把权益算成幻觉数值，所以这里
-          返回 ``None``：``risk.py`` 会退回到"用 ``ctx.price`` 从 balances
-          折算"，那条路径是正确的，且它本来就持有当前价。
-
-        代价是"逐仓且有 base 敞口"时 ``MarginInfo.equity`` 为 ``None``——
-        宁可留空让上层用自己的价折算，也不给一个单位错误或价格错误的数。
-        """
         if not isinstance(quote_entry, Mapping):
             return None
         quote_net = decimal_str(quote_entry.get("netAsset"))
@@ -1141,23 +1305,6 @@ class BinanceAdapter(ExchangeAdapter):
         return None
 
     async def fetch_borrow_interest(self, symbol: str) -> List[InterestRecord]:
-        """历史已计利息（ccxt ``fetch_borrow_interest(code, symbol)``）。
-
-        逐币种拉取（base 与 quote）：
-
-        * isolated：带 ``params={'marginMode': 'isolated'}`` 并**传 symbol**
-          —— ccxt 会据此补 ``isolatedSymbol``，把利息 scope 到本逐仓对；
-        * cross（与 spot）：**绝不能传 symbol** —— ccxt 的
-          ``binance.fetch_borrow_interest`` 在 ``symbol is not None`` 时
-          无条件写 ``requestUntil['isolatedSymbol'] = market['id']``，而
-          Binance 的 Get Interest History 明确：**不传 isolatedSymbol 才返回
-          全仓数据**（"If isolatedSymbol is not sent, crossed margin data
-          will be returned"）。传了 symbol 会把 cross 利息查成逐仓桶
-          （实测请求 query 出现 ``isolatedSymbol=BTCUSDT``），累计利息在
-          cross 模式下算错或恒为 0。
-
-        累计利息必须累加 ``amount``，不要用 ``rate`` 反推。
-        """
         self._require_markets("fetch_borrow_interest")
         if self._is_contract_market(symbol):
             return []
@@ -1165,20 +1312,21 @@ class BinanceAdapter(ExchangeAdapter):
         params: Dict[str, Any] = {}
         if self._margin_mode is MarginMode.ISOLATED:
             params["marginMode"] = "isolated"
-        # ccxt 对 symbol is not None 无条件补 isolatedSymbol：只有 isolated
-        # 需要按对 scope；cross/spot 必须传 None 才能拿到全仓口径的利息。
         fetch_symbol = symbol if self._margin_mode is MarginMode.ISOLATED else None
         records: List[InterestRecord] = []
         seen = set()
         for ccy in (base, quote):
             if not ccy:
                 continue
+            await self._acquire_limit()
             try:
                 payload = await self._ex.fetch_borrow_interest(
                     ccy, fetch_symbol, None, None, dict(params)
                 )
             except Exception as exc:  # noqa: BLE001
                 raise self._fail("fetch_borrow_interest", exc) from exc
+            finally:
+                self._report_rate_headers()
             for entry in payload or []:
                 if not isinstance(entry, Mapping):
                     continue
@@ -1203,43 +1351,79 @@ class BinanceAdapter(ExchangeAdapter):
                 )
         return records
 
-    # -- 保证金准备 -------------------------------------------------------- #
+    # -- 保证金准备（P0-02）------------------------------------------------- #
+
+    async def _fetch_position_mode(self, symbol: str) -> Optional[bool]:
+        """读取账户当前 ``dualSidePosition``（``True``=双向持仓，``False``=单向持仓，``None``=未提供）。"""
+        fetch_pm = getattr(self._ex, "fetch_position_mode", None)
+        if callable(fetch_pm):
+            await self._acquire_limit()
+            try:
+                resp = await fetch_pm(symbol)
+            except Exception as exc:  # noqa: BLE001
+                raise self._fail("prepare_margin", exc) from exc
+            finally:
+                self._report_rate_headers()
+            if isinstance(resp, Mapping):
+                if "hedged" in resp and resp["hedged"] is not None:
+                    return bool(resp["hedged"])
+                info = resp.get("info")
+                if isinstance(info, Mapping) and "dualSidePosition" in info:
+                    val = info["dualSidePosition"]
+                    return val if isinstance(val, bool) else str(val).strip().lower() == "true"
+        raw_method_name = (
+            "dapiPrivateGetPositionSideDual"
+            if self._is_inverse_market(symbol)
+            else "fapiPrivateGetPositionSideDual"
+        )
+        raw_getter = getattr(self._ex, raw_method_name, None)
+        if callable(raw_getter):
+            await self._acquire_limit()
+            try:
+                resp = await raw_getter({})
+            except Exception as exc:  # noqa: BLE001
+                raise self._fail("prepare_margin", exc) from exc
+            finally:
+                self._report_rate_headers()
+            if isinstance(resp, Mapping) and "dualSidePosition" in resp:
+                val = resp["dualSidePosition"]
+                return val if isinstance(val, bool) else str(val).strip().lower() == "true"
+        return None
+
+    async def _ensure_net_position_mode(self, symbol: str) -> None:
+        """确保 Binance 合约账户处于单向持仓模式（P0-02：默认只检不切）。"""
+        self._require_markets("prepare_margin")
+        hedged = await self._fetch_position_mode(symbol)
+        if hedged is False:
+            return
+        if hedged is None and not self._allow_position_mode_switch:
+            # 底层未提供持仓模式查询接口（如轻量 mock），绝不盲目强切账户级设置
+            return
+        if not self._allow_position_mode_switch:
+            raise GridExchangeError(
+                self.id,
+                "prepare_margin",
+                "账户持仓模式为双向持仓（dualSidePosition=True），执行层要求单向持仓；"
+                "请在 Binance 手动切换，或显式配置 allow_position_mode_switch=True",
+                payload={"dual_side_position": True, "symbol": symbol},
+            )
+        set_mode = getattr(self._ex, "set_position_mode", None)
+        if not callable(set_mode):
+            raise GridExchangeError(
+                self.id, "prepare_margin", "ccxt 实例不支持 set_position_mode"
+            )
+        await self._acquire_limit()
+        try:
+            await set_mode(False, symbol)
+        except Exception as exc:  # noqa: BLE001
+            translated = self._fail("prepare_margin", exc)
+            if not self._is_already_set(translated):
+                raise translated from exc
+        finally:
+            self._report_rate_headers()
 
     async def prepare_margin(self, symbol: str, mode: MarginMode,
                              leverage: int) -> None:
-        """``SPOT`` 直接返回；否则确认杠杆账户可用并设置杠杆。
-
-        **沙盒（testnet）+ 杠杆模式在进入任何端点尝试前直接拒绝**
-        ------------------------------------------------------------
-        Binance 测试网（``testnet.binance.vision``）只有现货 ``/api/v3``，
-        **没有 sapi 杠杆端点**——实测 ``set_sandbox_mode(True)`` 后
-        ``self._ex.urls['sapi']`` 为 ``None``，任何 sapi 调用（杠杆余额、
-        ``/sapi/v1/margin/order`` 下单、借/还币）一律
-        ``NotSupported: binance does not have a testnet/sandbox URL for sapi
-        endpoints``。因此 ``sandbox + margin_mode=isolated/cross`` 是无法
-        运行的组合：与其让它走进下面的降级 ``fetch_balance``、被包装成一条
-        看起来像网络故障的 :class:`GridExchangeError`，不如在这里就抛出
-        带原因与出路（真网小额度，或改 ``margin_mode=spot``）的明确拒绝。
-        ``validate_config`` 不拦截这个组合（配置层无此校验），适配器边界
-        就是最后一道闸。
-
-        **为什么不是逐字调用 ``set_margin_mode`` + ``set_leverage``**
-        ---------------------------------------------------------
-        实测（ccxt 4.5.93）：``binance.set_margin_mode`` 与
-        ``binance.set_leverage`` 都只支持 linear/inverse 合约，对现货交易对
-        直接 ``raise NotSupported('setMarginType() supports linear and inverse
-        contracts only')``。对**现货杠杆**来说：
-
-        * 逐仓/全仓是**下单参数**（``isIsolated`` / ``marginMode``），不是可
-          切换的账户状态——见 :meth:`_margin_params`；
-        * 杠杆倍数由 Binance 按风险档位自动决定，没有"设置杠杆"的公开接口。
-
-        因此本方法按契约要求**先尝试** ``set_margin_mode`` + ``set_leverage``
-        （在合约市场上它们是有意义的），把"已是目标模式"类错误吞掉；遇到
-        上述 ``NotSupported``（现货杠杆的正常路径）时降级为一次只读校验：
-        ``fetch_balance`` 确认杠杆账户可访问（权限/密钥问题会在这里暴露），
-        然后返回。任何**其它**错误照抛。
-        """
         resolved = MarginMode.from_value(mode)
         if self._is_contract_market(symbol):
             if resolved is MarginMode.SPOT:
@@ -1248,13 +1432,13 @@ class BinanceAdapter(ExchangeAdapter):
                     f"合约标的 {symbol!r} 不支持 spot 模式，请配置 isolated 或 cross",
                 )
             self._require_markets("prepare_margin")
+            await self._ensure_net_position_mode(symbol)
             calls = [
                 lambda: self._ex.set_margin_mode(str(resolved), symbol),
                 lambda: self._ex.set_leverage(int(leverage), symbol),
             ]
-            if hasattr(self._ex, "set_position_mode"):
-                calls.append(lambda: self._ex.set_position_mode(False, symbol))
             for call in calls:
+                await self._acquire_limit()
                 try:
                     await call()
                 except Exception as exc:  # noqa: BLE001
@@ -1262,6 +1446,8 @@ class BinanceAdapter(ExchangeAdapter):
                     if self._is_already_set(translated):
                         continue
                     raise translated from exc
+                finally:
+                    self._report_rate_headers()
             return
         if resolved is MarginMode.SPOT:
             return
@@ -1270,21 +1456,19 @@ class BinanceAdapter(ExchangeAdapter):
             raise GridNotSupported(
                 self.id, "prepare_margin",
                 "Binance 测试网没有 sapi 杠杆端点：沙盒下逐仓/全仓的余额查询、"
-                "下单、借/还币全部不可用（ccxt 实测：does not have a "
-                "testnet/sandbox URL for sapi endpoints）。sandbox + "
-                "margin_mode=%s 无法运行——请改用 exchange.sandbox=False 的"
-                "真网小额度联调，或把 market.margin_mode 设为 spot。"
+                "下单、借/还币全部不可用。sandbox + margin_mode=%s 无法运行。"
                 % str(resolved.value),
                 payload={"sandbox": True, "margin_mode": str(resolved.value),
                          "symbol": symbol},
             )
 
         warned_not_supported = 0
-        for call, label in (
+        for call, _label in (
             (lambda: self._ex.set_margin_mode(str(resolved), symbol), "set_margin_mode"),
             (lambda: self._ex.set_leverage(int(leverage), symbol,
                                           {"marginMode": str(resolved)}), "set_leverage"),
         ):
+            await self._acquire_limit()
             try:
                 await call()
             except Exception as exc:  # noqa: BLE001
@@ -1295,36 +1479,45 @@ class BinanceAdapter(ExchangeAdapter):
                     warned_not_supported += 1
                     continue
                 raise translated from exc
+            finally:
+                self._report_rate_headers()
 
         if warned_not_supported:
-            # 现货杠杆的正常路径：用一次只读调用确认账户可用。
             params = ({"type": "margin", "marginMode": "isolated"}
                       if resolved is MarginMode.ISOLATED else {"type": "margin"})
+            await self._acquire_limit()
             try:
                 await self._ex.fetch_balance(params)
             except Exception as exc:  # noqa: BLE001
                 raise self._fail("prepare_margin", exc) from exc
+            finally:
+                self._report_rate_headers()
 
     @staticmethod
     def _is_already_set(exc: GridExchangeError) -> bool:
         text = f"{exc.message} {exc.payload.get('detail', '')}".lower()
+        # 显式禁止吞掉 -4048（有持仓时不允许改保证金模式）
+        if "-4048" in text or "if there exists position" in text:
+            return False
         return any(hint in text for hint in _ALREADY_SET_HINTS)
 
     # -- 合约扩展（永续 / 交割）-------------------------------------------- #
 
     async def _fetch_contract_margin_info(self, symbol: str) -> MarginInfo:
         contract_type = self._contract_type(symbol)
+        await self._acquire_limit()
         try:
             raw = await self._ex.fetch_balance({"type": contract_type})
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_margin_info", exc) from exc
+        finally:
+            self._report_rate_headers()
         info = raw.get("info") if isinstance(raw, Mapping) else {}
         if not isinstance(info, Mapping):
             info = {}
         equity = decimal_str(first_present(info, "totalMarginBalance", "totalWalletBalance"))
         maint_margin = decimal_str(first_present(info, "totalMaintMargin"))
         if equity is None and isinstance(info.get("assets"), list):
-            # COIN-M (dapi/v1/account) 按结算币种把余额/维持保证金放在 assets[] 里
             settle = symbol.split(":", 1)[1].split("-", 1)[0].strip().upper() if ":" in symbol else ""
             for asset_entry in info["assets"]:
                 if not isinstance(asset_entry, Mapping):
@@ -1340,18 +1533,28 @@ class BinanceAdapter(ExchangeAdapter):
 
         liquidation: Optional[Decimal] = None
         positions: List[Position] = []
+        positions_fetched = False
+        degraded = False
         if hasattr(self._ex, "fetch_positions"):
             try:
                 positions = await self.fetch_positions(symbol)
+                positions_fetched = True
                 for pos in positions:
                     if pos.liquidation_price is not None and liquidation is None:
                         liquidation = pos.liquidation_price
                     if pos.margin_ratio is not None and margin_ratio is None:
                         margin_ratio = pos.margin_ratio
-            except GridExchangeError:
-                pass
+            except GridExchangeError as exc:
+                # P0-01: 严禁静默吞错伪造 999999，记录日志并保持 margin_ratio=None (fail-closed)
+                _LOG.warning(
+                    "binance.fetch_margin_info(%s) 查询持仓失败，保持 margin_ratio=None (fail-closed): %s",
+                    symbol,
+                    exc,
+                )
+                degraded = True
         if (
-            margin_ratio is None
+            positions_fetched
+            and margin_ratio is None
             and equity is not None
             and equity > ZERO
             and not any(p.contracts != ZERO for p in positions)
@@ -1367,6 +1570,7 @@ class BinanceAdapter(ExchangeAdapter):
             debt_base=ZERO,
             debt_quote=ZERO,
             raw=dict(info),
+            degraded=degraded,
         )
 
     async def fetch_positions(self, symbol: Optional[str] = None) -> List[Position]:
@@ -1375,10 +1579,13 @@ class BinanceAdapter(ExchangeAdapter):
         if not hasattr(self._ex, "fetch_positions"):
             raise GridNotSupported(self.id, "fetch_positions", "底层 ccxt 实例不支持 fetch_positions")
         symbols = [symbol] if symbol else None
+        await self._acquire_limit()
         try:
             payload = await self._ex.fetch_positions(symbols)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_positions", exc) from exc
+        finally:
+            self._report_rate_headers()
         if payload is None:
             return []
         if not isinstance(payload, (list, tuple)):
@@ -1403,8 +1610,6 @@ class BinanceAdapter(ExchangeAdapter):
                     margin_mode = MarginMode.from_value(normalized_mode)
                 except ValueError:
                     margin_mode = None
-            # ccxt binance 的 marginRatio 是 maintMargin / collateral（0..1，1.0 = 强平），
-            # 而 exexec 契约的 margin_ratio 是 equity / maint_margin * 100（100 = 强平）。
             collateral = decimal_str(first_present(entry, "collateral"))
             pos_maint = decimal_str(first_present(entry, "maintenanceMargin"))
             if collateral is not None and pos_maint is not None and pos_maint > ZERO:
@@ -1458,10 +1663,13 @@ class BinanceAdapter(ExchangeAdapter):
         self._require_markets("fetch_funding_rate")
         if not hasattr(self._ex, "fetch_funding_rate"):
             raise GridNotSupported(self.id, "fetch_funding_rate", "底层 ccxt 实例不支持 fetch_funding_rate")
+        await self._acquire_limit()
         try:
             data = await self._ex.fetch_funding_rate(symbol)
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_funding_rate", exc) from exc
+        finally:
+            self._report_rate_headers()
         if not isinstance(data, Mapping):
             raise GridExchangeError(self.id, "fetch_funding_rate", "资金费率响应不是对象")
         info = data.get("info") if isinstance(data.get("info"), Mapping) else {}
@@ -1526,12 +1734,18 @@ class BinanceAdapter(ExchangeAdapter):
         for entry in payload:
             if not isinstance(entry, Mapping):
                 continue
+            # P1-04: 缺 side 时查本地缓存，绝不盲目默认 Side.BUY
+            raw_id = first_present(entry, "id")
+            cached = self._order_cache.get(str(raw_id)) if raw_id is not None else None
             results.append(
                 self._cache_order(
-                    self._order_from_payload(entry, operation="watch_orders",
-                                             fallback_symbol=symbol,
-                                             fallback_side=Side.BUY,
-                                             fallback_amount=ZERO)
+                    self._order_from_payload(
+                        entry,
+                        operation="watch_orders",
+                        fallback_symbol=symbol,
+                        fallback_side=(cached.side if cached is not None else None),
+                        fallback_amount=ZERO,
+                    )
                 )
             )
         return results

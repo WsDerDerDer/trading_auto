@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归：余额不足等**业务性拒绝**必须翻译成 ``GridOrderRejected``（不计熔断）。
 
 缺陷（``src/exexec/exchanges/common.py:505-512`` / :func:`translate_error`）

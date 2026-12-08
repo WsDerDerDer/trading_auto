@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """回归测试 P13：Binance 沙盒（testnet）+ 杠杆模式必须在启动阶段被明确拦截。
 
 评审发现的缺陷（修复前 ``binance.py`` 的 ``prepare_margin``）：
