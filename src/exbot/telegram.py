@@ -1613,11 +1613,26 @@ class TelegramBotController:
 
         metrics = snap.get("metrics") or {}
         ch = metrics.get("channel") or {}
+        m30 = metrics.get("30m") or {}
         m1 = metrics.get("1h") or {}
         m4 = metrics.get("4h") or {}
         if ch.get("lo") is not None and ch.get("hi") is not None:
             lines.append(
                 f"- {ch.get('bars', 20)}h 通道: [{float(ch['lo']):.2f}, {float(ch['hi']):.2f}]"
+            )
+        if m30:
+            e20_30 = m30.get("ema20")
+            rsi30 = m30.get("rsi14")
+            bbz30 = m30.get("bbz")
+            kcz30 = m30.get("kcz")
+            lo24 = m30.get("prev_lo24")
+            lines.append(
+                "- 30m 指标: "
+                f"EMA20={f'{e20_30:.2f}' if e20_30 is not None else '-'} | "
+                f"RSI={f'{rsi30:.1f}' if rsi30 is not None else '-'} | "
+                f"bbz={f'{bbz30:.2f}' if bbz30 is not None else '-'} | "
+                f"kcz={f'{kcz30:.2f}' if kcz30 is not None else '-'} | "
+                f"前24低={f'${lo24:.2f}' if lo24 is not None else '-'}"
             )
         if m1:
             e20 = m1.get("ema20")

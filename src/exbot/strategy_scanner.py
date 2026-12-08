@@ -623,6 +623,180 @@ class StrategyScanner:
             )
             return payload
 
+        if self.config.strategy_name == "TrackC_SnapbackRev_30m":
+            from exbot.guards import to_et_datetime
+
+            t30 = snap.technicals("30m", groups=["trend", "momentum", "volatility"]) or {}
+            t1 = snap.technicals("1h", groups=["trend"]) or {}
+            t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
+            bars30 = snap.bars("30m", limit=26)
+
+            tr30 = t30.get("trend") or {}
+            mom30 = t30.get("momentum") or {}
+            vol30 = t30.get("volatility") or {}
+            atr30 = vol30.get("atr14")
+            rsi30 = mom30.get("rsi14")
+            ema20_30 = tr30.get("ema20")
+            pct_b30 = (vol30.get("bollinger20") or {}).get("pct_b")
+            bbz30 = ((float(pct_b30) - 0.5) * 4.0) if pct_b30 is not None else None
+            kcz30 = (
+                ((close_px - float(ema20_30)) / float(atr30))
+                if (ema20_30 is not None and atr30 is not None and float(atr30) > 0)
+                else None
+            )
+
+            tr1 = t1.get("trend") or {}
+            e20_1 = tr1.get("ema20")
+            e50_1 = tr1.get("ema50")
+
+            tr4 = t4.get("trend") or {}
+            mom4 = t4.get("momentum") or {}
+            vol4 = t4.get("volatility") or {}
+            e20_4 = tr4.get("ema20")
+            e50_4 = tr4.get("ema50")
+            rsi4 = mom4.get("rsi14")
+            macd4_hist = (mom4.get("macd") or {}).get("hist")
+            atr_4h = vol4.get("atr14")
+
+            et_dt = to_et_datetime(latest_bar.ts)
+            et_hr = et_dt.hour
+            is_weekend = (et_dt.weekday() == 5) or (et_dt.weekday() == 6 and et_hr < 20)
+            payload["blocked_session"] = bool(is_weekend)
+            payload["session_label"] = "美东周末休市" if is_weekend else f"美东 {et_hr:02d}:00 (允许交易)"
+
+            high_px = float(latest_bar.high)
+            low_px = float(latest_bar.low)
+            rng = max(high_px - low_px, 1e-9)
+            up_wick = (high_px - max(open_px, close_px)) / rng
+            prev_lo24 = min(float(b.low) for b in bars30[-25:-1]) if len(bars30) >= 25 else None
+
+            is_4h_bear = e20_4 is not None and e50_4 is not None and float(e20_4) < float(e50_4)
+            is_4h_bull = e20_4 is not None and e50_4 is not None and float(e20_4) > float(e50_4)
+            is_1h_bear = e20_1 is not None and e50_1 is not None and float(e20_1) < float(e50_1)
+
+            s1_window = 10 <= et_hr < 18
+            s1_overext = (
+                (bbz30 is not None and bbz30 > 1.35)
+                or (kcz30 is not None and kcz30 > 1.35)
+                or (rsi30 is not None and float(rsi30) > 62.0)
+            )
+            s1_candle = (close_px < open_px) or (up_wick >= 0.30)
+            s2_sweep = (
+                is_4h_bear
+                and prev_lo24 is not None
+                and atr30 is not None
+                and float(atr30) > 0
+                and ema20_30 is not None
+                and low_px < prev_lo24
+                and close_px > prev_lo24
+                and close_px > open_px
+                and (close_px - open_px) <= 1.4 * float(atr30)
+                and close_px < float(ema20_30)
+            )
+
+            payload["metrics"] = {
+                "30m": {
+                    "ema20": ema20_30,
+                    "rsi14": rsi30,
+                    "atr14": atr30,
+                    "bbz": bbz30,
+                    "kcz": kcz30,
+                    "prev_lo24": prev_lo24,
+                },
+                "1h": {"ema20": e20_1, "ema50": e50_1},
+                "4h": {
+                    "ema20": e20_4,
+                    "ema50": e50_4,
+                    "rsi14": rsi4,
+                    "macd_hist": macd4_hist,
+                    "atr14": atr_4h,
+                },
+            }
+
+            long_conds = [
+                {
+                    "label": "非美东周末",
+                    "met": not is_weekend,
+                    "current": payload["session_label"],
+                    "target": "非周末",
+                },
+                {
+                    "label": "4h多头趋势(EMA20>EMA50)",
+                    "met": is_4h_bull,
+                    "current": f"{float(e20_4):.2f}/{float(e50_4):.2f}" if (e20_4 is not None and e50_4 is not None) else "-",
+                    "target": "EMA20 > EMA50",
+                },
+                {
+                    "label": "30m超卖(RSI<40)",
+                    "met": rsi30 is not None and float(rsi30) < 40.0,
+                    "current": f"{float(rsi30):.1f}" if rsi30 is not None else "-",
+                    "target": "< 40.0",
+                },
+                {
+                    "label": "30m收阳确认",
+                    "met": close_px > open_px,
+                    "current": f"${close_px:.2f} ({'阳' if close_px > open_px else '阴/平'})",
+                    "target": "Close > Open",
+                },
+            ]
+
+            short_conds = [
+                {
+                    "label": "非美东周末",
+                    "met": not is_weekend,
+                    "current": payload["session_label"],
+                    "target": "非周末",
+                },
+                {
+                    "label": "[S1]美盘过伸窗口(10-18 ET)",
+                    "met": s1_window,
+                    "current": f"美东 {et_hr:02d}:00",
+                    "target": "10:00–18:00 ET",
+                },
+                {
+                    "label": "[S1]30m过伸(bbz/kcz>1.35或RSI>62)",
+                    "met": bool(s1_overext),
+                    "current": (
+                        f"RSI={float(rsi30):.1f} bbz={bbz30:.2f} kcz={kcz30:.2f}"
+                        if (rsi30 is not None and bbz30 is not None and kcz30 is not None)
+                        else "-"
+                    ),
+                    "target": "bbz/kcz>1.35 或 RSI>62",
+                },
+                {
+                    "label": "[S1]收阴或上影>=30%",
+                    "met": bool(s1_candle),
+                    "current": f"{'阴线' if close_px < open_px else '阳/平'} | 上影={up_wick * 100:.0f}%",
+                    "target": "收阴 或 上影>=30%",
+                },
+                {
+                    "label": "[S2]4h空头假跌破前24低陷阱",
+                    "met": bool(s2_sweep),
+                    "current": (
+                        f"{'4h空头' if is_4h_bear else '非4h空头'} | 前低=${prev_lo24:.2f}"
+                        if prev_lo24 is not None
+                        else "-"
+                    ),
+                    "target": "4h空+刺破收回+弱阳压EMA20下",
+                },
+            ]
+
+            l_met = sum(1 for c in long_conds if c["met"])
+            s_met = sum(1 for c in short_conds if c["met"])
+            payload["long_conditions"] = long_conds
+            payload["short_conditions"] = short_conds
+            payload["long_score"] = (l_met, len(long_conds))
+            payload["short_score"] = (s_met, len(short_conds))
+            trend_4h_tag = "4h多头" if is_4h_bull else ("4h空头" if is_4h_bear else "4h中性")
+            if is_4h_bear and is_1h_bear:
+                trend_4h_tag += "+1h空"
+            rsi30_txt = f"{float(rsi30):.1f}" if rsi30 is not None else "-"
+            bbz30_txt = f"{bbz30:.2f}" if bbz30 is not None else "-"
+            payload["summary_line"] = (
+                f"${close_px:.2f} | 30m RSI={rsi30_txt} bbz={bbz30_txt} | {trend_4h_tag} | 多 {l_met}/{len(long_conds)} · 空 {s_met}/{len(short_conds)}"
+            )
+            return payload
+
         # Generic fallback for Dual_Mode_Regime_Router / other strategies
         t_exec = snap.technicals(self.exec_timeframe, groups=["trend", "momentum", "volatility", "volume"]) or {}
         t4 = snap.technicals("4h", groups=["trend", "momentum", "volatility"]) or {}
