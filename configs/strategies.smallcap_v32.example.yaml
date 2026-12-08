@@ -20,16 +20,20 @@ portfolio_risk:
   global_kill_switch_enabled: true
 
 routing_v32:
+  enabled: true
+  # 账号级白名单隔离：多账号混跑时仅列表内账号启用 v3.2 HMM 路由 + 虚拟账本 + 动态杠杆；
+  # 不在此列表中的既有单策略账号（如 bn_main_rbot）保持 100% 原版单策略运行且共用同一 Telegram Bot。
+  enabled_accounts:
+    - "bn_soxl_smallcap_v32"
   model: "M2_1d_2State_Eq"
   mapping: "RBOT_ALWAYS_ON"
   weight_mode: "ACTIVE_EQUAL"
   refresh_utc_hhmm: "00:00"
   snapshot_path: "state/regime_snapshot_v32.json"
   virtual_ledger_path: "state/virtual_ledger_v32.json"
-  # 历史日线底座 JSON（可直接将已打包的 soxl_twelvedata_multiyear_snapshot.json 重命名为 data/soxl_1d_seed.json 放入，
-  # 亦原生兼容简单列表 JSON [{"datetime": "YYYY-MM-DD", "open": ..., "high": ..., "low": ..., "close": ..., "volume": ...}]；
+  # 历史日线底座 JSON（默认直接指向仓库内置的 TwelveData 多年快照，亦支持简单列表 JSON；
   # 启动与每日 UTC 00:00 会自动与交易所已收盘 1d K 线去重拼接，严格剔除当日未收盘 K 线防前视泄露）
-  daily_seed_path: "data/soxl_1d_seed.json"
+  daily_seed_path: "data/datasets/twelvedata_bundle/soxl_twelvedata_multiyear_snapshot.json"
   # HMM 首期因果拟合所需的最少已收盘日线数量；若底座+交易所拼接后仍不足此值，路由保持 Fail-Closed 禁止新开仓
   min_history_bars: 260
   dynamic_leverage:

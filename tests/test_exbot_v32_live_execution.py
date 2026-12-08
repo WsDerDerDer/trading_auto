@@ -1452,3 +1452,199 @@ async def test_v321_legacy_single_strategy_telegram_non_breaking(tmp_path: Path)
         rep_m = await ctrl.handle_command(sup_legacy, "1001", cmd, user_id=9001)
         assert rep_m is not None
         assert "未启用 v3.2" in rep_m
+
+
+def test_routing_v32_enabled_accounts_isolates_legacy_account(tmp_path: Path) -> None:
+    """routing_v32.enabled_accounts 仅对白名单账号启用 v3.2，既有单策略账号返回 (None, None, None)。"""
+    from exbot.live import build_routing_v32_components
+
+    cfg = {
+        "routing_v32": {
+            "enabled": True,
+            "enabled_accounts": ["bn_soxl_smallcap_v32"],
+            "snapshot_path": str(tmp_path / "snap.json"),
+            "virtual_ledger_path": str(tmp_path / "vl.json"),
+            "daily_seed_path": None,
+        }
+    }
+
+    # Legacy single-strategy account must stay 100% untouched
+    rb_leg, vl_leg, lc_leg = build_routing_v32_components(
+        cfg,
+        account_id="bn_main_rbot",
+        symbol="SOXL/USDT:USDT",
+    )
+    assert rb_leg is None
+    assert vl_leg is None
+    assert lc_leg is None
+
+    # Whitelisted v3.2 account gets full components
+    rb_v32, vl_v32, lc_v32 = build_routing_v32_components(
+        cfg,
+        account_id="bn_soxl_smallcap_v32",
+        symbol="SOXL/USDT:USDT",
+    )
+    assert rb_v32 is not None
+    assert vl_v32 is not None
+    assert lc_v32 is not None
+    assert vl_v32.account_id == "bn_soxl_smallcap_v32"
+
+    # Explicit enabled=False disables all accounts
+    cfg_disabled = {"routing_v32": {**cfg["routing_v32"], "enabled": False}}
+    assert build_routing_v32_components(
+        cfg_disabled, account_id="bn_soxl_smallcap_v32"
+    ) == (None, None, None)
+
+    # Explicit empty enabled_accounts=[] disables all accounts
+    cfg_empty = {"routing_v32": {**cfg["routing_v32"], "enabled_accounts": []}}
+    assert build_routing_v32_components(
+        cfg_empty, account_id="bn_soxl_smallcap_v32"
+    ) == (None, None, None)
+
+
+def test_routing_v32_multi_v32_accounts_isolate_state_paths(tmp_path: Path) -> None:
+    """多个账号同时启用 v3.2 时自动按 account_id 隔离快照与虚拟账本文件路径。"""
+    from exbot.live import build_routing_v32_components
+
+    cfg = {
+        "routing_v32": {
+            "enabled_accounts": ["v32_a", "v32_b"],
+            "snapshot_path": str(tmp_path / "regime_snapshot_v32.json"),
+            "virtual_ledger_path": str(tmp_path / "virtual_ledger_v32.json"),
+            "daily_seed_path": None,
+        }
+    }
+    rb_a, vl_a, _ = build_routing_v32_components(cfg, account_id="v32_a")
+    rb_b, vl_b, _ = build_routing_v32_components(cfg, account_id="v32_b")
+    assert rb_a is not None and rb_b is not None
+    assert vl_a is not None and vl_b is not None
+    assert rb_a.snapshot_path != rb_b.snapshot_path
+    assert vl_a.state_path != vl_b.state_path
+    assert "v32_a" in str(vl_a.state_path)
+    assert "v32_b" in str(vl_b.state_path)
+
+
+def test_routing_v32_default_daily_seed_path_uses_bundled_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未显式指定 daily_seed_path 时，优先解析仓库内置的 TwelveData 多年快照。"""
+    from exbot.live import build_routing_v32_components
+
+    monkeypatch.delenv("TWELVEDATA_BUNDLE_JSON", raising=False)
+    cfg = {
+        "routing_v32": {
+            "enabled_accounts": ["bn_soxl_smallcap_v32"],
+            "snapshot_path": str(tmp_path / "snap.json"),
+            "virtual_ledger_path": str(tmp_path / "vl.json"),
+        }
+    }
+    rb, _, _ = build_routing_v32_components(cfg, account_id="bn_soxl_smallcap_v32")
+    assert rb is not None
+    assert rb.daily_seed_path is not None
+    seed_path = Path(str(rb.daily_seed_path))
+    assert seed_path.name == "soxl_twelvedata_multiyear_snapshot.json"
+    assert seed_path.parent.name == "twelvedata_bundle"
+    assert seed_path.parent.parent.name == "datasets"
+    assert rb.daily_seed_path.is_file()
+
+
+def test_mixed_legacy_and_v32_supervisor_isolation(tmp_path: Path) -> None:
+    """同一 MultiAccountSupervisor 混跑 bn_main_rbot（单策略）与 bn_soxl_smallcap_v32（v3.2）互不干扰。"""
+    from exbot.live import build_routing_v32_components
+    from exbot.strategy_scanner import StrategyScanner, StrategyScannerConfig
+    from exbot.supervisor import AccountContext, MultiAccountSupervisor
+
+    cfg = {
+        "routing_v32": {
+            "enabled": True,
+            "enabled_accounts": ["bn_soxl_smallcap_v32"],
+            "snapshot_path": str(tmp_path / "snap.json"),
+            "virtual_ledger_path": str(tmp_path / "vl.json"),
+            "daily_seed_path": None,
+        }
+    }
+    rb_leg, vl_leg, lc_leg = build_routing_v32_components(cfg, account_id="bn_main_rbot")
+    rb_v32, vl_v32, lc_v32 = build_routing_v32_components(
+        cfg, account_id="bn_soxl_smallcap_v32"
+    )
+    assert rb_leg is None and vl_leg is None and lc_leg is None
+    assert rb_v32 is not None and vl_v32 is not None and lc_v32 is not None
+
+    runner_leg = ExecutionRunner(
+        policy=_make_policy(),
+        store=IntentStore(tmp_path / "intents_leg.db"),
+        backend=_FakeLiveSimBackend(),
+        config=RunnerConfig(confirm_live=False, shadow_mode=False),
+        account_id="bn_main_rbot",
+        regime_bridge=rb_leg,
+        virtual_ledger=vl_leg,
+        leverage_controller=lc_leg,
+    )
+    runner_v32 = ExecutionRunner(
+        policy=_make_policy(),
+        store=IntentStore(tmp_path / "intents_v32.db"),
+        backend=_FakeLiveSimBackend(),
+        config=RunnerConfig(confirm_live=False, shadow_mode=True),
+        account_id="bn_soxl_smallcap_v32",
+        regime_bridge=rb_v32,
+        virtual_ledger=vl_v32,
+        leverage_controller=lc_v32,
+    )
+
+    sc_leg = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_id="RBOT_MAIN",
+            account_id="bn_main_rbot",
+            environment="live",
+            strategy_name="Regime_Breakout_OI_Trend",
+            symbol="SOXL/USDT:USDT",
+        ),
+        regime_bridge=runner_leg.regime_bridge,
+        virtual_ledger=runner_leg.virtual_ledger,
+        leverage_controller=runner_leg.leverage_controller,
+    )
+    sc_v32 = StrategyScanner(
+        StrategyScannerConfig(
+            strategy_id="RBOT",
+            account_id="bn_soxl_smallcap_v32",
+            strategy_name="Regime_Breakout_OI_Trend",
+            symbol="SOXL/USDT:USDT",
+        ),
+        regime_bridge=runner_v32.regime_bridge,
+        virtual_ledger=runner_v32.virtual_ledger,
+        leverage_controller=runner_v32.leverage_controller,
+    )
+    assert sc_leg._is_v32_enabled() is False
+    assert sc_v32._is_v32_enabled() is True
+
+    sup = MultiAccountSupervisor(
+        contexts={
+            "bn_main_rbot": AccountContext(
+                account_id="bn_main_rbot",
+                exchange="binance",
+                environment="live",
+                runner=runner_leg,
+                risk_guard=runner_leg.risk_guard,
+                symbols=["SOXL/USDT:USDT"],
+            ),
+            "bn_soxl_smallcap_v32": AccountContext(
+                account_id="bn_soxl_smallcap_v32",
+                exchange="binance",
+                environment="sandbox",
+                runner=runner_v32,
+                risk_guard=runner_v32.risk_guard,
+                symbols=["SOXL/USDT:USDT"],
+            ),
+        },
+        store=runner_leg.store,
+        scanners=[sc_leg, sc_v32],
+        regime_bridge=rb_v32,
+        virtual_ledger=vl_v32,
+        leverage_controller=lc_v32,
+    )
+
+    # /drain only affects v3.2 bridge (bridges_updated == 1), legacy account untouched
+    res = sup.force_draining_all(reason="test")
+    assert res["bridges_updated"] == 1
+    assert runner_leg.regime_bridge is None
+    assert runner_leg.virtual_ledger is None

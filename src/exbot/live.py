@@ -750,6 +750,71 @@ def _load_raw_strategies_dict(
     return dict(loaded) if isinstance(loaded, Mapping) else {}
 
 
+def _resolve_default_daily_seed_path() -> str:
+    """解析默认日线种子路径：环境变量 > 仓库内置 TwelveData 快照 > 兼容路径 data/soxl_1d_seed.json。"""
+    env_override = str(os.environ.get("TWELVEDATA_BUNDLE_JSON") or "").strip()
+    if env_override:
+        return str(Path(env_override).expanduser())
+    bundled = (
+        Path(__file__).resolve().parents[2]
+        / "data"
+        / "datasets"
+        / "twelvedata_bundle"
+        / "soxl_twelvedata_multiyear_snapshot.json"
+    )
+    if bundled.is_file():
+        return str(bundled)
+    return "data/soxl_1d_seed.json"
+
+
+def _parse_routing_v32_enabled_accounts(
+    routing_cfg: Mapping[str, Any],
+) -> Optional[Tuple[str, ...]]:
+    """解析 ``routing_v32.enabled_accounts``（兼容别名 ``accounts``）。
+
+    返回值语义：
+    - ``None``：未配置白名单，保持向后兼容（所有账号均启用）。
+    - ``tuple[str, ...]``：仅列表内账号启用 v3.2 路由；空元组表示全部账号不启用。
+    """
+    if "enabled_accounts" in routing_cfg:
+        raw_val = routing_cfg.get("enabled_accounts")
+    elif "accounts" in routing_cfg:
+        raw_val = routing_cfg.get("accounts")
+    else:
+        return None
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, str):
+        items = [seg.strip() for seg in raw_val.split(",") if seg.strip()]
+        return tuple(dict.fromkeys(items))
+    if isinstance(raw_val, (list, tuple, set)):
+        items = [str(x).strip() for x in raw_val if x is not None and str(x).strip()]
+        return tuple(dict.fromkeys(items))
+    text = str(raw_val).strip()
+    return (text,) if text else ()
+
+
+def _scope_v32_state_path(
+    raw_path: Optional[Any],
+    account_id: str,
+    *,
+    multi_account_scoped: bool,
+) -> Optional[str]:
+    """为多 v3.2 账号隔离持久化状态文件路径，支持 ``{account_id}`` 占位符。"""
+    if raw_path in (None, ""):
+        return None
+    text = str(raw_path).strip()
+    if not text:
+        return None
+    safe_acc = str(account_id).strip() or "default"
+    if "{account_id}" in text:
+        return text.format(account_id=safe_acc)
+    if multi_account_scoped:
+        p = Path(text)
+        return str(p.with_name(f"{p.stem}_{safe_acc}{p.suffix}"))
+    return text
+
+
 def build_routing_v32_components(
     strategies_source: Union[str, Path, Mapping[str, Any]],
     *,
@@ -758,23 +823,45 @@ def build_routing_v32_components(
     daily_bars: Optional[Sequence[Any]] = None,
     daily_bars_provider: Optional[Callable[..., Any]] = None,
 ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
-    """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。"""
+    """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。
+
+    支持账号级隔离：
+    - ``routing_v32.enabled: false`` 时对所有账号返回 ``(None, None, None)``；
+    - ``routing_v32.enabled_accounts: ["acc_v32"]`` 时，仅白名单内的 ``account_id`` 启用 v3.2，
+      其余既有单策略账号（如 ``bn_main_rbot``）返回 ``(None, None, None)`` 保持 100% 原版运行。
+    """
     raw = _load_raw_strategies_dict(strategies_source)
     routing_cfg = raw.get("routing_v32")
     if not isinstance(routing_cfg, Mapping):
+        return None, None, None
+    if "enabled" in routing_cfg and not _parse_bool_extra(routing_cfg.get("enabled")):
+        return None, None, None
+
+    enabled_accounts = _parse_routing_v32_enabled_accounts(routing_cfg)
+    norm_account_id = str(account_id).strip() or "default"
+    if enabled_accounts is not None and norm_account_id not in enabled_accounts:
         return None, None, None
 
     from routing.dynamic_leverage import DynamicLeverageConfig, DynamicLeverageController
     from .regime_bridge import LiveRegimeRouterBridge
     from .virtual_ledger import PersistentVirtualLedger
 
-    snap_path = routing_cfg.get("snapshot_path")
-    vl_path = routing_cfg.get("virtual_ledger_path")
+    multi_account_scoped = enabled_accounts is not None and len(enabled_accounts) > 1
+    snap_path = _scope_v32_state_path(
+        routing_cfg.get("snapshot_path"),
+        norm_account_id,
+        multi_account_scoped=multi_account_scoped,
+    )
+    vl_path = _scope_v32_state_path(
+        routing_cfg.get("virtual_ledger_path"),
+        norm_account_id,
+        multi_account_scoped=multi_account_scoped,
+    )
     if "daily_seed_path" in routing_cfg:
         raw_seed = routing_cfg.get("daily_seed_path")
         daily_seed_path = str(raw_seed).strip() if raw_seed not in (None, "") else None
     else:
-        daily_seed_path = "data/soxl_1d_seed.json"
+        daily_seed_path = _resolve_default_daily_seed_path()
     raw_min_bars = routing_cfg.get("min_history_bars")
     min_history_bars = int(raw_min_bars) if raw_min_bars is not None else 260
 
