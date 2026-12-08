@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "menu", "description": "打开主控菜单与快捷按钮"},
     {"command": "livepos", "description": "查看实时持仓、浮动损益与目标损益"},
     {"command": "status", "description": "查看运行状态与止盈止损点位"},
+    {"command": "strategies", "description": "查看与独立开关多策略扫盘"},
     {"command": "positions", "description": "查看并管理在途/持仓意图"},
     {"command": "pnl", "description": "查看已实现与浮动盈亏及风控配额"},
     {"command": "reconcile", "description": "立即执行一次对账巡检"},
@@ -55,6 +57,37 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "collect", "description": "立即手动执行一次数据归集"},
     {"command": "help", "description": "显示控制指令说明"},
 )
+
+_TELEGRAM_MAX_MESSAGE_LEN = 4096
+
+DEFAULT_NOTIFY_DEDUP_WINDOWS_SEC: Dict[str, float] = {
+    "reconcile_issues": 600.0,
+    "error": 300.0,
+    "signal_rejected": 300.0,
+    "signal_expired": 120.0,
+    "data_collection": 300.0,
+    "runner_paused": 30.0,
+    "runner_resumed": 30.0,
+    "signal_approved": 60.0,
+    "entry_placed": 60.0,
+    "entry_filled": 60.0,
+    "stop_loss_updated": 60.0,
+    "intent_closed": 60.0,
+    "intent_canceled": 60.0,
+}
+
+
+def _truncate_telegram_text(text: str, max_len: int = 4000) -> str:
+    """确保发送/编辑的消息长度不超过 Telegram 4096 字符硬限制。"""
+    if len(text) <= max_len:
+        return text
+    suffix = "\n...(内容过长已截断，请按账号/策略筛选查看)"
+    cutoff = max(100, max_len - len(suffix))
+    cut = text[:cutoff]
+    nl = cut.rfind("\n")
+    if nl > cutoff // 2:
+        cut = cut[:nl]
+    return cut + suffix
 
 
 def _redact_token(text: str, token: str) -> str:
@@ -362,8 +395,16 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
     lines = [f"{icon} [{event_type}] {title}"]
 
     summary_parts: List[str] = []
+    header_keys: set[str] = set()
+    if details.get("account_id"):
+        summary_parts.append(f"[{details['account_id']}]")
+        header_keys.add("account_id")
+    if details.get("strategy_id"):
+        summary_parts.append(str(details["strategy_id"]))
+        header_keys.add("strategy_id")
     if details.get("symbol"):
         summary_parts.append(str(details["symbol"]))
+        header_keys.add("symbol")
     if details.get("direction"):
         d_str = str(details["direction"]).upper()
         if "LONG" in d_str:
@@ -372,17 +413,16 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
             summary_parts.append("SHORT 📉")
         else:
             summary_parts.append(d_str)
+        header_keys.add("direction")
     if "dry_run" in details and details["dry_run"] is not None:
         summary_parts.append("🧪 DRY-RUN" if details["dry_run"] else "🔴 LIVE")
+        header_keys.add("dry_run")
     if summary_parts:
         lines.append("📌 " + " · ".join(summary_parts))
 
     ordered_keys = (
         "intent_id",
-        "symbol",
-        "direction",
         "execution_mode",
-        "dry_run",
         "status",
         "reference_price",
         "entry_price",
@@ -399,9 +439,9 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
         "reason",
         "error",
     )
-    seen = set()
+    seen = set(header_keys)
     for key in ordered_keys:
-        if key in details and details[key] is not None:
+        if key in details and details[key] is not None and key not in seen:
             seen.add(key)
             if key == "take_profits":
                 val: Any = _format_tp_targets(details[key])
@@ -493,6 +533,11 @@ class TelegramNotifier:
         send_markup_fn: Optional[Callable[[str, str, Optional[Mapping[str, Any]]], Any]] = None,
         edit_fn: Optional[Callable[[str, int, str, Optional[Mapping[str, Any]]], Any]] = None,
         answer_cb_fn: Optional[Callable[[str, Optional[str], bool], Any]] = None,
+        dedup_enabled: bool = True,
+        dedup_window_sec: Optional[float] = None,
+        dedup_windows: Optional[Mapping[str, float]] = None,
+        dedup_max_entries: int = 1000,
+        clock_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         self.config = config
         self._send_fn = send_fn
@@ -501,6 +546,139 @@ class TelegramNotifier:
         self._answer_cb_fn = answer_cb_fn
         self.last_error: Optional[str] = None
         self._session: requests.Session = requests.Session()
+        self.dedup_enabled: bool = bool(dedup_enabled)
+        self._dedup_window_override: Optional[float] = (
+            float(dedup_window_sec) if dedup_window_sec is not None else None
+        )
+        self._dedup_windows: Dict[str, float] = dict(DEFAULT_NOTIFY_DEDUP_WINDOWS_SEC)
+        if dedup_windows:
+            for k, v in dedup_windows.items():
+                self._dedup_windows[str(k)] = float(v)
+        self._dedup_max_entries: int = max(16, int(dedup_max_entries))
+        self._clock_fn: Callable[[], float] = clock_fn or time.monotonic
+        # fingerprint -> (last_sent_ts, suppressed_since_last_send)
+        self._dedup_state: "OrderedDict[str, Tuple[float, int]]" = OrderedDict()
+        self.suppressed_notifications: int = 0
+
+    def reset_dedup(self) -> None:
+        """清空通知去重状态缓存。"""
+        self._dedup_state.clear()
+        self.suppressed_notifications = 0
+
+    def _resolve_dedup_window(self, event_type: str) -> float:
+        if self._dedup_window_override is not None:
+            return max(0.0, self._dedup_window_override)
+        return max(0.0, float(self._dedup_windows.get(event_type, 120.0)))
+
+    @staticmethod
+    def _is_global_system_alert(event_type: str, title: str, details: Mapping[str, Any]) -> bool:
+        """判断是否为跨账号共享的全局系统告警（例如宏观日历刷新失败、WS 公共流降级）。"""
+        if event_type not in ("reconcile_issues", "error"):
+            return False
+        if details.get("intent_id") or details.get("symbol"):
+            return False
+        if any(
+            k in details
+            for k in ("missing_stop_losses", "orphan_positions", "orphan_orders")
+        ):
+            return False
+        global_hints = ("宏观事件", "WebSocket", "数据归集")
+        return any(h in title for h in global_hints)
+
+    @classmethod
+    def _notification_fingerprint(
+        cls,
+        event_type: str,
+        title: str,
+        details: Mapping[str, Any],
+    ) -> str:
+        is_global = cls._is_global_system_alert(event_type, title, details)
+        key_fields: Dict[str, Any] = {
+            "event_type": str(event_type),
+            "title": str(title),
+        }
+        if not is_global and details.get("account_id"):
+            key_fields["account_id"] = str(details["account_id"])
+        for field_name in (
+            "strategy_id",
+            "intent_id",
+            "symbol",
+            "direction",
+            "status",
+            "stop_loss",
+            "new_stop_loss",
+            "stop_order_id",
+            "filled_qty",
+            "realized_pnl",
+            "reason",
+            "error",
+            "last_dynamic_error",
+            "missing_stop_losses",
+            "orphan_positions",
+            "orphan_orders",
+            "rows_upserted",
+            "gaps_filled",
+            "error_count",
+        ):
+            if field_name in details and details[field_name] is not None:
+                val = details[field_name]
+                if field_name in ("error", "last_dynamic_error", "reason"):
+                    val = str(val).strip()[:160]
+                elif isinstance(val, (list, tuple, dict)):
+                    val = json.dumps(val, ensure_ascii=False, sort_keys=True, default=str)[:200]
+                else:
+                    val = str(val)
+                key_fields[field_name] = val
+        if "errors" in details and details["errors"]:
+            errs = details["errors"]
+            if isinstance(errs, (list, tuple)):
+                norm_errs = [
+                    (
+                        str(e.get("intent_id") or ""),
+                        str(e.get("stage") or ""),
+                        str(e.get("error") or "")[:120],
+                    )
+                    if isinstance(e, Mapping)
+                    else str(e)[:120]
+                    for e in errs[:3]
+                ]
+                key_fields["errors"] = norm_errs
+            else:
+                key_fields["errors"] = str(errs)[:160]
+        raw = json.dumps(key_fields, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def _check_and_record_dedup(
+        self,
+        event_type: str,
+        title: str,
+        details: Mapping[str, Any],
+        *,
+        now_sec: Optional[float] = None,
+    ) -> Tuple[bool, int]:
+        """返回 ``(should_send, merged_suppressed_count)``。"""
+        if not self.dedup_enabled:
+            return True, 0
+        window = self._resolve_dedup_window(event_type)
+        if window <= 0.0:
+            return True, 0
+        now = float(now_sec) if now_sec is not None else float(self._clock_fn())
+        fp = self._notification_fingerprint(event_type, title, details)
+        prev = self._dedup_state.get(fp)
+        if prev is not None:
+            last_ts, suppressed = prev
+            if (now - last_ts) < window:
+                self._dedup_state[fp] = (last_ts, suppressed + 1)
+                self._dedup_state.move_to_end(fp)
+                self.suppressed_notifications += 1
+                return False, 0
+            self._dedup_state[fp] = (now, 0)
+            self._dedup_state.move_to_end(fp)
+            return True, suppressed
+        self._dedup_state[fp] = (now, 0)
+        while len(self._dedup_state) > self._dedup_max_entries:
+            self._dedup_state.popitem(last=False)
+        return True, 0
 
     def close(self) -> None:
         """关闭底层复用的 HTTP 连接池。"""
@@ -585,6 +763,7 @@ class TelegramNotifier:
         reply_markup: Optional[Mapping[str, Any]] = None,
     ) -> bool:
         target = str(chat_id or self.config.chat_id)
+        text = _truncate_telegram_text(text)
         try:
             if self._send_markup_fn is not None:
                 res = self._send_markup_fn(target, text, reply_markup)
@@ -612,6 +791,7 @@ class TelegramNotifier:
         reply_markup: Optional[Mapping[str, Any]] = None,
     ) -> bool:
         target = str(chat_id)
+        text = _truncate_telegram_text(text)
         try:
             if self._edit_fn is not None:
                 res = self._edit_fn(target, int(message_id), text, reply_markup)
@@ -665,8 +845,22 @@ class TelegramNotifier:
             logger.warning("Telegram answerCallbackQuery 失败: %s", self.last_error)
             return False
 
-    async def notify(self, event_type: str, title: str, details: Mapping[str, Any]) -> None:
+    async def notify(
+        self,
+        event_type: str,
+        title: str,
+        details: Mapping[str, Any],
+        *,
+        now_sec: Optional[float] = None,
+    ) -> None:
+        should_send, merged_suppressed = self._check_and_record_dedup(
+            event_type, title, details, now_sec=now_sec
+        )
+        if not should_send:
+            return
         text = format_notification_message(event_type, title, details)
+        if merged_suppressed > 0:
+            text += f"\n🔁 (此前已合并 {merged_suppressed} 条重复通知)"
         reply_markup = build_notification_reply_markup(event_type, details)
         await self.send_text(text, reply_markup=reply_markup)
 
@@ -706,6 +900,7 @@ class TelegramBotController:
         self.last_error: Optional[str] = None
         self._max_intent_tokens: int = 2_000
         self._intent_id_by_token: "OrderedDict[str, str]" = OrderedDict()
+        self._strategy_id_by_token: "OrderedDict[str, str]" = OrderedDict()
         self._poll_session: requests.Session = requests.Session()
 
     def close(self) -> None:
@@ -732,20 +927,117 @@ class TelegramBotController:
             self._remember_intent_token(short_key, intent_id)
         return encoded
 
+    def _remember_strategy_token(self, short_key: str, strategy_id: str) -> None:
+        if short_key in self._strategy_id_by_token:
+            self._strategy_id_by_token.move_to_end(short_key)
+        self._strategy_id_by_token[short_key] = strategy_id
+        while len(self._strategy_id_by_token) > 500:
+            self._strategy_id_by_token.popitem(last=False)
+
+    def _encode_strategy_cb(self, prefix: str, strategy_id: str) -> str:
+        encoded = _encode_intent_callback(prefix, strategy_id)
+        if encoded.startswith(f"{prefix}:#"):
+            short_key = encoded.split(":#", 1)[1]
+            self._remember_strategy_token(short_key, strategy_id)
+        return encoded
+
+    def _resolve_strategy_cb(self, raw_id: str, runner: Any = None) -> str:
+        if raw_id.startswith("#"):
+            key = raw_id[1:]
+            if key in self._strategy_id_by_token:
+                self._strategy_id_by_token.move_to_end(key)
+                return self._strategy_id_by_token[key]
+            for sc, _ in self._resolve_scanners(runner):
+                sid = str(getattr(getattr(sc, "config", None), "strategy_id", "") or "")
+                if sid and hashlib.sha1(sid.encode("utf-8")).hexdigest()[:12] == key:
+                    self._remember_strategy_token(key, sid)
+                    return sid
+        return raw_id
+
+    def _iter_unique_stores(self, runner: Any) -> List[Any]:
+        stores: List[Any] = []
+        seen_ids: set[int] = set()
+        if self._is_multi_account(runner):
+            for aid in self._list_account_ids(runner):
+                ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+                st = getattr(acct_runner, "store", None) or getattr(ctx, "store", None)
+                if st is not None and id(st) not in seen_ids:
+                    seen_ids.add(id(st))
+                    stores.append(st)
+        root_store = getattr(runner, "store", None)
+        if root_store is not None and id(root_store) not in seen_ids:
+            seen_ids.add(id(root_store))
+            stores.append(root_store)
+        return stores
+
     def _resolve_intent_cb(self, raw_id: str, runner: Any = None) -> str:
         if raw_id.startswith("#"):
             key = raw_id[1:]
             if key in self._intent_id_by_token:
                 self._intent_id_by_token.move_to_end(key)
                 return self._intent_id_by_token[key]
-            store = getattr(runner, "store", None)
-            if store is not None:
+            for store in self._iter_unique_stores(runner):
                 for rec in store.list_intents():
                     h = hashlib.sha1(rec.intent_id.encode("utf-8")).hexdigest()[:12]
                     if h == key:
                         self._remember_intent_token(key, rec.intent_id)
                         return rec.intent_id
         return raw_id
+
+    def _resolve_intent_owner(
+        self,
+        runner: Any,
+        intent_id: str,
+    ) -> Tuple[Optional[str], Optional[Any], Optional[Any], Optional[Any]]:
+        """定位 ``intent_id`` 所属的 ``(account_id, ctx, acct_runner, record)``。"""
+        if not self._is_multi_account(runner):
+            store = getattr(runner, "store", None)
+            rec = store.get_intent(intent_id) if store is not None else None
+            acc_id = getattr(rec, "account_id", None) if rec is not None else None
+            return acc_id, None, runner, rec
+
+        # 优先在所有账号上下文中按归属匹配，防止共享 store 串号
+        fallback: Optional[Tuple[Optional[str], Optional[Any], Optional[Any], Any]] = None
+        for aid in self._list_account_ids(runner):
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            store = getattr(acct_runner, "store", None) or getattr(ctx, "store", None)
+            if store is None:
+                continue
+            rec = store.get_intent(intent_id)
+            if rec is None:
+                continue
+            rec_acc = str(getattr(rec, "account_id", "") or "").strip()
+            if rec_acc == aid:
+                return aid, ctx, acct_runner, rec
+            if fallback is None:
+                fallback = (aid, ctx, acct_runner, rec)
+        if fallback is not None:
+            return fallback
+        root_store = getattr(runner, "store", None)
+        if root_store is not None:
+            rec = root_store.get_intent(intent_id)
+            if rec is not None:
+                rec_acc = str(getattr(rec, "account_id", "") or "").strip() or None
+                ctx, acct_runner = (
+                    self._get_account_ctx_and_runner(runner, rec_acc) if rec_acc else (None, None)
+                )
+                return rec_acc, ctx, acct_runner, rec
+        return None, None, None, None
+
+    def _resolve_data_collector_runner(self, runner: Any) -> Optional[Any]:
+        if getattr(runner, "data_collector", None) is not None or callable(
+            getattr(runner, "trigger_data_collection", None)
+        ):
+            return runner
+        if self._is_multi_account(runner):
+            for aid in self._list_account_ids(runner):
+                _, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+                if acct_runner is not None and (
+                    getattr(acct_runner, "data_collector", None) is not None
+                    or callable(getattr(acct_runner, "trigger_data_collection", None))
+                ):
+                    return acct_runner
+        return None
 
     def _sync_register_menu(self, commands: Sequence[Mapping[str, str]]) -> None:
         self.notifier._post_api(
@@ -863,10 +1155,29 @@ class TelegramBotController:
                 out.append((sc, target_runner or runner))
             if out:
                 return out
+        rmap = self._resolve_runners_map(runner)
+        if rmap is not None:
+            out_map: List[Tuple[Any, Any]] = []
+            for aid in sorted(rmap.keys()):
+                _, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+                sc = getattr(acct_runner, "strategy_scanner", None)
+                if sc is not None and hasattr(sc, "status_summary"):
+                    out_map.append((sc, acct_runner))
+            if out_map:
+                return out_map
         scanner = getattr(runner, "strategy_scanner", None)
         if scanner is not None and hasattr(scanner, "status_summary"):
             return [(scanner, runner)]
         return []
+
+    def _find_scanner(self, runner: Any, strategy_id: str) -> Optional[Tuple[Any, Any]]:
+        target = self._resolve_strategy_cb(strategy_id.strip(), runner)
+        for sc, target_runner in self._resolve_scanners(runner):
+            sid = str(getattr(getattr(sc, "config", None), "strategy_id", "") or "")
+            sname = str(getattr(getattr(sc, "config", None), "strategy_name", "") or "")
+            if target and (sid == target or sname == target):
+                return sc, target_runner
+        return None
 
     def _resolve_runners_map(self, runner: Any) -> Optional[Dict[str, Any]]:
         if isinstance(runner, Mapping):
@@ -1128,29 +1439,81 @@ class TelegramBotController:
                     f"| entry={entry_px} | SL={rec.intent.stop_loss} | TP=[{tps}]"
                 )
         cb_refresh = f"menu:status:{account_filter}" if account_filter else "menu:status"
-        rows: List[List[Dict[str, str]]] = [
-            [
-                {"text": "🔄 刷新状态", "callback_data": cb_refresh},
-                {"text": "📈 实时仓位/余额", "callback_data": "menu:live_positions"},
-            ],
-            [
-                {"text": "📦 在途意图", "callback_data": "menu:positions"},
-                {"text": "📡 信号状态", "callback_data": "menu:signal"},
-            ],
-            [
-                {"text": "⏸️ 全部暂停", "callback_data": "action:pause"},
-                {"text": "▶️ 全部恢复", "callback_data": "action:resume"},
-            ],
-            [
-                {"text": "📱 主菜单", "callback_data": "menu:home"},
-            ],
-        ]
+        rows: List[List[Dict[str, str]]] = []
+        if account_filter:
+            ctx_f, runner_f = self._get_account_ctx_and_runner(runner, account_filter)
+            snap_f = snapshot.get(account_filter) if isinstance(snapshot.get(account_filter), Mapping) else None
+            is_f_paused = (
+                bool(snap_f["paused"])
+                if isinstance(snap_f, Mapping) and "paused" in snap_f
+                else (bool(getattr(ctx_f, "paused", False)) or self._runner_paused(runner_f))
+            )
+            toggle_acc_btn = (
+                {"text": f"▶️ 恢复 {account_filter}", "callback_data": f"action:resume:{account_filter}"}
+                if is_f_paused
+                else {"text": f"⏸️ 暂停 {account_filter}", "callback_data": f"action:pause:{account_filter}"}
+            )
+            rows.extend(
+                [
+                    [
+                        {"text": "🔄 刷新状态", "callback_data": cb_refresh},
+                        toggle_acc_btn,
+                    ],
+                    [
+                        {"text": f"📦 意图({account_filter})", "callback_data": f"menu:positions_acc:{account_filter}:0"},
+                        {"text": f"🔍 对账({account_filter})", "callback_data": f"menu:reconcile:{account_filter}"},
+                    ],
+                    [
+                        {"text": f"🛑 急停 {account_filter}", "callback_data": f"menu:panic_confirm:{account_filter}"},
+                        {"text": "↩️ 全部账号", "callback_data": "menu:status"},
+                    ],
+                    [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+                ]
+            )
+        else:
+            if len(all_ids) > 1:
+                acc_row: List[Dict[str, str]] = []
+                for aid in all_ids[:6]:
+                    cb_a = f"menu:status:{aid}"
+                    if len(cb_a.encode("utf-8")) <= 64:
+                        acc_row.append({"text": f"🔹 {aid}", "callback_data": cb_a})
+                        if len(acc_row) == 2:
+                            rows.append(acc_row)
+                            acc_row = []
+                if acc_row:
+                    rows.append(acc_row)
+            rows.extend(
+                [
+                    [
+                        {"text": "🔄 刷新状态", "callback_data": cb_refresh},
+                        {"text": "📈 实时仓位/余额", "callback_data": "menu:live_positions"},
+                    ],
+                    [
+                        {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                        {"text": "🤖 策略管理", "callback_data": "menu:strategies"},
+                    ],
+                    [
+                        {"text": "📡 信号状态", "callback_data": "menu:signal"},
+                        {"text": "🔍 全部对账", "callback_data": "menu:reconcile"},
+                    ],
+                    [
+                        {"text": "⏸️ 全部暂停", "callback_data": "action:pause"},
+                        {"text": "▶️ 全部恢复", "callback_data": "action:resume"},
+                    ],
+                    [
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ],
+                ]
+            )
         return "\n".join(lines), {"inline_keyboard": rows}
 
     def _build_multi_positions_view(
         self,
         runner: Any,
         account_filter: Optional[str] = None,
+        *,
+        page: int = 0,
+        page_size: int = 6,
     ) -> Tuple[str, Dict[str, Any]]:
         all_ids = self._list_account_ids(runner)
         if account_filter:
@@ -1164,39 +1527,76 @@ class TelegramBotController:
             target_ids = all_ids
 
         grouped: List[Tuple[str, str, List[Any]]] = []
-        total_count = 0
+        flat_items: List[Tuple[str, str, Any]] = []
         for aid in target_ids:
             ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
             env_tag = self._detect_env_tag(ctx, acct_runner)
             recs = self._account_non_terminal_intents(runner, aid, ctx, acct_runner)
             grouped.append((aid, env_tag, recs))
-            total_count += len(recs)
+            for rec in recs:
+                flat_items.append((aid, env_tag, rec))
 
+        total_count = len(flat_items)
+        size = max(1, int(page_size))
+        total_pages = max(1, (total_count + size - 1) // size)
+        cur_page = max(0, min(int(page), total_pages - 1))
+        page_slice = flat_items[cur_page * size : (cur_page + 1) * size]
+        page_intent_ids = {rec.intent_id for _, _, rec in page_slice}
+
+        page_suffix = f" · 第 {cur_page + 1}/{total_pages} 页" if total_pages > 1 else ""
         header = (
-            f"📦 账号 {account_filter} 在途/活跃意图 ({total_count} 笔):"
+            f"📦 账号 {account_filter} 在途/活跃意图 ({total_count} 笔{page_suffix}):"
             if account_filter
-            else f"📦 多账号在途/活跃意图 (共 {total_count} 笔):"
+            else f"📦 多账号在途/活跃意图 (共 {total_count} 笔{page_suffix}):"
         )
         lines = [header]
+        rows: List[List[Dict[str, str]]] = []
         for aid, env_tag, recs in grouped:
             lines.append(f"\n🔹 {aid} {env_tag} ({len(recs)} 笔):")
             if not recs:
                 lines.append("  • 暂无在途意图")
                 continue
-            for rec in recs[:10]:
+            shown = [r for r in recs if r.intent_id in page_intent_ids] if total_pages > 1 else recs[:10]
+            if not shown and total_pages > 1:
+                lines.append("  • (本页无该账号意图，请翻页查看)")
+                continue
+            for rec in shown:
                 lines.append(
                     f"  • {env_tag} {rec.intent_id} | {rec.intent.symbol} {rec.intent.direction} "
                     f"| {rec.status} | qty={rec.filled_qty}/{rec.suggested_qty} | SL={rec.intent.stop_loss}"
                 )
-        markup = {
-            "inline_keyboard": [
-                [
-                    {"text": "🔄 刷新列表", "callback_data": "menu:positions"},
-                    {"text": "📊 状态概览", "callback_data": "menu:status"},
-                ]
+                rows.append(
+                    [
+                        {
+                            "text": f"🔎 {aid}: {rec.intent_id[:16]} ({rec.status})",
+                            "callback_data": self._encode_intent_cb("iv", rec.intent_id),
+                        }
+                    ]
+                )
+
+        if total_pages > 1:
+            nav_row: List[Dict[str, str]] = []
+            cb_prefix = f"menu:positions_acc:{account_filter}" if account_filter else "menu:positions"
+            if cur_page > 0:
+                nav_row.append({"text": "⬅️ 上一页", "callback_data": f"{cb_prefix}:{cur_page - 1}"})
+            if cur_page + 1 < total_pages:
+                nav_row.append({"text": "➡️ 下一页", "callback_data": f"{cb_prefix}:{cur_page + 1}"})
+            if nav_row:
+                rows.append(nav_row)
+
+        refresh_cb = (
+            f"menu:positions_acc:{account_filter}:{cur_page}"
+            if account_filter
+            else f"menu:positions:{cur_page}"
+        )
+        rows.append(
+            [
+                {"text": "📈 实时仓位", "callback_data": "menu:live_positions"},
+                {"text": "🔄 刷新列表", "callback_data": refresh_cb},
+                {"text": "📱 主菜单", "callback_data": "menu:home"},
             ]
-        }
-        return "\n".join(lines), markup
+        )
+        return "\n".join(lines), {"inline_keyboard": rows}
 
     async def _pause_accounts_async(
         self,
@@ -1475,7 +1875,109 @@ class TelegramBotController:
             "total_realized_pnl": total_pnl,
         }
 
+    def _calc_multi_pnl_stats(self, runner: Any) -> Dict[str, Any]:
+        total_pnl = Decimal("0")
+        closed_cnt = 0
+        win_cnt = 0
+        loss_cnt = 0
+        active_cnt = 0
+        total_intents = 0
+        for store in self._iter_unique_stores(runner):
+            for rec in store.list_intents():
+                total_intents += 1
+                status_val = str(getattr(rec, "status", ""))
+                if status_val in ("pending", "validated", "entering", "active", "paused", "closing"):
+                    active_cnt += 1
+                pnl = _safe_decimal(getattr(rec, "realized_pnl", "0"))
+                total_pnl += pnl
+                if status_val == "closed":
+                    closed_cnt += 1
+                    if pnl > 0:
+                        win_cnt += 1
+                    elif pnl < 0:
+                        loss_cnt += 1
+        return {
+            "total_intents": total_intents,
+            "active_intents": active_cnt,
+            "closed_intents": closed_cnt,
+            "win_intents": win_cnt,
+            "loss_intents": loss_cnt,
+            "total_realized_pnl": total_pnl,
+        }
+
+    def _multi_pause_counts(self, runner: Any) -> Tuple[int, int]:
+        all_ids = self._list_account_ids(runner)
+        paused_cnt = 0
+        for aid in all_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            if bool(getattr(ctx, "paused", False)) or self._runner_paused(acct_runner):
+                paused_cnt += 1
+        return paused_cnt, len(all_ids)
+
     def build_main_menu(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        is_multi = self._is_multi_account(runner)
+        scanners = self._resolve_scanners(runner)
+        if is_multi:
+            paused_cnt, total_acc = self._multi_pause_counts(runner)
+            all_paused = total_acc > 0 and paused_cnt == total_acc
+            if all_paused:
+                state_badge = f"⏸️ PAUSED ({paused_cnt}/{total_acc} 已暂停)"
+            elif paused_cnt > 0:
+                state_badge = f"⚠️ 部分暂停 ({paused_cnt}/{total_acc} 已暂停)"
+            else:
+                state_badge = f"🟢 RUNNING ({total_acc} 个账号运行中)"
+            stats = self._calc_multi_pnl_stats(runner)
+            toggle_btn = (
+                {"text": "▶️ 全部恢复", "callback_data": "action:resume"}
+                if all_paused
+                else {"text": "⏸️ 全部暂停", "callback_data": "action:pause"}
+            )
+            lines = [
+                "🎛️ exbot 多账号多策略主控菜单",
+                f"- 运行状态: {state_badge}",
+                f"- 在途/活跃意图: {stats['active_intents']}",
+                f"- 累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])}",
+            ]
+            if scanners:
+                on_cnt = sum(1 for sc, _ in scanners if bool(sc.status_summary().get("enabled")))
+                lines.append(f"- 自动策略: {on_cnt}/{len(scanners)} 开启")
+                for scanner, _ in scanners[:6]:
+                    s_info = scanner.status_summary()
+                    s_badge = "🟢" if s_info.get("enabled") else "⏸️"
+                    sid = str(getattr(getattr(scanner, "config", None), "strategy_id", "") or s_info.get("strategy_name"))
+                    acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
+                    acc_txt = f"[{acc_id}] " if acc_id else ""
+                    lines.append(
+                        f"  • {s_badge} {acc_txt}{sid} ({s_info.get('symbol')} @ {s_info.get('exec_timeframe')}) | {s_info.get('last_status') or '-'}"
+                    )
+                if len(scanners) > 6:
+                    lines.append(f"  ... 其余 {len(scanners) - 6} 条策略请点击「🤖 策略管理」查看")
+            lines.append("请选择下方操作按钮或直接发送 `/` 指令：")
+            rows: List[List[Dict[str, str]]] = [
+                [
+                    {"text": "📈 实时仓位/余额", "callback_data": "menu:live_positions"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
+                ],
+                [
+                    {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                    {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
+                ],
+                [
+                    {"text": "🔍 全部对账", "callback_data": "menu:reconcile"},
+                    {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
+                ],
+            ]
+            if scanners:
+                rows.append(
+                    [
+                        {"text": "🤖 策略管理", "callback_data": "menu:strategies"},
+                        {"text": "📡 信号状态", "callback_data": "menu:signal"},
+                    ]
+                )
+            rows.append([toggle_btn, {"text": "❓ 指令帮助", "callback_data": "menu:help"}])
+            rows.append([{"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"}])
+            return "\n".join(lines), {"inline_keyboard": rows}
+
         paused = self._runner_paused(runner)
         stats = self._calc_pnl_stats(runner)
         state_badge = "⏸️ PAUSED (已暂停)" if paused else "🟢 RUNNING (运行中)"
@@ -1490,7 +1992,6 @@ class TelegramBotController:
             f"- 在途/活跃意图: {stats['active_intents']}\n"
             f"- 累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])}\n"
         )
-        scanners = self._resolve_scanners(runner)
         for scanner, _ in scanners:
             s_info = scanner.status_summary()
             s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
@@ -1504,7 +2005,7 @@ class TelegramBotController:
             if s_info.get("signal_summary"):
                 text += f"  信号进度: {s_info.get('signal_summary')}\n"
         text += "请选择下方操作按钮或直接发送 `/` 指令："
-        rows: List[List[Dict[str, str]]] = [
+        rows = [
             [
                 {"text": "📈 实时仓位/余额", "callback_data": "menu:live_positions"},
                 {"text": "📊 状态概览", "callback_data": "menu:status"},
@@ -1539,6 +2040,62 @@ class TelegramBotController:
         rows.append([{"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"}])
         markup = {"inline_keyboard": rows}
         return text, markup
+
+    def _build_strategies_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        scanners = self._resolve_scanners(runner)
+        if not scanners:
+            return (
+                "ℹ️ 当前未挂载自动策略扫盘器（请以 --strategy 启动或配置 strategies.yaml）。",
+                {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+            )
+        on_cnt = sum(1 for sc, _ in scanners if bool(sc.status_summary().get("enabled")))
+        lines = [f"🤖 多策略管理 ({on_cnt}/{len(scanners)} 开启):"]
+        rows: List[List[Dict[str, str]]] = []
+        for idx, (sc, _) in enumerate(scanners, 1):
+            s_info = sc.status_summary()
+            enabled = bool(s_info.get("enabled"))
+            s_badge = "🟢 ON" if enabled else "⏸️ OFF"
+            cfg = getattr(sc, "config", None)
+            sid = str(getattr(cfg, "strategy_id", "") or s_info.get("strategy_name") or f"s{idx}")
+            acc_id = str(getattr(cfg, "account_id", "") or "")
+            env_val = str(getattr(cfg, "environment", "") or "")
+            env_tag = "[LIVE]" if env_val == "live" else ("[SANDBOX]" if env_val else "")
+            head_prefix = f"{acc_id} {env_tag}".strip()
+            lines.append(
+                f"\n{idx}. {sid} | {s_badge}"
+                + (f" | {head_prefix}" if head_prefix else "")
+            )
+            lines.append(
+                f"  • {s_info.get('strategy_name')} | {s_info.get('symbol')} @ {s_info.get('exec_timeframe')} | 最近={s_info.get('last_status') or '-'}"
+            )
+            if s_info.get("signal_summary"):
+                lines.append(f"  • {s_info.get('signal_summary')}")
+            short_lbl = sid[:14]
+            rows.append(
+                [
+                    {
+                        "text": f"{'⏸️ 停用' if enabled else '▶️ 启用'} {short_lbl}",
+                        "callback_data": self._encode_strategy_cb("st", sid),
+                    },
+                    {
+                        "text": f"📡 信号 {short_lbl}",
+                        "callback_data": self._encode_strategy_cb("ss", sid),
+                    },
+                ]
+            )
+        rows.append(
+            [
+                {"text": "🤖 全部开启", "callback_data": "strat:all:on"},
+                {"text": "⏸️ 全部关闭", "callback_data": "strat:all:off"},
+            ]
+        )
+        rows.append(
+            [
+                {"text": "🔄 刷新列表", "callback_data": "menu:strategies"},
+                {"text": "📱 主菜单", "callback_data": "menu:home"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": rows}
 
     @classmethod
     def _format_status(cls, runner: Any) -> str:
@@ -1719,6 +2276,7 @@ class TelegramBotController:
         runner: Any,
         *,
         force_refresh: bool = False,
+        strategy_id: Optional[str] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         scanners = self._resolve_scanners(runner)
         if not scanners:
@@ -1726,13 +2284,23 @@ class TelegramBotController:
             markup = {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]}
             return reply, markup
 
-        blocks: List[str] = []
-        any_enabled = False
-        is_multi_scanner = len(scanners) > 1
-        for scanner, target_runner in scanners:
+        # 指定了具体策略：渲染该策略完整信号详情
+        if strategy_id:
+            found = self._find_scanner(runner, strategy_id)
+            if found is None:
+                return (
+                    f"⚠️ 未找到策略: {strategy_id}",
+                    {
+                        "inline_keyboard": [
+                            [
+                                {"text": "📡 全部信号", "callback_data": "menu:signal"},
+                                {"text": "🤖 策略管理", "callback_data": "menu:strategies"},
+                            ]
+                        ]
+                    },
+                )
+            scanner, target_runner = found
             s_info = scanner.status_summary()
-            if s_info.get("enabled"):
-                any_enabled = True
             snap = s_info.get("signal_snapshot")
             refresh_err: Optional[str] = None
             if (force_refresh or snap is None) and hasattr(scanner, "refresh_signal_snapshot"):
@@ -1740,41 +2308,136 @@ class TelegramBotController:
                     snap = await scanner.refresh_signal_snapshot(target_runner)
                     s_info = scanner.status_summary()
                 except Exception as exc:  # noqa: BLE001
-                    refresh_err = str(exc)
-
-            acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
-            strat_id = str(getattr(getattr(scanner, "config", None), "strategy_id", "") or "")
-            prefix = f"【{acc_id} / {strat_id}】\n" if is_multi_scanner and (acc_id or strat_id) else ""
+                    refresh_err = _redact_token(str(exc), self.config.bot_token)
+            cfg = getattr(scanner, "config", None)
+            acc_id = str(getattr(cfg, "account_id", "") or "")
+            sid = str(getattr(cfg, "strategy_id", "") or strategy_id)
+            prefix = f"【{acc_id} / {sid}】\n" if (acc_id or sid) else ""
             if snap is None:
-                block = (
+                reply = (
                     f"{prefix}📡 策略信号状态 ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
                     "- 暂无已缓存的市场信号快照，请点击「实时刷新」拉取最新已收盘 K 线。"
                 )
                 if refresh_err:
-                    block += f"\n- 刷新失败: {refresh_err}"
+                    reply += f"\n- 刷新失败: {refresh_err}"
             else:
-                block = prefix + self._format_signal_snapshot(snap, s_info=s_info)
+                reply = prefix + self._format_signal_snapshot(snap, s_info=s_info)
                 if refresh_err:
-                    block += f"\n⚠️ 本次实时刷新失败，显示上次缓存: {refresh_err}"
-            blocks.append(block)
+                    reply += f"\n⚠️ 本次实时刷新失败，显示上次缓存: {refresh_err}"
+            enabled = bool(s_info.get("enabled"))
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🔄 实时刷新", "callback_data": self._encode_strategy_cb("sr", sid)},
+                        {
+                            "text": "⏸️ 停用该策略" if enabled else "▶️ 启用该策略",
+                            "callback_data": self._encode_strategy_cb("st", sid),
+                        },
+                    ],
+                    [
+                        {"text": "↩️ 全部信号", "callback_data": "menu:signal"},
+                        {"text": "🤖 策略管理", "callback_data": "menu:strategies"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ],
+                ]
+            }
+            return reply, markup
 
-        reply = "\n\n".join(blocks)
-        markup = {
-            "inline_keyboard": [
-                [
-                    {"text": "🔄 实时刷新", "callback_data": "action:refresh_signal"},
-                    {"text": "📊 状态概览", "callback_data": "menu:status"},
-                ],
-                [
-                    {
-                        "text": "⏸️ 关闭自动策略" if any_enabled else "🤖 开启自动策略",
-                        "callback_data": "action:toggle_scan",
-                    },
-                    {"text": "📱 主菜单", "callback_data": "menu:home"},
-                ],
+        # 单策略保持原完整详情视图（100% 向后兼容）
+        if len(scanners) == 1:
+            scanner, target_runner = scanners[0]
+            s_info = scanner.status_summary()
+            any_enabled = bool(s_info.get("enabled"))
+            snap = s_info.get("signal_snapshot")
+            refresh_err = None
+            if (force_refresh or snap is None) and hasattr(scanner, "refresh_signal_snapshot"):
+                try:
+                    snap = await scanner.refresh_signal_snapshot(target_runner)
+                    s_info = scanner.status_summary()
+                except Exception as exc:  # noqa: BLE001
+                    refresh_err = _redact_token(str(exc), self.config.bot_token)
+            if snap is None:
+                reply = (
+                    f"📡 策略信号状态 ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
+                    "- 暂无已缓存的市场信号快照，请点击「实时刷新」拉取最新已收盘 K 线。"
+                )
+                if refresh_err:
+                    reply += f"\n- 刷新失败: {refresh_err}"
+            else:
+                reply = self._format_signal_snapshot(snap, s_info=s_info)
+                if refresh_err:
+                    reply += f"\n⚠️ 本次实时刷新失败，显示上次缓存: {refresh_err}"
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🔄 实时刷新", "callback_data": "action:refresh_signal"},
+                        {"text": "📊 状态概览", "callback_data": "menu:status"},
+                    ],
+                    [
+                        {
+                            "text": "⏸️ 关闭自动策略" if any_enabled else "🤖 开启自动策略",
+                            "callback_data": "action:toggle_scan",
+                        },
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    ],
+                ]
+            }
+            return reply, markup
+
+        # 多策略模式：紧凑摘要总览 + 单策略详情按钮，避免超 4096 字符导致发送失败
+        lines = [f"📡 多策略信号总览 ({len(scanners)} 条策略):"]
+        rows: List[List[Dict[str, str]]] = []
+        btn_row: List[Dict[str, str]] = []
+        for idx, (scanner, target_runner) in enumerate(scanners, 1):
+            s_info = scanner.status_summary()
+            snap = s_info.get("signal_snapshot")
+            refresh_err = None
+            if (force_refresh or snap is None) and hasattr(scanner, "refresh_signal_snapshot"):
+                try:
+                    snap = await scanner.refresh_signal_snapshot(target_runner)
+                    s_info = scanner.status_summary()
+                except Exception as exc:  # noqa: BLE001
+                    refresh_err = _redact_token(str(exc), self.config.bot_token)
+            cfg = getattr(scanner, "config", None)
+            acc_id = str(getattr(cfg, "account_id", "") or "")
+            sid = str(getattr(cfg, "strategy_id", "") or s_info.get("strategy_name") or f"s{idx}")
+            s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
+            lines.append(
+                f"\n{idx}. 【{acc_id + ' / ' if acc_id else ''}{sid}】 {s_badge} | {s_info.get('symbol')} @ {s_info.get('exec_timeframe')}"
+            )
+            if snap is not None:
+                bar_bj = snap.get("bar_time_bj") or "-"
+                summary_line = snap.get("summary_line") or "-"
+                lines.append(f"  • K线: {bar_bj} | {summary_line}")
+            else:
+                lines.append(f"  • 暂无快照 (最近状态={s_info.get('last_status') or '-'})")
+            if refresh_err:
+                lines.append(f"  ⚠️ 刷新失败: {refresh_err[:120]}")
+            btn_row.append(
+                {
+                    "text": f"📡 {sid[:14]}",
+                    "callback_data": self._encode_strategy_cb("ss", sid),
+                }
+            )
+            if len(btn_row) == 2:
+                rows.append(btn_row)
+                btn_row = []
+        if btn_row:
+            rows.append(btn_row)
+
+        rows.append(
+            [
+                {"text": "🔄 全部刷新", "callback_data": "action:refresh_signal"},
+                {"text": "🤖 策略管理", "callback_data": "menu:strategies"},
             ]
-        }
-        return reply, markup
+        )
+        rows.append(
+            [
+                {"text": "📊 状态概览", "callback_data": "menu:status"},
+                {"text": "📱 主菜单", "callback_data": "menu:home"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": rows}
 
     def _build_positions_view(
         self,
@@ -1957,7 +2620,8 @@ class TelegramBotController:
                 except Exception as exc:  # noqa: BLE001
                     bal_txt = f"拉取失败: {_redact_token(str(exc), self.config.bot_token)}"
 
-            lines.append(f"\n🔹 {aid} | 余额: {bal_txt}")
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            lines.append(f"\n🔹 {aid} {env_tag} | 余额: {bal_txt}")
             extra_syms = [str(r.intent.symbol) for r in recs]
             positions, prices, fetch_err = await self._fetch_live_positions_and_prices(
                 acct_runner,
@@ -1985,8 +2649,15 @@ class TelegramBotController:
                     lines.append(
                         f"  ↳ 意图 {rec.intent_id}: {rec.status} | SL={_fmt_price(_safe_decimal(rec.intent.stop_loss))}"
                     )
-                    if str(rec.status) in ("active", "closing"):
-                        rows.append([{"text": f"🛑 强平 {aid}: {rec.intent_id}", "callback_data": self._intent_cb("px:", rec.intent_id)}])
+                    if str(rec.status) in ("active", "closing", "entering"):
+                        rows.append(
+                            [
+                                {
+                                    "text": f"🔎 详情/平仓 {aid}: {rec.intent_id[:14]}",
+                                    "callback_data": self._encode_intent_cb("iv", rec.intent_id),
+                                }
+                            ]
+                        )
 
         if has_equity_all:
             lines.append(f"\n💰 全部账号合计权益: {total_equity_all.quantize(Decimal('0.01'))} USDT")
@@ -2211,24 +2882,28 @@ class TelegramBotController:
         return "\n".join(lines), {"inline_keyboard": rows}
 
     def _build_intent_detail_view(self, runner: Any, intent_id: str) -> Tuple[str, Dict[str, Any]]:
-        store = getattr(runner, "store", None)
-        rec = store.get_intent(intent_id) if store is not None else None
+        acc_id, ctx, acct_runner, rec = self._resolve_intent_owner(runner, intent_id)
         if rec is None:
             return (
                 f"⚠️ 未找到意图: {intent_id}",
                 {"inline_keyboard": [[{"text": "↩️ 返回列表", "callback_data": "menu:positions"}]]},
             )
         tps = ", ".join(f"{tp.price}({tp.ratio})" for tp in rec.intent.take_profits) or "-"
-        lines = [
-            f"🔎 意图详情: {rec.intent_id}",
-            f"- 标的/方向: {rec.intent.symbol} {rec.intent.direction}",
-            f"- 模式/状态: {'DRY-RUN' if rec.dry_run else 'LIVE'} · {rec.status}",
-            f"- 数量: {rec.filled_qty} / {rec.suggested_qty} (杠杆 {rec.effective_leverage}x)",
-            f"- 入场价: {rec.avg_entry_price or rec.intent.entry_price or '-'}",
-            f"- 止损/止盈: SL={rec.intent.stop_loss} | TP=[{tps}]",
-            f"- 订单ID: entry={rec.entry_order_id or '-'} | sl={rec.stop_order_id or '-'}",
-            f"- 已实现盈亏: {_format_pnl_value(rec.realized_pnl)}",
-        ]
+        lines = [f"🔎 意图详情: {rec.intent_id}"]
+        if self._is_multi_account(runner) and acc_id:
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            lines.append(f"- 归属账号: {acc_id} {env_tag}")
+        lines.extend(
+            [
+                f"- 标的/方向: {rec.intent.symbol} {rec.intent.direction}",
+                f"- 模式/状态: {'DRY-RUN' if rec.dry_run else 'LIVE'} · {rec.status}",
+                f"- 数量: {rec.filled_qty} / {rec.suggested_qty} (杠杆 {rec.effective_leverage}x)",
+                f"- 入场价: {rec.avg_entry_price or rec.intent.entry_price or '-'}",
+                f"- 止损/止盈: SL={rec.intent.stop_loss} | TP=[{tps}]",
+                f"- 订单ID: entry={rec.entry_order_id or '-'} | sl={rec.stop_order_id or '-'}",
+                f"- 已实现盈亏: {_format_pnl_value(rec.realized_pnl)}",
+            ]
+        )
         rows: List[List[Dict[str, str]]] = []
         status_val = str(rec.status)
         if status_val in ("pending", "validated", "entering", "active", "paused", "closing"):
@@ -2267,13 +2942,12 @@ class TelegramBotController:
         runner: Any,
         intent_id: str,
     ) -> Tuple[str, Dict[str, Any]]:
-        store = getattr(runner, "store", None)
-        rec = store.get_intent(intent_id) if store is not None else None
+        _acc_id, _ctx, owner_runner, rec = self._resolve_intent_owner(runner, intent_id)
         if rec is None:
             return self._build_intent_detail_view(runner, intent_id)
 
         positions, prices, _ = await self._fetch_live_positions_and_prices(
-            runner,
+            owner_runner or runner,
             extra_symbols=[str(rec.intent.symbol)],
         )
         cur_px = prices.get(str(rec.intent.symbol), Decimal("0"))
@@ -2339,7 +3013,85 @@ class TelegramBotController:
         }
         return "\n".join(lines), markup
 
+    async def _build_multi_pnl_view_async(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        stats = self._calc_multi_pnl_stats(runner)
+        lines = [
+            "💰 多账号盈亏与风控概览",
+            f"- 全部账号累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])} USDT",
+            f"- 意图汇总: 总计 {stats['total_intents']} | 在途 {stats['active_intents']} | 已平仓 {stats['closed_intents']} (胜 {stats['win_intents']} / 负 {stats['loss_intents']})",
+        ]
+        total_upnl = Decimal("0")
+        has_upnl = False
+        per_acc_lines: List[str] = []
+        for aid in all_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            recs = self._account_non_terminal_intents(runner, aid, ctx, acct_runner)
+            active_recs = [
+                r
+                for r in recs
+                if str(r.status) in ("active", "closing")
+                or (str(r.status) == "entering" and _safe_decimal(r.filled_qty) > Decimal("0"))
+            ]
+            positions, prices, _ = await self._fetch_live_positions_and_prices(
+                acct_runner,
+                extra_symbols=[str(r.intent.symbol) for r in active_recs],
+            )
+            acc_upnl = Decimal("0")
+            acc_has_upnl = False
+            for pos in positions:
+                raw_u = getattr(pos, "unrealized_pnl", None)
+                if raw_u is not None:
+                    acc_upnl += _safe_decimal(raw_u)
+                    acc_has_upnl = True
+                else:
+                    sym = str(getattr(pos, "symbol", ""))
+                    mp = _safe_decimal(getattr(pos, "mark_price", 0)) or prices.get(sym, Decimal("0"))
+                    ep = _safe_decimal(getattr(pos, "entry_price", 0))
+                    qty = _safe_decimal(getattr(pos, "contracts", 0))
+                    csize = _safe_decimal(getattr(pos, "contract_size", 1)) or Decimal("1")
+                    if mp > Decimal("0") and ep > Decimal("0") and qty > Decimal("0"):
+                        acc_upnl += _signed_pnl(str(getattr(pos, "side", "net")), ep, mp, qty, csize)
+                        acc_has_upnl = True
+            if acc_has_upnl:
+                total_upnl += acc_upnl
+                has_upnl = True
+            upnl_txt = f" | 浮盈 {_format_pnl_value(acc_upnl)}" if acc_has_upnl else ""
+            per_acc_lines.append(
+                f"  • {aid} {env_tag} | 在途 {len(recs)} | 持仓 {len(positions)}{upnl_txt}"
+            )
+        if has_upnl:
+            lines.insert(2, f"- 全部账号当前浮动盈亏: {_format_pnl_value(total_upnl)} USDT")
+        if per_acc_lines:
+            lines.append("\n🔹 分账号明细:")
+            lines.extend(per_acc_lines)
+        sup = self._resolve_supervisor(runner)
+        prg = getattr(sup, "portfolio_risk_guard", None) if sup is not None else None
+        if prg is not None:
+            pol = getattr(prg, "policy", None)
+            lines.extend(
+                [
+                    "\n🛡️ 组合级风控:",
+                    f"- 全组合最大同时持仓: {getattr(pol, 'max_total_open_positions', '-')}",
+                    f"- 全组合单日最大亏损: {getattr(pol, 'max_total_daily_loss_quote', '-')}",
+                    f"- kill_switch={getattr(prg, 'kill_switch_active', False)}",
+                ]
+            )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "📈 实时仓位", "callback_data": "menu:live_positions"},
+                    {"text": "🔄 刷新", "callback_data": "menu:pnl"},
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ]
+            ]
+        }
+        return "\n".join(lines), markup
+
     async def _build_pnl_view_async(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        if self._is_multi_account(runner):
+            return await self._build_multi_pnl_view_async(runner)
         base_text, markup = self._build_pnl_view(runner)
         records = self._safe_list_non_terminal(runner)
         active_intents = [
@@ -2389,9 +3141,9 @@ class TelegramBotController:
             return "\n".join(lines), markup
         return base_text, markup
 
-    @classmethod
-    def _build_data_status_view(cls, runner: Any) -> Tuple[str, Dict[str, Any]]:
-        collector = getattr(runner, "data_collector", None)
+    def _build_data_status_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        dc_runner = self._resolve_data_collector_runner(runner)
+        collector = getattr(dc_runner, "data_collector", None) if dc_runner is not None else None
         cov: Optional[Dict[str, Any]] = None
         if collector is not None and hasattr(collector, "store") and hasattr(collector.store, "get_coverage_summary"):
             try:
@@ -2480,8 +3232,9 @@ class TelegramBotController:
             "/reconcile - 立即执行一次对账巡检\n"
             "/pause [account_id] - 手动暂停监控与新单\n"
             "/resume [account_id] - 手动恢复运行\n"
-            "/autoscan [on|off] - 开关或查看自动策略扫盘\n"
-            "/signal - 查看当前信号状态与目标触发条件\n"
+            "/strategies - 查看与独立开关多策略扫盘\n"
+            "/autoscan [strategy_id] [on|off] - 开关或查看自动策略扫盘\n"
+            "/signal [strategy_id] - 查看当前信号状态与目标触发条件\n"
             "/datastatus - 查看 SOXL/QQQ 数据归档状态\n"
             "/collect - 立即手动执行一次数据归集\n"
             "/cancel <intent_id> - 撤销指定意图挂单\n"
@@ -2499,7 +3252,95 @@ class TelegramBotController:
         }
         return text, markup
 
-    async def _run_reconcile_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+    async def _run_multi_reconcile_view(
+        self,
+        runner: Any,
+        account_filter: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        all_ids = self._list_account_ids(runner)
+        if account_filter:
+            if account_filter not in all_ids:
+                return (
+                    f"⚠️ 未找到账号: {account_filter}（已注册: {', '.join(all_ids) or '无'}）",
+                    {"inline_keyboard": [[{"text": "🔍 全部对账", "callback_data": "menu:reconcile"}]]},
+                )
+            target_ids = [account_filter]
+        else:
+            target_ids = all_ids
+        if not target_ids:
+            return (
+                "⚠️ 当前未注册任何账号，无法执行对账。",
+                {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+            )
+
+        @asynccontextmanager
+        async def _noop_lock() -> Any:
+            yield
+
+        any_issues = False
+        lines: List[str] = []
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            env_tag = self._detect_env_tag(ctx, acct_runner)
+            reconcile_fn = getattr(acct_runner, "reconcile_all", None)
+            if not callable(reconcile_fn):
+                lines.append(f"• {aid} {env_tag}: ⚠️ 不支持 reconcile_all")
+                continue
+            lock_cm = getattr(ctx, "op_lock", None) or _noop_lock()
+            try:
+                async with lock_cm:
+                    kw: Dict[str, Any] = {}
+                    prec = getattr(ctx, "precision_by_symbol", None) or getattr(
+                        acct_runner, "_cached_precision_by_symbol", None
+                    )
+                    if isinstance(prec, Mapping) and prec:
+                        kw["precision_by_symbol"] = dict(prec)
+                    syms = getattr(ctx, "symbols", None) or getattr(
+                        acct_runner, "_cached_symbols", None
+                    )
+                    if syms:
+                        kw["symbols"] = list(syms)
+                    if kw:
+                        try:
+                            summary = await reconcile_fn(**kw)
+                        except TypeError:
+                            summary = await reconcile_fn()
+                    else:
+                        summary = await reconcile_fn()
+                if summary.has_issues:
+                    any_issues = True
+                badge = "⚠️ 异常" if summary.has_issues else "✅ 正常"
+                lines.append(
+                    f"• {aid} {env_tag}: {badge} | 检查={summary.checked_intents} "
+                    f"更新={summary.reconciled_intents} 平仓={summary.closed_intents} "
+                    f"| 缺SL={len(summary.missing_stop_losses)} 孤儿仓={len(summary.orphan_positions)} "
+                    f"孤儿单={len(summary.orphan_orders)} 错误={len(summary.errors)}"
+                )
+            except Exception as exc:  # noqa: BLE001
+                any_issues = True
+                lines.append(f"• {aid} {env_tag}: 🚨 异常 ({_redact_token(str(exc), self.config.bot_token)})")
+
+        scope_txt = account_filter or f"全部 {len(target_ids)} 个账号"
+        header = f"🔍 多账号对账巡检完成 [{scope_txt}] ({'⚠️ 发现异常' if any_issues else '✅ 全部正常'})"
+        cb_again = f"menu:reconcile:{account_filter}" if account_filter else "menu:reconcile"
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 再次对账", "callback_data": cb_again},
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
+        return header + "\n" + "\n".join(lines), markup
+
+    async def _run_reconcile_view(
+        self,
+        runner: Any,
+        account_filter: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        if self._is_multi_account(runner):
+            return await self._run_multi_reconcile_view(runner, account_filter=account_filter)
         reconcile_fn = getattr(runner, "reconcile_all", None)
         if not callable(reconcile_fn):
             return (
@@ -2596,24 +3437,25 @@ class TelegramBotController:
         reply_markup: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if message_id is not None:
-            await self.notifier.edit_message_text(
+            ok = await self.notifier.edit_message_text(
                 chat_id,
                 message_id,
                 text,
                 reply_markup=reply_markup,
             )
-        else:
-            await self.notifier.send_text(
-                text,
-                chat_id=str(chat_id),
-                reply_markup=reply_markup,
-            )
+            if ok:
+                return
+        await self.notifier.send_text(
+            text,
+            chat_id=str(chat_id),
+            reply_markup=reply_markup,
+        )
 
     def _build_cancel_confirm_view(
         self, runner: Any, intent_id: str
     ) -> Tuple[str, Dict[str, Any]]:
-        store = getattr(runner, "store", None)
-        if store is not None and store.get_intent(intent_id) is None:
+        _acc_id, _ctx, _owner_runner, rec = self._resolve_intent_owner(runner, intent_id)
+        if rec is None and (self._is_multi_account(runner) or getattr(runner, "store", None) is not None):
             return (
                 f"⚠️ 未找到意图: {intent_id}",
                 {
@@ -2645,8 +3487,8 @@ class TelegramBotController:
     def _build_exit_confirm_view(
         self, runner: Any, intent_id: str
     ) -> Tuple[str, Dict[str, Any]]:
-        store = getattr(runner, "store", None)
-        if store is not None and store.get_intent(intent_id) is None:
+        _acc_id, _ctx, _owner_runner, rec = self._resolve_intent_owner(runner, intent_id)
+        if rec is None and (self._is_multi_account(runner) or getattr(runner, "store", None) is not None):
             return (
                 f"⚠️ 未找到意图: {intent_id}",
                 {
@@ -2699,10 +3541,11 @@ class TelegramBotController:
         is_multi = self._is_multi_account(runner)
 
         if cmd in ("/start", "/menu"):
-            if is_multi:
-                reply, markup = await self._build_multi_status_view_async(runner)
-            else:
-                reply, markup = self.build_main_menu(runner)
+            reply, markup = self.build_main_menu(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/strategies":
+            reply, markup = self._build_strategies_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/pause":
@@ -2770,12 +3613,16 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/reconcile":
-            reply, markup = await self._run_reconcile_view(runner)
+            reply, markup = await self._run_reconcile_view(runner, account_filter=arg or None)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/cancel":
             if not arg:
-                reply, markup = self._build_positions_view(runner)
+                reply, markup = (
+                    self._build_multi_positions_view(runner)
+                    if is_multi
+                    else self._build_positions_view(runner)
+                )
                 reply = "请选择要撤单的意图，或发送 /cancel <intent_id>：\n" + reply
                 await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
                 return reply
@@ -2784,7 +3631,11 @@ class TelegramBotController:
             return reply
         if cmd == "/exit":
             if not arg:
-                reply, markup = self._build_positions_view(runner)
+                reply, markup = (
+                    self._build_multi_positions_view(runner)
+                    if is_multi
+                    else self._build_positions_view(runner)
+                )
                 reply = "请选择要强平的意图，或发送 /exit <intent_id>：\n" + reply
                 await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
                 return reply
@@ -2818,20 +3669,41 @@ class TelegramBotController:
                 markup = {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]}
                 await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
                 return reply
+            arg2 = parts[2].strip().lower() if len(parts) > 2 else ""
             low_arg = arg.lower()
+            target_scanners = scanners
+            toggle_op = ""
+            if low_arg in ("on", "enable", "start"):
+                toggle_op = "on"
+            elif low_arg in ("off", "disable", "stop"):
+                toggle_op = "off"
+            elif arg:
+                found = self._find_scanner(runner, arg)
+                if found is None:
+                    reply = f"⚠️ 未找到策略: {arg}"
+                    markup = {"inline_keyboard": [[{"text": "🤖 策略管理", "callback_data": "menu:strategies"}]]}
+                    await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+                    return reply
+                target_scanners = [found]
+                if arg2 in ("on", "enable", "start"):
+                    toggle_op = "on"
+                elif arg2 in ("off", "disable", "stop"):
+                    toggle_op = "off"
             lines_scan: List[str] = []
             any_enabled = False
-            for scanner, _ in scanners:
-                if low_arg in ("on", "enable", "start"):
+            for scanner, _ in target_scanners:
+                if toggle_op == "on":
                     scanner.enable()
-                elif low_arg in ("off", "disable", "stop"):
+                elif toggle_op == "off":
                     scanner.disable()
                 s_info = scanner.status_summary()
                 if s_info.get("enabled"):
                     any_enabled = True
                 s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
-                acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
-                prefix = f"[{acc_id}] " if len(scanners) > 1 and acc_id else ""
+                cfg = getattr(scanner, "config", None)
+                acc_id = str(getattr(cfg, "account_id", "") or "")
+                sid = str(getattr(cfg, "strategy_id", "") or "")
+                prefix = f"[{acc_id}/{sid}] " if len(scanners) > 1 and (acc_id or sid) else ""
                 lines_scan.append(
                     f"{prefix}🤖 自动策略扫盘: {s_badge}\n"
                     f"- 策略: {s_info.get('strategy_name')} ({s_info.get('exec_timeframe')})\n"
@@ -2843,8 +3715,8 @@ class TelegramBotController:
                 "inline_keyboard": [
                     [
                         {
-                            "text": "⏸️ 关闭自动策略" if any_enabled else "🤖 开启自动策略",
-                            "callback_data": "action:toggle_scan",
+                            "text": "🤖 策略管理" if len(scanners) > 1 else ("⏸️ 关闭自动策略" if any_enabled else "🤖 开启自动策略"),
+                            "callback_data": "menu:strategies" if len(scanners) > 1 else "action:toggle_scan",
                         },
                         {"text": "📱 主菜单", "callback_data": "menu:home"},
                     ]
@@ -2853,7 +3725,9 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/signal":
-            reply, markup = await self._build_signal_view_async(runner, force_refresh=False)
+            reply, markup = await self._build_signal_view_async(
+                runner, force_refresh=False, strategy_id=arg or None
+            )
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/datastatus":
@@ -2861,7 +3735,8 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/collect":
-            trigger_fn = getattr(runner, "trigger_data_collection", None)
+            dc_runner = self._resolve_data_collector_runner(runner)
+            trigger_fn = getattr(dc_runner, "trigger_data_collection", None) if dc_runner is not None else None
             if callable(trigger_fn):
                 _started, reply = trigger_fn()
             else:
@@ -2907,6 +3782,8 @@ class TelegramBotController:
             "icd:",
             "iea:",
             "ied:",
+            "st:",
+            "strat:all:",
         ))
         if not self.config.is_authorized(chat_id, user_id=user_id):
             if callback_query_id:
@@ -2935,201 +3812,289 @@ class TelegramBotController:
 
         is_multi = self._is_multi_account(runner)
 
-        if data == "menu:home":
-            reply, markup = self.build_main_menu(runner)
-            cb_notice = "主菜单"
-        elif data == "menu:status":
-            if is_multi:
-                reply, markup = await self._build_multi_status_view_async(runner)
-            else:
-                reply, markup = self._build_status_view(runner)
-            cb_notice = "状态已刷新"
-        elif data.startswith("menu:status:") and is_multi:
-            acct_filter = data.split(":", 2)[2].strip() or None
-            reply, markup = await self._build_multi_status_view_async(runner, account_filter=acct_filter)
-            cb_notice = "状态已刷新"
-        elif data == "menu:live_positions":
-            reply, markup = await self._build_live_positions_view_async(runner)
-            cb_notice = "实时仓位已刷新"
-        elif data == "menu:positions":
-            if is_multi:
-                reply, markup = self._build_multi_positions_view(runner)
-            else:
-                reply, markup = self._build_positions_view(runner, page=0)
-            cb_notice = "列表已刷新"
-        elif data.startswith("menu:positions:"):
-            try:
-                page = int(data.split(":", 2)[2])
-            except (ValueError, IndexError):
-                page = 0
-            reply, markup = self._build_positions_view(runner, page=page)
-            cb_notice = f"第 {page + 1} 页"
-        elif data == "menu:pnl":
-            reply, markup = await self._build_pnl_view_async(runner)
-            cb_notice = "盈亏统计已刷新"
-        elif data == "menu:reconcile":
-            reply, markup = await self._run_reconcile_view(runner)
-            cb_notice = "对账完成"
-        elif data == "menu:data_status":
-            reply, markup = self._build_data_status_view(runner)
-            cb_notice = "数据集状态已刷新"
-        elif data == "menu:signal":
-            reply, markup = await self._build_signal_view_async(runner, force_refresh=False)
-            cb_notice = "信号状态"
-        elif data == "action:refresh_signal":
-            reply, markup = await self._build_signal_view_async(runner, force_refresh=True)
-            cb_notice = "信号已实时刷新"
-        elif data == "action:collect_now":
-            trigger_fn = getattr(runner, "trigger_data_collection", None)
-            if callable(trigger_fn):
-                started, reply = trigger_fn()
-                cb_notice = "已启动手动收集" if started else "正在收集中"
-            else:
-                reply = "ℹ️ 当前 runner 不支持手动数据归集。"
-                cb_notice = "不支持"
-            markup = {
-                "inline_keyboard": [
-                    [
-                        {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
-                        {"text": "📱 主菜单", "callback_data": "menu:home"},
-                    ]
-                ]
-            }
-        elif data == "menu:help":
-            reply, markup = self._build_help_view()
-            cb_notice = "帮助"
-        elif data == "menu:panic_confirm":
-            if is_multi:
-                reply, markup = self._build_multi_panic_confirm_view(runner, "all")
-            else:
-                records = self._safe_list_non_terminal(runner)
-                reply = (
-                    f"⚠️ 确认执行紧急暂停并清理全部 {len(records)} 笔在途意图吗？\n"
-                    "此操作将立即暂停 runner、撤销挂单并市价平掉已有持仓。"
+        try:
+            if data == "menu:home":
+                reply, markup = self.build_main_menu(runner)
+                cb_notice = "主菜单"
+            elif data == "menu:status":
+                if is_multi:
+                    reply, markup = await self._build_multi_status_view_async(runner)
+                else:
+                    reply, markup = self._build_status_view(runner)
+                cb_notice = "状态已刷新"
+            elif data.startswith("menu:status:") and is_multi:
+                acct_filter = data.split(":", 2)[2].strip() or None
+                reply, markup = await self._build_multi_status_view_async(runner, account_filter=acct_filter)
+                cb_notice = "状态已刷新"
+            elif data == "menu:strategies":
+                reply, markup = self._build_strategies_view(runner)
+                cb_notice = "策略列表"
+            elif data == "strat:all:on":
+                for sc, _ in self._resolve_scanners(runner):
+                    sc.enable()
+                reply, markup = self._build_strategies_view(runner)
+                cb_notice = "🤖 已开启全部策略"
+            elif data == "strat:all:off":
+                for sc, _ in self._resolve_scanners(runner):
+                    sc.disable()
+                reply, markup = self._build_strategies_view(runner)
+                cb_notice = "⏸️ 已关闭全部策略"
+            elif data.startswith("st:"):
+                sid = self._resolve_strategy_cb(data[3:], runner)
+                found = self._find_scanner(runner, sid)
+                if found is not None:
+                    sc, _ = found
+                    if getattr(sc, "enabled", False):
+                        sc.disable()
+                        cb_notice = f"⏸️ 已停用 {sid[:20]}"
+                    else:
+                        sc.enable()
+                        cb_notice = f"▶️ 已启用 {sid[:20]}"
+                else:
+                    cb_notice = "未找到该策略"
+                reply, markup = self._build_strategies_view(runner)
+            elif data.startswith("ss:"):
+                sid = self._resolve_strategy_cb(data[3:], runner)
+                reply, markup = await self._build_signal_view_async(
+                    runner, force_refresh=False, strategy_id=sid
                 )
+                cb_notice = "策略信号"
+            elif data.startswith("sr:"):
+                sid = self._resolve_strategy_cb(data[3:], runner)
+                reply, markup = await self._build_signal_view_async(
+                    runner, force_refresh=True, strategy_id=sid
+                )
+                cb_notice = "信号已实时刷新"
+            elif data == "menu:live_positions":
+                reply, markup = await self._build_live_positions_view_async(runner)
+                cb_notice = "实时仓位已刷新"
+            elif data == "menu:positions":
+                if is_multi:
+                    reply, markup = self._build_multi_positions_view(runner, page=0)
+                else:
+                    reply, markup = self._build_positions_view(runner, page=0)
+                cb_notice = "列表已刷新"
+            elif data.startswith("menu:positions:"):
+                try:
+                    page = int(data.split(":", 2)[2])
+                except (ValueError, IndexError):
+                    page = 0
+                if is_multi:
+                    reply, markup = self._build_multi_positions_view(runner, page=page)
+                else:
+                    reply, markup = self._build_positions_view(runner, page=page)
+                cb_notice = f"第 {page + 1} 页"
+            elif data.startswith("menu:positions_acc:") and is_multi:
+                rest = data.split(":", 2)[2]
+                if ":" in rest:
+                    acct_filter, raw_pg = rest.rsplit(":", 1)
+                    try:
+                        page = int(raw_pg)
+                    except ValueError:
+                        page = 0
+                else:
+                    acct_filter, page = rest, 0
+                reply, markup = self._build_multi_positions_view(
+                    runner, account_filter=acct_filter.strip() or None, page=page
+                )
+                cb_notice = "列表已刷新"
+            elif data == "menu:pnl":
+                reply, markup = await self._build_pnl_view_async(runner)
+                cb_notice = "盈亏统计已刷新"
+            elif data == "menu:reconcile":
+                reply, markup = await self._run_reconcile_view(runner)
+                cb_notice = "对账完成"
+            elif data.startswith("menu:reconcile:") and is_multi:
+                acct_filter = data.split(":", 2)[2].strip() or None
+                reply, markup = await self._run_reconcile_view(runner, account_filter=acct_filter)
+                cb_notice = "对账完成"
+            elif data == "menu:data_status":
+                reply, markup = self._build_data_status_view(runner)
+                cb_notice = "数据集状态已刷新"
+            elif data == "menu:signal":
+                reply, markup = await self._build_signal_view_async(runner, force_refresh=False)
+                cb_notice = "信号状态"
+            elif data == "action:refresh_signal":
+                reply, markup = await self._build_signal_view_async(runner, force_refresh=True)
+                cb_notice = "信号已实时刷新"
+            elif data == "action:collect_now":
+                dc_runner = self._resolve_data_collector_runner(runner)
+                trigger_fn = getattr(dc_runner, "trigger_data_collection", None) if dc_runner is not None else None
+                if callable(trigger_fn):
+                    started, reply = trigger_fn()
+                    cb_notice = "已启动手动收集" if started else "正在收集中"
+                else:
+                    reply = "ℹ️ 当前 runner 不支持手动数据归集。"
+                    cb_notice = "不支持"
                 markup = {
                     "inline_keyboard": [
                         [
-                            {"text": "🛑 确认执行紧急清理", "callback_data": "action:panic_exec"},
-                            {"text": "↩️ 取消返回", "callback_data": "menu:home"},
+                            {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
+                            {"text": "📱 主菜单", "callback_data": "menu:home"},
                         ]
                     ]
                 }
-            cb_notice = "请确认"
-        elif data.startswith("menu:panic_confirm:") and is_multi:
-            target = data.split(":", 2)[2].strip() or "all"
-            reply, markup = self._build_multi_panic_confirm_view(runner, target)
-            cb_notice = "请确认"
-        elif data == "action:pause":
-            if is_multi:
-                reply, markup = await self._pause_accounts_async(runner, account_id=None)
-            else:
-                pause_locked_fn = getattr(runner, "pause_locked", None)
-                if callable(pause_locked_fn):
-                    await pause_locked_fn(reason="telegram")
+            elif data == "menu:help":
+                reply, markup = self._build_help_view()
+                cb_notice = "帮助"
+            elif data == "menu:panic_confirm":
+                if is_multi:
+                    reply, markup = self._build_multi_panic_confirm_view(runner, "all")
                 else:
-                    runner.pause(reason="telegram")
-                reply, markup = self.build_main_menu(runner)
-            cb_notice = "⏸️ 已暂停运行"
-        elif data.startswith("action:pause:") and is_multi:
-            target = data.split(":", 2)[2].strip() or None
-            reply, markup = await self._pause_accounts_async(runner, account_id=target)
-            cb_notice = "⏸️ 已暂停运行"
-        elif data == "action:resume":
-            if is_multi:
-                reply, markup = await self._resume_accounts_async(runner, account_id=None)
-            else:
-                runner.resume(reason="telegram")
-                reply, markup = self.build_main_menu(runner)
-            cb_notice = "▶️ 已恢复运行"
-        elif data.startswith("action:resume:") and is_multi:
-            target = data.split(":", 2)[2].strip() or None
-            reply, markup = await self._resume_accounts_async(runner, account_id=target)
-            cb_notice = "▶️ 已恢复运行"
-        elif data == "action:toggle_scan":
-            scanners = self._resolve_scanners(runner)
-            if scanners:
-                any_on = any(getattr(sc, "enabled", False) for sc, _ in scanners)
-                if any_on:
-                    for sc, _ in scanners:
-                        sc.disable()
-                    cb_notice = "⏸️ 已关闭自动策略扫盘"
+                    records = self._safe_list_non_terminal(runner)
+                    reply = (
+                        f"⚠️ 确认执行紧急暂停并清理全部 {len(records)} 笔在途意图吗？\n"
+                        "此操作将立即暂停 runner、撤销挂单并市价平掉已有持仓。"
+                    )
+                    markup = {
+                        "inline_keyboard": [
+                            [
+                                {"text": "🛑 确认执行紧急清理", "callback_data": "action:panic_exec"},
+                                {"text": "↩️ 取消返回", "callback_data": "menu:home"},
+                            ]
+                        ]
+                    }
+                cb_notice = "请确认"
+            elif data.startswith("menu:panic_confirm:") and is_multi:
+                target = data.split(":", 2)[2].strip() or "all"
+                reply, markup = self._build_multi_panic_confirm_view(runner, target)
+                cb_notice = "请确认"
+            elif data == "action:pause":
+                if is_multi:
+                    reply, markup = await self._pause_accounts_async(runner, account_id=None)
                 else:
-                    for sc, _ in scanners:
-                        sc.enable()
-                    cb_notice = "🤖 已开启自动策略扫盘"
-            else:
-                cb_notice = "未挂载自动策略"
-            reply, markup = self.build_main_menu(runner)
-        elif data == "action:panic_exec":
-            if is_multi:
-                reply, markup = await self._execute_multi_panic_async(runner, "all")
-            else:
-                reply, markup = await self._execute_panic(runner)
-            cb_notice = "🛑 已执行紧急清理"
-        elif data.startswith("action:panic_exec:") and is_multi:
-            target = data.split(":", 2)[2].strip() or "all"
-            reply, markup = await self._execute_multi_panic_async(runner, target)
-            cb_notice = "🛑 已执行紧急清理"
-        elif data.startswith("px:") and is_multi:
-            target = self._resolve_intent_cb(data[3:], runner)
-            reply, markup = await self._execute_multi_panic_async(runner, target)
-            cb_notice = "🛑 已执行紧急清理"
-        elif data.startswith("iv:"):
-            intent_id = self._resolve_intent_cb(data[3:], runner)
-            reply, markup = await self._build_intent_detail_view_async(runner, intent_id)
-            cb_notice = "意图详情"
-        elif data.startswith("ica:"):
-            intent_id = self._resolve_intent_cb(data[4:], runner)
-            reply, markup = self._build_cancel_confirm_view(runner, intent_id)
-            cb_notice = "请确认撤单"
-        elif data.startswith("icd:"):
-            intent_id = self._resolve_intent_cb(data[4:], runner)
-            try:
-                rec = await runner.cancel_intent(intent_id)
-                reply = f"❎ 已撤单关闭意图: {rec.intent_id} (status={rec.status})"
-                cb_notice = "撤单成功"
-            except Exception as exc:  # noqa: BLE001
-                reply = f"🚨 撤单失败 ({intent_id}): {_redact_token(str(exc), self.config.bot_token)}"
-                cb_notice = "撤单失败"
-            markup = {
-                "inline_keyboard": [
-                    [
-                        {"text": "📦 返回列表", "callback_data": "menu:positions"},
-                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                    pause_locked_fn = getattr(runner, "pause_locked", None)
+                    if callable(pause_locked_fn):
+                        await pause_locked_fn(reason="telegram")
+                    else:
+                        runner.pause(reason="telegram")
+                    reply, markup = self.build_main_menu(runner)
+                cb_notice = "⏸️ 已暂停运行"
+            elif data.startswith("action:pause:") and is_multi:
+                target = data.split(":", 2)[2].strip() or None
+                reply, markup = await self._pause_accounts_async(runner, account_id=target)
+                cb_notice = "⏸️ 已暂停运行"
+            elif data == "action:resume":
+                if is_multi:
+                    reply, markup = await self._resume_accounts_async(runner, account_id=None)
+                else:
+                    runner.resume(reason="telegram")
+                    reply, markup = self.build_main_menu(runner)
+                cb_notice = "▶️ 已恢复运行"
+            elif data.startswith("action:resume:") and is_multi:
+                target = data.split(":", 2)[2].strip() or None
+                reply, markup = await self._resume_accounts_async(runner, account_id=target)
+                cb_notice = "▶️ 已恢复运行"
+            elif data == "action:toggle_scan":
+                scanners = self._resolve_scanners(runner)
+                if scanners:
+                    any_on = any(getattr(sc, "enabled", False) for sc, _ in scanners)
+                    if any_on:
+                        for sc, _ in scanners:
+                            sc.disable()
+                        cb_notice = "⏸️ 已关闭自动策略扫盘"
+                    else:
+                        for sc, _ in scanners:
+                            sc.enable()
+                        cb_notice = "🤖 已开启自动策略扫盘"
+                else:
+                    cb_notice = "未挂载自动策略"
+                reply, markup = self.build_main_menu(runner)
+            elif data == "action:panic_exec":
+                if is_multi:
+                    reply, markup = await self._execute_multi_panic_async(runner, "all")
+                else:
+                    reply, markup = await self._execute_panic(runner)
+                cb_notice = "🛑 已执行紧急清理"
+            elif data.startswith("action:panic_exec:") and is_multi:
+                target = data.split(":", 2)[2].strip() or "all"
+                reply, markup = await self._execute_multi_panic_async(runner, target)
+                cb_notice = "🛑 已执行紧急清理"
+            elif data.startswith("px:") and is_multi:
+                target = self._resolve_intent_cb(data[3:], runner)
+                reply, markup = await self._execute_multi_panic_async(runner, target)
+                cb_notice = "🛑 已执行紧急清理"
+            elif data.startswith("iv:"):
+                intent_id = self._resolve_intent_cb(data[3:], runner)
+                reply, markup = await self._build_intent_detail_view_async(runner, intent_id)
+                cb_notice = "意图详情"
+            elif data.startswith("ica:"):
+                intent_id = self._resolve_intent_cb(data[4:], runner)
+                reply, markup = self._build_cancel_confirm_view(runner, intent_id)
+                cb_notice = "请确认撤单"
+            elif data.startswith("icd:"):
+                intent_id = self._resolve_intent_cb(data[4:], runner)
+                _acc_id, owner_ctx, owner_runner, _rec = self._resolve_intent_owner(runner, intent_id)
+                try:
+                    if owner_runner is None or not callable(getattr(owner_runner, "cancel_intent", None)):
+                        raise RuntimeError(f"未找到意图 {intent_id} 对应的执行器")
+                    op_lock = getattr(owner_ctx, "op_lock", None)
+                    if op_lock is not None:
+                        async with op_lock:
+                            rec = await owner_runner.cancel_intent(intent_id)
+                    else:
+                        rec = await owner_runner.cancel_intent(intent_id)
+                    reply = f"❎ 已撤单关闭意图: {rec.intent_id} (status={rec.status})"
+                    cb_notice = "撤单成功"
+                except Exception as exc:  # noqa: BLE001
+                    reply = f"🚨 撤单失败 ({intent_id}): {_redact_token(str(exc), self.config.bot_token)}"
+                    cb_notice = "撤单失败"
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "📦 返回列表", "callback_data": "menu:positions"},
+                            {"text": "📱 主菜单", "callback_data": "menu:home"},
+                        ]
                     ]
-                ]
-            }
-        elif data.startswith("iea:"):
-            intent_id = self._resolve_intent_cb(data[4:], runner)
-            reply, markup = self._build_exit_confirm_view(runner, intent_id)
-            cb_notice = "请确认强平"
-        elif data.startswith("ied:"):
-            intent_id = self._resolve_intent_cb(data[4:], runner)
-            try:
-                rec = await runner.force_exit_intent(
-                    intent_id,
-                    reason="telegram_manual_exit",
-                    emergency=False,
-                )
-                reply = (
-                    f"🏁 已限价平仓意图: {rec.intent_id} "
-                    f"(status={rec.status}, pnl={_format_pnl_value(rec.realized_pnl)})"
-                )
-                cb_notice = "强平完成"
-            except Exception as exc:  # noqa: BLE001
-                reply = f"🚨 强平失败 ({intent_id}): {_redact_token(str(exc), self.config.bot_token)}"
-                cb_notice = "强平失败"
-            markup = {
-                "inline_keyboard": [
-                    [
-                        {"text": "📦 返回列表", "callback_data": "menu:positions"},
-                        {"text": "📱 主菜单", "callback_data": "menu:home"},
+                }
+            elif data.startswith("iea:"):
+                intent_id = self._resolve_intent_cb(data[4:], runner)
+                reply, markup = self._build_exit_confirm_view(runner, intent_id)
+                cb_notice = "请确认强平"
+            elif data.startswith("ied:"):
+                intent_id = self._resolve_intent_cb(data[4:], runner)
+                _acc_id, owner_ctx, owner_runner, _rec = self._resolve_intent_owner(runner, intent_id)
+                try:
+                    if owner_runner is None or not callable(getattr(owner_runner, "force_exit_intent", None)):
+                        raise RuntimeError(f"未找到意图 {intent_id} 对应的执行器")
+                    op_lock = getattr(owner_ctx, "op_lock", None)
+                    if op_lock is not None:
+                        async with op_lock:
+                            rec = await owner_runner.force_exit_intent(
+                                intent_id,
+                                reason="telegram_manual_exit",
+                                emergency=False,
+                            )
+                    else:
+                        rec = await owner_runner.force_exit_intent(
+                            intent_id,
+                            reason="telegram_manual_exit",
+                            emergency=False,
+                        )
+                    reply = (
+                        f"🏁 已限价平仓意图: {rec.intent_id} "
+                        f"(status={rec.status}, pnl={_format_pnl_value(rec.realized_pnl)})"
+                    )
+                    cb_notice = "强平完成"
+                except Exception as exc:  # noqa: BLE001
+                    reply = f"🚨 强平失败 ({intent_id}): {_redact_token(str(exc), self.config.bot_token)}"
+                    cb_notice = "强平失败"
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "📦 返回列表", "callback_data": "menu:positions"},
+                            {"text": "📱 主菜单", "callback_data": "menu:home"},
+                        ]
                     ]
-                ]
-            }
-        else:
-            cb_notice = "未知操作"
+                }
+            else:
+                cb_notice = "未知操作"
+        except Exception as exc:  # noqa: BLE001
+            err_txt = _redact_token(str(exc), self.config.bot_token)
+            logger.warning("Telegram 回调处理异常 (%s): %s", data, err_txt)
+            cb_notice = "操作异常"
+            reply = f"🚨 菜单交互异常: {err_txt}"
+            markup = {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]}
 
         if callback_query_id:
             await self.notifier.answer_callback_query(callback_query_id, text=cb_notice)
@@ -3173,15 +4138,21 @@ class TelegramBotController:
                 if cb_chat_id is None and cb_user_id is not None:
                     cb_chat_id = cb_user_id
                 if cb_chat_id is not None and isinstance(cb_data, str):
-                    await self.handle_callback(
-                        runner,
-                        cb_chat_id,
-                        cb_msg_id,
-                        cb_data,
-                        callback_query_id=cb_id or None,
-                        user_id=cb_user_id,
-                    )
-                    processed += 1
+                    try:
+                        await self.handle_callback(
+                            runner,
+                            cb_chat_id,
+                            cb_msg_id,
+                            cb_data,
+                            callback_query_id=cb_id or None,
+                            user_id=cb_user_id,
+                        )
+                        processed += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self.last_error = _redact_token(str(exc), self.config.bot_token)
+                        logger.warning("Telegram 处理回调异常: %s", self.last_error)
+                        if cb_id:
+                            await self.notifier.answer_callback_query(cb_id, text="操作异常")
                 continue
 
             msg = upd.get("message") or upd.get("edited_message")
@@ -3195,9 +4166,13 @@ class TelegramBotController:
             text = msg.get("text")
             if not isinstance(text, str) or not text.strip().startswith("/"):
                 continue
-            res = await self.handle_command(runner, chat["id"], text, user_id=msg_user_id)
-            if res is not None:
-                processed += 1
+            try:
+                res = await self.handle_command(runner, chat["id"], text, user_id=msg_user_id)
+                if res is not None:
+                    processed += 1
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = _redact_token(str(exc), self.config.bot_token)
+                logger.warning("Telegram 处理指令异常: %s", self.last_error)
         return processed
 
     async def drain_stale_updates(self) -> Optional[int]:

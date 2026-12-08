@@ -843,7 +843,12 @@ class ExecutionRunner:
     def data_collector(self) -> Optional[Any]:
         return self._data_collector
 
-    async def _run_collect_and_notify(self, collector: Any) -> Optional[Dict[str, Any]]:
+    async def _run_collect_and_notify(
+        self,
+        collector: Any,
+        *,
+        manual: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         collect_fn = getattr(collector, "collect_once", None)
         if not callable(collect_fn):
             return None
@@ -863,10 +868,14 @@ class ExecutionRunner:
             if isinstance(res, dict):
                 status = str(res.get("status") or "ok")
                 err_cnt = int(res.get("error_count") or 0)
+                rows_upserted = int(res.get("rows_upserted") or 0)
+                gaps_filled = int(res.get("gaps_filled") or 0)
+                if not manual and status == "ok" and err_cnt == 0 and rows_upserted == 0 and gaps_filled == 0:
+                    return res
                 details: Dict[str, Any] = {
                     "status": status,
-                    "rows_upserted": res.get("rows_upserted", 0),
-                    "gaps_filled": res.get("gaps_filled", 0),
+                    "rows_upserted": rows_upserted,
+                    "gaps_filled": gaps_filled,
                     "streams": f"{res.get('succeeded_streams', 0)}/{res.get('attempted_streams', 0)}",
                 }
                 if err_cnt > 0:
@@ -889,7 +898,7 @@ class ExecutionRunner:
             return False, "ℹ️ 当前未挂载数据归集器。"
         if self._collect_lock is not None and self._collect_lock.locked():
             return False, "⏳ 数据归集正在进行中，请稍候（完成后将推送通知）。"
-        task = asyncio.create_task(self._run_collect_and_notify(collector))
+        task = asyncio.create_task(self._run_collect_and_notify(collector, manual=True))
         self._manual_collect_tasks.add(task)
         task.add_done_callback(self._manual_collect_tasks.discard)
         return True, "🔄 已在后台启动手动数据归集，完成后将通过 Telegram 推送结果。"
@@ -925,14 +934,31 @@ class ExecutionRunner:
             self._paused = False
             self.store.record_event("__runner__", "runner_resumed", {"reason": reason})
 
-    async def _notify(self, event_type: str, title: str, details: Mapping[str, Any]) -> None:
+    async def _notify(
+        self,
+        event_type: str,
+        title: str,
+        details: Mapping[str, Any],
+        *,
+        now_ms: Optional[int] = None,
+    ) -> None:
         if self.notifier is None:
             return
         notify_fn = getattr(self.notifier, "notify", None)
         if not callable(notify_fn):
             return
+        enriched: Mapping[str, Any] = details
+        acc_id = str(getattr(self, "account_id", "") or "").strip()
+        if acc_id and acc_id != "default" and "account_id" not in details:
+            enriched = {"account_id": acc_id, **dict(details)}
         try:
-            res = notify_fn(event_type, title, details)
+            if now_ms is not None:
+                try:
+                    res = notify_fn(event_type, title, enriched, now_sec=float(now_ms) / 1000.0)
+                except TypeError:
+                    res = notify_fn(event_type, title, enriched)
+            else:
+                res = notify_fn(event_type, title, enriched)
             if inspect.isawaitable(res):
                 await res
         except Exception:
@@ -5095,6 +5121,7 @@ class ExecutionRunner:
                                     "orphan_orders": len(summary.orphan_orders),
                                     "errors": summary.errors[:3] if summary.errors else None,
                                 },
+                                now_ms=now_ms,
                             )
                     else:
                         last_issue_sig = None

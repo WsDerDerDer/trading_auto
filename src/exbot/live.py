@@ -895,12 +895,43 @@ async def run_multi_account_daemon(
                     tg_coro = run_polling_fn(supervisor, tg_stop_event)
                 tg_task = asyncio.create_task(tg_coro)
 
+        if notifier is not None and callable(getattr(notifier, "notify", None)):
+            try:
+                res = notifier.notify(
+                    "runner_resumed",
+                    "exbot 多账号多策略守护已启动",
+                    {
+                        "accounts": ", ".join(supervisor.list_account_ids()),
+                        "strategies": ", ".join(
+                            s.config.strategy_id for s in supervisor.list_scanners()
+                        )
+                        or "-",
+                        "poll_interval_sec": poll_interval_sec,
+                        "ws_enabled": bool(ws_enabled),
+                    },
+                )
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:  # noqa: BLE001
+                pass
+
         return await supervisor.run(
             poll_interval_sec=poll_interval_sec,
             max_iterations=max_iterations,
             stop_event=eff_stop,
         )
     finally:
+        if notifier is not None and eff_stop.is_set() and callable(getattr(notifier, "notify", None)):
+            try:
+                res = notifier.notify(
+                    "runner_paused",
+                    "exbot 多账号多策略守护已优雅停机",
+                    {"accounts": ", ".join(target_account_ids)},
+                )
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:  # noqa: BLE001
+                pass
         if tg_task is not None:
             tg_stop_event.set()
             tg_task.cancel()
