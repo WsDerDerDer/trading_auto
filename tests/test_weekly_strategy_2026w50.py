@@ -45,7 +45,7 @@ def _utc_ms(year: int, month: int, day: int, hour: int, minute: int) -> int:
 
 
 def _load_weekly_policy() -> AccountRiskPolicy:
-    raw = yaml.safe_load((WEEKLY_DIR / "policy_20u.yaml").read_text(encoding="utf-8"))
+    raw = yaml.safe_load((WEEKLY_DIR / "policy_live.yaml").read_text(encoding="utf-8"))
     return AccountRiskPolicy(
         max_single_risk_quote=Decimal(str(raw["max_single_risk_quote"])),
         max_daily_loss_quote=Decimal(str(raw["max_daily_loss_quote"])),
@@ -383,7 +383,7 @@ async def test_single_position_mutual_exclusion_and_price_invalidation(tmp_path:
 
 
 def test_weekly_cli_end_to_end_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    policy_path = str(WEEKLY_DIR / "policy_20u.yaml")
+    policy_path = str(WEEKLY_DIR / "policy_live.yaml")
     state_db = str(tmp_path / "cli_w50.sqlite")
     non_blackout_ts = str(_utc_ms(2026, 12, 7, 15, 30))
 

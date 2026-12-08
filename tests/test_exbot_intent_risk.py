@@ -382,3 +382,25 @@ def test_intent_invalidation_and_max_hold_roundtrip_and_validation() -> None:
             max_notional_quote=Decimal("1000"),
             max_hold_ms=True,  # type: ignore[arg-type]
         )
+
+
+def test_cli_load_policy_parses_max_single_risk_pct(tmp_path) -> None:
+    from exbot.cli import _load_policy
+
+    p = tmp_path / "policy_live.yaml"
+    p.write_text(
+        'max_single_risk_quote: "500.00"\n'
+        'max_single_risk_pct: "0.15"\n'
+        'max_daily_loss_quote: "30.00"\n'
+        'max_open_positions: 1\n'
+        'max_leverage: "2.3"\n'
+        'allow_live: true\n'
+        'kill_switch: false\n',
+        encoding="utf-8",
+    )
+    policy = _load_policy(str(p))
+    assert policy.max_single_risk_quote == Decimal("500.00")
+    assert policy.max_single_risk_pct == Decimal("0.15")
+    assert policy.max_leverage == Decimal("2.3")
+    assert policy.effective_single_risk_quote(Decimal("100")) == Decimal("15.00")
+    assert policy.effective_single_risk_quote(Decimal("500")) == Decimal("75.00")

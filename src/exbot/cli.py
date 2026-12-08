@@ -81,6 +81,11 @@ def _load_policy(path: Optional[str]) -> AccountRiskPolicy:
         max_leverage=to_decimal(raw.get("max_leverage", "3")) or Decimal("3"),
         allow_live=bool(raw.get("allow_live", False)),
         kill_switch=bool(raw.get("kill_switch", False)),
+        max_single_risk_pct=(
+            to_decimal(raw["max_single_risk_pct"])
+            if raw.get("max_single_risk_pct") is not None
+            else None
+        ),
     )
 
 
