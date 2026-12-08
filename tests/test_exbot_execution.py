@@ -442,7 +442,8 @@ async def test_adapter_backend_and_exchange_stop_market_offline(tmp_path: Path) 
     okx._ex.create_order.assert_awaited_once()
     call_args = okx._ex.create_order.call_args[0]
     assert call_args[1] == "market"
-    assert call_args[5]["triggerPrice"] == "27.50"
+    assert call_args[5]["stopLossPrice"] == "27.50"
+    assert call_args[5]["slOrdPx"] == "-1"
     assert call_args[5]["tdMode"] == "cross"
     assert call_args[5]["reduceOnly"] is True
 
@@ -1219,6 +1220,7 @@ async def test_adapter_backend_lifecycle_no_fallback_and_stop_price_parsing(tmp_
     bn._margin_mode = MarginMode.CROSS
     bn._ex = MagicMock()
     bn._ex.load_markets = AsyncMock(return_value={})
+    bn._ex.fetch_position_mode = AsyncMock(return_value={"hedged": False})
     bn._ex.market = MagicMock(
         return_value={
             "id": "SOXLUSDT",
@@ -1241,7 +1243,8 @@ async def test_adapter_backend_lifecycle_no_fallback_and_stop_price_parsing(tmp_
     backend = AdapterBackend(bn)
     await backend.load_markets()
     await backend.prepare_margin("SOXL/USDT:USDT", MarginMode.CROSS, 2)
-    bn._ex.set_position_mode.assert_awaited_once_with(False, "SOXL/USDT:USDT")
+    bn._ex.fetch_position_mode.assert_awaited_once()
+    bn._ex.set_position_mode.assert_not_awaited()
     prec = await backend.market_precision("SOXL/USDT:USDT")
     assert prec.amount_step == Decimal("0.01")
     bals = await backend.fetch_balance("USDT")
@@ -3036,7 +3039,8 @@ async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path
     okx_args = okx._ex.create_order.call_args[0]
     assert okx_args[1] == "limit"
     assert okx_args[4] == "27.44"
-    assert okx_args[5]["triggerPrice"] == "27.50"
+    assert okx_args[5]["stopLossPrice"] == "27.50"
+    assert okx_args[5]["slOrdPx"] == "27.44"
 
     # 3. Non-emergency force_exit_intent uses limit order; if OPEN in live, keeps SL intact & enters CLOSING
     store = IntentStore(tmp_path / "exit_limit_vs_market.sqlite")
@@ -3124,7 +3128,7 @@ async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path
     )
     rec_closing = await runner.force_exit_intent("exit-lim-001", reason="max_hold_exceeded", emergency=False)
     assert rec_closing.status == IntentStatus.CLOSING
-    assert rec_closing.tp_order_ids == ["lim-exit-1"]
+    assert rec_closing.close_order_id == "lim-exit-1"
     mock_adapter.create_order.assert_awaited_once()
     req_sent = mock_adapter.create_order.call_args[0][0]
     assert req_sent.reduce_only is True

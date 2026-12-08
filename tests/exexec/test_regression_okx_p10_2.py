@@ -149,7 +149,7 @@ def test_okx_post_only_placed_then_canceled_falls_back_to_limit():
     # 第二次必须是普通限价（不写 post_only 的 ordType），tdMode 等参数保持
     assert calls[1].get("ordType") != "post_only"
     assert calls[1]["tdMode"] == "isolated"
-    assert calls[1]["clOrdId"] == "gb-regression"
+    assert calls[1]["clOrdId"] == "gbregressionxf"
     # 返回的是回退订单（不是那张已撤销的 777）
     assert result.id == "999"
     assert result.status is not OrderStatus.CANCELED

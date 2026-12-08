@@ -776,7 +776,7 @@ def parse_order_result(order: Mapping[str, Any], *,
         order_id = first_present(info, "ordId", "algoId", "orderId")
     client_id = first_present(order, "clientOrderId")
     if (client_id is None or (isinstance(client_id, str) and not client_id.strip())) and info:
-        client_id = first_present(info, "clOrdId", "algoClOrdId", "clientOrderId", "origClientOrderId")
+        client_id = next((v for k in ("algoClOrdId", "clOrdId", "clientOrderId", "origClientOrderId") for v in (info.get(k),) if isinstance(v, str) and v.strip()), None)
     if isinstance(client_id, str) and not client_id.strip():
         client_id = None
 
@@ -795,7 +795,7 @@ def parse_order_result(order: Mapping[str, Any], *,
         price = fallback_price
     stop_price = decimal_str(first_present(order, "stopPrice", "triggerPrice"))
     if stop_price is None and info:
-        stop_price = decimal_str(first_present(info, "stopPrice", "triggerPrice", "slTriggerPx", "tpTriggerPx"))
+        stop_price = decimal_str(first_present(info, "slTriggerPx", "tpTriggerPx", "triggerPx", "stopPrice", "triggerPrice"))
     if stop_price is not None and stop_price <= ZERO:
         stop_price = None
     amount = decimal_str(first_present(order, "amount"))

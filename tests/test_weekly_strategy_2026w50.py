@@ -722,6 +722,7 @@ async def test_run_loop_trailing_stop_error_aggregation_and_adapter_partial_fill
     adapter._ex.fetch_balance = AsyncMock(return_value={"USDT": {"free": 20.0, "used": 0.0, "total": 20.0}})
     adapter._ex.set_margin_mode = AsyncMock()
     adapter._ex.set_leverage = AsyncMock()
+    adapter._ex.fetch_position_mode = AsyncMock(return_value={"hedged": False})
     adapter._ex.set_position_mode = AsyncMock()
     adapter._ex.fetch_positions = AsyncMock(return_value=[])
     adapter._ex.fetch_open_orders = AsyncMock(return_value=[])

@@ -706,13 +706,17 @@ class OkxAdapter(ExchangeAdapter):
             td_mode = str(self._margin_mode)
         else:
             td_mode = "cash"
-        params: Dict[str, Any] = {
-            "tdMode": td_mode,
-            "triggerPrice": str(q_stop),
-        }
+        params: Dict[str, Any] = {"tdMode": td_mode}
         if reduce_only and is_contract:
+            # OKX V5 实测：ordType='trigger' + reduceOnly=True 会报 51205；
+            # 合约止损平仓必须走 ordType='conditional'（stopLossPrice + slOrdPx='-1'）
+            params["stopLossPrice"] = str(q_stop)
+            params["slOrdPx"] = "-1"
             params["reduceOnly"] = True
+        else:
+            params["triggerPrice"] = str(q_stop)
         if client_id:
+            params["algoClOrdId"] = client_id
             params["clientOrderId"] = client_id
         await self._acquire_limit(is_order=True)
         try:
@@ -798,13 +802,17 @@ class OkxAdapter(ExchangeAdapter):
             td_mode = str(self._margin_mode)
         else:
             td_mode = "cash"
-        params: Dict[str, Any] = {
-            "tdMode": td_mode,
-            "triggerPrice": str(q_stop),
-        }
+        params: Dict[str, Any] = {"tdMode": td_mode}
         if reduce_only and is_contract:
+            # OKX V5 实测：ordType='trigger' + reduceOnly=True 会报 51205；
+            # 合约止损限价单走 ordType='conditional'（stopLossPrice + slOrdPx）
+            params["stopLossPrice"] = str(q_stop)
+            params["slOrdPx"] = str(q_price)
             params["reduceOnly"] = True
+        else:
+            params["triggerPrice"] = str(q_stop)
         if client_id:
+            params["algoClOrdId"] = client_id
             params["clientOrderId"] = client_id
         await self._acquire_limit(is_order=True)
         try:
@@ -1130,9 +1138,20 @@ class OkxAdapter(ExchangeAdapter):
                 raise translated from exc
             await self._acquire_limit()
             try:
-                payload = await self._ex.fetch_order(
-                    None, symbol, {"trigger": True, "algoClOrdId": cid, "clientOrderId": cid}
-                )
+                raw_algo_fn = getattr(self._ex, "privateGetTradeOrderAlgo", None)
+                if callable(raw_algo_fn):
+                    raw_resp = await raw_algo_fn({"algoClOrdId": cid})
+                    data_rows = (raw_resp or {}).get("data") if isinstance(raw_resp, Mapping) else None
+                    if isinstance(data_rows, list) and data_rows:
+                        parse_fn = getattr(self._ex, "parse_order", None)
+                        market = (getattr(self._ex, "markets", None) or {}).get(symbol)
+                        payload = parse_fn(data_rows[0], market) if callable(parse_fn) else data_rows[0]
+                    else:
+                        return None
+                else:
+                    payload = await self._ex.fetch_order(
+                        None, symbol, {"trigger": True, "algoClOrdId": cid, "clientOrderId": cid}
+                    )
             except Exception as trigger_exc:  # noqa: BLE001
                 trigger_translated = self._fail("fetch_order_by_client_id", trigger_exc)
                 if self._is_order_not_found(trigger_exc, trigger_translated):
@@ -1162,16 +1181,17 @@ class OkxAdapter(ExchangeAdapter):
         if not isinstance(payload, (list, tuple)):
             raise GridExchangeError(self.id, "fetch_open_orders", "挂单列表响应不是数组")
         entries: List[Any] = list(payload)
-        await self._acquire_limit()
-        try:
-            algo_payload = await self._ex.fetch_open_orders(symbol, None, None, {"trigger": True})
-        except Exception as exc:  # noqa: BLE001
-            _LOG.error("okx.fetch_open_orders 查询 Algo 条件单失败: %s", exc)
-            raise self._fail("fetch_open_orders", exc) from exc
-        finally:
-            self._report_rate_headers()
-        if isinstance(algo_payload, (list, tuple)):
-            entries.extend(algo_payload)
+        for algo_params in ({"trigger": True}, {"trigger": True, "ordType": "conditional"}):
+            await self._acquire_limit()
+            try:
+                algo_payload = await self._ex.fetch_open_orders(symbol, None, None, algo_params)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.error("okx.fetch_open_orders 查询 Algo 条件单(%s)失败: %s", algo_params, exc)
+                raise self._fail("fetch_open_orders", exc) from exc
+            finally:
+                self._report_rate_headers()
+            if isinstance(algo_payload, (list, tuple)):
+                entries.extend(algo_payload)
         results: List[OrderResult] = []
         seen_ids: set[str] = set()
         for entry in entries:

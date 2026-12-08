@@ -1225,10 +1225,8 @@ def test_cancel_order_is_idempotent_when_order_missing():
         async def missing(*args, **kwargs):
             raise ccxt.OrderNotFound(f"{name} order does not exist")
 
-        if name == "okx":
-            adapter._ex.cancel_order = missing
-        else:
-            adapter._ex.cancel_order = missing
+        adapter._ex.cancel_order = missing
+        adapter._ex.fetch_order = missing
         try:
             result = _run(adapter.cancel_order("12345", "BTC/USDT"))
         finally:
@@ -1252,8 +1250,12 @@ def test_okx_cancel_order_reuses_cached_snapshot():
         return {"code": "1", "data": [{"clOrdId": "gb-c", "ordId": order_id,
                                        "sCode": "0", "sMsg": ""}], "msg": ""}
 
+    async def fake_fetch_order(order_id, symbol=None, params=None):
+        return {"id": order_id, "clientOrderId": "gb-c", "status": "canceled", "side": "buy", "amount": "0.002", "price": "50000", "filled": "0", "remaining": "0.002", "info": {"state": "canceled"}}
+
     adapter._ex.privatePostTradeBatchOrders = fake_batch
     adapter._ex.cancel_order = fake_cancel
+    adapter._ex.fetch_order = fake_fetch_order
 
     async def scenario():
         created = await adapter.create_order(OrderRequest(

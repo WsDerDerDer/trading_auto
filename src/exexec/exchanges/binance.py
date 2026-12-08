@@ -1456,7 +1456,7 @@ class BinanceAdapter(ExchangeAdapter):
             raise GridNotSupported(
                 self.id, "prepare_margin",
                 "Binance 测试网没有 sapi 杠杆端点：沙盒下逐仓/全仓的余额查询、"
-                "下单、借/还币全部不可用。sandbox + margin_mode=%s 无法运行。"
+                "下单、借/还币全部不可用。sandbox + margin_mode=%s 无法运行（请改用 margin_mode=spot 或正式网）。"
                 % str(resolved.value),
                 payload={"sandbox": True, "margin_mode": str(resolved.value),
                          "symbol": symbol},

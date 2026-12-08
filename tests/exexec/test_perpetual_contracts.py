@@ -239,16 +239,14 @@ def test_okx_swap_adapter_lifecycle_orders_positions_funding():
         _run(adapter.prepare_margin("BTC/USDT:USDT", MarginMode.ISOLATED, 5))
     assert not [c for c in fake.calls if c[0] == "set_position_mode"]
 
-    # 显式授权后才允许切换
-    import os
-
-    os.environ["OKX_ALLOW_POSITION_MODE_SWITCH"] = "1"
+    # 显式授权后才允许切换（P2-03：实例级 allow_position_mode_switch，不再读全局环境变量）
+    adapter._allow_position_mode_switch = True
     try:
         fake.pos_mode = "long_short_mode"
         _run(adapter.prepare_margin("BTC/USDT:USDT", MarginMode.ISOLATED, 5))
         assert ("set_position_mode", False, "BTC/USDT:USDT", {}) in fake.calls
     finally:
-        os.environ.pop("OKX_ALLOW_POSITION_MODE_SWITCH", None)
+        adapter._allow_position_mode_switch = False
     fake.pos_mode = "net_mode"
 
     bal = _run(adapter.fetch_balance())
@@ -326,11 +324,11 @@ def test_binance_linear_and_inverse_contract_adapter():
     adapter._ex = fake
     _run(adapter.load_markets())
 
-    # Sandbox + contract prepare_margin succeeds (swallowing -4046 and -4059)
+    # Sandbox + contract prepare_margin succeeds (swallowing -4046; P0-02 does not silently call set_position_mode)
     _run(adapter.prepare_margin("BTC/USDT:USDT", MarginMode.ISOLATED, 10))
     assert ("set_margin_mode", "isolated", "BTC/USDT:USDT", {}) in fake.calls
     assert ("set_leverage", 10, "BTC/USDT:USDT", {}) in fake.calls
-    assert ("set_position_mode", False, "BTC/USDT:USDT", {}) in fake.calls
+    assert not [c for c in fake.calls if c[0] == "set_position_mode"]
 
     _run(adapter.fetch_balance())
     assert ("fetch_balance", {"type": "future"}) in fake.calls
