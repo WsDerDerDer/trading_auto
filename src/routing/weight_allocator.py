@@ -1,0 +1,113 @@
+# -*- coding: utf-8 -*-
+"""Capital Weight Allocator: ACTIVE_EQUAL & CAUSAL_INV_VOL (60-day Shadow Equity Stream)."""
+
+from __future__ import annotations
+
+from bisect import bisect_left
+from datetime import date, datetime, timezone
+import math
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .types import ALL_STRATEGY_IDS, WeightMode
+
+
+def _ts_to_utc_date(ts_ms: int) -> date:
+    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).date()
+
+
+class WeightAllocator:
+    """Computes strictly causal strategy weights across active strategies.
+
+    Modes:
+      - ``ACTIVE_EQUAL``: uniform weights across active strategies (e.g. 50/50 or 100%).
+      - ``CAUSAL_INV_VOL``: inverse-volatility weights computed from each strategy's
+        independent 1x Shadow Equity Stream daily returns over the past ``lookback_days``
+        (default 60) strictly prior to ``utc_date(decision_ts)`` (i.e. <= t-1 day close).
+        Falls back to equal weights if any active strategy has fewer than ``lookback_days``
+        shadow return observations.
+    """
+
+    def __init__(
+        self,
+        mode: WeightMode = WeightMode.ACTIVE_EQUAL,
+        *,
+        shadow_daily_returns: Optional[Mapping[str, Sequence[Tuple[date, float]]]] = None,
+        lookback_days: int = 60,
+        vol_floor: float = 1e-4,
+    ) -> None:
+        self.mode = mode
+        self.lookback_days = int(lookback_days)
+        self.vol_floor = float(vol_floor)
+
+        self._shadow_dates: Dict[str, List[date]] = {}
+        self._shadow_rets: Dict[str, List[float]] = {}
+        if shadow_daily_returns is not None:
+            for sid, series in shadow_daily_returns.items():
+                ordered = sorted(series, key=lambda x: x[0])
+                self._shadow_dates[sid] = [d for d, _ in ordered]
+                self._shadow_rets[sid] = [float(r) for _, r in ordered]
+
+    def update_shadow_daily_return(self, strategy_id: str, bar_date: date, daily_ret: float) -> None:
+        """Append a strictly closed daily shadow return for online causal updates."""
+        dates = self._shadow_dates.setdefault(strategy_id, [])
+        rets = self._shadow_rets.setdefault(strategy_id, [])
+        if dates and bar_date <= dates[-1]:
+            if bar_date == dates[-1]:
+                rets[-1] = float(daily_ret)
+            return
+        dates.append(bar_date)
+        rets.append(float(daily_ret))
+
+    def _causal_vol(self, strategy_id: str, as_of_utc_date: date) -> Optional[float]:
+        """Sample std of past ``lookback_days`` daily returns strictly before ``as_of_utc_date``."""
+        dates = self._shadow_dates.get(strategy_id)
+        if not dates:
+            return None
+        # bisect_left gives count of dates strictly < as_of_utc_date (<= t-1 day close)
+        end_idx = bisect_left(dates, as_of_utc_date)
+        if end_idx < self.lookback_days:
+            return None
+        window = self._shadow_rets[strategy_id][end_idx - self.lookback_days : end_idx]
+        n = len(window)
+        mean_r = sum(window) / n
+        var = sum((r - mean_r) ** 2 for r in window) / max(1, n - 1)
+        return max(math.sqrt(max(var, 0.0)), self.vol_floor)
+
+    def allocate(
+        self,
+        active_strategies: Sequence[str],
+        decision_ts: int,
+    ) -> Dict[str, float]:
+        """Return target weights across ALL_STRATEGY_IDS summing to 1.0 over active_strategies."""
+        active = list(dict.fromkeys(active_strategies))
+        if not active:
+            return {sid: 0.0 for sid in ALL_STRATEGY_IDS}
+
+        if self.mode == WeightMode.ACTIVE_EQUAL or len(active) == 1:
+            eq = 1.0 / len(active)
+            return {sid: (eq if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+
+        # CAUSAL_INV_VOL
+        as_of_date = _ts_to_utc_date(decision_ts)
+        vols: Dict[str, float] = {}
+        for sid in active:
+            v = self._causal_vol(sid, as_of_date)
+            if v is None:
+                # Insufficient 60-day history -> fall back to equal weight
+                eq = 1.0 / len(active)
+                return {s: (eq if s in active else 0.0) for s in ALL_STRATEGY_IDS}
+            vols[sid] = v
+
+        inv_vols = {sid: 1.0 / vols[sid] for sid in active}
+        total_inv = sum(inv_vols.values())
+        if total_inv <= 0.0:
+            eq = 1.0 / len(active)
+            return {s: (eq if s in active else 0.0) for s in ALL_STRATEGY_IDS}
+
+        return {
+            sid: (inv_vols[sid] / total_inv if sid in inv_vols else 0.0)
+            for sid in ALL_STRATEGY_IDS
+        }
+
+
+__all__ = ["WeightAllocator"]

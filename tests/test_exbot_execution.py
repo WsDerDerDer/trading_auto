@@ -1111,7 +1111,7 @@ async def test_submit_intent_rollback_on_mid_submit_failure(tmp_path: Path) -> N
         policy=_policy(allow_live=True),
         store=store,
         backend=AdapterBackend(mock_adapter),
-        config=RunnerConfig(confirm_live=True),
+        config=RunnerConfig(confirm_live=True, shadow_mode=False),
     )
     with pytest.raises(RuntimeError, match="SL rejected"):
         await r_b.submit_intent(

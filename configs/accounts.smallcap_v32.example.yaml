@@ -1,0 +1,37 @@
+# v3.2 小资金单账号多策略实盘执行模板（500 - 2,000 USDT）
+# 安全红线：
+# 1. Git 仓库模板中 allow_live 必须恒为 false，shadow_mode 必须恒为 true；
+# 2. 实盘部署请通过本地覆写文件注入，且密钥文件 .secrets/*.env 必须 chmod 600；
+# 3. 强烈推荐开启全仓（cross）+ 双向持仓（hedge_mode: true），支持 RBOT/DMRR/BBSS 独立虚拟子账本并发。
+
+accounts:
+  bn_soxl_smallcap_v32:
+    exchange: binance
+    environment: sandbox                           # 先在 sandbox / shadow_mode 验证，确认后再切 live
+    env_file: ".secrets/bn_soxl_smallcap_v32.env"  # chmod 600
+    api_key_env: BN_SOXL_SMALLCAP_API_KEY
+    secret_env: BN_SOXL_SMALLCAP_API_SECRET
+    margin_mode: cross                             # 全仓统一保证金池（UnifiedMarginLedger）
+    hedge_mode: true                               # 双向持仓：允许虚拟子账本同时持有多空腿
+    allow_position_mode_switch: false
+    allow_virtual_subledger_concurrency: true      # 放行单账号 RBOT/DMRR/BBSS 虚拟子账本并发
+    recv_window_ms: 5000
+    timeout_ms: 10000
+    client_id_prefix: "sc32"                       # <=4 位 ASCII 前缀，用于策略级 client_id 派生
+    runner:
+      confirm_live: false                          # Git 基线恒为 false
+      shadow_mode: true                            # 默认开启影子执行，绝对拦截实盘下单并写 JSONL 审计
+      shadow_audit_path: "logs/shadow_audit_v32.jsonl"
+      chase_enabled: true                          # Maker-First 限价追单
+      chase_max_slippage_pct: "0.0025"             # 25bp 追单滑点上限
+      chase_fallback_to_taker: false
+      stop_limit_slippage_pct: "0.004"             # 40bp 原生 Stop-Limit 保护价宽容度
+      stop_limit_failsafe_pct: "0.008"             # 80bp 击穿 hard_sl 且 Stop-Limit 未成交时市价兜底
+      missing_stop_loss_policy: "replace"
+    policy:
+      max_single_risk_quote: "120.00"              # 配合 max_single_risk_pct 取较小值
+      max_single_risk_pct: "0.12"                  # 单笔止损风险 <= 分配权益 12%
+      max_daily_loss_quote: "150.00"               # 日内亏损熔断上限
+      max_open_positions: 3                        # RBOT/DMRR/BBSS 三策略虚拟子账本
+      max_leverage: "2.00"                         # v3.2 冻结单策略最高杠杆 2.00x
+      allow_live: false                            # Git 基线恒为 false（绝对红线）

@@ -645,7 +645,7 @@ async def test_run_loop_wires_trailing_stop_and_submit_calls_prepare_margin(tmp_
             store=store2,
             backend=AdapterBackend(mock_adapter),
             execution_guard=ExecutionGuard(),
-            config=RunnerConfig(confirm_live=True),
+            config=RunnerConfig(confirm_live=True, shadow_mode=False),
         )
         b1_live = replace(TradeIntent.from_yaml(WEEKLY_DIR / "intent_b1_dip_long_3545.yaml"), dry_run=False)
         await live_runner.submit_intent(b1_live, precision=prec, reference_price=b1_live.entry_price, ts_ms=submit_ts)
@@ -787,7 +787,7 @@ async def test_run_loop_trailing_stop_error_aggregation_and_adapter_partial_fill
             store=store2,
             backend=AdapterBackend(adapter),
             execution_guard=ExecutionGuard(),
-            config=RunnerConfig(confirm_live=True),
+            config=RunnerConfig(confirm_live=True, shadow_mode=False),
         )
         intent_a = replace(TradeIntent.from_yaml(WEEKLY_DIR / "intent_a_post_event_long.yaml"), dry_run=False)
         post_cpi = _utc_ms(2026, 12, 10, 15, 35)

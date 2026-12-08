@@ -217,11 +217,21 @@ class StrategyScanner:
         *,
         ohlcv_fn: Optional[Callable[[str, str, int], Any]] = None,
         balance_fn: Optional[Callable[[str], Any]] = None,
+        regime_bridge: Optional[Any] = None,
+        virtual_ledger: Optional[Any] = None,
+        leverage_controller: Optional[Any] = None,
+        daily_bars_provider: Optional[Callable[..., Any]] = None,
+        notify_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.config = config
         self.enabled: bool = bool(config.enabled)
         self._ohlcv_fn = ohlcv_fn
         self._balance_fn = balance_fn
+        self.regime_bridge = regime_bridge
+        self.virtual_ledger = virtual_ledger
+        self.leverage_controller = leverage_controller
+        self.daily_bars_provider = daily_bars_provider
+        self.notify_fn = notify_fn
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
         self._last_exit_bar_ts: Optional[int] = None
@@ -234,6 +244,42 @@ class StrategyScanner:
         self._timeframes: Tuple[str, ...] = _STRATEGY_TIMEFRAMES.get(
             config.strategy_name, (self.exec_timeframe,)
         )
+
+    def _is_v32_enabled(self) -> bool:
+        return (
+            self.regime_bridge is not None
+            or self.virtual_ledger is not None
+            or self.leverage_controller is not None
+        )
+
+    @staticmethod
+    def _mode_badge(runner: Any) -> str:
+        cfg = getattr(runner, "config", None)
+        if cfg is not None and hasattr(cfg, "shadow_mode"):
+            return "[SHADOW]" if bool(cfg.shadow_mode) else "[LIVE]"
+        return "[SHADOW]"
+
+    async def _emit_v32_notify(
+        self,
+        runner: Any,
+        event_type: str,
+        title: str,
+        details: Mapping[str, Any],
+    ) -> None:
+        fn = self.notify_fn
+        if not callable(fn):
+            fn = getattr(runner, "_notify", None)
+        if not callable(fn):
+            notifier = getattr(runner, "notifier", None)
+            fn = getattr(notifier, "notify", None) if notifier is not None else None
+        if not callable(fn):
+            return
+        try:
+            res = fn(event_type, title, details)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("v3.2 Telegram 通知回调异常 (%s): %s", event_type, exc)
 
     @property
     def last_result(self) -> Optional[ScanResult]:
@@ -1027,6 +1073,9 @@ class StrategyScanner:
         runner: Any,
         now_ms: int,
         entry_price_override: Optional[Decimal] = None,
+        leverage_override: Optional[Decimal] = None,
+        notional_override: Optional[Decimal] = None,
+        collapse_tp_override: bool = False,
     ) -> Optional[TradeIntent]:
         direction = TradeDirection.LONG if plan.side is Side.BUY else TradeDirection.SHORT
         raw_entry = entry_price_override if entry_price_override is not None else entry_bar.close
@@ -1040,9 +1089,13 @@ class StrategyScanner:
             return None
 
         plan_lev = getattr(plan.sizing, "target_leverage", Decimal("1")) or Decimal("1")
+        if leverage_override is not None and leverage_override > ZERO:
+            plan_lev = min(plan_lev, leverage_override)
         notional_lev = min(plan_lev, runner.policy.max_leverage)
         eff_lev = min(max(plan_lev, Decimal("1")), runner.policy.max_leverage)
         max_notional = quantize_to_step(equity * notional_lev, Decimal("0.01"))
+        if notional_override is not None and notional_override > ZERO:
+            max_notional = min(max_notional, quantize_to_step(notional_override, Decimal("0.01")))
         if max_notional <= ZERO:
             max_notional = Decimal("30.00")
 
@@ -1069,7 +1122,7 @@ class StrategyScanner:
                 return False
             return px > entry_px if direction == TradeDirection.LONG else px < entry_px
 
-        disable_split = equity < Decimal("50")
+        disable_split = bool(collapse_tp_override) or (equity < Decimal("50"))
         if not disable_split and ZERO < tp1_frac < ONE:
             min_leg = precision.min_notional or Decimal("5")
             est_qty = floor_to_step(
@@ -1226,6 +1279,128 @@ class StrategyScanner:
         if getattr(runner.policy, "kill_switch", False):
             return _finish(ScanResult(status="kill_switch", **base_kw))
 
+        # v3.2 Live Regime Bridge gate (Gate G5: DRAINING/OFF strategies cannot open new entries)
+        strat_key = (
+            self.config.strategy_id
+            if self.config.strategy_id != "default"
+            else self.config.strategy_name
+        )
+        if self.regime_bridge is not None:
+            fresh_daily_bars = None
+            from datetime import datetime as _dt, timezone as _tz
+            from .regime_bridge import stitch_closed_daily_bars as _stitch_1d
+
+            utc_day = _dt.fromtimestamp(now_ms / 1000.0, tz=_tz.utc).strftime("%Y-%m-%d")
+            snap_cur = getattr(self.regime_bridge, "snapshot", None)
+            router_missing = getattr(self.regime_bridge, "_router", None) is None
+            needs_refresh = (
+                snap_cur is None
+                or getattr(snap_cur, "utc_date", None) != utc_day
+                or router_missing
+            )
+            if needs_refresh and self.daily_bars_provider is not None:
+                try:
+                    sig_p = inspect.signature(self.daily_bars_provider)
+                    raw_res = (
+                        self.daily_bars_provider()
+                        if len(sig_p.parameters) == 0
+                        else self.daily_bars_provider(now_ms)
+                    )
+                    if inspect.isawaitable(raw_res):
+                        raw_res = await raw_res
+                    fresh_daily_bars = raw_res
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("strategy_scanner daily_bars_provider 异常: %s", exc)
+            elif (
+                needs_refresh
+                and getattr(self.regime_bridge, "_daily_bars_provider", None) is None
+                and callable(getattr(getattr(runner, "backend", None), "fetch_ohlcv", None))
+            ):
+                try:
+                    raw_1d = await runner.backend.fetch_ohlcv(
+                        self.config.symbol, timeframe="1d", limit=365
+                    )
+                    if raw_1d:
+                        stitched_1d = _stitch_1d(
+                            getattr(self.regime_bridge, "_history_bars", ()),
+                            raw_1d,
+                            now_ms=now_ms,
+                        )
+                        if stitched_1d:
+                            fresh_daily_bars = stitched_1d
+                except Exception:  # noqa: BLE001
+                    fresh_daily_bars = None
+            snap_new = self.regime_bridge.refresh_if_due(now_ms, daily_bars=fresh_daily_bars)
+            if (
+                getattr(self.regime_bridge, "last_refresh_triggered", False)
+                and getattr(self.regime_bridge, "_router", None) is not None
+            ):
+                dedup_key = (
+                    snap_new.utc_date,
+                    getattr(snap_new, "prev_regime", None),
+                    snap_new.regime.value,
+                )
+                if dedup_key != getattr(self.regime_bridge, "_last_notified_regime_key", None):
+                    setattr(self.regime_bridge, "_last_notified_regime_key", dedup_key)
+                    draining_list: List[str] = []
+                    if self.virtual_ledger is not None and hasattr(
+                        self.regime_bridge, "sync_lifecycles_to_ledger"
+                    ):
+                        lcs = self.regime_bridge.sync_lifecycles_to_ledger(self.virtual_ledger)
+                        draining_list = [
+                            sid for sid, lc in sorted(lcs.items()) if str(lc.value) == "DRAINING"
+                        ]
+                    lev_tier = None
+                    lev_mult = None
+                    if self.leverage_controller is not None and hasattr(
+                        self.leverage_controller, "to_state_dict"
+                    ):
+                        ls = self.leverage_controller.to_state_dict()
+                        lev_tier = ls.get("dd_tier")
+                        ld = ls.get("last_decision") or {}
+                        lev_mult = ld.get("leverage_multiplier")
+                    mode_tag = self._mode_badge(runner)
+                    switched = bool(getattr(snap_new, "regime_switched", False))
+                    prev_reg = getattr(snap_new, "prev_regime", None)
+                    transition = (
+                        f"{prev_reg} -> {snap_new.regime.value}"
+                        if (switched and prev_reg)
+                        else snap_new.regime.value
+                    )
+                    ev_type = "regime_switched" if switched else "regime_refreshed"
+                    ev_title = (
+                        f"{mode_tag} HMM 行情状态切换: {transition}"
+                        if switched
+                        else f"{mode_tag} HMM 每日 UTC 00:00 状态刷新: {snap_new.regime.value}"
+                    )
+                    p_bear = float((snap_new.alpha_probs or {}).get("BEAR_CRASH", 0.0))
+                    min_diag = getattr(snap_new, "min_diag_A", None)
+                    await self._emit_v32_notify(
+                        runner,
+                        ev_type,
+                        ev_title,
+                        {
+                            "mode": mode_tag,
+                            "symbol": self.config.symbol,
+                            "utc_date": snap_new.utc_date,
+                            "regime": transition,
+                            "P_BEAR_CRASH": f"{p_bear:.4f}",
+                            "min_diag_A": f"{float(min_diag):.4f}" if min_diag is not None else "-",
+                            "active_strategies": ",".join(snap_new.active_strategies) or "NONE",
+                            "draining_strategies": ",".join(draining_list) or "NONE",
+                            "leverage_tier": lev_tier,
+                            "leverage_multiplier": lev_mult,
+                        },
+                    )
+            if not self.regime_bridge.is_strategy_allowed_new_entry(strat_key):
+                return _finish(
+                    ScanResult(
+                        status="regime_blocked",
+                        detail="strategy_draining_or_off",
+                        **base_kw,
+                    )
+                )
+
         if (
             self._last_scan_ts_ms is not None
             and (now_ms - self._last_scan_ts_ms) < int(self.config.scan_interval_sec * 1000)
@@ -1322,6 +1497,24 @@ class StrategyScanner:
                 )
             )
 
+        # v3.2 Virtual Sub-Ledger available equity & regime weight allocation
+        alloc_equity = equity
+        if self.virtual_ledger is not None:
+            avail_eq = self.virtual_ledger.available_equity_for_active(equity, latest_bar.close)
+            w = Decimal("1")
+            if self.regime_bridge is not None:
+                w = Decimal(str(self.regime_bridge.weight_for_strategy(strat_key)))
+            alloc_equity = avail_eq * w
+            if alloc_equity <= ZERO:
+                return _finish(
+                    ScanResult(
+                        status="zero_allocated_equity",
+                        bar_ts=latest_bar.ts,
+                        detail="available_equity_for_active_exhausted",
+                        **base_kw,
+                    )
+                )
+
         last_exit_ts = self._resolve_last_exit_ts(runner)
         exec_guard = getattr(runner, "execution_guard", None)
 
@@ -1339,6 +1532,12 @@ class StrategyScanner:
                 sig_params = inspect.signature(self._factory).parameters
                 if "macro_regime" in sig_params:
                     factory_kwargs["macro_regime"] = self.config.macro_regime
+                if (
+                    self.config.strategy_name == "Dual_Mode_Regime_Router"
+                    and "external_regime_override" in sig_params
+                ):
+                    # Gate G5: strictly forbid external_regime_override=True
+                    factory_kwargs["external_regime_override"] = False
                 if "execution_guard" in sig_params:
                     factory_kwargs["execution_guard"] = exec_guard
                 if "enable_derivatives" in sig_params:
@@ -1365,7 +1564,7 @@ class StrategyScanner:
             if last_exit_ts is not None and hasattr(strategy, "_last_exit_bar_ts"):
                 strategy._last_exit_bar_ts = last_exit_ts
 
-            ctx = _LiveStrategyContext(self.config.symbol, equity, prec)
+            ctx = _LiveStrategyContext(self.config.symbol, alloc_equity, prec)
             snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
             sig_snapshot = self._compute_signal_snapshot(latest_bar, snap)
             plan_out = strategy.generate_entry(ctx, latest_bar, snap)
@@ -1378,21 +1577,163 @@ class StrategyScanner:
             return _finish(ScanResult(status="no_signal", bar_ts=latest_bar.ts, **base_kw))
 
         direction = TradeDirection.LONG if plan.side is Side.BUY else TradeDirection.SHORT
+
+        # v3.2 One-Way Mode opposite-direction conflict guard
+        if self.virtual_ledger is not None and not getattr(runner, "hedge_mode", False):
+            from .regime_bridge import canonical_strategy_id
+
+            canon_sid = canonical_strategy_id(strat_key)
+            if self.virtual_ledger.has_opposite_direction_position(canon_sid, direction):
+                mode_tag = self._mode_badge(runner)
+                cur_reg = (
+                    self.regime_bridge.snapshot.regime.value
+                    if (self.regime_bridge is not None and self.regime_bridge.snapshot is not None)
+                    else None
+                )
+                await self._emit_v32_notify(
+                    runner,
+                    "v32_signal_blocked",
+                    f"{mode_tag} v3.2 信号被单向持仓反向冲突拦截 ({strat_key})",
+                    {
+                        "mode": mode_tag,
+                        "strategy_id": strat_key,
+                        "symbol": self.config.symbol,
+                        "direction": str(direction),
+                        "regime": cur_reg,
+                        "alloc_equity": str(alloc_equity),
+                        "reason": "oneway_mode_opposite_direction_blocked",
+                    },
+                )
+                return _finish(
+                    ScanResult(
+                        status="oneway_opposite_conflict",
+                        bar_ts=latest_bar.ts,
+                        direction=str(direction),
+                        detail="oneway_mode_opposite_direction_blocked",
+                        **base_kw,
+                    )
+                )
+
         maker_entry = await self._resolve_maker_entry_price(
             runner,
             direction=direction,
             signal_close=latest_bar.close,
             precision=prec,
         )
+
+        lev_override: Optional[Decimal] = None
+        notional_override: Optional[Decimal] = None
+        collapse_tp_override: bool = False
+        if self.leverage_controller is not None:
+            gross_open = (
+                float(self.virtual_ledger.gross_notional(latest_bar.close))
+                if self.virtual_ledger is not None
+                else 0.0
+            )
+            lev_dec = self.leverage_controller.evaluate(
+                now_ms,
+                total_equity=float(equity),
+                gross_notional_open=gross_open,
+            )
+            if self.regime_bridge is not None and self.virtual_ledger is not None:
+                self.regime_bridge.sync_lifecycles_to_ledger(
+                    self.virtual_ledger, soft_halt=lev_dec.soft_halt
+                )
+            if lev_dec.soft_halt:
+                mode_tag = self._mode_badge(runner)
+                cur_reg = (
+                    self.regime_bridge.snapshot.regime.value
+                    if (self.regime_bridge is not None and self.regime_bridge.snapshot is not None)
+                    else None
+                )
+                if not getattr(self.leverage_controller, "_soft_halt_notified", False):
+                    setattr(self.leverage_controller, "_soft_halt_notified", True)
+                    await self._emit_v32_notify(
+                        runner,
+                        "soft_halt",
+                        f"{mode_tag} 动态杠杆进入 SOFT_HALT（回撤保护，全策略平滑 DRAINING）",
+                        {
+                            "mode": mode_tag,
+                            "strategy_id": strat_key,
+                            "symbol": self.config.symbol,
+                            "regime": cur_reg,
+                            "dd_tier": lev_dec.dd_tier.value,
+                            "drawdown_pct": f"{lev_dec.drawdown_pct:.2f}%",
+                            "leverage_multiplier": f"{lev_dec.leverage_multiplier:.2f}x",
+                            "reason": lev_dec.reason,
+                        },
+                    )
+                return _finish(
+                    ScanResult(
+                        status="soft_halt",
+                        bar_ts=latest_bar.ts,
+                        direction=str(direction),
+                        detail=lev_dec.reason,
+                        **base_kw,
+                    )
+                )
+            setattr(self.leverage_controller, "_soft_halt_notified", False)
+            ref_entry_px = maker_entry if maker_entry is not None else latest_bar.close
+            adj = self.leverage_controller.cap_entry_sizing(
+                decision=lev_dec,
+                side=plan.side,
+                entry_price=ref_entry_px,
+                hard_sl=plan.hard_sl,
+                allocated_equity=alloc_equity,
+                requested_leverage=plan.sizing.target_leverage,
+                precision=prec,
+                tp1_price=getattr(plan, "tp1_price", None),
+                tp2_price=getattr(plan, "tp2_price", None),
+                tp1_frac=getattr(plan, "tp1_frac", ZERO) or ZERO,
+            )
+            if not adj.accepted:
+                mode_tag = self._mode_badge(runner)
+                cur_reg = (
+                    self.regime_bridge.snapshot.regime.value
+                    if (self.regime_bridge is not None and self.regime_bridge.snapshot is not None)
+                    else None
+                )
+                await self._emit_v32_notify(
+                    runner,
+                    "v32_signal_blocked",
+                    f"{mode_tag} v3.2 信号被动态杠杆/小资金风控拦截 ({strat_key})",
+                    {
+                        "mode": mode_tag,
+                        "strategy_id": strat_key,
+                        "symbol": self.config.symbol,
+                        "direction": str(direction),
+                        "regime": cur_reg,
+                        "alloc_equity": str(alloc_equity),
+                        "effective_leverage": f"{adj.effective_leverage:.4f}",
+                        "collapse_tp_to_single_leg": bool(adj.collapse_tp_to_single_leg),
+                        "reason": adj.reject_reason,
+                    },
+                )
+                return _finish(
+                    ScanResult(
+                        status="leverage_capped_reject",
+                        bar_ts=latest_bar.ts,
+                        direction=str(direction),
+                        detail=adj.reject_reason,
+                        **base_kw,
+                    )
+                )
+            lev_override = Decimal(f"{adj.effective_leverage:.4f}")
+            notional_override = adj.notional
+            collapse_tp_override = adj.collapse_tp_to_single_leg
+
         intent = self._build_intent_from_plan(
             intent_id=intent_id,
             plan=plan,
             entry_bar=latest_bar,
             precision=prec,
-            equity=equity,
+            equity=alloc_equity,
             runner=runner,
             now_ms=now_ms,
             entry_price_override=maker_entry,
+            leverage_override=lev_override,
+            notional_override=notional_override,
+            collapse_tp_override=collapse_tp_override,
         )
         if intent is None:
             return _finish(ScanResult(status="invalid_geometry", bar_ts=latest_bar.ts, **base_kw))
@@ -1403,9 +1744,45 @@ class StrategyScanner:
             reference_price=intent.entry_price,
             ts_ms=now_ms,
             available_margin_quote=None,
-            equity_quote=equity,
+            equity_quote=alloc_equity,
         )
         status = "rejected" if str(rec.status) == "rejected" else "submitted"
+        if self._is_v32_enabled():
+            mode_tag = self._mode_badge(runner)
+            cur_reg = (
+                self.regime_bridge.snapshot.regime.value
+                if (self.regime_bridge is not None and self.regime_bridge.snapshot is not None)
+                else None
+            )
+            eff_lev_str = (
+                str(lev_override)
+                if lev_override is not None
+                else str(intent.leverage)
+            )
+            ev_type = "v32_signal_blocked" if status == "rejected" else "v32_signal"
+            ev_title = (
+                f"{mode_tag} v3.2 信号拦截 ({strat_key})"
+                if status == "rejected"
+                else f"{mode_tag} v3.2 开仓信号已提交 ({strat_key})"
+            )
+            await self._emit_v32_notify(
+                runner,
+                ev_type,
+                ev_title,
+                {
+                    "mode": mode_tag,
+                    "strategy_id": strat_key,
+                    "intent_id": rec.intent_id,
+                    "symbol": self.config.symbol,
+                    "direction": str(intent.direction),
+                    "regime": cur_reg,
+                    "alloc_equity": str(alloc_equity),
+                    "effective_leverage": eff_lev_str,
+                    "collapse_tp_to_single_leg": bool(collapse_tp_override),
+                    "status": status,
+                    "reason": rec.reject_reason,
+                },
+            )
         return _finish(
             ScanResult(
                 status=status,

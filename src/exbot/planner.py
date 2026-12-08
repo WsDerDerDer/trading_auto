@@ -30,6 +30,8 @@ __all__ = [
     "_build_sl_order",
     "_build_tp_orders",
     "build_execution_plan",
+    "make_strategy_client_id",
+    "parse_strategy_from_client_id",
 ]
 
 ONE = Decimal("1")
@@ -71,6 +73,7 @@ class PlannedOrder:
     margin: bool = False
     client_id: Optional[str] = None
     time_in_force: Optional[str] = None
+    position_side: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -88,6 +91,8 @@ class PlannedOrder:
         }
         if self.time_in_force is not None:
             out["time_in_force"] = self.time_in_force
+        if self.position_side is not None:
+            out["position_side"] = self.position_side
         return out
 
 
@@ -179,6 +184,25 @@ def _scoped_prefix(default_prefix: str, account_prefix: Optional[str]) -> str:
     return f"{clean[:6]}{role_tag}"
 
 
+def _resolve_order_client_id(
+    default_prefix: str,
+    role: str,
+    intent: TradeIntent,
+    seq: int,
+    *,
+    extra: str,
+    suffix: Optional[str] = None,
+    client_id_prefix: Optional[str] = None,
+) -> str:
+    """当 intent.strategy_id 非空时统一派生策略级 client_id（<= 32 ASCII 字符）。"""
+    sid = str(getattr(intent, "strategy_id", None) or "").strip()
+    if sid:
+        iid_key = f"{intent.intent_id}:{suffix}" if suffix else intent.intent_id
+        return make_strategy_client_id(client_id_prefix, sid, role, iid_key, seq=seq)
+    prefix = _scoped_prefix(default_prefix, client_id_prefix)
+    return make_client_id(prefix, intent.symbol, seq, extra=extra)
+
+
 def _build_sl_order(
     intent: TradeIntent,
     qty: Decimal,
@@ -196,7 +220,15 @@ def _build_sl_order(
         intent.direction, q_stop, precision.price_tick, stop_limit_slippage_pct
     )
     extra = f"{intent.intent_id[:5]}{suffix}" if suffix else intent.intent_id[:8]
-    prefix = _scoped_prefix("exsl", client_id_prefix)
+    cid = _resolve_order_client_id(
+        "exsl",
+        "stop_loss",
+        intent,
+        0,
+        extra=extra,
+        suffix=suffix,
+        client_id_prefix=client_id_prefix,
+    )
     return PlannedOrder(
         role="stop_loss",
         symbol=intent.symbol,
@@ -208,7 +240,7 @@ def _build_sl_order(
         post_only=False,
         reduce_only=True,
         margin=intent.market_type.is_margin,
-        client_id=make_client_id(prefix, intent.symbol, 0, extra=extra),
+        client_id=cid,
     )
 
 
@@ -240,6 +272,15 @@ def _build_tp_orders(
         allocated += q_tp
         q_tp_px = quantize_to_step(tp.price, tick)
         extra = f"{intent.intent_id[:4]}{suffix}" if suffix else intent.intent_id[:6]
+        cid = _resolve_order_client_id(
+            "extp",
+            "take_profit",
+            intent,
+            idx,
+            extra=extra,
+            suffix=suffix,
+            client_id_prefix=client_id_prefix,
+        )
         tp_orders.append(
             PlannedOrder(
                 role="take_profit",
@@ -251,7 +292,7 @@ def _build_tp_orders(
                 post_only=False,
                 reduce_only=True,
                 margin=intent.market_type.is_margin,
-                client_id=make_client_id(prefix, intent.symbol, idx, extra=extra),
+                client_id=cid,
             )
         )
     return tuple(tp_orders)
@@ -297,7 +338,7 @@ def build_execution_plan(
                 post_only=False,
                 reduce_only=False,
                 margin=is_margin,
-                client_id=make_client_id(entry_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+                client_id=_resolve_order_client_id("exbot", "entry", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
             )
         )
     elif intent.execution_mode == ExecutionMode.IOC:
@@ -313,7 +354,7 @@ def build_execution_plan(
                 reduce_only=False,
                 margin=is_margin,
                 time_in_force="IOC",
-                client_id=make_client_id(entry_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+                client_id=_resolve_order_client_id("exbot", "entry", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
             )
         )
     elif intent.execution_mode == ExecutionMode.BRACKET:
@@ -328,7 +369,7 @@ def build_execution_plan(
                 post_only=True,
                 reduce_only=False,
                 margin=is_margin,
-                client_id=make_client_id(entry_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+                client_id=_resolve_order_client_id("exbot", "entry", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
             )
         )
     elif intent.execution_mode == ExecutionMode.DCA and intent.entry_zone is not None:
@@ -350,7 +391,7 @@ def build_execution_plan(
                     post_only=True,
                     reduce_only=False,
                     margin=is_margin,
-                    client_id=make_client_id(entry_prefix, intent.symbol, idx, extra=intent.intent_id[:6]),
+                    client_id=_resolve_order_client_id("exbot", "entry", intent, idx, extra=intent.intent_id[:6], client_id_prefix=client_id_prefix),
                 )
             )
     else:
@@ -367,7 +408,7 @@ def build_execution_plan(
                     post_only=False,
                     reduce_only=False,
                     margin=is_margin,
-                    client_id=make_client_id(entry_prefix, intent.symbol, idx, extra=intent.intent_id[:6]),
+                    client_id=_resolve_order_client_id("exbot", "entry", intent, idx, extra=intent.intent_id[:6], client_id_prefix=client_id_prefix),
                 )
             )
 
@@ -388,7 +429,7 @@ def build_execution_plan(
         post_only=False,
         reduce_only=True,
         margin=is_margin,
-        client_id=make_client_id(sl_prefix, intent.symbol, 0, extra=intent.intent_id[:8]),
+        client_id=_resolve_order_client_id("exsl", "stop_loss", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
     )
 
     tp_orders: List[PlannedOrder] = []
@@ -415,7 +456,7 @@ def build_execution_plan(
                 post_only=False,
                 reduce_only=True,
                 margin=is_margin,
-                client_id=make_client_id(tp_prefix, intent.symbol, idx, extra=intent.intent_id[:6]),
+                client_id=_resolve_order_client_id("extp", "take_profit", intent, idx, extra=intent.intent_id[:6], client_id_prefix=client_id_prefix),
             )
         )
 
@@ -431,3 +472,76 @@ def build_execution_plan(
         stop_loss_order=sl_order,
         take_profit_orders=tuple(tp_orders),
     )
+
+
+# --------------------------------------------------------------------------- #
+# v3.2 Strategy-Scoped Deterministic Client IDs (<= 32 ASCII chars)
+# --------------------------------------------------------------------------- #
+
+import hashlib as _hashlib
+import re as _re
+
+_ROLE_TAG_MAP: Dict[str, str] = {
+    "entry": "en",
+    "stop_loss": "sl",
+    "sl": "sl",
+    "take_profit": "tp",
+    "tp": "tp",
+    "force_exit": "fx",
+    "emergency_close": "ec",
+}
+
+_STRAT_TAG_TO_CANON: Dict[str, str] = {
+    "rbot": "RBOT",
+    "dmrr": "DMRR",
+    "bbss": "BBSS",
+}
+
+
+def _clean_ascii(text: str) -> str:
+    return _re.sub(r"[^A-Za-z0-9]", "", str(text or ""))
+
+
+def make_strategy_client_id(
+    account_prefix: Optional[str],
+    strategy_id: str,
+    role: str,
+    intent_id: str,
+    seq: int = 0,
+) -> str:
+    """Build a deterministic strategy-scoped ASCII client_id (strictly <= 32 chars).
+
+    Format: ``<acc4>_<strat4>_<role2>_<hash8>_<seq>`` (max 25 chars <= 32).
+    """
+    acc = (_clean_ascii(account_prefix or "ex").lower() or "ex")[:4]
+    raw_sid = str(strategy_id or "def").strip().upper()
+    if "RBOT" in raw_sid or "REGIME_BREAKOUT" in raw_sid:
+        strat = "rbot"
+    elif "DMRR" in raw_sid or "DUAL_MODE" in raw_sid:
+        strat = "dmrr"
+    elif "BBSS" in raw_sid or "BEAR_BOUNCE" in raw_sid:
+        strat = "bbss"
+    else:
+        strat = (_clean_ascii(raw_sid).lower() or "def")[:4]
+
+    rtag = _ROLE_TAG_MAP.get(str(role or "").strip().lower())
+    if not rtag:
+        rtag = (_clean_ascii(role).lower() or "od")[:2]
+
+    iid_digest = _hashlib.sha1(str(intent_id or "").encode("utf-8")).hexdigest()[:8]
+    seq_s = str(max(0, int(seq)))[:3]
+    cid = f"{acc}_{strat}_{rtag}_{iid_digest}_{seq_s}"
+    return cid[:32]
+
+
+def parse_strategy_from_client_id(client_id: Optional[str]) -> Optional[str]:
+    """Extract canonical strategy ID (e.g. ``RBOT``/``DMRR``/``BBSS``) from a strategy client_id."""
+    if not client_id:
+        return None
+    parts = str(client_id).strip().split("_")
+    if len(parts) < 5:
+        return None
+    strat_tag = parts[1].lower()
+    if not strat_tag:
+        return None
+    return _STRAT_TAG_TO_CANON.get(strat_tag, strat_tag.upper())

@@ -738,6 +738,7 @@ class BinanceAdapter(ExchangeAdapter):
         *,
         reduce_only: bool = True,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交市价单（用于紧急平仓）；仅合约市场传递 ``reduceOnly``（P0-09）。"""
         precision = await self.market_precision(symbol)
@@ -766,7 +767,9 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
-        if reduce_only and is_contract:
+        if position_side and is_contract:
+            params["positionSide"] = str(position_side).strip().upper()
+        elif reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:
             params["clientOrderId"] = client_id

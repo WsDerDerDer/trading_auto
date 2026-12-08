@@ -880,6 +880,7 @@ class OkxAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         margin: Optional[bool] = None,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交市价单；支持现货杠杆 ``tdMode``（P0-09），仅合约市场传 ``reduceOnly``。"""
         precision = await self.market_precision(symbol)
@@ -923,6 +924,8 @@ class OkxAdapter(ExchangeAdapter):
             else:
                 td_mode = "cash"
         params: Dict[str, Any] = {"tdMode": td_mode}
+        if position_side and is_contract:
+            params["posSide"] = str(position_side).strip().lower()
         if reduce_only and is_contract:
             params["reduceOnly"] = True
         if client_id:

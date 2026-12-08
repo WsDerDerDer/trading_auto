@@ -50,6 +50,8 @@ __all__ = [
     "make_live_price_fn",
     "make_live_atr_fn",
     "install_graceful_shutdown_handlers",
+    "runner_config_from_profile",
+    "build_routing_v32_components",
     "run_live_daemon",
     "run_multi_account_daemon",
 ]
@@ -514,6 +516,14 @@ async def run_live_daemon(
     health_port: Optional[int] = None,
     health_host: Optional[str] = None,
     install_signals: bool = True,
+    shadow_mode: bool = True,
+    shadow_audit_path: Optional[str] = None,
+    stop_limit_failsafe_pct: Decimal = Decimal("0.008"),
+    hedge_mode: bool = False,
+    allow_virtual_subledger_concurrency: bool = False,
+    regime_bridge: Optional[Any] = None,
+    virtual_ledger: Optional[Any] = None,
+    leverage_controller: Optional[Any] = None,
 ) -> list[ReconcileSummary]:
     """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram/健康服务 -> 执行 run_loop。"""
     if not confirm_live or not policy.allow_live:
@@ -566,6 +576,15 @@ async def run_live_daemon(
         for sym in target_symbols:
             precision_by_symbol[sym] = await backend.market_precision(sym)
 
+        if regime_bridge is not None and getattr(regime_bridge, "_router", None) is None:
+            await _bootstrap_regime_bridge_on_startup(
+                regime_bridge,
+                backend,
+                symbol,
+                notifier=notifier,
+                shadow_mode=bool(shadow_mode),
+            )
+
         runner = ExecutionRunner(
             policy=policy,
             store=store,
@@ -575,6 +594,9 @@ async def run_live_daemon(
             ),
             config=RunnerConfig(
                 confirm_live=True,
+                shadow_mode=bool(shadow_mode),
+                shadow_audit_path=shadow_audit_path,
+                stop_limit_failsafe_pct=Decimal(str(stop_limit_failsafe_pct)),
                 ws_enabled=bool(ws_enabled),
                 ws_poll_interval_sec=float(ws_poll_interval_sec),
                 ws_stale_ms=int(ws_stale_ms),
@@ -582,6 +604,11 @@ async def run_live_daemon(
                 api_error_pause_threshold=int(api_error_pause_threshold),
             ),
             notifier=notifier,
+            hedge_mode=bool(hedge_mode),
+            allow_virtual_subledger_concurrency=bool(allow_virtual_subledger_concurrency),
+            regime_bridge=regime_bridge,
+            virtual_ledger=virtual_ledger,
+            leverage_controller=leverage_controller,
         )
         price_fn = make_live_price_fn(backend)
         scanner_strat = getattr(getattr(strategy_scanner, "config", None), "strategy_name", None)
@@ -659,6 +686,187 @@ def _policy_from_profile(profile: AccountProfile) -> AccountRiskPolicy:
         if raw.get("max_single_risk_pct") is not None
         else None,
     )
+
+
+def runner_config_from_profile(
+    profile: AccountProfile,
+    *,
+    live: bool = False,
+    confirm_live: bool = False,
+    ws_enabled: bool = False,
+    missing_stop_loss_policy: str = "replace",
+    api_error_pause_threshold: int = 5,
+) -> RunnerConfig:
+    """从 AccountProfile.runner 安全解析 RunnerConfig（默认 shadow_mode=True）。"""
+    raw = profile.runner or {}
+    # 安全红线：YAML 未显式指定 shadow_mode: false 时恒为 True
+    raw_shadow = raw.get("shadow_mode", True)
+    eff_shadow = _parse_bool_extra(raw_shadow) if raw_shadow is not None else True
+
+    raw_confirm = raw.get("confirm_live")
+    if raw_confirm is not None:
+        eff_confirm = bool(live and confirm_live and not profile.sandbox and _parse_bool_extra(raw_confirm))
+    else:
+        eff_confirm = bool(live and confirm_live and not profile.sandbox)
+
+    kw: Dict[str, Any] = {
+        "confirm_live": eff_confirm,
+        "shadow_mode": eff_shadow,
+        "shadow_audit_path": (
+            str(raw["shadow_audit_path"]) if raw.get("shadow_audit_path") is not None else None
+        ),
+        "ws_enabled": bool(ws_enabled),
+        "missing_stop_loss_policy": str(
+            raw.get("missing_stop_loss_policy") or missing_stop_loss_policy
+        ),
+        "api_error_pause_threshold": int(
+            raw.get("api_error_pause_threshold", api_error_pause_threshold)
+        ),
+    }
+    if raw.get("stop_limit_failsafe_pct") is not None:
+        kw["stop_limit_failsafe_pct"] = Decimal(str(raw["stop_limit_failsafe_pct"]))
+    if raw.get("stop_limit_slippage_pct") is not None:
+        kw["stop_limit_slippage_pct"] = Decimal(str(raw["stop_limit_slippage_pct"]))
+    if raw.get("chase_enabled") is not None:
+        kw["chase_enabled"] = _parse_bool_extra(raw["chase_enabled"])
+    if raw.get("chase_max_slippage_pct") is not None:
+        kw["chase_max_slippage_pct"] = Decimal(str(raw["chase_max_slippage_pct"]))
+    if raw.get("chase_fallback_to_taker") is not None:
+        kw["chase_fallback_to_taker"] = _parse_bool_extra(raw["chase_fallback_to_taker"])
+    return RunnerConfig(**kw)
+
+
+def _load_raw_strategies_dict(
+    source: Union[str, Path, Mapping[str, Any]],
+) -> Dict[str, Any]:
+    if isinstance(source, Mapping):
+        return dict(source)
+    import yaml
+
+    path = Path(source)
+    if not path.is_file():
+        return {}
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return dict(loaded) if isinstance(loaded, Mapping) else {}
+
+
+def build_routing_v32_components(
+    strategies_source: Union[str, Path, Mapping[str, Any]],
+    *,
+    account_id: str = "default",
+    symbol: str = "SOXL/USDT:USDT",
+    daily_bars: Optional[Sequence[Any]] = None,
+    daily_bars_provider: Optional[Callable[..., Any]] = None,
+) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
+    """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。"""
+    raw = _load_raw_strategies_dict(strategies_source)
+    routing_cfg = raw.get("routing_v32")
+    if not isinstance(routing_cfg, Mapping):
+        return None, None, None
+
+    from routing.dynamic_leverage import DynamicLeverageConfig, DynamicLeverageController
+    from .regime_bridge import LiveRegimeRouterBridge
+    from .virtual_ledger import PersistentVirtualLedger
+
+    snap_path = routing_cfg.get("snapshot_path")
+    vl_path = routing_cfg.get("virtual_ledger_path")
+    if "daily_seed_path" in routing_cfg:
+        raw_seed = routing_cfg.get("daily_seed_path")
+        daily_seed_path = str(raw_seed).strip() if raw_seed not in (None, "") else None
+    else:
+        daily_seed_path = "data/soxl_1d_seed.json"
+    raw_min_bars = routing_cfg.get("min_history_bars")
+    min_history_bars = int(raw_min_bars) if raw_min_bars is not None else 260
+
+    regime_bridge = LiveRegimeRouterBridge(
+        daily_bars=daily_bars,
+        daily_bars_provider=daily_bars_provider,
+        snapshot_path=snap_path,
+        daily_seed_path=daily_seed_path,
+        min_history_bars=min_history_bars,
+    )
+    virtual_ledger = PersistentVirtualLedger(
+        state_path=vl_path,
+        symbol=symbol,
+        account_id=account_id,
+    )
+
+    dyn_raw = routing_cfg.get("dynamic_leverage")
+    dyn_kwargs: Dict[str, Any] = {}
+    if isinstance(dyn_raw, Mapping):
+        valid_fields = set(DynamicLeverageConfig.__dataclass_fields__.keys())
+        for k, v in dyn_raw.items():
+            if k not in valid_fields or v is None:
+                continue
+            if k == "enable_vol_targeting":
+                dyn_kwargs[k] = _parse_bool_extra(v)
+            elif k == "vol_lookback_days":
+                dyn_kwargs[k] = int(v)
+            else:
+                dyn_kwargs[k] = float(v)
+    lev_cfg = DynamicLeverageConfig(**dyn_kwargs)
+    leverage_controller = DynamicLeverageController(daily_bars or (), config=lev_cfg)
+    return regime_bridge, virtual_ledger, leverage_controller
+
+
+async def _bootstrap_regime_bridge_on_startup(
+    regime_bridge: Any,
+    backend: Any,
+    symbol: str,
+    *,
+    notifier: Optional[Any] = None,
+    shadow_mode: bool = True,
+    now_ms: Optional[int] = None,
+) -> Optional[Any]:
+    """启动时自动拉取交易所 1d K 线并调用 regime_bridge.bootstrap_from_seed_and_exchange()."""
+    if regime_bridge is None or not callable(
+        getattr(regime_bridge, "bootstrap_from_seed_and_exchange", None)
+    ):
+        return None
+    if getattr(regime_bridge, "_router", None) is not None:
+        return getattr(regime_bridge, "snapshot", None)
+
+    exchange_ohlcv_1d: Sequence[Any] = ()
+    fetch_fn = getattr(backend, "fetch_ohlcv", None)
+    if callable(fetch_fn):
+        try:
+            raw_1d = await fetch_fn(symbol, timeframe="1d", limit=365)
+            if raw_1d:
+                exchange_ohlcv_1d = raw_1d
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "启动拉取 %s 交易所 1d K 线失败，优雅降级仅使用本地种子自举: %s",
+                symbol,
+                exc,
+            )
+
+    snap = regime_bridge.bootstrap_from_seed_and_exchange(
+        exchange_ohlcv_1d,
+        now_ms=now_ms,
+    )
+    if getattr(regime_bridge, "_router", None) is None and notifier is not None:
+        notify_fn = getattr(notifier, "notify", None)
+        if callable(notify_fn):
+            mode_tag = "[SHADOW]" if shadow_mode else "[LIVE]"
+            try:
+                res = notify_fn(
+                    "reconcile_issues",
+                    f"{mode_tag} v3.2 日线历史底座不足，路由保持 Fail-Closed（禁止新开仓）",
+                    {
+                        "mode": mode_tag,
+                        "symbol": symbol,
+                        "history_bars": len(getattr(regime_bridge, "_history_bars", ())),
+                        "min_history_bars": getattr(regime_bridge, "min_history_bars", 260),
+                        "daily_seed_path": str(getattr(regime_bridge, "daily_seed_path", "") or ""),
+                        "reason": getattr(regime_bridge, "last_error", None)
+                        or getattr(snap, "reason", "fail_closed_no_router"),
+                    },
+                )
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("发送 v3.2 启动 Fail-Closed Telegram 提示失败: %s", exc)
+    return snap
 
 
 async def run_multi_account_daemon(
@@ -812,6 +1020,28 @@ async def run_multi_account_daemon(
                 for sym in acc_symbols:
                     public_ws_pool.subscribe(profile.exchange, sym, backend=backend)
 
+            acc_runner_cfg = runner_config_from_profile(
+                profile,
+                live=live,
+                confirm_live=confirm_live,
+                ws_enabled=ws_enabled,
+                missing_stop_loss_policy=missing_stop_loss_policy,
+                api_error_pause_threshold=api_error_pause_threshold,
+            )
+            acc_v32_sym = acc_symbols[0] if acc_symbols else (profile.default_symbol or "SOXL/USDT:USDT")
+            acc_rb, acc_vl, acc_lc = build_routing_v32_components(
+                resolved_strategies,
+                account_id=acc_id,
+                symbol=acc_v32_sym,
+            )
+            if acc_rb is not None and getattr(acc_rb, "_router", None) is None:
+                await _bootstrap_regime_bridge_on_startup(
+                    acc_rb,
+                    backend,
+                    acc_v32_sym,
+                    notifier=notifier,
+                    shadow_mode=bool(acc_runner_cfg.shadow_mode),
+                )
             runner = ExecutionRunner(
                 policy=acc_policy,
                 store=store,
@@ -819,18 +1049,18 @@ async def run_multi_account_daemon(
                 execution_guard=ExecutionGuard(
                     ExecutionGuardConfig(dynamic_refresh_enabled=bool(macro_events_dynamic))
                 ),
-                config=RunnerConfig(
-                    confirm_live=bool(live and confirm_live and not profile.sandbox),
-                    ws_enabled=bool(ws_enabled),
-                    missing_stop_loss_policy=missing_stop_loss_policy,
-                    api_error_pause_threshold=int(api_error_pause_threshold),
-                ),
+                config=acc_runner_cfg,
                 notifier=notifier,
                 account_id=acc_id,
                 client_id_prefix=profile.client_id_prefix or None,
                 portfolio_risk_guard=portfolio_guard,
+                hedge_mode=profile.hedge_mode,
+                allow_virtual_subledger_concurrency=profile.allow_virtual_subledger_concurrency,
                 public_ws_pool=public_ws_pool,
                 private_ws_bridge=private_ws,
+                regime_bridge=acc_rb,
+                virtual_ledger=acc_vl,
+                leverage_controller=acc_lc,
             )
             contexts[acc_id] = AccountContext(
                 account_id=acc_id,
@@ -850,8 +1080,20 @@ async def run_multi_account_daemon(
                 health_server.set_account_status(acc_id, "ok", exchange=profile.exchange)
 
         scanners: List[StrategyScanner] = []
+        sup_rb: Optional[Any] = None
+        sup_vl: Optional[Any] = None
+        sup_lc: Optional[Any] = None
+        for ctx in contexts.values():
+            if sup_rb is None and getattr(ctx.runner, "regime_bridge", None) is not None:
+                sup_rb = ctx.runner.regime_bridge
+            if sup_vl is None and getattr(ctx.runner, "virtual_ledger", None) is not None:
+                sup_vl = ctx.runner.virtual_ledger
+            if sup_lc is None and getattr(ctx.runner, "leverage_controller", None) is not None:
+                sup_lc = ctx.runner.leverage_controller
+
         for b in bindings:
             profile = registry.get(b.account_id)
+            ctx_for_b = contexts.get(b.account_id)
             sc_cfg = StrategyScannerConfig(
                 strategy_id=b.strategy_id,
                 account_id=b.account_id,
@@ -866,7 +1108,16 @@ async def run_multi_account_daemon(
                 max_capital_quote=b.max_capital_quote,
                 **_scanner_kwargs_from_extra(b.extra),
             )
-            scanners.append(StrategyScanner(sc_cfg))
+            _notify_cb = getattr(notifier, "notify", None) if notifier is not None else None
+            scanners.append(
+                StrategyScanner(
+                    sc_cfg,
+                    regime_bridge=getattr(ctx_for_b.runner, "regime_bridge", None) if ctx_for_b else None,
+                    virtual_ledger=getattr(ctx_for_b.runner, "virtual_ledger", None) if ctx_for_b else None,
+                    leverage_controller=getattr(ctx_for_b.runner, "leverage_controller", None) if ctx_for_b else None,
+                    notify_fn=_notify_cb,
+                )
+            )
 
         supervisor = MultiAccountSupervisor(
             contexts=contexts,
@@ -874,6 +1125,10 @@ async def run_multi_account_daemon(
             portfolio_risk_guard=portfolio_guard,
             public_ws_pool=public_ws_pool,
             scanners=scanners,
+            regime_bridge=sup_rb,
+            virtual_ledger=sup_vl,
+            leverage_controller=sup_lc,
+            notify_fn=getattr(notifier, "notify", None) if notifier is not None else None,
         )
 
         if telegram_controller is not None:

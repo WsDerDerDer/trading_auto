@@ -1136,6 +1136,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
 
     exec_timeframe = "30m"
     macro_regime: Optional[str] = None
+    external_regime_override: bool = False
     atr_sl_mult: Decimal = Decimal("2.20")
     tp1_frac_trend: Decimal = Decimal("0.30")
     enable_trend_bo: bool = True
@@ -1162,6 +1163,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         execution_guard: Optional[Any] = None,
         exchange_stop_loss: bool = False,
         macro_regime: Optional[str] = None,
+        external_regime_override: bool = False,
     ) -> None:
         super().__init__(
             feed,
@@ -1182,6 +1184,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
         self.enable_range_fade = enable_range_fade
         self.enable_enhanced_factors = enable_enhanced_factors
         self.macro_regime = macro_regime.lower().strip() if macro_regime else None
+        self.external_regime_override = bool(external_regime_override)
         self._peak_price: Optional[Decimal] = None
         self._trough_price: Optional[Decimal] = None
         self._prev_rsi_30m: Optional[float] = None
@@ -1283,15 +1286,20 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
             else 0.0
         )
 
-        # 3-State Market Mode: range | chop_defensive | trend
-        is_chop = bw_pct4 is not None and bw_pct4 >= 80.0 and (adx4 is None or adx4 < 23.0)
-        is_range_regime = (
-            not is_chop
-            and adx4 is not None
-            and adx4 < 24.0
-            and ema_spread_atr_4 < 1.2
-        )
-        self._regime_state = "chop_defensive" if is_chop else ("range" if is_range_regime else "trend")
+        # 3-State Market Mode: range | chop_defensive | trend (or external_override)
+        if self.external_regime_override:
+            is_chop = False
+            is_range_regime = False
+            self._regime_state = "external_override"
+        else:
+            is_chop = bw_pct4 is not None and bw_pct4 >= 80.0 and (adx4 is None or adx4 < 23.0)
+            is_range_regime = (
+                not is_chop
+                and adx4 is not None
+                and adx4 < 24.0
+                and ema_spread_atr_4 < 1.2
+            )
+            self._regime_state = "chop_defensive" if is_chop else ("range" if is_range_regime else "trend")
 
         if is_chop:
             return None

@@ -49,7 +49,9 @@ class AccountProfile:
     secret_env: str = ""
     password_env: Optional[str] = None
     margin_mode: MarginMode = MarginMode.ISOLATED
+    hedge_mode: bool = False
     allow_position_mode_switch: bool = False
+    allow_virtual_subledger_concurrency: bool = False
     recv_window_ms: int = 5000
     timeout_ms: int = 10000
     client_id_prefix: str = ""
@@ -58,6 +60,7 @@ class AccountProfile:
     default_type: Optional[str] = None
     leverage: int = 1
     policy: Dict[str, Any] = field(default_factory=dict)
+    runner: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         acc_id = str(self.account_id or "").strip()
@@ -110,7 +113,13 @@ class AccountProfile:
                 key=f"accounts.{acc_id}.client_id_prefix",
             )
         object.__setattr__(self, "client_id_prefix", prefix)
+        object.__setattr__(self, "hedge_mode", bool(self.hedge_mode))
         object.__setattr__(self, "allow_position_mode_switch", bool(self.allow_position_mode_switch))
+        object.__setattr__(
+            self,
+            "allow_virtual_subledger_concurrency",
+            bool(self.allow_virtual_subledger_concurrency),
+        )
         object.__setattr__(self, "recv_window_ms", int(self.recv_window_ms))
         object.__setattr__(self, "timeout_ms", int(self.timeout_ms))
         object.__setattr__(self, "leverage", int(self.leverage))
@@ -312,6 +321,8 @@ class AccountRegistry:
             acc_id_str = str(acc_id).strip()
             policy_raw = raw.get("policy")
             policy = dict(policy_raw) if isinstance(policy_raw, Mapping) else {}
+            runner_raw = raw.get("runner")
+            runner_cfg = dict(runner_raw) if isinstance(runner_raw, Mapping) else {}
             profiles[acc_id_str] = AccountProfile(
                 account_id=acc_id_str,
                 exchange=str(raw.get("exchange") or ""),
@@ -321,7 +332,11 @@ class AccountRegistry:
                 secret_env=str(raw.get("secret_env") or ""),
                 password_env=raw.get("password_env"),
                 margin_mode=raw.get("margin_mode", MarginMode.ISOLATED),
+                hedge_mode=bool(raw.get("hedge_mode", False)),
                 allow_position_mode_switch=bool(raw.get("allow_position_mode_switch", False)),
+                allow_virtual_subledger_concurrency=bool(
+                    raw.get("allow_virtual_subledger_concurrency", False)
+                ),
                 recv_window_ms=int(raw.get("recv_window_ms", 5000)),
                 timeout_ms=int(raw.get("timeout_ms", 10000)),
                 client_id_prefix=str(raw.get("client_id_prefix") or ""),
@@ -330,6 +345,7 @@ class AccountRegistry:
                 default_type=raw.get("default_type"),
                 leverage=int(raw.get("leverage", 1)),
                 policy=policy,
+                runner=runner_cfg,
             )
         return cls(profiles)
 

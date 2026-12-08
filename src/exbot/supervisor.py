@@ -155,6 +155,10 @@ class MultiAccountSupervisor:
         portfolio_risk_guard: Optional[PortfolioRiskGuard] = None,
         public_ws_pool: Optional[PublicMarketWsPool] = None,
         scanners: Optional[Sequence[StrategyScanner]] = None,
+        regime_bridge: Optional[Any] = None,
+        virtual_ledger: Optional[Any] = None,
+        leverage_controller: Optional[Any] = None,
+        notify_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         if not contexts:
             raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
@@ -174,6 +178,10 @@ class MultiAccountSupervisor:
         self.store: IntentStore = store if store is not None else first_ctx.runner.store
         self.portfolio_risk_guard: Optional[PortfolioRiskGuard] = portfolio_risk_guard
         self.public_ws_pool: Optional[PublicMarketWsPool] = public_ws_pool
+        self.regime_bridge: Optional[Any] = regime_bridge
+        self.virtual_ledger: Optional[Any] = virtual_ledger
+        self.leverage_controller: Optional[Any] = leverage_controller
+        self.notify_fn: Optional[Callable[..., Any]] = notify_fn
         self._scanners_by_account: Dict[str, List[StrategyScanner]] = {
             acc_id: [] for acc_id in self._contexts
         }
@@ -202,6 +210,8 @@ class MultiAccountSupervisor:
             )
         if cfg.strategy_id in self._scanners_by_id:
             raise ValueError(f"重复注册 strategy_id: {cfg.strategy_id!r}")
+        if self.notify_fn is not None and getattr(scanner, "notify_fn", None) is None:
+            scanner.notify_fn = self.notify_fn
         self._scanners_by_id[cfg.strategy_id] = scanner
         self._scanners_by_account[acc_id].append(scanner)
         if cfg.symbol not in ctx.symbols:
@@ -262,17 +272,83 @@ class MultiAccountSupervisor:
                 "total_active_positions": total_active,
             }
 
+        regime_snap = (
+            self.regime_bridge.status_summary()
+            if (self.regime_bridge is not None and hasattr(self.regime_bridge, "status_summary"))
+            else None
+        )
+        lev_snap = (
+            self.leverage_controller.to_state_dict()
+            if (self.leverage_controller is not None and hasattr(self.leverage_controller, "to_state_dict"))
+            else None
+        )
+        vledger_snap = (
+            self.virtual_ledger.summary()
+            if (self.virtual_ledger is not None and hasattr(self.virtual_ledger, "summary"))
+            else None
+        )
         return {
             "ts_ms": ts,
             "account_ids": self.list_account_ids(),
             "accounts": accounts_snap,
             "portfolio_risk": portfolio_snap,
             "public_ws": self.public_ws_pool.status(ts) if self.public_ws_pool is not None else None,
+            "regime": regime_snap,
+            "dynamic_leverage": lev_snap,
+            "virtual_ledger": vledger_snap,
         }
 
     def status(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
         """``get_status_snapshot`` 简写别名。"""
         return self.get_status_snapshot(now_ms)
+
+    # -- v3.2 统一路由熔断控制（Gate G5 平滑 DRAINING / OFF / AUTO）--------- #
+
+    def _apply_routing_override_all(
+        self,
+        override_name: str,
+        *,
+        reason: str = "manual",
+    ) -> Dict[str, Any]:
+        from .regime_bridge import ManualRoutingOverride
+
+        ov = ManualRoutingOverride(override_name)
+        lifecycles: Dict[str, Any] = {}
+        seen_bridges: set[int] = set()
+        bridges = []
+        if self.regime_bridge is not None:
+            bridges.append((self.regime_bridge, self.virtual_ledger))
+            seen_bridges.add(id(self.regime_bridge))
+        for ctx in self._contexts.values():
+            rb = getattr(ctx.runner, "regime_bridge", None)
+            vl = getattr(ctx.runner, "virtual_ledger", None) or self.virtual_ledger
+            if rb is not None and id(rb) not in seen_bridges:
+                bridges.append((rb, vl))
+                seen_bridges.add(id(rb))
+        for rb, vl in bridges:
+            rb.set_manual_override(ov, reason=reason)
+            if vl is not None and hasattr(rb, "sync_lifecycles_to_ledger"):
+                lcs = rb.sync_lifecycles_to_ledger(vl)
+                lifecycles.update({k: v.value for k, v in lcs.items()})
+        return {
+            "action": override_name.lower(),
+            "manual_override": ov.value,
+            "reason": reason,
+            "bridges_updated": len(bridges),
+            "lifecycles": lifecycles,
+        }
+
+    def force_draining_all(self, *, reason: str = "manual") -> Dict[str, Any]:
+        """平滑熔断：禁止全策略新开仓，已持仓策略进入 DRAINING（严守 Gate G5 不改写 TP/SL）。"""
+        return self._apply_routing_override_all("FORCE_DRAINING", reason=reason)
+
+    def force_off_all(self, *, reason: str = "manual") -> Dict[str, Any]:
+        """强制关闭全策略路由（已持仓仍按 Gate G5 平滑退出，空仓策略置 OFF）。"""
+        return self._apply_routing_override_all("FORCE_OFF", reason=reason)
+
+    def restore_auto_routing(self, *, reason: str = "manual") -> Dict[str, Any]:
+        """恢复 HMM 自动状态路由。"""
+        return self._apply_routing_override_all("AUTO", reason=reason)
 
     # -- 按账号精准控制（pause / resume / panic）--------------------------- #
 
@@ -416,6 +492,8 @@ class MultiAccountSupervisor:
                     ts_ms=ts,
                 )
                 ctx.api_error_breaker.record_ok()
+                if ctx.runner.paused and not ctx.paused:
+                    ctx.pause(reason="virtual_ledger_drift")
             except Exception as exc:  # noqa: BLE001
                 tripped = ctx.api_error_breaker.record_error("reconcile_all", str(exc))
                 if tripped:

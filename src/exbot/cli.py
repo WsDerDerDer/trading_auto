@@ -306,6 +306,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     execution_guard=guard,
                     config=RunnerConfig(
                         confirm_live=True,
+                        shadow_mode=False,
                         stop_limit_slippage_pct=stop_limit_slippage_pct,
                     ),
                     notifier=notifier,
@@ -419,7 +420,7 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
                         policy=policy,
                         store=store,
                         backend=backend,
-                        config=RunnerConfig(confirm_live=True),
+                        config=RunnerConfig(confirm_live=True, shadow_mode=False),
                         notifier=notifier,
                     )
                     return await runner.cancel_intent(args.intent_id)
@@ -653,6 +654,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         backend=backend,
                         config=RunnerConfig(
                             confirm_live=True,
+                            shadow_mode=False,
                             chase_enabled=chase_enabled,
                             chase_interval_sec=chase_interval,
                             chase_max_slippage_pct=chase_max_slippage_pct,

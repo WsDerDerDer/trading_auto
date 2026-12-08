@@ -98,6 +98,8 @@ class RiskCheckContext:
     active_symbols_for_account: FrozenSet[str] = frozenset()
     #: 账号是否启用双向持仓模式（Hedge Mode）；仅开启且提供 ``position_side`` 时放行同标的并发。
     hedge_mode: bool = False
+    #: v3.2 单账号虚拟子账本并发放行开关（开启后允许同账号同标的多策略独立子账本并发）。
+    allow_virtual_subledger_concurrency: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.active_symbols_for_account, frozenset):
@@ -156,8 +158,8 @@ class RiskGuard:
                 f"已达最大同时持仓数上限: {ctx.open_positions_count} >= {self.policy.max_open_positions}"
             )
 
-        # P2-04: 同账号同标的互斥校验（非 hedge_mode 下同一 (account_id, symbol) 最多 1 个活跃意图）
-        if intent.symbol in ctx.active_symbols_for_account:
+        # P2-04 / v3.2: 同账号同标的互斥校验（启用虚拟子账本并发时放行多策略共享单账号）
+        if intent.symbol in ctx.active_symbols_for_account and not ctx.allow_virtual_subledger_concurrency:
             if not ctx.hedge_mode:
                 reasons.append(
                     f"同账号同标的互斥: 账号 {intent.account_id} 在 {intent.symbol} 已有活跃意图"

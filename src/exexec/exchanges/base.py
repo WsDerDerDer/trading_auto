@@ -257,6 +257,7 @@ class ExchangeAdapter(abc.ABC):
         *,
         reduce_only: bool = True,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交市价单（执行层紧急平仓的标准契约）。"""
         raise GridNotSupported(

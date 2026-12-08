@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from exexec.models import ZERO, Balance, Fill, OrderRequest, OrderResult, Position, Side
 
@@ -46,6 +47,75 @@ async def _maybe_await(res: Any) -> Any:
     if inspect.isawaitable(res):
         return await res
     return res
+
+
+_TIMEFRAME_PATTERN = re.compile(r"^([1-9]\d*)([smhdw])$")
+_TF_UNIT_MS: Dict[str, int] = {
+    "s": 1_000,
+    "m": 60_000,
+    "h": 3_600_000,
+    "d": 86_400_000,
+    "w": 604_800_000,
+}
+
+
+def _timeframe_to_ms(timeframe: Optional[str]) -> int:
+    """将标准 K 线周期字符串转为毫秒；仅 None/空字符串返回 0，非法值抛出 ValueError（P2-2）。"""
+    if timeframe is None or timeframe == "":
+        return 0
+    if not isinstance(timeframe, str):
+        raise ValueError(f"Invalid timeframe type: {type(timeframe).__name__}")
+    match = _TIMEFRAME_PATTERN.fullmatch(timeframe.strip())
+    if match is None:
+        raise ValueError(f"Unsupported or invalid timeframe: {timeframe!r}")
+    return int(match.group(1)) * _TF_UNIT_MS[match.group(2)]
+
+
+def _select_min_timeframe(timeframes: Iterable[Optional[str]]) -> str:
+    """按最小毫秒周期确定性选取组合周期，消除账号顺序敏感（P1-1）。"""
+    candidates: List[Tuple[int, str]] = []
+    for tf in timeframes:
+        if tf is None or tf == "":
+            continue
+        ms = _timeframe_to_ms(tf)
+        if ms > 0:
+            candidates.append((ms, tf.strip()))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[0][1]
+
+
+def _compute_mtm_equity_and_upnl(
+    broker: SimulatedBroker,
+    global_mtm_prices: Mapping[str, Decimal],
+    stepped_syms: Set[str],
+) -> Tuple[Decimal, Decimal]:
+    """纯估值 MTM 重估（P0-1）：仅临时覆写未更新 symbol 的 last_prices，算完立即还原。"""
+    if not global_mtm_prices:
+        return broker.total_equity(), broker.total_unrealized_pnl()
+    saved_existing: Dict[str, Decimal] = {}
+    added_keys: List[str] = []
+    try:
+        for sym, mtm_price in global_mtm_prices.items():
+            if sym in stepped_syms:
+                continue
+            has_pos = any(
+                p.symbol == sym and p.contracts != ZERO
+                for p in broker.get_positions(sym, include_zero=False)
+            )
+            if has_pos or sym in broker.last_prices:
+                if sym in broker.last_prices:
+                    saved_existing[sym] = broker.last_prices[sym]
+                else:
+                    added_keys.append(sym)
+                broker.last_prices[sym] = mtm_price
+        return broker.total_equity(), broker.total_unrealized_pnl()
+    finally:
+        for sym, orig_price in saved_existing.items():
+            broker.last_prices[sym] = orig_price
+        for sym in added_keys:
+            broker.last_prices.pop(sym, None)
 
 
 def _clean_bars_map(
@@ -619,6 +689,7 @@ class AccountBacktestSpec:
     strategies: Sequence[BacktestStrategy]
     config: BacktestConfig = field(default_factory=BacktestConfig)
     funding_events: Optional[Mapping[str, List[FundingEvent]]] = None
+    bars_by_symbol: Optional[Mapping[str, Sequence[Bar]]] = None
 
 
 @dataclass
@@ -642,6 +713,7 @@ class MultiAccountBacktestEngine:
         periods_per_year: Optional[int] = None,
         trading_days_per_year: Optional[int] = None,
         record_equity_curve: bool = True,
+        align_by_close_ts: bool = False,
     ) -> None:
         if not accounts:
             raise ValueError("accounts 不能为空")
@@ -655,6 +727,7 @@ class MultiAccountBacktestEngine:
         self.periods_per_year = periods_per_year
         self.trading_days_per_year = trading_days_per_year
         self.record_equity_curve = record_equity_curve
+        self.align_by_close_ts = bool(align_by_close_ts)
 
     def run(
         self,
@@ -671,13 +744,14 @@ class MultiAccountBacktestEngine:
         # 为每个账号初始化独立 broker / adapter / context / 增量统计
         acc_states: Dict[str, Dict[str, Any]] = {}
         global_ts_set: set[int] = set()
-        last_timeframe = ""
+        all_timeframes: List[str] = []
 
         for spec in self.accounts:
+            src_bars = spec.bars_by_symbol if spec.bars_by_symbol is not None else bars_by_symbol
             acc_bars_input = {
-                sym: bars_by_symbol[sym]
+                sym: src_bars[sym]
                 for sym in spec.instruments
-                if sym in bars_by_symbol
+                if sym in src_bars
             }
             clean_bars = _clean_bars_map(spec.instruments, acc_bars_input)
             broker = SimulatedBroker(
@@ -699,10 +773,15 @@ class MultiAccountBacktestEngine:
             bars_by_ts: Dict[int, List[Tuple[str, int, Bar]]] = {}
             for sym, bars in clean_bars.items():
                 for idx, bar in enumerate(bars):
-                    bars_by_ts.setdefault(bar.ts, []).append((sym, idx, bar))
-                    global_ts_set.add(bar.ts)
+                    event_ts = (
+                        bar.ts + _timeframe_to_ms(bar.timeframe)
+                        if self.align_by_close_ts
+                        else bar.ts
+                    )
+                    bars_by_ts.setdefault(event_ts, []).append((sym, idx, bar))
+                    global_ts_set.add(event_ts)
                     if bar.timeframe:
-                        last_timeframe = bar.timeframe
+                        all_timeframes.append(bar.timeframe)
             for ts_list in bars_by_ts.values():
                 ts_list.sort(key=lambda item: item[0])
 
@@ -730,6 +809,8 @@ class MultiAccountBacktestEngine:
             for _, strat, ctx, _ in st["ctx_entries"]:
                 await _maybe_await(strat.on_start(ctx))
 
+        combined_timeframe = _select_min_timeframe(all_timeframes)
+        global_mtm_prices: Dict[str, Decimal] = {}
         sorted_ts = sorted(global_ts_set)
         comb_init_eq = sum((st["initial_equity"] for st in acc_states.values()), ZERO)
         comb_peak_eq = comb_init_eq
@@ -743,17 +824,30 @@ class MultiAccountBacktestEngine:
         comb_curve: List[EquityPoint] = []
 
         for cur_ts in sorted_ts:
-            for st in acc_states.values():
+            ts_mtm_candidates: Dict[str, Tuple[int, str, Decimal]] = {}
+            stepped_syms_by_acc: Dict[str, Set[str]] = {}
+            for acc_id, st in acc_states.items():
+                stepped_syms: Set[str] = set()
+                stepped_syms_by_acc[acc_id] = stepped_syms
                 batch = st["bars_by_ts"].get(cur_ts)
                 if not batch:
                     continue
                 broker: SimulatedBroker = st["broker"]
                 ctx_entries = st["ctx_entries"]
 
+                for sym, _, bar in batch:
+                    stepped_syms.add(sym)
+                    tf_ms = _timeframe_to_ms(bar.timeframe)
+                    rank_ms = tf_ms if tf_ms > 0 else (1 << 62)
+                    tf_key = bar.timeframe or ""
+                    prev_cand = ts_mtm_candidates.get(sym)
+                    if prev_cand is None or (rank_ms, tf_key) < (prev_cand[0], prev_cand[1]):
+                        ts_mtm_candidates[sym] = (rank_ms, tf_key, bar.close)
+
                 batch_fills = broker.step_bars([bar for _, _, bar in batch])
-                for sym, idx, _ in batch:
+                for sym, idx, bar in batch:
                     for _, _, ctx, _ in ctx_entries:
-                        ctx._advance_visible(sym, idx + 1, cur_ts)
+                        ctx._advance_visible(sym, idx + 1, bar.ts)
 
                 for f in batch_fills:
                     f_meta = broker.fill_metadata.get(f.trade_id) or {}
@@ -802,8 +896,19 @@ class MultiAccountBacktestEngine:
                         )
                     )
 
-            # 组合层面净值聚合
-            comb_eq = sum((st["broker"].total_equity() for st in acc_states.values()), ZERO)
+            # 更新因果跨账号最新 MTM 市价（仅使用 <= cur_ts 已收盘 bar）
+            for sym, (_, _, close_px) in ts_mtm_candidates.items():
+                global_mtm_prices[sym] = close_px
+
+            # 组合层面净值聚合（P0-1：对本 cur_ts 未更新账号执行无污染临时 MTM 重估）
+            comb_eq = ZERO
+            comb_upnl_mtm = ZERO
+            for acc_id, st in acc_states.items():
+                acc_eq_mtm, acc_upnl_mtm = _compute_mtm_equity_and_upnl(
+                    st["broker"], global_mtm_prices, stepped_syms_by_acc[acc_id]
+                )
+                comb_eq += acc_eq_mtm
+                comb_upnl_mtm += acc_upnl_mtm
             if comb_eq >= comb_peak_eq:
                 comb_peak_eq = comb_eq
                 comb_peak_idx = comb_bars_processed
@@ -829,7 +934,7 @@ class MultiAccountBacktestEngine:
                     (st["broker"]._balance(st["spec"].config.quote_currency).total for st in acc_states.values()),
                     ZERO,
                 )
-                comb_upnl = sum((st["broker"].total_unrealized_pnl() for st in acc_states.values()), ZERO)
+                comb_upnl = comb_upnl_mtm
                 comb_rpnl = sum((st["broker"].realized_pnl_total for st in acc_states.values()), ZERO)
                 comb_fees = sum((st["broker"].total_fees_quote for st in acc_states.values()), ZERO)
                 comb_fund = sum((st["broker"].total_funding_quote for st in acc_states.values()), ZERO)
@@ -871,7 +976,7 @@ class MultiAccountBacktestEngine:
                 total_funding_quote=broker.total_funding_quote,
                 total_slippage_quote=broker.total_slippage_quote,
                 turnover_quote=broker.turnover_quote,
-                timeframe=last_timeframe,
+                timeframe=_select_min_timeframe(b.timeframe for b_list in st["bars_by_ts"].values() for _, _, b in b_list) or combined_timeframe,
                 periods_per_year=spec.config.periods_per_year,
                 trading_days_per_year=spec.config.trading_days_per_year,
                 bars_processed=st["bars_processed"],
@@ -914,7 +1019,7 @@ class MultiAccountBacktestEngine:
             total_funding_quote=sum((r.metrics.total_funding_quote for r in account_results.values()), ZERO),
             total_slippage_quote=sum((r.metrics.total_slippage_quote for r in account_results.values()), ZERO),
             turnover_quote=sum((r.metrics.turnover_quote for r in account_results.values()), ZERO),
-            timeframe=last_timeframe,
+            timeframe=combined_timeframe,
             periods_per_year=self.periods_per_year,
             trading_days_per_year=self.trading_days_per_year,
             bars_processed=comb_bars_processed,

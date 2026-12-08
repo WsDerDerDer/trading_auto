@@ -55,6 +55,9 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "signal", "description": "查看当前信号状态与目标触发条件"},
     {"command": "datastatus", "description": "查看 SOXL/QQQ 数据归档状态"},
     {"command": "collect", "description": "立即手动执行一次数据归集"},
+    {"command": "regime", "description": "查看 HMM 状态路由、动态杠杆与虚拟子账本"},
+    {"command": "drain", "description": "平滑停止新开仓并让持仓进入 DRAINING (Gate G5)"},
+    {"command": "auto_route", "description": "恢复 HMM 自动状态路由"},
     {"command": "help", "description": "显示控制指令说明"},
 )
 
@@ -390,6 +393,11 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
         "runner_paused": "⏸️",
         "runner_resumed": "▶️",
         "data_collection": "📦",
+        "regime_switched": "🧭",
+        "regime_refreshed": "🔄",
+        "soft_halt": "🛑",
+        "v32_signal": "⚡",
+        "v32_signal_blocked": "🛡️",
     }
     icon = icon_map.get(event_type, "ℹ️")
     lines = [f"{icon} [{event_type}] {title}"]
@@ -515,6 +523,15 @@ def build_notification_reply_markup(
             "inline_keyboard": [
                 [
                     {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ]
+            ]
+        }
+    if event_type in ("regime_switched", "regime_refreshed", "soft_halt"):
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "📊 状态概览", "callback_data": "menu:status"},
                     {"text": "📱 主菜单", "callback_data": "menu:home"},
                 ]
             ]
@@ -1403,6 +1420,8 @@ class TelegramBotController:
             else f"📊 exbot 多账号状态概览 ({len(target_ids)} 个账号):"
         )
         lines = [title]
+        if sup is not None:
+            lines.extend(self._v32_status_lines(sup))
         for aid in target_ids:
             ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
             snap_item = snapshot.get(aid) if isinstance(snapshot.get(aid), Mapping) else None
@@ -2097,14 +2116,74 @@ class TelegramBotController:
         )
         return "\n".join(lines), {"inline_keyboard": rows}
 
+    @staticmethod
+    def _has_v32_components(target: Any) -> bool:
+        if target is None:
+            return False
+        return any(
+            getattr(target, attr, None) is not None
+            for attr in ("regime_bridge", "leverage_controller", "virtual_ledger")
+        )
+
+    @classmethod
+    def _v32_status_lines(cls, target: Any) -> List[str]:
+        out: List[str] = []
+        if not cls._has_v32_components(target):
+            return out
+        cfg = getattr(target, "config", None)
+        if cfg is not None and hasattr(cfg, "shadow_mode"):
+            mode_badge = "[SHADOW]" if bool(cfg.shadow_mode) else "[LIVE]"
+            out.append(f"- 执行模式: {mode_badge}")
+        rb = getattr(target, "regime_bridge", None)
+        if rb is not None and hasattr(rb, "status_summary"):
+            rs = rb.status_summary()
+            probs = rs.get("alpha_probs") or {}
+            prob_txt = ", ".join(f"{k}={float(v):.2f}" for k, v in sorted(probs.items())) or "-"
+            active_txt = ",".join(rs.get("active_strategies") or ()) or "NONE"
+            diag_txt = (
+                f" | min_diag_A={float(rs['min_diag_A']):.3f}"
+                if rs.get("min_diag_A") is not None
+                else ""
+            )
+            err_txt = f" | err={rs['last_error']}" if rs.get("last_error") else ""
+            out.append(
+                f"- HMM 路由: {rs.get('regime') or '-'} (override={rs.get('manual_override')}) "
+                f"| alpha_t=[{prob_txt}] | active=[{active_txt}]{diag_txt}{err_txt}"
+            )
+        lc = getattr(target, "leverage_controller", None)
+        if lc is not None and hasattr(lc, "to_state_dict"):
+            ls = lc.to_state_dict()
+            ld = ls.get("last_decision") or {}
+            mult = ld.get("leverage_multiplier", "-")
+            dd_pct = ld.get("drawdown_pct", "-")
+            out.append(
+                f"- 动态杠杆: tier={ls.get('dd_tier')} | mult={mult} | DD={dd_pct}%"
+            )
+        vl = getattr(target, "virtual_ledger", None)
+        if vl is not None and hasattr(vl, "summary"):
+            vs = vl.summary()
+            parts_v: List[str] = []
+            for sid, info in sorted((vs.get("strategies") or {}).items()):
+                parts_v.append(f"{sid}:{info.get('lifecycle')}/{info.get('side')}({info.get('qty')})")
+            if parts_v:
+                out.append("- 虚拟子账本: " + " | ".join(parts_v))
+        return out
+
     @classmethod
     def _format_status(cls, runner: Any) -> str:
         paused = cls._runner_paused(runner)
         records = cls._safe_list_non_terminal(runner)
+        has_v32 = cls._has_v32_components(runner)
+        cfg = getattr(runner, "config", None)
+        mode_tag = ""
+        if has_v32 and cfg is not None and hasattr(cfg, "shadow_mode"):
+            mode_tag = " [SHADOW]" if bool(cfg.shadow_mode) else " [LIVE]"
         lines = [
-            f"📊 exbot 状态: {'PAUSED (已暂停)' if paused else 'RUNNING (运行中)'}",
+            f"📊 exbot 状态{mode_tag}: {'PAUSED (已暂停)' if paused else 'RUNNING (运行中)'}",
             f"- 活跃/在途意图数: {len(records)}",
         ]
+        if has_v32:
+            lines.extend(cls._v32_status_lines(runner))
         scanner = getattr(runner, "strategy_scanner", None)
         if scanner is not None and hasattr(scanner, "status_summary"):
             s_info = scanner.status_summary()
@@ -3534,7 +3613,7 @@ class TelegramBotController:
         arg = parts[1].strip() if len(parts) > 1 else ""
 
         # P1-05 / P2-07: 敏感指令同时校验 chat_id 与 from.id（当 allowed_user_ids 非空时强制要求）
-        if cmd in ("/panic", "/exit", "/cancel", "/pause", "/resume"):
+        if cmd in ("/panic", "/exit", "/cancel", "/pause", "/resume", "/drain", "/auto_route"):
             if not self.config.is_authorized(chat_id, user_id=user_id, require_user=True):
                 return None
 
@@ -3728,6 +3807,74 @@ class TelegramBotController:
             reply, markup = await self._build_signal_view_async(
                 runner, force_refresh=False, strategy_id=arg or None
             )
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/regime":
+            target = self._resolve_supervisor(runner) if is_multi else runner
+            if target is None:
+                target = runner
+            v32_lines = self._v32_status_lines(target)
+            if not v32_lines:
+                reply = "ℹ️ 当前未启用 v3.2 动态路由，不影响当前单策略正常运行。"
+            else:
+                reply = "🧭 v3.2 状态路由与小资金风控摘要:\n" + "\n".join(v32_lines)
+            markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/drain":
+            target = self._resolve_supervisor(runner) if is_multi else runner
+            if target is not None and callable(getattr(target, "force_draining_all", None)):
+                res_d = target.force_draining_all(reason="telegram")
+                if int(res_d.get("bridges_updated") or 0) <= 0:
+                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /drain（不影响当前单策略正常运行）。"
+                else:
+                    reply = (
+                        f"🛑 已切换至 FORCE_DRAINING（严守 Gate G5：停止新开仓，已持仓保留原生 TP/SL 平滑退出）。\n"
+                        f"- lifecycles: {res_d.get('lifecycles') or {}}"
+                    )
+            else:
+                rb = getattr(runner, "regime_bridge", None)
+                vl = getattr(runner, "virtual_ledger", None)
+                if rb is not None:
+                    from .regime_bridge import ManualRoutingOverride
+
+                    rb.set_manual_override(ManualRoutingOverride.FORCE_DRAINING, reason="telegram")
+                    lcs = rb.sync_lifecycles_to_ledger(vl) if vl is not None else {}
+                    reply = (
+                        f"🛑 已切换至 FORCE_DRAINING（严守 Gate G5：停止新开仓，已持仓保留原生 TP/SL 平滑退出）。\n"
+                        f"- lifecycles: { {k: v.value for k, v in lcs.items()} }"
+                    )
+                else:
+                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /drain（不影响当前单策略正常运行）。"
+            markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/auto_route":
+            target = self._resolve_supervisor(runner) if is_multi else runner
+            if target is not None and callable(getattr(target, "restore_auto_routing", None)):
+                res_a = target.restore_auto_routing(reason="telegram")
+                if int(res_a.get("bridges_updated") or 0) <= 0:
+                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /auto_route（不影响当前单策略正常运行）。"
+                else:
+                    reply = (
+                        f"▶️ 已恢复 HMM 自动状态路由 (AUTO)。\n"
+                        f"- lifecycles: {res_a.get('lifecycles') or {}}"
+                    )
+            else:
+                rb = getattr(runner, "regime_bridge", None)
+                vl = getattr(runner, "virtual_ledger", None)
+                if rb is not None:
+                    from .regime_bridge import ManualRoutingOverride
+
+                    rb.set_manual_override(ManualRoutingOverride.AUTO, reason="telegram")
+                    lcs = rb.sync_lifecycles_to_ledger(vl) if vl is not None else {}
+                    reply = (
+                        f"▶️ 已恢复 HMM 自动状态路由 (AUTO)。\n"
+                        f"- lifecycles: { {k: v.value for k, v in lcs.items()} }"
+                    )
+                else:
+                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /auto_route（不影响当前单策略正常运行）。"
+            markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/datastatus":

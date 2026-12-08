@@ -489,7 +489,7 @@ async def test_p0_08_live_balance_failure_is_fail_closed_in_runner_and_scanner(
         policy=_policy(allow_live=True),
         store=store,
         backend=AdapterBackend(mock_adapter),
-        config=RunnerConfig(confirm_live=True),
+        config=RunnerConfig(confirm_live=True, shadow_mode=False),
     )
 
     # 1. Runner 实盘余额异常 -> fail-closed 拒单且计入 API 错误
