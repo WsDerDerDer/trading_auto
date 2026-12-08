@@ -1131,11 +1131,18 @@ class TelegramBotController:
         rows: List[List[Dict[str, str]]] = [
             [
                 {"text": "🔄 刷新状态", "callback_data": cb_refresh},
+                {"text": "📈 实时仓位/余额", "callback_data": "menu:live_positions"},
+            ],
+            [
                 {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                {"text": "📡 信号状态", "callback_data": "menu:signal"},
             ],
             [
                 {"text": "⏸️ 全部暂停", "callback_data": "action:pause"},
                 {"text": "▶️ 全部恢复", "callback_data": "action:resume"},
+            ],
+            [
+                {"text": "📱 主菜单", "callback_data": "menu:home"},
             ],
         ]
         return "\n".join(lines), {"inline_keyboard": rows}
@@ -1483,21 +1490,23 @@ class TelegramBotController:
             f"- 在途/活跃意图: {stats['active_intents']}\n"
             f"- 累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])}\n"
         )
-        scanner = getattr(runner, "strategy_scanner", None)
-        if scanner is not None and hasattr(scanner, "status_summary"):
+        scanners = self._resolve_scanners(runner)
+        for scanner, _ in scanners:
             s_info = scanner.status_summary()
             s_badge = "🟢 ON" if s_info.get("enabled") else "⏸️ OFF"
+            acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
+            acc_prefix = f"[{acc_id}] " if len(scanners) > 1 and acc_id else ""
             text += (
-                f"- 自动策略: {s_badge} ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
+                f"- {acc_prefix}自动策略: {s_badge} ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
             )
             if s_info.get("last_status"):
-                text += f"- 最近扫盘: {s_info.get('last_status')} ({s_info.get('last_scan_iso') or '-'})\n"
+                text += f"  最近扫盘: {s_info.get('last_status')} ({s_info.get('last_scan_iso') or '-'})\n"
             if s_info.get("signal_summary"):
-                text += f"- 信号进度: {s_info.get('signal_summary')}\n"
+                text += f"  信号进度: {s_info.get('signal_summary')}\n"
         text += "请选择下方操作按钮或直接发送 `/` 指令："
         rows: List[List[Dict[str, str]]] = [
             [
-                {"text": "📈 实时仓位", "callback_data": "menu:live_positions"},
+                {"text": "📈 实时仓位/余额", "callback_data": "menu:live_positions"},
                 {"text": "📊 状态概览", "callback_data": "menu:status"},
             ],
             [
@@ -1516,8 +1525,8 @@ class TelegramBotController:
                 {"text": "❓ 指令帮助", "callback_data": "menu:help"},
             ],
         ]
-        if scanner is not None and hasattr(scanner, "status_summary"):
-            s_enabled = bool(scanner.status_summary().get("enabled"))
+        if scanners:
+            s_enabled = any(bool(sc.status_summary().get("enabled")) for sc, _ in scanners)
             rows.append(
                 [
                     {"text": "📡 信号状态", "callback_data": "menu:signal"},
@@ -1876,7 +1885,83 @@ class TelegramBotController:
             rr_txt = f" | 盈亏比: {rr_ratio}R" if rr_ratio is not None else ""
             lines.append(f"{prefix}- 全部TP合计目标: {_format_pnl_value(total_tp_pnl)} USDT{rr_txt}")
 
+    async def _build_multi_live_positions_view_async(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        target_ids = self._list_account_ids(runner)
+        if not target_ids:
+            return (
+                "📈 多账号实时仓位与余额: 当前未注册任何账号。",
+                {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+            )
+
+        lines = ["📈 多账号实时余额与持仓"]
+        rows: List[List[Dict[str, str]]] = []
+        total_equity_all = Decimal("0")
+        has_equity_all = False
+
+        for aid in target_ids:
+            ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            backend = getattr(acct_runner, "backend", None)
+            recs = self._account_non_terminal_intents(runner, aid, ctx, acct_runner)
+            bal_txt = "未知"
+            if backend is not None and callable(getattr(backend, "fetch_balance", None)):
+                try:
+                    bals = await backend.fetch_balance("USDT")
+                    b_usdt = bals.get("USDT") if isinstance(bals, Mapping) else None
+                    if b_usdt is not None:
+                        tot = _safe_decimal(getattr(b_usdt, "total", 0))
+                        free = _safe_decimal(getattr(b_usdt, "free", 0))
+                        total_equity_all += tot
+                        has_equity_all = True
+                        bal_txt = f"{tot.quantize(Decimal('0.01'))} USDT (可用 {free.quantize(Decimal('0.01'))})"
+                except Exception as exc:  # noqa: BLE001
+                    bal_txt = f"拉取失败: {_redact_token(str(exc), self.config.bot_token)}"
+
+            lines.append(f"\n🔹 {aid} | 余额: {bal_txt}")
+            extra_syms = [str(r.intent.symbol) for r in recs]
+            positions, prices, fetch_err = await self._fetch_live_positions_and_prices(
+                acct_runner,
+                extra_symbols=extra_syms,
+            )
+            if fetch_err:
+                lines.append(f"  ⚠️ 持仓拉取失败: {fetch_err}")
+            elif not positions:
+                lines.append("  • 交易所当前无持仓")
+            for pos in positions:
+                sym = str(getattr(pos, "symbol", ""))
+                side = str(getattr(pos, "side", "net")).upper()
+                qty = _safe_decimal(getattr(pos, "contracts", 0))
+                entry_px = _safe_decimal(getattr(pos, "entry_price", 0))
+                mark_px = _safe_decimal(getattr(pos, "mark_price", 0)) or prices.get(sym, Decimal("0"))
+                lev = _safe_decimal(getattr(pos, "leverage", 0))
+                raw_upnl = getattr(pos, "unrealized_pnl", None)
+                upnl_txt = f"{_format_pnl_value(_safe_decimal(raw_upnl))} USDT" if raw_upnl is not None else "-"
+                lev_txt = f" {lev.normalize()}x" if lev > Decimal("0") else ""
+                lines.append(
+                    f"  • {sym} {side}{lev_txt} | 数量={qty} | 开仓={_fmt_price(entry_px)} | 标记={_fmt_price(mark_px)} | 浮盈={upnl_txt}"
+                )
+            for rec in recs[:3]:
+                if str(rec.status) in ("active", "closing", "entering"):
+                    lines.append(
+                        f"  ↳ 意图 {rec.intent_id}: {rec.status} | SL={_fmt_price(_safe_decimal(rec.intent.stop_loss))}"
+                    )
+                    if str(rec.status) in ("active", "closing"):
+                        rows.append([{"text": f"🛑 强平 {aid}: {rec.intent_id}", "callback_data": self._intent_cb("px:", rec.intent_id)}])
+
+        if has_equity_all:
+            lines.append(f"\n💰 全部账号合计权益: {total_equity_all.quantize(Decimal('0.01'))} USDT")
+
+        rows.append(
+            [
+                {"text": "🔄 刷新仓位/余额", "callback_data": "menu:live_positions"},
+                {"text": "📊 状态概览", "callback_data": "menu:status"},
+            ]
+        )
+        rows.append([{"text": "📱 主菜单", "callback_data": "menu:home"}])
+        return "\n".join(lines), {"inline_keyboard": rows}
+
     async def _build_live_positions_view_async(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        if self._is_multi_account(runner):
+            return await self._build_multi_live_positions_view_async(runner)
         records = self._safe_list_non_terminal(runner)
         active_intents = [
             r
@@ -2810,10 +2895,7 @@ class TelegramBotController:
         is_multi = self._is_multi_account(runner)
 
         if data == "menu:home":
-            if is_multi:
-                reply, markup = await self._build_multi_status_view_async(runner)
-            else:
-                reply, markup = self.build_main_menu(runner)
+            reply, markup = self.build_main_menu(runner)
             cb_notice = "主菜单"
         elif data == "menu:status":
             if is_multi:
