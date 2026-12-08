@@ -2279,6 +2279,8 @@ class Dual30mV3_BO(Dual30mV3):
         )
 
 
+from .soxl_snapback import DEFAULT_TRACK_C_BUDGET, TrackC_SnapbackRev_30m
+
 STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
     "Regime_Breakout_OI_Trend": {
         "factory": Regime_Breakout_OI_Trend,
@@ -2290,10 +2292,17 @@ STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "exec_timeframe": "30m",
         "description": "30m exec + 1h momentum + 4h ADX/BB regime router (Trend S/R-flip pullback + range/chop avoidance)",
     },
+    "TrackC_SnapbackRev_30m": {
+        "factory": TrackC_SnapbackRev_30m,
+        "exec_timeframe": "30m",
+        "description": "30m intraday overextension snapback & failed sweep-low dead-cat trap reversal (V2 audited)",
+    },
 }
 
 __all__ = [
     "Regime_Breakout_OI_Trend",
     "Dual_Mode_Regime_Router",
+    "TrackC_SnapbackRev_30m",
+    "DEFAULT_TRACK_C_BUDGET",
     "STRATEGY_REGISTRY",
 ]

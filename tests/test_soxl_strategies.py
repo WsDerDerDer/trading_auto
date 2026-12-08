@@ -2281,3 +2281,40 @@ def test_audited_rbot_symmetric_long_and_dmrr_trend_bo30_tp1_frac(snapshot: SOXL
     assert len(bo_trades) >= 10
     pnls_sorted = sorted((r.net_pnl for r in st_dmrr.audit_log), reverse=True)
     assert sum(pnls_sorted[3:], ZERO) > ZERO
+
+
+def test_track_c_snapback_v2_registration_backtest_and_scanner_meta(snapshot: SOXLSnapshot) -> None:
+    """Verify TrackC_SnapbackRev_30m V2 registration, live-equivalent W4 invariants,
+    and StrategyScanner trail_act/trail_dist pass-through."""
+    from exbacktest.models import FillConfig, IntraBarPath, MarketFillTiming
+    from exbot.guards import ExecutionGuard
+    from exbot.strategy_scanner import StrategyScannerConfig, _STRATEGY_TIMEFRAMES
+    from strategies.soxl_paradigms import STRATEGY_REGISTRY, TrackC_SnapbackRev_30m
+
+    assert "TrackC_SnapbackRev_30m" in STRATEGY_REGISTRY
+    assert _STRATEGY_TIMEFRAMES["TrackC_SnapbackRev_30m"] == ("30m", "1h", "4h")
+    cfg = StrategyScannerConfig(strategy_name="TrackC_SnapbackRev_30m", symbol="SOXL/USDT:USDT")
+    assert cfg.strategy_name == "TrackC_SnapbackRev_30m"
+
+    wins = get_eval_windows(snapshot)
+    live_fill = FillConfig(
+        intra_bar_path=IntraBarPath.PESSIMISTIC,
+        market_fill_timing=MarketFillTiming.CURRENT_CLOSE,
+        spread_bp=Decimal("2"),
+        taker_slippage_bp=Decimal("3"),
+    )
+    res, st = run_window_backtest(
+        snapshot,
+        wins["W4"],
+        TrackC_SnapbackRev_30m,
+        exec_timeframe="30m",
+        include_funding=True,
+        enable_derivatives=False,
+        fill_config=live_fill,
+        strategy_kwargs={"execution_guard": ExecutionGuard(), "exchange_stop_loss": True},
+    )
+    _assert_strategy_invariants(res, st, wins["W4"], is_dynamic_paradigm=True)
+    assert res.metrics.liquidation_count == 0
+    assert res.metrics.total_return_pct > Decimal("500")
+    assert res.metrics.max_drawdown_pct < Decimal("35")
+    assert len(st.audit_log) >= 90

@@ -53,16 +53,19 @@ ONE = Decimal("1")
 _STRATEGY_SLUGS: Dict[str, str] = {
     "Dual_Mode_Regime_Router": "dmrr",
     "Regime_Breakout_OI_Trend": "rbot",
+    "TrackC_SnapbackRev_30m": "tcsr",
 }
 
 _STRATEGY_TIMEFRAMES: Dict[str, Tuple[str, ...]] = {
     "Dual_Mode_Regime_Router": ("30m", "1h", "4h"),
     "Regime_Breakout_OI_Trend": ("1h", "4h"),
+    "TrackC_SnapbackRev_30m": ("30m", "1h", "4h"),
 }
 
 _STRATEGY_TRAIL_ACTIVATION_ATR_MULT: Dict[str, Decimal] = {
     "Dual_Mode_Regime_Router": Decimal("1.5"),
     "Regime_Breakout_OI_Trend": Decimal("1.2"),
+    "TrackC_SnapbackRev_30m": Decimal("2.2"),
 }
 
 
@@ -910,13 +913,17 @@ class StrategyScanner:
         score = float(getattr(plan.sizing, "conviction_score", 0.0) or 0.0)
         thesis = f"[{self.config.strategy_name}] bar={entry_bar.ts} score={score:.2f} {reasons}".strip()
 
+        plan_meta = getattr(plan, "meta", None)
         trail_act_mult = self.config.trailing_activation_atr_mult
         if trail_act_mult is None:
-            plan_meta = getattr(plan, "meta", None)
             if isinstance(plan_meta, Mapping) and plan_meta.get("trail_act_atr_mult") is not None:
                 trail_act_mult = Decimal(str(plan_meta["trail_act_atr_mult"]))
             else:
                 trail_act_mult = _STRATEGY_TRAIL_ACTIVATION_ATR_MULT.get(self.config.strategy_name)
+
+        trail_dist_mult = self.config.trailing_atr_mult
+        if isinstance(plan_meta, Mapping) and plan_meta.get("trail_dist_atr_mult") is not None:
+            trail_dist_mult = Decimal(str(plan_meta["trail_dist_atr_mult"]))
 
         return TradeIntent(
             intent_id=intent_id,
@@ -931,7 +938,7 @@ class StrategyScanner:
             risk_budget_quote=risk_budget,
             max_notional_quote=max_notional,
             leverage=eff_lev,
-            trailing_atr_mult=self.config.trailing_atr_mult,
+            trailing_atr_mult=trail_dist_mult,
             trailing_activation_atr_mult=trail_act_mult,
             expires_at_ms=now_ms + ttl_ms,
             max_hold_ms=self.config.max_hold_ms,
