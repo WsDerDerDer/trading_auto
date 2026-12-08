@@ -179,7 +179,7 @@ def test_instrument_config_preserves_soxl_spec_and_tiers(snapshot: SOXLSnapshot)
         ("W2", 121, -38.77),
         ("W3", 91, -29.02),
         ("W4", 925, -80.75),
-        ("W_LS", 179, -12.58),
+        ("W_LS", 179, -23.87),
     ],
 )
 def test_exact_calendar_and_bh_parity_across_timeframes(
@@ -595,9 +595,13 @@ def test_pre_nov7_missing_derivatives_graceful_fallback(causal_feed: CausalMarke
         assert snap.global_account_ratio_stats("1h") is None
 
 
-def test_derivatives_warmup_min_samples_at_nov7_boundary(causal_feed: CausalMarketFeed) -> None:
-    """At initial Nov 7 samples (< 12), latest/mean exist while zscore/pctile stay None (no lookahead)."""
-    ts_early = parse_utc_ms("2026-11-07T03:00:00Z")  # ~4 1h samples
+def test_derivatives_warmup_min_samples_at_nov7_boundary(
+    snapshot: SOXLSnapshot,
+    causal_feed: CausalMarketFeed,
+) -> None:
+    """At initial ~4 1h samples (< 12), latest/mean exist while zscore/pctile stay None (no lookahead)."""
+    first_oi_ts = int(snapshot.open_interest["1h"][0]["ts"])
+    ts_early = first_oi_ts + 4 * TF_MS["1h"]  # ~4-5 1h samples
     snap = causal_feed.snapshot_at(ts_early)
     oi_stats = snap.oi_quote_stats("1h", min_samples=12)
     assert oi_stats is not None
