@@ -807,7 +807,7 @@ def test_telegram_menu_data_status_and_manual_collect() -> None:
                 assert "手动数据归集" in cb_reply
                 await asyncio.gather(*list(runner._manual_collect_tasks))
                 assert len(calls) == 1
-                assert any("data_collection" in txt for _cid, txt in sent)
+                assert any("数据归集" in txt for _cid, txt in sent)
             finally:
                 intent_store.close()
 

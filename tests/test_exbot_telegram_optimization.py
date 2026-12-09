@@ -233,12 +233,12 @@ def test_format_notification_no_duplicate_fields_and_truncation() -> None:
             "stop_loss": "27.00",
         },
     )
-    assert "📌 [bn_live] · strat_1 · SOXL/USDT:USDT · LONG 📈 · 🔴 LIVE" in msg
+    assert "📌 [bn_live] · strat_1 · SOXL · 做多 📈 · 🔴 实盘" in msg
     assert "- symbol:" not in msg
     assert "- direction:" not in msg
     assert "- dry_run:" not in msg
     assert "- account_id:" not in msg
-    assert "- intent_id: i-001" in msg
+    assert "• 意图编号：i-001" in msg
 
 
 @pytest.mark.asyncio

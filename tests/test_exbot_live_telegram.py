@@ -537,7 +537,7 @@ async def test_telegram_notifier_receives_signals_entries_sl_tp_exits_and_errors
         reference_price=Decimal("30.00"),
         ts_ms=ts_mid,
     )
-    assert any("entry_filled" in msg and "27.00" in msg and "33.00" in msg for _, msg in sent)
+    assert any("入场成交" in msg and "27.00" in msg and "33.00" in msg for _, msg in sent)
 
     await runner.update_trailing_stop(
         "tg-flow-001",
@@ -546,7 +546,7 @@ async def test_telegram_notifier_receives_signals_entries_sl_tp_exits_and_errors
         precision=_soxl_precision(),
         ts_ms=ts_mid + 60_000,
     )
-    assert any("stop_loss_updated" in msg and "new_stop_loss" in msg for _, msg in sent)
+    assert any("止损已更新" in msg and "新止损价" in msg for _, msg in sent)
 
     await runner.force_exit_intent(
         "tg-flow-001",
@@ -554,7 +554,7 @@ async def test_telegram_notifier_receives_signals_entries_sl_tp_exits_and_errors
         precision=_soxl_precision(),
         ts_ms=ts_mid + 120_000,
     )
-    assert any("intent_closed" in msg and "manual_test_exit" in msg for _, msg in sent)
+    assert any("平仓结案" in msg and "manual_test_exit" in msg for _, msg in sent)
 
     # Error notification when submit fails / notifier redacts token on send failure
     bad_notifier = TelegramNotifier(
@@ -707,7 +707,7 @@ async def test_async_fill_breakeven_expire_notifications_and_tg_get_updates_json
         ts_ms=ts_mid,
     )
     assert rec.status == IntentStatus.ENTERING
-    assert any("signal_approved" in msg for _, msg in sent)
+    assert any("策略信号触发" in msg for _, msg in sent)
 
     # Simulate entry fill and reconcile -> should notify entry_filled with SL/TP
     backend.simulate_fill(rec.entry_order_id, Decimal("30.00"))
@@ -717,7 +717,7 @@ async def test_async_fill_breakeven_expire_notifications_and_tg_get_updates_json
         ts_ms=ts_mid + 10_000,
     )
     assert rec2.status == IntentStatus.ACTIVE
-    assert any("entry_filled" in msg and rec2.stop_order_id in msg for _, msg in sent)
+    assert any("入场成交" in msg and "止损价" in msg for _, msg in sent)
 
     # Simulate TP1 fill and reconcile -> should notify stop_loss_updated (breakeven)
     backend.simulate_fill(rec2.tp_order_ids[0], Decimal("33.00"))
@@ -726,7 +726,7 @@ async def test_async_fill_breakeven_expire_notifications_and_tg_get_updates_json
         precision=_soxl_precision(),
         ts_ms=ts_mid + 20_000,
     )
-    assert any("stop_loss_updated" in msg and "保本" in msg for _, msg in sent)
+    assert any("止损已更新" in msg and "保本" in msg for _, msg in sent)
 
     # Simulate expiration of another ENTERING intent -> should notify signal_expired
     exp_intent = replace(
@@ -740,7 +740,7 @@ async def test_async_fill_breakeven_expire_notifications_and_tg_get_updates_json
         ts_ms=ts_mid,
     )
     await runner._expire_stale_entering_intents(ts_mid + 40_000)
-    assert any("signal_expired" in msg and "async-exp-001" in msg for _, msg in sent)
+    assert any("入场挂单超时" in msg and "async-exp-001" in msg for _, msg in sent)
 
     # 3. Verify make_live_atr_fn requires period + 2 bars so unclosed bar is never used
     mock_adapter = MagicMock()

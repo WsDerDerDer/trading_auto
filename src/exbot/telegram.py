@@ -377,8 +377,190 @@ def _compute_intent_target_pnl(
     }
 
 
+_EVENT_TITLE_CN: Dict[str, str] = {
+    "signal_approved": "策略信号触发",
+    "signal_rejected": "信号未通过风控",
+    "signal_expired": "入场挂单超时",
+    "entry_placed": "已挂入场单",
+    "entry_filled": "入场成交",
+    "stop_loss_updated": "止损已更新",
+    "intent_closed": "平仓结案",
+    "intent_canceled": "挂单已撤销",
+    "error": "运行异常告警",
+    "reconcile_issues": "对账发现异常",
+    "runner_paused": "系统已暂停",
+    "runner_resumed": "系统已恢复",
+    "data_collection": "数据归集通知",
+    "regime_switched": "行情状态切换",
+    "regime_refreshed": "日度行情刷新",
+    "soft_halt": "触发回撤软熔断",
+    "v32_signal": "动态路由信号",
+    "v32_signal_blocked": "路由信号拦截",
+}
+
+_FIELD_LABEL_CN: Dict[str, str] = {
+    "mode": "运行模式",
+    "intent_id": "意图编号",
+    "execution_mode": "下单方式",
+    "status": "当前状态",
+    "reference_price": "参考价",
+    "entry_price": "入场价",
+    "avg_entry_price": "成交均价",
+    "mark_price": "标记价",
+    "hard_sl": "硬止损价",
+    "suggested_qty": "计划数量",
+    "filled_qty": "成交数量",
+    "closed_qty": "已平数量",
+    "remaining_qty": "剩余持仓",
+    "qty": "数量",
+    "effective_leverage": "实际杠杆",
+    "leverage_multiplier": "杠杆倍数",
+    "stop_loss": "止损价",
+    "new_stop_loss": "新止损价",
+    "take_profits": "止盈目标",
+    "realized_pnl": "已实现盈亏",
+    "prev_regime": "切换前行情",
+    "new_regime": "切换后行情",
+    "regime": "当前行情",
+    "active_strategies": "生效策略",
+    "alpha_probs": "状态概率",
+    "dd_tier": "风控挡位",
+    "leverage_tier": "杠杆风控挡位",
+    "drawdown_pct": "当前回撤",
+    "min_diag_A": "模型稳定度",
+    "utc_date": "统计日期",
+    "P_BEAR_CRASH": "熊市急跌概率",
+    "draining_strategies": "平滑退出策略",
+    "history_bars": "已加载日线",
+    "min_history_bars": "最少需要日线",
+    "reason": "原因说明",
+    "error": "错误详情",
+}
+
+_REGIME_CN: Dict[str, str] = {
+    "NORMAL": "常规行情 (NORMAL)",
+    "BEAR_CRASH": "熊市急跌 (BEAR_CRASH)",
+}
+
+_DD_TIER_CN: Dict[str, str] = {
+    "NORMAL": "正常 (NORMAL)",
+    "CAUTION": "谨慎降杠杆 (CAUTION)",
+    "DEFENSIVE": "防御减半 (DEFENSIVE)",
+    "SOFT_HALT": "软熔断停开新仓 (SOFT_HALT)",
+}
+
+_OVERRIDE_CN: Dict[str, str] = {
+    "AUTO": "自动切换 (AUTO)",
+    "FORCE_DRAINING": "平滑只减不增 (FORCE_DRAINING)",
+    "FORCE_OFF": "强制关闭 (FORCE_OFF)",
+}
+
+_LIFECYCLE_CN: Dict[str, str] = {
+    "ACTIVE": "运行中",
+    "DRAINING": "平滑退出中",
+    "OFF": "待命",
+}
+
+_INTENT_STATUS_CN: Dict[str, str] = {
+    "entering": "挂单中",
+    "active": "持仓中",
+    "closing": "平仓中",
+    "closed": "已平仓",
+    "rejected": "已拒绝",
+    "expired": "已过期",
+}
+
+_SCAN_STATUS_CN: Dict[str, str] = {
+    "no_signal": "暂无信号",
+    "signal_submitted": "已触发下单",
+    "waiting_bar": "等待收线",
+    "regime_blocked": "路由未激活",
+    "soft_halt": "软熔断待机",
+    "disabled": "已关闭",
+    "cooldown": "冷却中",
+    "error": "扫描异常",
+    "ok": "正常",
+}
+
+_STRATEGY_FRIENDLY_CN: Dict[str, str] = {
+    "RBOT": "RBOT 趋势突破",
+    "DMRR": "DMRR 双模震荡",
+    "BBSS": "BBSS 熊市反弹空",
+}
+
+# 底层订单号等技术字段在常规推送中折叠隐藏，减少手机屏干扰
+_HIDDEN_NOTIFY_KEYS = frozenset({"stop_order_id", "tp_order_ids", "close_order_id", "daily_seed_path"})
+
+
+def _cn_regime(val: Any) -> str:
+    key = str(val or "").strip().upper()
+    return _REGIME_CN.get(key, str(val) if val else "-")
+
+
+def _cn_dd_tier(val: Any) -> str:
+    key = str(val or "").strip().upper()
+    return _DD_TIER_CN.get(key, str(val) if val else "-")
+
+
+def _cn_override(val: Any) -> str:
+    key = str(val or "").strip().upper()
+    return _OVERRIDE_CN.get(key, str(val) if val else "-")
+
+
+def _cn_lifecycle(val: Any) -> str:
+    key = str(val or "").strip().upper()
+    return _LIFECYCLE_CN.get(key, str(val) if val else "-")
+
+
+def _cn_intent_status(val: Any) -> str:
+    key = str(val or "").strip().lower()
+    return _INTENT_STATUS_CN.get(key, str(val) if val else "-")
+
+
+def _cn_scan_status(val: Any) -> str:
+    raw = str(val or "").strip()
+    if not raw:
+        return "待机"
+    return _SCAN_STATUS_CN.get(raw.lower(), raw)
+
+
+def _cn_direction(val: Any) -> str:
+    d_str = str(val or "").upper()
+    if "LONG" in d_str or "BUY" in d_str:
+        return "做多 📈"
+    if "SHORT" in d_str or "SELL" in d_str:
+        return "做空 📉"
+    if "FLAT" in d_str:
+        return "空仓"
+    return d_str or "-"
+
+
+def _cn_alpha_probs(raw: Any) -> str:
+    if not isinstance(raw, Mapping) or not raw:
+        return "-"
+    parts: List[str] = []
+    for k, v in sorted(raw.items()):
+        label = "常规" if str(k).upper() == "NORMAL" else ("熊市急跌" if str(k).upper() == "BEAR_CRASH" else str(k))
+        try:
+            parts.append(f"{label} {float(v) * 100:.0f}%")
+        except Exception:  # noqa: BLE001
+            parts.append(f"{label} {v}")
+    return " / ".join(parts)
+
+
+def _cn_strategy_list(raw: Any) -> str:
+    if isinstance(raw, str):
+        parts = [seg.strip() for seg in raw.split(",") if seg.strip()]
+        items = [_STRATEGY_FRIENDLY_CN.get(x.upper(), x) for x in parts]
+        return " + ".join(items) if items else "无"
+    if isinstance(raw, (list, tuple, set)):
+        items = [_STRATEGY_FRIENDLY_CN.get(str(x).upper(), str(x)) for x in raw if x]
+        return " + ".join(items) if items else "无"
+    return str(raw) if raw else "无"
+
+
 def format_notification_message(event_type: str, title: str, details: Mapping[str, Any]) -> str:
-    """将执行事件格式化为易读的纯文本 Telegram 消息（避免 HTML/Markdown 转义脆弱性）。"""
+    """将执行事件格式化为面向中文交易者的清晰 Telegram 卡片消息。"""
     icon_map = {
         "signal_approved": "📡",
         "signal_rejected": "🚫",
@@ -400,7 +582,13 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
         "v32_signal_blocked": "🛡️",
     }
     icon = icon_map.get(event_type, "ℹ️")
-    lines = [f"{icon} [{event_type}] {title}"]
+    ev_cn = _EVENT_TITLE_CN.get(event_type, event_type)
+    clean_title = str(title or "").strip()
+    if clean_title and clean_title != ev_cn:
+        header = f"{icon} {ev_cn}｜{clean_title}"
+    else:
+        header = f"{icon} {ev_cn}"
+    lines = [header]
 
     summary_parts: List[str] = []
     header_keys: set[str] = set()
@@ -408,59 +596,97 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
         summary_parts.append(f"[{details['account_id']}]")
         header_keys.add("account_id")
     if details.get("strategy_id"):
-        summary_parts.append(str(details["strategy_id"]))
+        sid_raw = str(details["strategy_id"])
+        summary_parts.append(_STRATEGY_FRIENDLY_CN.get(sid_raw.upper(), sid_raw))
         header_keys.add("strategy_id")
     if details.get("symbol"):
-        summary_parts.append(str(details["symbol"]))
+        summary_parts.append(str(details["symbol"]).replace("/USDT:USDT", ""))
         header_keys.add("symbol")
     if details.get("direction"):
-        d_str = str(details["direction"]).upper()
-        if "LONG" in d_str:
-            summary_parts.append("LONG 📈")
-        elif "SHORT" in d_str:
-            summary_parts.append("SHORT 📉")
-        else:
-            summary_parts.append(d_str)
+        summary_parts.append(_cn_direction(details["direction"]))
         header_keys.add("direction")
     if "dry_run" in details and details["dry_run"] is not None:
-        summary_parts.append("🧪 DRY-RUN" if details["dry_run"] else "🔴 LIVE")
+        summary_parts.append("🧪 模拟" if details["dry_run"] else "🔴 实盘")
         header_keys.add("dry_run")
     if summary_parts:
         lines.append("📌 " + " · ".join(summary_parts))
 
     ordered_keys = (
-        "intent_id",
-        "execution_mode",
+        "mode",
+        "prev_regime",
+        "new_regime",
+        "regime",
+        "active_strategies",
+        "alpha_probs",
+        "dd_tier",
+        "drawdown_pct",
+        "leverage_multiplier",
         "status",
-        "reference_price",
-        "entry_price",
         "avg_entry_price",
-        "suggested_qty",
+        "entry_price",
+        "reference_price",
+        "mark_price",
         "filled_qty",
+        "suggested_qty",
+        "closed_qty",
+        "remaining_qty",
+        "qty",
         "effective_leverage",
         "stop_loss",
         "new_stop_loss",
+        "hard_sl",
         "take_profits",
-        "stop_order_id",
-        "tp_order_ids",
         "realized_pnl",
         "reason",
         "error",
+        "intent_id",
     )
-    seen = set(header_keys)
+    seen = set(header_keys) | set(_HIDDEN_NOTIFY_KEYS)
+
+    def _format_val(k: str, v: Any) -> Any:
+        if k == "take_profits":
+            return _format_tp_targets(v)
+        if k == "realized_pnl":
+            return _format_pnl_value(v)
+        if k in ("regime", "prev_regime", "new_regime"):
+            return _cn_regime(v)
+        if k in ("dd_tier", "leverage_tier"):
+            return _cn_dd_tier(v)
+        if k == "status":
+            return _cn_intent_status(v)
+        if k == "alpha_probs":
+            return _cn_alpha_probs(v)
+        if k in ("active_strategies", "draining_strategies"):
+            return _cn_strategy_list(v)
+        if k == "P_BEAR_CRASH":
+            try:
+                return f"{float(v) * 100:.1f}%"
+            except Exception:  # noqa: BLE001
+                return v
+        if k == "drawdown_pct":
+            try:
+                return f"{float(v):.2f}%"
+            except Exception:  # noqa: BLE001
+                return f"{v}%"
+        if k in ("effective_leverage", "leverage_multiplier"):
+            txt = str(v)
+            return txt if txt.endswith("x") else f"{txt}x"
+        if k == "mode":
+            if str(v).strip() == "[SHADOW]":
+                return "影子模拟 [SHADOW]"
+            if str(v).strip() == "[LIVE]":
+                return "实盘执行 [LIVE]"
+        return v
+
     for key in ordered_keys:
         if key in details and details[key] is not None and key not in seen:
             seen.add(key)
-            if key == "take_profits":
-                val: Any = _format_tp_targets(details[key])
-            elif key == "realized_pnl":
-                val = _format_pnl_value(details[key])
-            else:
-                val = details[key]
-            lines.append(f"- {key}: {val}")
+            label = _FIELD_LABEL_CN.get(key, key)
+            lines.append(f"• {label}：{_format_val(key, details[key])}")
     for key, val in details.items():
         if key not in seen and val is not None:
-            lines.append(f"- {key}: {val}")
+            label = _FIELD_LABEL_CN.get(key, key)
+            lines.append(f"• {label}：{_format_val(key, val)}")
     return "\n".join(lines)
 
 
@@ -468,7 +694,7 @@ def build_notification_reply_markup(
     event_type: str,
     details: Mapping[str, Any],
 ) -> Optional[Dict[str, Any]]:
-    """为执行事件构造上下文快捷操作内联键盘。"""
+    """为执行事件构造面向用户的快捷操作按钮。"""
     raw_intent_id = details.get("intent_id")
     intent_id = str(raw_intent_id).strip() if raw_intent_id else ""
     if event_type in ("signal_approved", "entry_placed", "entry_filled", "stop_loss_updated"):
@@ -477,7 +703,7 @@ def build_notification_reply_markup(
             rows.append(
                 [
                     {
-                        "text": "🔎 查看该意图",
+                        "text": "🔎 查看该笔订单",
                         "callback_data": _encode_intent_callback("iv", intent_id),
                     }
                 ]
@@ -485,8 +711,8 @@ def build_notification_reply_markup(
         rows.extend(
             [
                 [
-                    {"text": "📊 状态概览", "callback_data": "menu:status"},
-                    {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                    {"text": "📈 实时持仓", "callback_data": "menu:live_positions"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
                 ],
                 [
                     {"text": "⏸️ 暂停运行", "callback_data": "action:pause"},
@@ -503,7 +729,7 @@ def build_notification_reply_markup(
                     {"text": "⏸️ 暂停运行", "callback_data": "action:pause"},
                 ],
                 [
-                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
                     {"text": "📱 主菜单", "callback_data": "menu:home"},
                 ],
             ]
@@ -513,7 +739,7 @@ def build_notification_reply_markup(
             "inline_keyboard": [
                 [
                     {"text": "▶️ 恢复运行", "callback_data": "action:resume"},
-                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
                 ],
                 [{"text": "📱 主菜单", "callback_data": "menu:home"}],
             ]
@@ -527,17 +753,17 @@ def build_notification_reply_markup(
                 ]
             ]
         }
-    if event_type in ("regime_switched", "regime_refreshed", "soft_halt"):
+    if event_type in ("regime_switched", "regime_refreshed", "soft_halt", "v32_signal", "v32_signal_blocked"):
         return {
             "inline_keyboard": [
                 [
-                    {"text": "📊 状态概览", "callback_data": "menu:status"},
-                    {"text": "📱 主菜单", "callback_data": "menu:home"},
-                ]
+                    {"text": "🧭 路由与杠杆", "callback_data": "menu:regime"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
             ]
         }
     return None
-
 
 class TelegramNotifier:
     """异步 Telegram Bot 消息推送器（异常隔离，token 自动脱敏）。"""
@@ -1450,12 +1676,18 @@ class TelegramBotController:
                 f"\n🔹 {aid} {env_tag}{ex_txt} | {state_badge} | 在途意图: {active_cnt}{pos_suffix}"
             )
             for rec in recs[:5]:
-                tps = ", ".join(f"{tp.price}({tp.ratio})" for tp in rec.intent.take_profits) or "-"
+                tps = ", ".join(f"{tp.price}({int(Decimal(str(tp.ratio))*100)}%)" for tp in rec.intent.take_profits) or "-"
                 entry_px = rec.avg_entry_price or rec.intent.entry_price or "-"
+                sym_short = str(rec.intent.symbol).replace("/USDT:USDT", "")
+                rem_q = getattr(rec, "remaining_qty", None)
+                qty_txt = (
+                    f"{rem_q} (成交 {rec.filled_qty})"
+                    if rem_q is not None and str(getattr(rec, "closed_qty", "0") or "0") not in ("0", "0.0", "0.00")
+                    else f"{rec.filled_qty}/{rec.suggested_qty}"
+                )
                 lines.append(
-                    f"  • {rec.intent_id} | {rec.intent.symbol} {rec.intent.direction} "
-                    f"| status={rec.status} | qty={rec.filled_qty}/{rec.suggested_qty} "
-                    f"| entry={entry_px} | SL={rec.intent.stop_loss} | TP=[{tps}]"
+                    f"  • {sym_short} {_cn_direction(rec.intent.direction)} · {_cn_intent_status(rec.status)} ({rec.intent_id})\n"
+                    f"    仓位: {qty_txt}｜均价: {entry_px}｜止损: {rec.intent.stop_loss}｜止盈: {tps}"
                 )
         cb_refresh = f"menu:status:{account_filter}" if account_filter else "menu:status"
         rows: List[List[Dict[str, str]]] = []
@@ -1951,50 +2183,84 @@ class TelegramBotController:
                 if all_paused
                 else {"text": "⏸️ 全部暂停", "callback_data": "action:pause"}
             )
+            sup_m = self._resolve_supervisor(runner)
+            v32_banner = self._v32_compact_banner(sup_m) if sup_m is not None else None
             lines = [
                 "🎛️ exbot 多账号多策略主控菜单",
-                f"- 运行状态: {state_badge}",
-                f"- 在途/活跃意图: {stats['active_intents']}",
-                f"- 累计已实现盈亏: {_format_pnl_value(stats['total_realized_pnl'])}",
+                f"• 运行状态：{state_badge}",
+                f"• 在途/持仓意图：{stats['active_intents']} 笔｜累计盈亏：{_format_pnl_value(stats['total_realized_pnl'])}",
             ]
+            if v32_banner:
+                lines.append(v32_banner)
             if scanners:
                 on_cnt = sum(1 for sc, _ in scanners if bool(sc.status_summary().get("enabled")))
-                lines.append(f"- 自动策略: {on_cnt}/{len(scanners)} 开启")
+                lines.append(f"\n🤖 自动策略（{on_cnt}/{len(scanners)} 开启）：")
                 for scanner, _ in scanners[:6]:
                     s_info = scanner.status_summary()
                     s_badge = "🟢" if s_info.get("enabled") else "⏸️"
                     sid = str(getattr(getattr(scanner, "config", None), "strategy_id", "") or s_info.get("strategy_name"))
                     acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
                     acc_txt = f"[{acc_id}] " if acc_id else ""
+                    sym_short = str(s_info.get("symbol") or "").replace("/USDT:USDT", "")
                     lines.append(
-                        f"  • {s_badge} {acc_txt}{sid} ({s_info.get('symbol')} @ {s_info.get('exec_timeframe')}) | {s_info.get('last_status') or '-'}"
+                        f"  {s_badge} {acc_txt}{sid} ({sym_short} {s_info.get('exec_timeframe')}) · {_cn_scan_status(s_info.get('last_status'))}"
                     )
                 if len(scanners) > 6:
-                    lines.append(f"  ... 其余 {len(scanners) - 6} 条策略请点击「🤖 策略管理」查看")
-            lines.append("请选择下方操作按钮或直接发送 `/` 指令：")
+                    lines.append(f"  … 其余 {len(scanners) - 6} 条策略请点击「🤖 策略管理」")
+            lines.append("\n👇 点击下方按钮直接操作：")
             rows: List[List[Dict[str, str]]] = [
                 [
                     {"text": "📈 实时仓位/余额", "callback_data": "menu:live_positions"},
                     {"text": "📊 账号状态", "callback_data": "menu:status"},
                 ],
                 [
-                    {"text": "📦 在途意图", "callback_data": "menu:positions"},
+                    {"text": "📦 在途订单", "callback_data": "menu:positions"},
                     {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
                 ],
-                [
-                    {"text": "🔍 全部对账", "callback_data": "menu:reconcile"},
-                    {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
-                ],
             ]
-            if scanners:
+            if v32_banner:
                 rows.append(
                     [
+                        {"text": "🧭 路由与杠杆", "callback_data": "menu:regime"},
                         {"text": "🤖 策略管理", "callback_data": "menu:strategies"},
-                        {"text": "📡 信号状态", "callback_data": "menu:signal"},
                     ]
                 )
-            rows.append([toggle_btn, {"text": "❓ 指令帮助", "callback_data": "menu:help"}])
-            rows.append([{"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"}])
+                rows.append(
+                    [
+                        {"text": "📡 信号状态", "callback_data": "menu:signal"},
+                        {"text": "🔍 全部对账", "callback_data": "menu:reconcile"},
+                    ]
+                )
+                rows.append(
+                    [
+                        {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
+                        toggle_btn,
+                    ]
+                )
+            else:
+                rows.append(
+                    [
+                        {"text": "🔍 全部对账", "callback_data": "menu:reconcile"},
+                        {"text": "🗄️ 数据集状态", "callback_data": "menu:data_status"},
+                    ]
+                )
+                if scanners:
+                    rows.append(
+                        [
+                            {"text": "🤖 策略管理", "callback_data": "menu:strategies"},
+                            {"text": "📡 信号状态", "callback_data": "menu:signal"},
+                        ]
+                    )
+                rows.append([toggle_btn, {"text": "❓ 使用帮助", "callback_data": "menu:help"}])
+            if v32_banner:
+                rows.append(
+                    [
+                        {"text": "❓ 使用帮助", "callback_data": "menu:help"},
+                        {"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"},
+                    ]
+                )
+            else:
+                rows.append([{"text": "🛑 紧急全撤/强平", "callback_data": "menu:panic_confirm"}])
             return "\n".join(lines), {"inline_keyboard": rows}
 
         paused = self._runner_paused(runner)
@@ -2132,42 +2398,115 @@ class TelegramBotController:
             return out
         cfg = getattr(target, "config", None)
         if cfg is not None and hasattr(cfg, "shadow_mode"):
-            mode_badge = "[SHADOW]" if bool(cfg.shadow_mode) else "[LIVE]"
-            out.append(f"- 执行模式: {mode_badge}")
+            mode_badge = "影子模拟 [SHADOW]" if bool(cfg.shadow_mode) else "实盘执行 [LIVE]"
+            out.append(f"• 执行模式：{mode_badge}")
         rb = getattr(target, "regime_bridge", None)
         if rb is not None and hasattr(rb, "status_summary"):
             rs = rb.status_summary()
-            probs = rs.get("alpha_probs") or {}
-            prob_txt = ", ".join(f"{k}={float(v):.2f}" for k, v in sorted(probs.items())) or "-"
-            active_txt = ",".join(rs.get("active_strategies") or ()) or "NONE"
-            diag_txt = (
-                f" | min_diag_A={float(rs['min_diag_A']):.3f}"
-                if rs.get("min_diag_A") is not None
-                else ""
-            )
-            err_txt = f" | err={rs['last_error']}" if rs.get("last_error") else ""
-            out.append(
-                f"- HMM 路由: {rs.get('regime') or '-'} (override={rs.get('manual_override')}) "
-                f"| alpha_t=[{prob_txt}] | active=[{active_txt}]{diag_txt}{err_txt}"
-            )
+            reg_txt = _cn_regime(rs.get("regime"))
+            ov_txt = _cn_override(rs.get("manual_override"))
+            prob_txt = _cn_alpha_probs(rs.get("alpha_probs"))
+            active_txt = _cn_strategy_list(rs.get("active_strategies"))
+            err_txt = f" ⚠️异常: {rs['last_error']}" if rs.get("last_error") else ""
+            out.append(f"• HMM 路由：{reg_txt}｜控制：{ov_txt}{err_txt}")
+            out.append(f"  ├ 状态概率 (alpha_t)：{prob_txt}")
+            out.append(f"  └ 生效策略：{active_txt}")
         lc = getattr(target, "leverage_controller", None)
         if lc is not None and hasattr(lc, "to_state_dict"):
             ls = lc.to_state_dict()
             ld = ls.get("last_decision") or {}
             mult = ld.get("leverage_multiplier", "-")
+            mult_txt = f"{mult}x" if mult != "-" else "-"
             dd_pct = ld.get("drawdown_pct", "-")
+            dd_txt = f"{dd_pct}%" if dd_pct != "-" else "-"
             out.append(
-                f"- 动态杠杆: tier={ls.get('dd_tier')} | mult={mult} | DD={dd_pct}%"
+                f"• 动态杠杆：{_cn_dd_tier(ls.get('dd_tier'))}｜系数 {mult_txt}｜回撤 {dd_txt}"
             )
         vl = getattr(target, "virtual_ledger", None)
         if vl is not None and hasattr(vl, "summary"):
             vs = vl.summary()
             parts_v: List[str] = []
             for sid, info in sorted((vs.get("strategies") or {}).items()):
-                parts_v.append(f"{sid}:{info.get('lifecycle')}/{info.get('side')}({info.get('qty')})")
+                lc_cn = _cn_lifecycle(info.get("lifecycle"))
+                side_cn = _cn_direction(info.get("side"))
+                qty_txt = info.get("qty")
+                parts_v.append(f"{sid}: {lc_cn}({side_cn} {qty_txt})")
             if parts_v:
-                out.append("- 虚拟子账本: " + " | ".join(parts_v))
+                out.append("• 虚拟子账本：" + " ｜ ".join(parts_v))
         return out
+
+    @classmethod
+    def _v32_compact_banner(cls, target: Any) -> Optional[str]:
+        """为主控菜单生成一行紧凑的 v3.2 路由摘要。"""
+        if not cls._has_v32_components(target):
+            return None
+        rb = getattr(target, "regime_bridge", None)
+        lc = getattr(target, "leverage_controller", None)
+        parts: List[str] = []
+        if rb is not None and hasattr(rb, "status_summary"):
+            rs = rb.status_summary()
+            reg_short = "常规行情" if str(rs.get("regime") or "").upper() == "NORMAL" else (
+                "熊市急跌" if str(rs.get("regime") or "").upper() == "BEAR_CRASH" else str(rs.get("regime") or "初始化中")
+            )
+            act = "+".join(rs.get("active_strategies") or ()) or "待机"
+            ov = str(rs.get("manual_override") or "AUTO").upper()
+            ov_tag = " [只减不增]" if ov == "FORCE_DRAINING" else (" [已关闭]" if ov == "FORCE_OFF" else "")
+            parts.append(f"{reg_short}{ov_tag} · 生效: {act}")
+        if lc is not None and hasattr(lc, "to_state_dict"):
+            ls = lc.to_state_dict()
+            ld = ls.get("last_decision") or {}
+            mult = ld.get("leverage_multiplier")
+            if mult is not None:
+                parts.append(f"杠杆 {mult}x")
+        return "🧭 动态路由：" + " ｜ ".join(parts) if parts else None
+
+    def _build_regime_view(self, runner: Any) -> Tuple[str, Dict[str, Any]]:
+        """构建面向中文用户的 v3.2 动态路由与杠杆控制面板。"""
+        is_multi = self._is_multi_account(runner)
+        target = self._resolve_supervisor(runner) if is_multi else runner
+        if target is None:
+            target = runner
+        v32_lines = self._v32_status_lines(target)
+        if not v32_lines:
+            return (
+                "ℹ️ 当前未启用 v3.2 动态路由，不影响当前单策略正常运行。",
+                {
+                    "inline_keyboard": [
+                        [
+                            {"text": "📊 账号状态", "callback_data": "menu:status"},
+                            {"text": "📱 主菜单", "callback_data": "menu:home"},
+                        ]
+                    ]
+                },
+            )
+        rb = getattr(target, "regime_bridge", None)
+        ov_val = "AUTO"
+        if rb is not None and hasattr(rb, "status_summary"):
+            ov_val = str(rb.status_summary().get("manual_override") or "AUTO").upper()
+        toggle_route_btn = (
+            {"text": "▶️ 恢复自动路由", "callback_data": "action:auto_route"}
+            if ov_val != "AUTO"
+            else {"text": "🛑 停止开新仓 (平滑退出)", "callback_data": "action:drain"}
+        )
+        text = (
+            "🧭 动态路由与杠杆控制面板\n\n"
+            + "\n".join(v32_lines)
+            + "\n\n💡 说明：「停止开新仓」严守不强平原则，已有持仓保留原止盈止损平滑离场。"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 刷新路由", "callback_data": "menu:regime"},
+                    toggle_route_btn,
+                ],
+                [
+                    {"text": "📈 实时仓位", "callback_data": "menu:live_positions"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
+        return text, markup
 
     @classmethod
     def _format_status(cls, runner: Any) -> str:
@@ -2913,7 +3252,7 @@ class TelegramBotController:
             rows.append(
                 [
                     {
-                        "text": f"🔎 详情/平仓 {sym.split('/')[0]} ({rec.intent_id[:12]})",
+                        "text": f"🔎 详情/平仓 {sym.split('/')[0]} ({rec.intent_id})",
                         "callback_data": self._encode_intent_cb("iv", rec.intent_id),
                     }
                 ]
@@ -3301,25 +3640,24 @@ class TelegramBotController:
     @staticmethod
     def _build_help_view() -> Tuple[str, Dict[str, Any]]:
         text = (
-            "🤖 exbot 控制指令与菜单说明:\n"
-            "/menu - 打开交互式主控菜单\n"
-            "/livepos - 查看实时持仓、浮动损益与目标损益\n"
-            "/status [account_id] - 查看运行状态与止盈止损点位（多账号按账号分组）\n"
-            "/positions [account_id] - 查看与管理在途/持仓意图\n"
-            "/intents [account_id] - 查看在途意图列表（同 /positions）\n"
-            "/pnl - 查看已实现与浮动盈亏及风控配额\n"
-            "/reconcile - 立即执行一次对账巡检\n"
-            "/pause [account_id] - 手动暂停监控与新单\n"
-            "/resume [account_id] - 手动恢复运行\n"
-            "/strategies - 查看与独立开关多策略扫盘\n"
-            "/autoscan [strategy_id] [on|off] - 开关或查看自动策略扫盘\n"
-            "/signal [strategy_id] - 查看当前信号状态与目标触发条件\n"
-            "/datastatus - 查看 SOXL/QQQ 数据归档状态\n"
-            "/collect - 立即手动执行一次数据归集\n"
-            "/cancel <intent_id> - 撤销指定意图挂单\n"
-            "/exit <intent_id> - 限价平仓指定活跃意图\n"
-            "/panic [account_id|all] - 暂停并全撤/强平在途意图（需二次确认）\n"
-            "/help - 显示帮助"
+            "🤖 exbot 控制指令与菜单说明（日常直接点底部按钮即可）\n\n"
+            "【常用查看】\n"
+            "• /menu — 打开主控菜单\n"
+            "• /livepos — 查看实时持仓、浮盈亏与余额\n"
+            "• /status [账号] — 查看各账号状态与止盈止损\n"
+            "• /pnl — 查看累计盈亏与风控配额\n"
+            "• /positions [账号] — 查看与管理在途订单\n\n"
+            "【动态路由与策略控制】\n"
+            "• /regime — 查看 HMM 行情状态、动态杠杆与子账本\n"
+            "• /drain — 平滑停止开新仓（保留原止盈止损离场）\n"
+            "• /auto_route — 恢复 HMM 自动切换路由\n"
+            "• /strategies — 查看并独立开关各策略\n"
+            "• /signal [策略] — 查看最新信号进度与触发条件\n\n"
+            "【运维与应急】\n"
+            "• /reconcile — 立即执行持仓与挂单对账\n"
+            "• /pause [账号] / /resume [账号] — 暂停或恢复运行\n"
+            "• /panic [账号|all] — 紧急全撤/强平（需二次确认）\n"
+            "• /datastatus / /collect — 查看或触发数据归集"
         )
         markup = {
             "inline_keyboard": [
@@ -3810,15 +4148,7 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/regime":
-            target = self._resolve_supervisor(runner) if is_multi else runner
-            if target is None:
-                target = runner
-            v32_lines = self._v32_status_lines(target)
-            if not v32_lines:
-                reply = "ℹ️ 当前未启用 v3.2 动态路由，不影响当前单策略正常运行。"
-            else:
-                reply = "🧭 v3.2 状态路由与小资金风控摘要:\n" + "\n".join(v32_lines)
-            markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
+            reply, markup = self._build_regime_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/drain":
@@ -3918,6 +4248,8 @@ class TelegramBotController:
             "action:panic_exec",
             "action:pause",
             "action:resume",
+            "action:drain",
+            "action:auto_route",
             "menu:panic_confirm",
         ) or data.startswith((
             "action:panic_exec:",
@@ -3963,6 +4295,45 @@ class TelegramBotController:
             if data == "menu:home":
                 reply, markup = self.build_main_menu(runner)
                 cb_notice = "主菜单"
+            elif data == "menu:regime":
+                reply, markup = self._build_regime_view(runner)
+                cb_notice = "路由状态已刷新"
+            elif data == "action:drain":
+                target = self._resolve_supervisor(runner) if is_multi else runner
+                if target is not None and callable(getattr(target, "force_draining_all", None)):
+                    res_d = target.force_draining_all(reason="telegram")
+                    cb_notice = "🛑 已切换为只减不增" if int(res_d.get("bridges_updated") or 0) > 0 else "未启用动态路由"
+                else:
+                    rb = getattr(runner, "regime_bridge", None)
+                    vl = getattr(runner, "virtual_ledger", None)
+                    if rb is not None:
+                        from .regime_bridge import ManualRoutingOverride
+
+                        rb.set_manual_override(ManualRoutingOverride.FORCE_DRAINING, reason="telegram")
+                        if vl is not None:
+                            rb.sync_lifecycles_to_ledger(vl)
+                        cb_notice = "🛑 已切换为只减不增"
+                    else:
+                        cb_notice = "未启用动态路由"
+                reply, markup = self._build_regime_view(runner)
+            elif data == "action:auto_route":
+                target = self._resolve_supervisor(runner) if is_multi else runner
+                if target is not None and callable(getattr(target, "restore_auto_routing", None)):
+                    res_a = target.restore_auto_routing(reason="telegram")
+                    cb_notice = "▶️ 已恢复自动路由" if int(res_a.get("bridges_updated") or 0) > 0 else "未启用动态路由"
+                else:
+                    rb = getattr(runner, "regime_bridge", None)
+                    vl = getattr(runner, "virtual_ledger", None)
+                    if rb is not None:
+                        from .regime_bridge import ManualRoutingOverride
+
+                        rb.set_manual_override(ManualRoutingOverride.AUTO, reason="telegram")
+                        if vl is not None:
+                            rb.sync_lifecycles_to_ledger(vl)
+                        cb_notice = "▶️ 已恢复自动路由"
+                    else:
+                        cb_notice = "未启用动态路由"
+                reply, markup = self._build_regime_view(runner)
             elif data == "menu:status":
                 if is_multi:
                     reply, markup = await self._build_multi_status_view_async(runner)

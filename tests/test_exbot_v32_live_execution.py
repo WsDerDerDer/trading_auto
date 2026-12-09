@@ -1258,7 +1258,7 @@ async def test_v321_telegram_notifications_regime_switch_soft_halt_drift_and_fai
     assert sw_evs[0][2]["draining_strategies"] == "DMRR"
     assert sw_evs[0][2]["P_BEAR_CRASH"] == "0.8500"
     formatted_sw = format_notification_message(*sw_evs[0])
-    assert "🧭 [regime_switched]" in formatted_sw
+    assert "🧭 行情状态切换" in formatted_sw
 
     # --- B. SOFT_HALT alert when drawdown >= 35% ---
     captured.clear()
@@ -1304,7 +1304,7 @@ async def test_v321_telegram_notifications_regime_switch_soft_halt_drift_and_fai
     sh_evs = [e for e in captured if e[0] == "soft_halt"]
     assert len(sh_evs) == 1
     assert "SOFT_HALT" in sh_evs[0][1]
-    assert "🛑 [soft_halt]" in format_notification_message(*sh_evs[0])
+    assert "🛑 触发回撤软熔断" in format_notification_message(*sh_evs[0])
 
     # --- C. virtual_ledger_drift alert ---
     captured.clear()
@@ -1965,3 +1965,133 @@ def test_store_migrates_legacy_intents_table_without_closed_qty(tmp_path: Path) 
     assert loaded is not None
     assert loaded.closed_qty == "0"
     assert loaded.remaining_qty == Decimal("1.45")
+
+
+@pytest.mark.asyncio
+async def test_telegram_v32_interactive_regime_panel_and_callbacks(tmp_path: Path) -> None:
+    """验证中文主菜单紧凑路由条、menu:regime 面板及 action:drain/auto_route 按钮与鉴权。"""
+    stub = _StubRouter(RegimeState.NORMAL)
+    bridge = LiveRegimeRouterBridge(router=stub, snapshot_path=tmp_path / "rb_ui.json")
+    now_ms = int(datetime(2026, 6, 2, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    bridge.refresh_if_due(now_ms)
+
+    ledger = PersistentVirtualLedger(state_path=tmp_path / "vl_ui.json")
+    ledger.record_fill("RBOT", signed_qty=Decimal("8"), price=Decimal("40"), hard_sl=Decimal("37"))
+
+    lev_ctrl = DynamicLeverageController(_sample_daily_bars(), initial_peak_equity=1000.0)
+    lev_ctrl.evaluate(now_ms, total_equity=840.0)  # CAUTION 16% DD
+
+    runner = ExecutionRunner(
+        policy=_make_policy(allow_live=False),
+        store=IntentStore(":memory:"),
+        backend=DryRunBackend(),
+        config=RunnerConfig(confirm_live=False, shadow_mode=True),
+        account_id="bn_sub_trackc",
+        regime_bridge=bridge,
+        virtual_ledger=ledger,
+        leverage_controller=lev_ctrl,
+    )
+    ctx = AccountContext(
+        account_id="bn_sub_trackc",
+        exchange="binance",
+        environment="sandbox",
+        runner=runner,
+    )
+    sup = MultiAccountSupervisor(
+        contexts={"bn_sub_trackc": ctx},
+        regime_bridge=bridge,
+        virtual_ledger=ledger,
+        leverage_controller=lev_ctrl,
+    )
+
+    tg_cfg = TelegramConfig(
+        bot_token="12345:test_token",
+        chat_id="1001",
+        allowed_chat_ids=("1001",),
+        allowed_user_ids={9001},
+    )
+    notifier = _FakeNotifier()
+    ctrl = TelegramBotController(tg_cfg, notifier=notifier)
+
+    # 1. Multi-account main menu includes compact v3.2 banner & menu:regime button
+    menu_text, menu_markup = ctrl.build_main_menu(sup)
+    assert "动态路由" in menu_text
+    assert "杠杆" in menu_text
+    cb_datas = [
+        btn.get("callback_data")
+        for row in menu_markup.get("inline_keyboard", [])
+        for btn in row
+    ]
+    assert "menu:regime" in cb_datas
+
+    # Capture edited messages / sent messages via mock notifier methods
+    edited: List[tuple[str, Optional[Dict[str, Any]]]] = []
+    async def _fake_edit(chat_id: str, message_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> bool:
+        edited.append((text, reply_markup))
+        return True
+    async def _fake_answer(callback_query_id: str, text: str = "", show_alert: bool = False) -> bool:
+        return True
+    notifier.edit_message_text = _fake_edit  # type: ignore[attr-defined]
+    notifier.answer_callback_query = _fake_answer  # type: ignore[attr-defined]
+
+    # 2. menu:regime callback renders interactive Chinese panel with action:drain
+    await ctrl.handle_callback(sup, "1001", 42, "menu:regime", callback_query_id="cb1", user_id=9001)
+    assert len(edited) == 1
+    reg_text, reg_markup = edited[-1]
+    assert "动态路由与杠杆控制" in reg_text
+    assert "虚拟子账本" in reg_text
+    reg_cbs = [
+        btn.get("callback_data")
+        for row in (reg_markup or {}).get("inline_keyboard", [])
+        for btn in row
+    ]
+    assert "action:drain" in reg_cbs
+
+    # 3. Unauthorized user blocked on action:drain
+    await ctrl.handle_callback(sup, "1001", 42, "action:drain", callback_query_id="cb2", user_id=9999)
+    assert bridge.manual_override == ManualRoutingOverride.AUTO
+
+    # 4. Authorized action:drain switches to FORCE_DRAINING and offers action:auto_route
+    await ctrl.handle_callback(sup, "1001", 42, "action:drain", callback_query_id="cb3", user_id=9001)
+    assert bridge.manual_override == ManualRoutingOverride.FORCE_DRAINING
+    drain_text, drain_markup = edited[-1]
+    assert "平滑退出" in drain_text
+    drain_cbs = [
+        btn.get("callback_data")
+        for row in (drain_markup or {}).get("inline_keyboard", [])
+        for btn in row
+    ]
+    assert "action:auto_route" in drain_cbs
+
+    # 5. Authorized action:auto_route restores AUTO
+    await ctrl.handle_callback(sup, "1001", 42, "action:auto_route", callback_query_id="cb4", user_id=9001)
+    assert bridge.manual_override == ManualRoutingOverride.AUTO
+    auto_text, _ = edited[-1]
+    assert "自动切换" in auto_text
+
+    # 6. Legacy single-strategy supervisor (no v3.2) omits v3.2 banner & menu:regime
+    legacy_runner = ExecutionRunner(
+        policy=_make_policy(allow_live=False),
+        store=IntentStore(":memory:"),
+        backend=DryRunBackend(),
+        config=RunnerConfig(confirm_live=False),
+        account_id="bn_main_rbot",
+    )
+    legacy_sup = MultiAccountSupervisor(
+        contexts={
+            "bn_main_rbot": AccountContext(
+                account_id="bn_main_rbot",
+                exchange="binance",
+                environment="sandbox",
+                runner=legacy_runner,
+            )
+        }
+    )
+    leg_text, leg_markup = ctrl.build_main_menu(legacy_sup)
+    assert "动态路由" not in leg_text
+    leg_cbs = [
+        btn.get("callback_data")
+        for row in leg_markup.get("inline_keyboard", [])
+        for btn in row
+    ]
+    assert "menu:regime" not in leg_cbs
