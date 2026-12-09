@@ -61,17 +61,17 @@ def test_frozen_prior_defaults_and_survival_cap() -> None:
     assert cfg.target_annual_vol == 0.90
     assert cfg.vol_mult_min == 0.50
     assert cfg.vol_mult_max == 1.00
-    assert cfg.dd_caution_enter_pct == 15.0
-    assert cfg.dd_caution_exit_pct == 12.0
+    assert cfg.dd_caution_enter_pct == 28.0
+    assert cfg.dd_caution_exit_pct == 22.0
     assert cfg.dd_caution_mult == 0.75
-    assert cfg.dd_defensive_enter_pct == 25.0
-    assert cfg.dd_defensive_exit_pct == 22.0
+    assert cfg.dd_defensive_enter_pct == 35.0
+    assert cfg.dd_defensive_exit_pct == 29.0
     assert cfg.dd_defensive_mult == 0.50
-    assert cfg.dd_soft_halt_enter_pct == 35.0
-    assert cfg.dd_soft_halt_exit_pct == 30.0
+    assert cfg.dd_soft_halt_enter_pct == 42.0
+    assert cfg.dd_soft_halt_exit_pct == 36.0
     assert cfg.dd_soft_halt_mult == 0.25
-    assert cfg.max_strategy_leverage == 2.00
-    assert cfg.max_gross_leverage == 2.20
+    assert cfg.max_strategy_leverage == 3.00
+    assert cfg.max_gross_leverage == 3.00
     assert cfg.min_effective_leverage == 0.0
     assert cfg.single_day_shock_pct == 0.25
     assert cfg.mmr == 0.025
@@ -142,34 +142,34 @@ def test_drawdown_hysteresis_tiers_and_recovery() -> None:
     assert d0.dd_tier == DrawdownBrakeTier.NORMAL
     assert d0.dd_multiplier == 1.0
 
-    # Enter CAUTION at 15% DD (850)
-    d1 = ctrl.evaluate(ts, total_equity=850.0)
+    # Enter CAUTION at 28% DD (720)
+    d1 = ctrl.evaluate(ts, total_equity=720.0)
     assert d1.dd_tier == DrawdownBrakeTier.CAUTION
     assert d1.dd_multiplier == 0.75
 
-    # Hysteresis: 13% DD (870) stays CAUTION (must recover <= 12%)
-    d2 = ctrl.evaluate(ts, total_equity=870.0)
+    # Hysteresis: 24% DD (760) stays CAUTION (must recover <= 22%)
+    d2 = ctrl.evaluate(ts, total_equity=760.0)
     assert d2.dd_tier == DrawdownBrakeTier.CAUTION
 
-    # Recover to NORMAL at 12% DD (880)
-    d3 = ctrl.evaluate(ts, total_equity=880.0)
+    # Recover to NORMAL at 22% DD (780)
+    d3 = ctrl.evaluate(ts, total_equity=780.0)
     assert d3.dd_tier == DrawdownBrakeTier.NORMAL
 
-    # Jump to DEFENSIVE at 25% DD (750)
-    d4 = ctrl.evaluate(ts, total_equity=750.0)
+    # Jump to DEFENSIVE at 35% DD (650)
+    d4 = ctrl.evaluate(ts, total_equity=650.0)
     assert d4.dd_tier == DrawdownBrakeTier.DEFENSIVE
     assert d4.dd_multiplier == 0.50
 
-    # Stay DEFENSIVE at 23% DD (770)
-    d5 = ctrl.evaluate(ts, total_equity=770.0)
+    # Stay DEFENSIVE at 30% DD (700) (must recover <= 29%)
+    d5 = ctrl.evaluate(ts, total_equity=700.0)
     assert d5.dd_tier == DrawdownBrakeTier.DEFENSIVE
 
-    # Jump to SOFT_HALT tier at 35% DD (650) -> OPT_Base 0.25x non-zero recovery floor
-    d6 = ctrl.evaluate(ts, total_equity=650.0)
+    # Jump to SOFT_HALT tier at 42% DD (580) -> OPT_Base 0.25x non-zero recovery floor
+    d6 = ctrl.evaluate(ts, total_equity=580.0)
     assert d6.dd_tier == DrawdownBrakeTier.SOFT_HALT
     assert d6.soft_halt is False
     assert d6.dd_multiplier == 0.25
-    assert d6.leverage_multiplier == pytest.approx(0.25)
+    assert math.isclose(d6.leverage_multiplier, 0.25, rel_tol=1e-6)
 
     # Backward compatibility: explicit dd_soft_halt_mult=0.0 still engages hard soft_halt
     ctrl_zero = DynamicLeverageController(
@@ -177,19 +177,19 @@ def test_drawdown_hysteresis_tiers_and_recovery() -> None:
         config=DynamicLeverageConfig(dd_soft_halt_mult=0.0),
         initial_peak_equity=1000.0,
     )
-    dz = ctrl_zero.evaluate(ts, total_equity=650.0)
+    dz = ctrl_zero.evaluate(ts, total_equity=580.0)
     assert dz.dd_tier == DrawdownBrakeTier.SOFT_HALT
     assert dz.soft_halt is True
     assert dz.leverage_multiplier == 0.0
 
-    # Stay SOFT_HALT at 31% DD (690) with 0.25x recovery floor (non-deadlock)
-    d7 = ctrl.evaluate(ts, total_equity=690.0)
+    # Stay SOFT_HALT at 38% DD (620) with 0.25x recovery floor (non-deadlock)
+    d7 = ctrl.evaluate(ts, total_equity=620.0)
     assert d7.dd_tier == DrawdownBrakeTier.SOFT_HALT
     assert d7.soft_halt is False
     assert d7.dd_multiplier == 0.25
 
-    # Exit SOFT_HALT at 30% DD (700) -> DEFENSIVE
-    d8 = ctrl.evaluate(ts, total_equity=700.0)
+    # Exit SOFT_HALT at 36% DD (640) -> DEFENSIVE
+    d8 = ctrl.evaluate(ts, total_equity=640.0)
     assert d8.dd_tier == DrawdownBrakeTier.DEFENSIVE
     assert d8.soft_halt is False
 
@@ -253,7 +253,7 @@ def test_cap_entry_sizing_caps_and_small_cap_tp_collapse() -> None:
 def test_state_dict_persistence_round_trip() -> None:
     bars = _make_daily_bars(30, daily_step=0.005)
     c1 = DynamicLeverageController(bars, initial_peak_equity=2000.0)
-    c1.evaluate(_ts_utc(2025, 2, 5), total_equity=1500.0)  # 25% DD -> DEFENSIVE
+    c1.evaluate(_ts_utc(2025, 2, 5), total_equity=1300.0)  # 35% DD -> DEFENSIVE
     state = c1.to_state_dict()
 
     c2 = DynamicLeverageController(bars)

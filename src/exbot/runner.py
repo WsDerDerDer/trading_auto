@@ -541,6 +541,9 @@ class AdapterBackend:
     async def fetch_ticker(self, symbol: str) -> Ticker:
         return await self._adapter.fetch_ticker(symbol)
 
+    async def fetch_margin_info(self, symbol: str) -> Any:
+        return await self._adapter.fetch_margin_info(symbol)
+
     async def fetch_ohlcv(
         self,
         symbol: str,
@@ -657,6 +660,102 @@ class ExecutionRunner:
         if pos.intent_id in (None, rec.intent_id) and pos.is_open:
             self.virtual_ledger.close_position(sid, ts_ms=ts_ms, persist=True)
 
+    async def _dispatch_audit_eval_result(self, result: Optional[Any]) -> None:
+        if result is None or self.notifier is None:
+            return
+        emitted = getattr(result, "emitted_events", None) or ()
+        for ev in emitted:
+            try:
+                ev_type = f"self_audit_{ev.level.value.lower()}"
+                await self._notify(ev_type, ev.format_telegram(), ev.to_dict())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("self_audit telegram notify isolated: %s", exc)
+
+    async def _notify_audit_trade_closed(
+        self,
+        rec: IntentRecord,
+        *,
+        realized_pnl: Decimal,
+        ts_ms: int,
+    ) -> None:
+        """Blocker-3: Idempotent closed-trade feed to SelfAuditMonitor across all 8 close paths."""
+        if self.audit_monitor is None:
+            return
+        if rec.intent_id in self._audited_closed_intents:
+            return
+        self._audited_closed_intents.add(rec.intent_id)
+        if len(self._audited_closed_intents) > 2000:
+            self._audited_closed_intents.clear()
+            self._audited_closed_intents.add(rec.intent_id)
+        try:
+            from .audit_monitor import normalize_audit_strategy_id, safe_audit_invoke
+
+            raw_sid = getattr(rec.intent, "strategy_id", None) or getattr(rec, "strategy_id", None) or "PORTFOLIO"
+            sid = normalize_audit_strategy_id(str(raw_sid))
+            eq_val: Optional[float] = None
+            if self.virtual_ledger is not None:
+                try:
+                    vl_eq = float(self.virtual_ledger.total_equity)
+                    if vl_eq > 0.0:
+                        eq_val = vl_eq
+                except Exception:  # noqa: BLE001
+                    eq_val = None
+            res = await safe_audit_invoke(
+                self.audit_monitor,
+                "record_closed_trade",
+                ts_ms=int(ts_ms),
+                strategy_id=sid,
+                realized_pnl=float(realized_pnl),
+                account_equity=eq_val,
+                intent_id=rec.intent_id,
+            )
+            await self._dispatch_audit_eval_result(res)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit trade_closed hook isolated: %s", exc)
+
+    async def _notify_audit_entry_outcome(
+        self,
+        rec: IntentRecord,
+        *,
+        ts_ms: int,
+        chase_filled: bool,
+    ) -> None:
+        """Blocker-2: Idempotent entry fill / unfilled chase outcome feed to SelfAuditMonitor."""
+        if self.audit_monitor is None:
+            return
+        if rec.intent_id in self._audited_entry_intents:
+            return
+        self._audited_entry_intents.add(rec.intent_id)
+        if len(self._audited_entry_intents) > 2000:
+            self._audited_entry_intents.clear()
+            self._audited_entry_intents.add(rec.intent_id)
+        try:
+            from .audit_monitor import normalize_audit_strategy_id, safe_audit_invoke
+
+            raw_sid = getattr(rec.intent, "strategy_id", None) or getattr(rec, "strategy_id", None) or "PORTFOLIO"
+            sid = normalize_audit_strategy_id(str(raw_sid))
+            side_str = "buy" if rec.intent.direction == TradeDirection.LONG else "sell"
+            if chase_filled:
+                ref_px = float(rec.intent.entry_price) if rec.intent.entry_price is not None else 0.0
+                fill_px = float(Decimal(rec.avg_entry_price)) if rec.avg_entry_price else 0.0
+            else:
+                ref_px = 0.0
+                fill_px = 0.0
+            res = await safe_audit_invoke(
+                self.audit_monitor,
+                "record_execution_fill",
+                ts_ms=int(ts_ms),
+                strategy_id=sid,
+                ref_price=ref_px,
+                fill_price=fill_px,
+                side=side_str,
+                chase_filled=bool(chase_filled),
+                intent_id=rec.intent_id,
+            )
+            await self._dispatch_audit_eval_result(res)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit entry_outcome hook isolated: %s", exc)
+
     def __init__(
         self,
         *,
@@ -677,6 +776,7 @@ class ExecutionRunner:
         regime_bridge: Optional[Any] = None,
         virtual_ledger: Optional[Any] = None,
         leverage_controller: Optional[Any] = None,
+        audit_monitor: Optional[Any] = None,
     ) -> None:
         self.policy = policy
         self.store = store or IntentStore(":memory:")
@@ -696,6 +796,10 @@ class ExecutionRunner:
         self.regime_bridge: Optional[Any] = regime_bridge
         self.virtual_ledger: Optional[Any] = virtual_ledger
         self.leverage_controller: Optional[Any] = leverage_controller
+        self.audit_monitor: Optional[Any] = audit_monitor
+        self._audited_closed_intents: Set[str] = set()
+        self._audited_entry_intents: Set[str] = set()
+        self._atr_fn_accepts_strategy_id_cache: Dict[int, bool] = {}
         self._public_ws_pool: Optional[PublicMarketWsPool] = public_ws_pool
         self._private_ws_bridge: Optional[PrivateAccountWsBridge] = private_ws_bridge
         self._inflight_intents: Set[str] = set()
@@ -1522,6 +1626,8 @@ class ExecutionRunner:
                     rec.activated_ts_ms = now_ms
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
+                if rec.status == IntentStatus.ACTIVE:
+                    await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
             # 仅在已有实际成交持仓 (filled_qty > 0) 时挂载 reduce_only 止损/止盈单，
             # 避免 0 持仓下发 reduceOnly=True 被 Binance -2022 拒绝。
@@ -1623,18 +1729,18 @@ class ExecutionRunner:
                             client_id=make_client_id("exem", intent.symbol, 0, extra=intent.intent_id[:8]),
                         )
                         close_res = await self._resolve_exit_fill(close_res, intent.symbol)
-                        rec.realized_pnl = str(
-                            self._calc_realized_pnl(
-                                intent.direction,
-                                rec.avg_entry_price,
-                                [close_res],
-                                precision.contract_size or ONE,
-                            )
+                        em_realized = self._calc_realized_pnl(
+                            intent.direction,
+                            rec.avg_entry_price,
+                            [close_res],
+                            precision.contract_size or ONE,
                         )
+                        rec.realized_pnl = str(em_realized)
                         self._set_status(rec, IntentStatus.CLOSED)
                         rec.closed_qty = str(filled_qty)
                         rec.updated_ts_ms = now_ms
                         self.store.upsert_intent(rec)
+                        await self._notify_audit_trade_closed(rec, realized_pnl=em_realized, ts_ms=now_ms)
                         self.store.record_event(
                             intent.intent_id,
                             "emergency_close_executed",
@@ -1853,15 +1959,15 @@ class ExecutionRunner:
             )
             return None
 
-        rec.realized_pnl = str(
-            self._calc_realized_pnl(
-                rec.intent.direction,
-                rec.avg_entry_price,
-                [*(prior_exit_orders or ()), close_res],
-                contract_size,
-            )
+        em_unprot_realized = self._calc_realized_pnl(
+            rec.intent.direction,
+            rec.avg_entry_price,
+            [*(prior_exit_orders or ()), close_res],
+            contract_size,
         )
+        rec.realized_pnl = str(em_unprot_realized)
         self._set_status(rec, IntentStatus.CLOSED)
+        await self._notify_audit_trade_closed(rec, realized_pnl=em_unprot_realized, ts_ms=now_ms)
         prev_closed = Decimal(getattr(rec, "closed_qty", "0") or "0")
         total_closed = sum((o.filled for o in (prior_exit_orders or ())), ZERO) + close_res.filled
         rec.closed_qty = str(max(prev_closed, total_closed))
@@ -2322,6 +2428,7 @@ class ExecutionRunner:
                     ts_ms=now_ms,
                 )
                 self._cleanup_terminal_intent_state(intent_id)
+                await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=False)
                 return rec
 
         # 1. 拉取止盈单最新状态（P1-03: 用 tp_ord_by_id 字典映射替代 zip，防单笔查单失败错位）
@@ -2339,6 +2446,8 @@ class ExecutionRunner:
         # 1.5 成交驱动的止损/止盈挂载与扩容（仅在 filled_qty > 0 时下发 reduce_only）
         # 注意：若意图原本已是 ACTIVE 但 stop_order_id 为空（如提交中途崩溃），保留给 reconcile_all 报 missing_stop_loss_detected
         just_activated = prev_status == IntentStatus.ENTERING and rec.status == IntentStatus.ACTIVE
+        if just_activated:
+            await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
         effective_filled = total_filled if total_filled > ZERO else Decimal(rec.filled_qty)
 
         # 1.6 同步已部分成交的止盈量至 rec.closed_qty，避免 TP1 部分平仓后对账误报 position_qty_drift
@@ -2582,6 +2691,7 @@ class ExecutionRunner:
                 rec.realized_pnl = str(realized)
                 self._set_status(rec, IntentStatus.CLOSED)
                 rec.updated_ts_ms = now_ms
+                await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                 self.store.upsert_intent_with_event(
                     rec,
                     "stop_loss_filled",
@@ -2732,6 +2842,7 @@ class ExecutionRunner:
                             rec.realized_pnl = str(realized)
                             self._set_status(rec, IntentStatus.CLOSED)
                             rec.updated_ts_ms = now_ms
+                            await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                             self.store.upsert_intent_with_event(
                                 rec,
                                 "stop_loss_filled",
@@ -2898,6 +3009,7 @@ class ExecutionRunner:
                             )
                             rec.realized_pnl = str(realized)
                             self._set_status(rec, IntentStatus.CLOSED)
+                            await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                             self.store.upsert_intent_with_event(
                                 rec,
                                 "sl_failsafe_market_triggered",
@@ -3011,6 +3123,7 @@ class ExecutionRunner:
                 rec.realized_pnl = str(realized)
                 self._set_status(rec, IntentStatus.CLOSED)
                 rec.updated_ts_ms = now_ms
+                await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                 self.store.upsert_intent_with_event(
                     rec,
                     "force_exit_filled",
@@ -3096,6 +3209,7 @@ class ExecutionRunner:
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
                 self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
+                await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                 self._cleanup_terminal_intent_state(intent_id)
                 if prev_status == IntentStatus.CLOSING:
                     self.store.record_event(
@@ -4158,6 +4272,7 @@ class ExecutionRunner:
                         {"entry_order_ids": []},
                         ts_ms=now_ms,
                     )
+                    await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=False)
                     continue
 
             if chase_count >= self.config.chase_max_reprices:
@@ -4284,6 +4399,7 @@ class ExecutionRunner:
                     self._set_status(rec, IntentStatus.ACTIVE)
                     if rec.activated_ts_ms is None:
                         rec.activated_ts_ms = now_ms
+                    await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
                     sl_req = _build_sl_order(
                         rec.intent,
                         placed.filled,
@@ -4480,6 +4596,7 @@ class ExecutionRunner:
                     self._set_status(rec, IntentStatus.ACTIVE)
                     if rec.activated_ts_ms is None:
                         rec.activated_ts_ms = now_ms
+                    await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
                     rec.updated_ts_ms = now_ms
                     if rec.stop_order_id is None:
                         sl_req = _build_sl_order(
@@ -4664,6 +4781,7 @@ class ExecutionRunner:
                     self._set_status(rec, IntentStatus.ACTIVE)
                     if rec.activated_ts_ms is None:
                         rec.activated_ts_ms = now_ms
+                    await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
             if chased_any:
                 self._chase_counts[rec.intent_id] = chase_seq
@@ -5210,6 +5328,7 @@ class ExecutionRunner:
         rec.reject_reason = reason
         self.store.upsert_intent(rec)
         self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
+        await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
         self._cleanup_terminal_intent_state(intent_id)
         self.store.record_event(
             intent_id,
@@ -5346,6 +5465,31 @@ class ExecutionRunner:
         cache[symbol] = (px, err)
         return px, err
 
+    def _accepts_strategy_id_kwarg(self, fn: Callable[..., Any]) -> bool:
+        fn_key = id(fn)
+        cached = self._atr_fn_accepts_strategy_id_cache.get(fn_key)
+        if cached is not None:
+            return cached
+        accepts = False
+        try:
+            sig = inspect.signature(fn)
+            for param in sig.parameters.values():
+                if param.kind == inspect.Parameter.VAR_KEYWORD:
+                    accepts = True
+                    break
+                if param.name == "strategy_id" and param.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                ):
+                    accepts = True
+                    break
+        except (TypeError, ValueError):
+            accepts = False
+        if len(self._atr_fn_accepts_strategy_id_cache) > 256:
+            self._atr_fn_accepts_strategy_id_cache.clear()
+        self._atr_fn_accepts_strategy_id_cache[fn_key] = accepts
+        return accepts
+
     async def _resolve_symbol_atr(
         self,
         symbol: str,
@@ -5361,12 +5505,9 @@ class ExecutionRunner:
         err: Optional[str] = None
         if atr_fn is not None:
             try:
-                if strategy_id is not None:
-                    try:
-                        res = atr_fn(symbol, strategy_id=strategy_id)
-                        raw = await res if inspect.isawaitable(res) else res
-                    except TypeError:
-                        raw = await self._maybe_await(atr_fn, symbol)
+                if strategy_id is not None and self._accepts_strategy_id_kwarg(atr_fn):
+                    res = atr_fn(symbol, strategy_id=strategy_id)
+                    raw = await res if inspect.isawaitable(res) else res
                 else:
                     raw = await self._maybe_await(atr_fn, symbol)
                 if raw is not None:

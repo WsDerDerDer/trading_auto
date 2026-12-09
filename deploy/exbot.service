@@ -21,10 +21,13 @@ Environment=PYTHONUNBUFFERED=1
 Environment=EXBOT_HEALTH_HOST=127.0.0.1
 Environment=EXBOT_HEALTH_PORT=9108
 
-# Single-account live watch mode (default).
-# For multi-account mode, replace with:
-# ExecStart=/opt/trading_auto/.venv/bin/exbot multi-watch --accounts-config configs/accounts.yaml --live --confirm-live
-ExecStart=/opt/trading_auto/.venv/bin/exbot watch --live --confirm-live --state-db /opt/trading_auto/data/exbot_state.sqlite
+# Multi-account live watch mode (v3.3 with self-audit & dynamic leverage)
+# Default template example: exbot multi-watch --accounts-config configs/accounts.yaml --live --confirm-live
+ExecStart=/opt/trading_auto/.venv/bin/exbot multi-watch \
+  --accounts-config /opt/trading_auto/configs/local/accounts.yaml \
+  --strategies-config /opt/trading_auto/configs/local/strategies.yaml \
+  --live --confirm-live --ws-enabled --tg-enable \
+  --state-db /opt/trading_auto/data/exbot_state.sqlite
 
 # Graceful shutdown coordinated with exbot SIGTERM handler
 KillSignal=SIGTERM
@@ -44,7 +47,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/opt/trading_auto/data /opt/trading_auto/logs
+ReadWritePaths=/opt/trading_auto/data /opt/trading_auto/logs /opt/trading_auto/state
 
 # Logging & file descriptors
 StandardOutput=journal

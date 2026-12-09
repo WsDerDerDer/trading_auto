@@ -256,6 +256,7 @@ class HealthMetricsServer:
         self._started_at: float = self._clock()
         self._last_heartbeat_ts: Optional[float] = None
         self._accounts: Dict[str, Dict[str, Any]] = {}
+        self._audit_status: Dict[str, Dict[str, Any]] = {}
         self._state_lock = threading.Lock()
         self._server: Optional[asyncio.base_events.Server] = None
 
@@ -302,9 +303,38 @@ class HealthMetricsServer:
         with self._state_lock:
             self._accounts[account_id] = entry
 
+    def set_audit_status(
+        self,
+        account_id: str,
+        *,
+        draining_active: bool,
+        draining_reason: Optional[str] = None,
+        level: str = "OK",
+        cusum_sigma: Optional[float] = None,
+        dd_pct: Optional[float] = None,
+    ) -> None:
+        entry: Dict[str, Any] = {
+            "draining_active": bool(draining_active),
+            "draining_reason": draining_reason,
+            "level": str(level or ("L2_PROTECT" if draining_active else "OK")),
+        }
+        if cusum_sigma is not None:
+            entry["cusum_sigma"] = float(cusum_sigma)
+        if dd_pct is not None:
+            entry["dd_pct"] = float(dd_pct)
+        with self._state_lock:
+            self._audit_status[str(account_id)] = entry
+        self.registry.set_gauge(
+            "exbot_audit_draining",
+            1.0 if draining_active else 0.0,
+            {"account_id": str(account_id)},
+            help_text="Whether account is in L2 self-audit draining protection (1=yes, 0=no).",
+        )
+
     def remove_account(self, account_id: str) -> None:
         with self._state_lock:
             self._accounts.pop(account_id, None)
+            self._audit_status.pop(account_id, None)
 
     async def _run_sqlite_check(self) -> bool:
         if self._sqlite_check is not None:
@@ -326,6 +356,7 @@ class HealthMetricsServer:
             uptime_sec = round(max(0.0, now - self._started_at), 3)
             last_hb = self._last_heartbeat_ts
             accounts_snapshot = {k: dict(v) for k, v in self._accounts.items()}
+            audit_snapshot = {k: dict(v) for k, v in self._audit_status.items()}
 
         last_heartbeat_age_sec: Optional[float] = (
             round(max(0.0, now - last_hb), 3) if last_hb is not None else None
@@ -370,6 +401,7 @@ class HealthMetricsServer:
             "last_heartbeat_age_sec": last_heartbeat_age_sec,
             "sqlite_ok": sqlite_ok,
             "accounts": accounts_snapshot,
+            "self_audit": audit_snapshot,
         }
         if check_error is not None:
             payload["error"] = check_error

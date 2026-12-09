@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -159,6 +160,9 @@ class MultiAccountSupervisor:
         virtual_ledger: Optional[Any] = None,
         leverage_controller: Optional[Any] = None,
         notify_fn: Optional[Callable[..., Any]] = None,
+        audit_monitors: Optional[Mapping[str, Any]] = None,
+        audit_journal: Optional[Any] = None,
+        health_server: Optional[Any] = None,
     ) -> None:
         if not contexts:
             raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
@@ -182,6 +186,21 @@ class MultiAccountSupervisor:
         self.virtual_ledger: Optional[Any] = virtual_ledger
         self.leverage_controller: Optional[Any] = leverage_controller
         self.notify_fn: Optional[Callable[..., Any]] = notify_fn
+        self.audit_monitors: Dict[str, Any] = dict(audit_monitors or {})
+        self.audit_journal: Optional[Any] = audit_journal
+        self.health_server: Optional[Any] = health_server
+        self._last_audit_daily_date: Dict[str, str] = {}
+        self._last_margin_sample_ts_ms: Dict[str, int] = {}
+        self._margin_sample_interval_ms: int = 30_000
+
+        for acc_id, ctx in self._contexts.items():
+            if acc_id in self.audit_monitors and ctx.audit_monitor is None:
+                ctx.audit_monitor = self.audit_monitors[acc_id]
+            elif ctx.audit_monitor is not None and acc_id not in self.audit_monitors:
+                self.audit_monitors[acc_id] = ctx.audit_monitor
+            if self.audit_journal is None and ctx.audit_monitor is not None:
+                self.audit_journal = getattr(ctx.audit_monitor, "journal", None)
+
         self._scanners_by_account: Dict[str, List[StrategyScanner]] = {
             acc_id: [] for acc_id in self._contexts
         }
@@ -247,6 +266,9 @@ class MultiAccountSupervisor:
         for acc_id in self.list_account_ids():
             ctx = self._contexts[acc_id]
             snap = ctx.status_snapshot(ts)
+            mon = self.audit_monitors.get(acc_id)
+            if mon is not None and hasattr(mon, "status_snapshot"):
+                snap["self_audit"] = mon.status_snapshot()
             snap["strategies"] = [
                 {
                     "strategy_id": s.config.strategy_id,
@@ -366,19 +388,347 @@ class MultiAccountSupervisor:
     def pause(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
         return self.pause_account(account_id, reason=reason)
 
-    def resume_account(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
-        """仅恢复指定账号（支持 ``account_id="all"`` 恢复全部账号）。"""
+    def resume_account(
+        self,
+        account_id: str,
+        *,
+        reason: str = "manual",
+        clear_audit_draining: bool = False,
+    ) -> Dict[str, Any]:
+        """仅恢复指定账号（支持 ``account_id="all"``）。默认不静默解除 L2 自审保护。"""
         target_ids = (
             self.list_account_ids()
             if str(account_id).strip().lower() == "all"
             else [self.get_context(account_id).account_id]
         )
+        still_audit_draining: Dict[str, bool] = {}
+        audit_draining_reasons: Dict[str, Optional[str]] = {}
         for acc_id in target_ids:
-            self._contexts[acc_id].resume(reason=reason)
-        return {"action": "resume", "account_ids": target_ids, "paused": False, "reason": reason}
+            ctx = self._contexts[acc_id]
+            ctx.resume(reason=reason, clear_audit_draining=clear_audit_draining)
+            still_audit_draining[acc_id] = bool(ctx.audit_draining)
+            audit_draining_reasons[acc_id] = ctx.audit_draining_reason
+            self._sync_health_audit_state(ctx)
+        return {
+            "action": "resume",
+            "account_ids": target_ids,
+            "paused": False,
+            "reason": reason,
+            "still_audit_draining": still_audit_draining,
+            "audit_draining_reasons": audit_draining_reasons,
+        }
 
-    def resume(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
-        return self.resume_account(account_id, reason=reason)
+    def resume(
+        self,
+        account_id: str,
+        *,
+        reason: str = "manual",
+        clear_audit_draining: bool = False,
+    ) -> Dict[str, Any]:
+        return self.resume_account(
+            account_id, reason=reason, clear_audit_draining=clear_audit_draining
+        )
+
+    async def acknowledge_audit_protection(
+        self,
+        account_id: str,
+        *,
+        operator_note: str = "manual_ack",
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Blocker-5: 在 ``ctx.op_lock`` 内原子双向清零 monitor 与 ctx 的 L2 保护状态。"""
+        from .audit_monitor import safe_audit_invoke
+
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        target_ids = (
+            self.list_account_ids()
+            if str(account_id).strip().lower() == "all"
+            else [self.get_context(account_id).account_id]
+        )
+        results: Dict[str, Any] = {}
+        for acc_id in target_ids:
+            ctx = self._contexts[acc_id]
+            mon = self.audit_monitors.get(acc_id) or ctx.audit_monitor
+            async with ctx.op_lock:  # type: ignore[union-attr]
+                prev_reason = ctx.audit_draining_reason or (
+                    getattr(mon, "draining_reason", None) if mon is not None else None
+                )
+                ack_ev = None
+                if mon is not None:
+                    ack_ev = await safe_audit_invoke(
+                        mon,
+                        "acknowledge_and_reset_protection",
+                        ts_ms=ts,
+                        operator_note=operator_note,
+                    )
+                ctx.clear_audit_draining()
+                self._sync_health_audit_state(ctx)
+                if ack_ev is not None:
+                    await self._notify_audit_event(ctx, ack_ev)
+                results[acc_id] = {
+                    "prev_reason": prev_reason,
+                    "draining_active": False,
+                    "paused": bool(ctx.paused or ctx.runner.paused),
+                    "operator_note": operator_note,
+                }
+        return {
+            "action": "audit_ack",
+            "account_ids": target_ids,
+            "operator_note": operator_note,
+            "results": results,
+        }
+
+    def audit_status_snapshot(self, account_id: Optional[str] = None) -> Dict[str, Any]:
+        """返回单账号或全账号的自审快照及最近 3 条审计事件。"""
+        target_ids = (
+            self.list_account_ids()
+            if (not account_id or str(account_id).strip().lower() == "all")
+            else [self.get_context(account_id).account_id]
+        )
+        accounts_out: Dict[str, Any] = {}
+        for acc_id in target_ids:
+            ctx = self._contexts[acc_id]
+            mon = self.audit_monitors.get(acc_id) or ctx.audit_monitor
+            snap = mon.status_snapshot() if mon is not None else {
+                "account_id": acc_id,
+                "level": "L2_PROTECT" if ctx.audit_draining else "OK",
+                "draining_active": bool(ctx.audit_draining),
+                "draining_reason": ctx.audit_draining_reason,
+            }
+            recent_events: List[Dict[str, Any]] = []
+            if mon is not None and getattr(mon, "journal", None) is not None:
+                try:
+                    recent_events = mon.journal.query_recent(limit=3, account_id=acc_id)
+                except Exception:  # noqa: BLE001
+                    recent_events = []
+            lev_tier = None
+            lev_ctrl = getattr(ctx.runner, "leverage_controller", None)
+            if lev_ctrl is not None and hasattr(lev_ctrl, "to_state_dict"):
+                try:
+                    lev_tier = lev_ctrl.to_state_dict().get("dd_tier")
+                except Exception:  # noqa: BLE001
+                    lev_tier = None
+            snap["ctx_audit_draining"] = bool(ctx.audit_draining)
+            snap["ctx_paused"] = bool(ctx.paused or ctx.runner.paused)
+            snap["leverage_tier"] = lev_tier
+            snap["recent_events"] = recent_events
+            accounts_out[acc_id] = snap
+        return {"accounts": accounts_out}
+
+    def _sync_health_audit_state(self, ctx: AccountContext) -> None:
+        hs = self.health_server
+        if hs is None:
+            return
+        try:
+            if hasattr(hs, "set_audit_status"):
+                mon = self.audit_monitors.get(ctx.account_id) or ctx.audit_monitor
+                snap = mon.status_snapshot() if mon is not None else {}
+                hs.set_audit_status(
+                    ctx.account_id,
+                    draining_active=bool(ctx.audit_draining),
+                    draining_reason=ctx.audit_draining_reason,
+                    level=str(snap.get("level", "L2_PROTECT" if ctx.audit_draining else "OK")),
+                    cusum_sigma=snap.get("cusum_sigma"),
+                    dd_pct=snap.get("dd_pct"),
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _notify_audit_event(self, ctx: AccountContext, ev: Any) -> None:
+        ev_type = f"self_audit_{ev.level.value.lower()}"
+        title = ev.format_telegram()
+        details = ev.to_dict()
+        fn = self.notify_fn
+        if not callable(fn):
+            fn = getattr(ctx.runner, "_notify", None)
+        if not callable(fn):
+            notifier = getattr(ctx.runner, "notifier", None)
+            fn = getattr(notifier, "notify", None) if notifier is not None else None
+        if not callable(fn):
+            return
+        try:
+            res = fn(ev_type, title, details)
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                await res
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("self_audit telegram 通知异常已隔离: %s", exc)
+
+    async def _apply_audit_result(self, ctx: AccountContext, result: Optional[Any]) -> None:
+        if result is None:
+            return
+        for ev in getattr(result, "emitted_events", ()) or ():
+            await self._notify_audit_event(ctx, ev)
+        if getattr(result, "should_enter_draining", False) and not ctx.audit_draining:
+            ctx.enter_audit_draining(
+                reason=str(getattr(result, "draining_reason", None) or "audit_l2_protect")
+            )
+        self._sync_health_audit_state(ctx)
+
+    async def _sample_account_margin_audit(self, ctx: AccountContext, mon: Any, ts_ms: int) -> None:
+        """Blocker-1 + Major-3: 采样全仓保证金覆盖率与所有活跃腿最小强平距离。"""
+        from .audit_monitor import safe_audit_invoke
+
+        fetch_margin_fn = getattr(ctx.runner.backend, "fetch_margin_info", None)
+        if not callable(fetch_margin_fn):
+            return
+
+        active_cnt = ctx.runner.store.active_count(
+            dry_run=ctx.sandbox,
+            account_id=ctx.account_id,
+        )
+        if active_cnt <= 0:
+            res = await safe_audit_invoke(
+                mon,
+                "record_margin_snapshot",
+                ts_ms=ts_ms,
+                margin_ratio_pct=None,
+                min_liq_distance_pct=None,
+                has_open_position=False,
+            )
+            await self._apply_audit_result(ctx, res)
+            return
+
+        last_ts = self._last_margin_sample_ts_ms.get(ctx.account_id, 0)
+        if last_ts > 0 and (ts_ms - last_ts) < self._margin_sample_interval_ms:
+            return
+        self._last_margin_sample_ts_ms[ctx.account_id] = ts_ms
+
+        symbol = ctx.symbols[0] if ctx.symbols else "SOXL/USDT:USDT"
+        margin_ratio_pct: Optional[float] = None
+        try:
+            minfo = await fetch_margin_fn(symbol)
+            raw_mr = getattr(minfo, "margin_ratio", None)
+            if raw_mr is not None:
+                val = float(raw_mr)
+                if val > 0.0:
+                    margin_ratio_pct = val
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("账号 %s fetch_margin_info 异常: %s", ctx.account_id, exc)
+            margin_ratio_pct = None
+
+        min_liq_dist_pct: Optional[float] = None
+        fetch_pos_fn = getattr(ctx.runner.backend, "fetch_positions", None)
+        if callable(fetch_pos_fn):
+            try:
+                positions = await fetch_pos_fn()
+                dists: List[float] = []
+                for pos in positions or ():
+                    try:
+                        contracts = float(getattr(pos, "contracts", 0) or 0)
+                        if abs(contracts) <= 0.0:
+                            continue
+                        mark = float(getattr(pos, "mark_price", 0) or 0)
+                        liq_raw = getattr(pos, "liquidation_price", None)
+                        if liq_raw is None or mark <= 0.0:
+                            continue
+                        liq = float(liq_raw)
+                        if liq <= 0.0:
+                            continue
+                        dists.append(abs(mark - liq) / mark * 100.0)
+                    except (TypeError, ValueError):
+                        continue
+                if dists:
+                    min_liq_dist_pct = min(dists)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("账号 %s fetch_positions 强平距离采样异常: %s", ctx.account_id, exc)
+
+        res = await safe_audit_invoke(
+            mon,
+            "record_margin_snapshot",
+            ts_ms=ts_ms,
+            margin_ratio_pct=margin_ratio_pct,
+            min_liq_distance_pct=min_liq_dist_pct,
+            has_open_position=True,
+        )
+        await self._apply_audit_result(ctx, res)
+
+    async def _sample_account_daily_audit(self, ctx: AccountContext, mon: Any, ts_ms: int) -> None:
+        """Blocker-4: 每日 UTC00 采样当前账号净值与市场公共特征。"""
+        from .audit_monitor import safe_audit_invoke
+
+        utc_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+        utc_date = utc_dt.strftime("%Y-%m-%d")
+        if self._last_audit_daily_date.get(ctx.account_id) == utc_date:
+            return
+
+        rb = getattr(ctx.runner, "regime_bridge", None) or self.regime_bridge
+        lc = getattr(ctx.runner, "leverage_controller", None) or self.leverage_controller
+
+        if rb is not None:
+            snap = getattr(rb, "snapshot", None)
+            if snap is None or getattr(snap, "utc_date", None) != utc_date:
+                # 等待当日日线体制刷新完成；超过 UTC 00:15 仍未刷新则直接采样
+                if utc_dt.hour == 0 and utc_dt.minute < 15:
+                    return
+        else:
+            if utc_dt.hour == 0 and utc_dt.minute < 5:
+                return
+
+        # 账户级权益严格取自当前 ctx（严禁混用全局 self.virtual_ledger）
+        equity_val: Optional[float] = None
+        fetch_bal_fn = getattr(ctx.runner.backend, "fetch_balance", None)
+        if callable(fetch_bal_fn):
+            try:
+                bal = await fetch_bal_fn("USDT")
+                tot = getattr(bal, "total", None)
+                if tot is not None and float(tot) > 0.0:
+                    equity_val = float(tot)
+            except Exception:  # noqa: BLE001
+                equity_val = None
+        if equity_val is None and getattr(ctx.runner, "virtual_ledger", None) is not None:
+            try:
+                vl_eq = float(ctx.runner.virtual_ledger.total_equity)
+                if vl_eq > 0.0:
+                    equity_val = vl_eq
+            except Exception:  # noqa: BLE001
+                equity_val = None
+        if equity_val is None:
+            return
+
+        active_cnt = ctx.runner.store.active_count(dry_run=ctx.sandbox, account_id=ctx.account_id)
+        daily_pnl = ctx.runner.daily_realized_pnl(
+            now_ms=ts_ms, dry_run=ctx.sandbox, account_id=ctx.account_id
+        )
+        has_active_exposure = bool(active_cnt > 0 or daily_pnl != Decimal("0"))
+
+        hmm_regime: Optional[str] = None
+        market_daily_ret_pct: Optional[float] = None
+        if rb is not None:
+            snap = getattr(rb, "snapshot", None)
+            if snap is not None and getattr(snap, "regime", None) is not None:
+                reg_obj = snap.regime
+                hmm_regime = str(getattr(reg_obj, "value", reg_obj))
+            hist_bars = getattr(rb, "_history_bars", None) or ()
+            if len(hist_bars) >= 2:
+                try:
+                    c_prev = float(hist_bars[-2].close)
+                    c_last = float(hist_bars[-1].close)
+                    if c_prev > 0.0:
+                        market_daily_ret_pct = (c_last / c_prev - 1.0) * 100.0
+                except Exception:  # noqa: BLE001
+                    market_daily_ret_pct = None
+
+        rv20_ann_pct: Optional[float] = None
+        if lc is not None and callable(getattr(lc, "_causal_annualized_vol", None)):
+            try:
+                rv = lc._causal_annualized_vol(ts_ms)
+                if rv is not None and float(rv) > 0.0:
+                    rv20_ann_pct = float(rv) * 100.0
+            except Exception:  # noqa: BLE001
+                rv20_ann_pct = None
+
+        res = await safe_audit_invoke(
+            mon,
+            "record_daily_snapshot",
+            ts_ms=ts_ms,
+            equity=equity_val,
+            has_active_exposure=has_active_exposure,
+            market_daily_ret_pct=market_daily_ret_pct,
+            rv20_ann_pct=rv20_ann_pct,
+            hmm_regime=hmm_regime,
+        )
+        self._last_audit_daily_date[ctx.account_id] = utc_date
+        await self._apply_audit_result(ctx, res)
 
     async def panic_account(
         self,
@@ -537,8 +887,26 @@ class MultiAccountSupervisor:
                         + ({"account_id": account_id, "stage": "trailing_stop", "error": str(exc)},),
                     )
 
+            mon = self.audit_monitors.get(ctx.account_id) or ctx.audit_monitor
+            if mon is not None:
+                await self._sample_account_margin_audit(ctx, mon, ts)
+                await self._sample_account_daily_audit(ctx, mon, ts)
+                if getattr(mon, "draining_active", False) and not ctx.audit_draining:
+                    ctx.enter_audit_draining(reason=str(getattr(mon, "draining_reason", "audit_l2_protect")))
+            self._sync_health_audit_state(ctx)
+            if self.health_server is not None and hasattr(self.health_server, "record_heartbeat"):
+                try:
+                    self.health_server.record_heartbeat()
+                except Exception:  # noqa: BLE001
+                    pass
+
             for scanner in self._scanners_by_account.get(ctx.account_id, ()):
-                if not scanner.enabled or ctx.paused or ctx.runner.paused:
+                if mon is not None and getattr(mon, "draining_active", False) and not ctx.audit_draining:
+                    ctx.enter_audit_draining(
+                        reason=str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
+                    )
+                    self._sync_health_audit_state(ctx)
+                if not scanner.enabled or ctx.paused or ctx.runner.paused or ctx.audit_draining:
                     continue
                 try:
                     await scanner.scan_and_submit(
@@ -554,6 +922,13 @@ class MultiAccountSupervisor:
                         scanner.config.strategy_id,
                         exc,
                     )
+                if mon is not None and getattr(mon, "draining_active", False):
+                    if not ctx.audit_draining:
+                        ctx.enter_audit_draining(
+                            reason=str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
+                        )
+                    self._sync_health_audit_state(ctx)
+                    break
             return summary
 
     async def run(
@@ -617,6 +992,13 @@ class MultiAccountSupervisor:
                         self.store.wal_checkpoint("TRUNCATE")
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("定期 WAL checkpoint 失败: %s", exc)
+                    if self.audit_journal is not None and callable(
+                        getattr(self.audit_journal, "wal_checkpoint", None)
+                    ):
+                        try:
+                            await asyncio.to_thread(self.audit_journal.wal_checkpoint, "PASSIVE")
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("自审数据库 WAL checkpoint 失败: %s", exc)
 
         tasks = [asyncio.create_task(_account_loop(acc_id)) for acc_id in self.list_account_ids()]
         wal_task = asyncio.create_task(_wal_loop())

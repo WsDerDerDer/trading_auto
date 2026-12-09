@@ -52,6 +52,9 @@ class AccountRiskPolicy:
     #: 单笔风险预算占实时权益的百分比（小数口径，0.02 = 2%）。
     #: 设置后与 ``max_single_risk_quote`` 取较小者生效，实现复利风控。
     max_single_risk_pct: Optional[Decimal] = None
+    #: 日内最大已实现亏损占实时权益的百分比（小数口径，0.18 = 18%）。
+    #: 设置后与 ``max_daily_loss_quote`` 取较小者生效，消除固定绝对值死锁。
+    max_daily_loss_pct: Optional[Decimal] = None
 
     def __post_init__(self) -> None:
         if self.max_single_risk_quote <= ZERO:
@@ -67,6 +70,11 @@ class AccountRiskPolicy:
             if pct is None or pct <= ZERO or pct > Decimal("1"):
                 raise ValueError("max_single_risk_pct 必须在 (0, 1] 内")
             object.__setattr__(self, "max_single_risk_pct", pct)
+        if self.max_daily_loss_pct is not None:
+            dpct = to_decimal(self.max_daily_loss_pct)
+            if dpct is None or dpct <= ZERO or dpct > Decimal("1"):
+                raise ValueError("max_daily_loss_pct 必须在 (0, 1] 内")
+            object.__setattr__(self, "max_daily_loss_pct", dpct)
 
     def effective_single_risk_quote(
         self,
@@ -80,6 +88,19 @@ class AccountRiskPolicy:
         if eq is None or eq <= ZERO:
             return cap
         return min(cap, eq * self.max_single_risk_pct)
+
+    def effective_daily_loss_quote(
+        self,
+        equity_quote: Optional[Decimal] = None,
+    ) -> Decimal:
+        """按实时权益百分比与固定上限取较小者，得到当日亏损熔断阈值。"""
+        cap = self.max_daily_loss_quote
+        if self.max_daily_loss_pct is None or equity_quote is None:
+            return cap
+        eq = to_decimal(equity_quote)
+        if eq is None or eq <= ZERO:
+            return cap
+        return min(cap, eq * self.max_daily_loss_pct)
 
 
 @dataclass(frozen=True)
@@ -148,9 +169,10 @@ class RiskGuard:
         if not intent.dry_run and not self.policy.allow_live:
             reasons.append("账户策略未开启 allow_live，拒绝实盘意图")
 
-        if ctx.daily_realized_pnl <= -self.policy.max_daily_loss_quote:
+        eff_daily_loss_cap = self.policy.effective_daily_loss_quote(ctx.equity_quote)
+        if ctx.daily_realized_pnl <= -eff_daily_loss_cap:
             reasons.append(
-                f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{self.policy.max_daily_loss_quote}"
+                f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{eff_daily_loss_cap}"
             )
 
         if ctx.open_positions_count >= self.policy.max_open_positions:

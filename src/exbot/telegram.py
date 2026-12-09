@@ -561,6 +561,10 @@ def _cn_strategy_list(raw: Any) -> str:
 
 def format_notification_message(event_type: str, title: str, details: Mapping[str, Any]) -> str:
     """将执行事件格式化为面向中文交易者的清晰 Telegram 卡片消息。"""
+    if str(event_type or "").startswith("self_audit_"):
+        clean_audit = str(title or "").strip()
+        if clean_audit:
+            return clean_audit
     icon_map = {
         "signal_approved": "📡",
         "signal_rejected": "🚫",
@@ -763,6 +767,16 @@ def build_notification_reply_markup(
                 [{"text": "📱 主菜单", "callback_data": "menu:home"}],
             ]
         }
+    if str(event_type or "").startswith("self_audit_"):
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "🔎 查看自审详情", "callback_data": "menu:audit"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
     return None
 
 class TelegramNotifier:
@@ -809,6 +823,8 @@ class TelegramNotifier:
         self.suppressed_notifications = 0
 
     def _resolve_dedup_window(self, event_type: str) -> float:
+        if str(event_type or "") == "self_audit_l2_protect":
+            return 0.0
         if self._dedup_window_override is not None:
             return max(0.0, self._dedup_window_override)
         return max(0.0, float(self._dedup_windows.get(event_type, 120.0)))
@@ -1901,6 +1917,147 @@ class TelegramBotController:
         }
         return reply, markup
 
+    def _build_audit_view(
+        self,
+        runner: Any,
+        account_filter: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """构建 /audit 量化自审与自我保护状态视图。"""
+        sup = self._resolve_supervisor(runner)
+        accounts_map: Dict[str, Dict[str, Any]] = {}
+        if sup is not None and callable(getattr(sup, "audit_status_snapshot", None)):
+            try:
+                accounts_map = dict(sup.audit_status_snapshot(account_filter).get("accounts") or {})
+            except KeyError:
+                all_ids = self._list_account_ids(runner)
+                return (
+                    f"⚠️ 未找到账号: {account_filter}（已注册: {', '.join(all_ids) or '无'}）",
+                    {"inline_keyboard": [[{"text": "🔎 全部自审状态", "callback_data": "menu:audit"}]]},
+                )
+        else:
+            mon = getattr(runner, "audit_monitor", None)
+            aid = str(getattr(runner, "account_id", "default") or "default")
+            if mon is not None:
+                snap = mon.status_snapshot()
+                recent_ev = mon.journal.query_recent(limit=3, account_id=aid) if getattr(mon, "journal", None) else []
+                snap["recent_events"] = recent_ev
+                accounts_map[aid] = snap
+
+        if not accounts_map:
+            return (
+                "🛡️ 当前未启用量化自审监控（SelfAuditMonitor）。",
+                {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+            )
+
+        lines: List[str] = ["🛡️ 量化自审与自我保护状态 (/audit)"]
+        has_l2 = False
+        l2_accounts: List[str] = []
+        for aid, snap in accounts_map.items():
+            lvl = str(snap.get("level", "OK"))
+            draining = bool(snap.get("draining_active") or snap.get("ctx_audit_draining"))
+            if draining:
+                has_l2 = True
+                l2_accounts.append(aid)
+            badge = "🚨 L2_PROTECT" if draining else ("⚠️ L1_WARN" if lvl == "L1_WARN" else "✅ OK")
+            lines.append(f"\n【{aid}】{badge}")
+            if draining:
+                lines.append(f"• 保护原因：{snap.get('draining_reason') or 'audit_l2_protect'}")
+            cusum = snap.get("cusum_sigma", 0.0)
+            c_warn = snap.get("cusum_warn_sigma", 5.5)
+            c_prot = snap.get("cusum_protect_sigma", 7.5)
+            dd_pct = snap.get("dd_pct")
+            lev_tier = snap.get("leverage_tier") or "-"
+            lines.append(
+                f"• 活跃日对数 CUSUM：{cusum}σ (L1 {c_warn}σ / L2 {c_prot}σ) | 回撤：{dd_pct if dd_pct is not None else '-'}% | 杠杆档位：{lev_tier}"
+            )
+            ledgers = snap.get("ledgers") or {}
+            for sc in ("PORTFOLIO", "RBOT", "BBSS"):
+                st = ledgers.get(sc)
+                if st and st.get("total_trades", 0) > 0:
+                    lines.append(
+                        f"• [{sc}] 近{st.get('n')}笔 胜率={st.get('win_rate_pct')}% PF={st.get('pf')} 连败={st.get('consec_losses')} (累计{st.get('total_trades')}笔)"
+                    )
+            avg_slip = snap.get("avg_slippage_bp")
+            mr = snap.get("margin_ratio_pct")
+            liq_d = snap.get("min_liq_distance_pct")
+            drought = snap.get("active_drought_days") or {}
+            lines.append(
+                f"• 执行/保证金：均滑点={avg_slip if avg_slip is not None else '-'}bp | 保证金覆盖率={mr if mr is not None else '-'}% | 强平距离={liq_d if liq_d is not None else '-'}%"
+            )
+            if drought:
+                d_txt = ", ".join(f"{k}:{v}d" for k, v in drought.items())
+                lines.append(f"• 激活态信号静默：{d_txt}")
+            recent = snap.get("recent_events") or []
+            if recent:
+                lines.append("• 最近审计事件：")
+                for ev in recent[:3]:
+                    lines.append(f"  - [{ev.get('level')}] {ev.get('rule_id')}: {ev.get('summary')}")
+
+        if has_l2:
+            sample_aid = l2_accounts[0]
+            lines.append(f"\n🔐 解除 L2 保护：请复盘后手动执行 /audit_ack {sample_aid} <复盘说明>")
+
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 刷新自审状态", "callback_data": f"menu:audit:{account_filter}" if account_filter else "menu:audit"},
+                    {"text": "📊 账号状态", "callback_data": "menu:status"},
+                ],
+                [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
+        return "\n".join(lines), markup
+
+    async def _ack_audit_accounts_async(
+        self,
+        runner: Any,
+        account_id: Optional[str] = None,
+        operator_note: str = "telegram_ack",
+    ) -> Tuple[str, Dict[str, Any]]:
+        """执行 /audit_ack 双向原子解除 L2 自审保护。"""
+        sup = self._resolve_supervisor(runner)
+        note = str(operator_note or "telegram_ack").strip() or "telegram_ack"
+        if sup is not None and callable(getattr(sup, "acknowledge_audit_protection", None)):
+            all_ids = self._list_account_ids(runner)
+            target = (account_id or "").strip()
+            if not target:
+                target = all_ids[0] if len(all_ids) == 1 else "all"
+            if target.lower() != "all" and target not in all_ids:
+                return (
+                    f"⚠️ 未找到账号: {target}（已注册: {', '.join(all_ids) or '无'}）",
+                    {"inline_keyboard": [[{"text": "🔎 查看自审详情", "callback_data": "menu:audit"}]]},
+                )
+            res = await sup.acknowledge_audit_protection(target, operator_note=note)
+            lines = ["✅ 已完成人工复盘确认，L2 自我保护已解除："]
+            for aid, info in (res.get("results") or {}).items():
+                prev_r = info.get("prev_reason") or "无"
+                paused_str = "已暂停(需 /resume)" if info.get("paused") else "运行中"
+                lines.append(f"• {aid}：原保护原因={prev_r} → draining=False（{paused_str}）")
+            lines.append(f"📝 复盘备注：{note}")
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🔎 查看自审详情", "callback_data": "menu:audit"},
+                        {"text": "📊 账号状态", "callback_data": "menu:status"},
+                    ],
+                    [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+                ]
+            }
+            return "\n".join(lines), markup
+
+        # Single-account fallback
+        mon = getattr(runner, "audit_monitor", None)
+        if mon is not None and callable(getattr(mon, "acknowledge_and_reset_protection", None)):
+            ev = mon.acknowledge_and_reset_protection(operator_note=note)
+            return (
+                f"✅ 已解除单账号 L2 自我保护（备注：{note}）。\n{ev.reason_detail}",
+                {"inline_keyboard": [[{"text": "🔎 查看自审详情", "callback_data": "menu:audit"}]]},
+            )
+        return (
+            "⚠️ 当前运行实例未挂载 SelfAuditMonitor。",
+            {"inline_keyboard": [[{"text": "📱 主菜单", "callback_data": "menu:home"}]]},
+        )
+
     async def _resume_accounts_async(
         self,
         runner: Any,
@@ -1929,12 +2086,26 @@ class TelegramBotController:
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{aid}: {_redact_token(str(exc), self.config.bot_token)}")
 
+        still_draining: List[str] = []
+        for aid in target_ids:
+            ctx, _ = self._get_account_ctx_and_runner(runner, aid)
+            if ctx is not None and bool(getattr(ctx, "audit_draining", False)):
+                reason_txt = getattr(ctx, "audit_draining_reason", None) or "audit_l2_protect"
+                still_draining.append(f"{aid}（原因：{reason_txt}）")
+
         if len(target_ids) == 1 and not is_all:
             aid = target_ids[0]
             label = resumed_labels[0] if resumed_labels else aid
-            reply = f"▶️ 已手动恢复账号 {label} 运行。"
+            reply = f"▶️ 已手动恢复账号 {label} 轮询运行。"
         else:
             reply = f"▶️ 已手动恢复全部账号 ({len(resumed_labels)}): {', '.join(resumed_labels) or '无'}。"
+        if still_draining:
+            sample_aid = target_ids[0] if len(target_ids) == 1 else "<account_id>"
+            reply += (
+                "\n🚨 以下账号仍处于 L2 自我保护（仅禁开新仓，止损与对账照常运行）：\n"
+                + "\n".join(f"• {item}" for item in still_draining)
+                + f"\n请复盘后执行 /audit_ack {sample_aid} <复盘说明> 解除。"
+            )
         if errors:
             reply += "\n⚠️ 部分异常: " + "; ".join(errors[:3])
         markup = {
@@ -3951,7 +4122,7 @@ class TelegramBotController:
         arg = parts[1].strip() if len(parts) > 1 else ""
 
         # P1-05 / P2-07: 敏感指令同时校验 chat_id 与 from.id（当 allowed_user_ids 非空时强制要求）
-        if cmd in ("/panic", "/exit", "/cancel", "/pause", "/resume", "/drain", "/auto_route"):
+        if cmd in ("/panic", "/exit", "/cancel", "/pause", "/resume", "/drain", "/auto_route", "/audit_ack"):
             if not self.config.is_authorized(chat_id, user_id=user_id, require_user=True):
                 return None
 
@@ -3963,6 +4134,32 @@ class TelegramBotController:
             return reply
         if cmd == "/strategies":
             reply, markup = self._build_strategies_view(runner)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/audit":
+            reply, markup = self._build_audit_view(runner, account_filter=arg or None)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
+        if cmd == "/audit_ack":
+            all_ids = self._list_account_ids(runner)
+            ack_acc: Optional[str] = None
+            ack_note = "telegram_ack"
+            if len(parts) >= 2:
+                cand = parts[1].strip()
+                if cand.lower() == "all" or cand in all_ids:
+                    ack_acc = cand
+                    if len(parts) >= 3:
+                        ack_note = " ".join(parts[2:]).strip() or "telegram_ack"
+                elif len(all_ids) == 1:
+                    ack_acc = all_ids[0]
+                    ack_note = " ".join(parts[1:]).strip() or "telegram_ack"
+                else:
+                    ack_acc = cand
+                    if len(parts) >= 3:
+                        ack_note = " ".join(parts[2:]).strip() or "telegram_ack"
+            reply, markup = await self._ack_audit_accounts_async(
+                runner, account_id=ack_acc, operator_note=ack_note
+            )
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/pause":
@@ -4477,6 +4674,13 @@ class TelegramBotController:
                 target = data.split(":", 2)[2].strip() or "all"
                 reply, markup = self._build_multi_panic_confirm_view(runner, target)
                 cb_notice = "请确认"
+            elif data == "menu:audit":
+                reply, markup = self._build_audit_view(runner, account_filter=None)
+                cb_notice = "已刷新自审状态"
+            elif data.startswith("menu:audit:"):
+                target = data.split(":", 2)[2].strip() or None
+                reply, markup = self._build_audit_view(runner, account_filter=target)
+                cb_notice = "已刷新自审状态"
             elif data == "action:pause":
                 if is_multi:
                     reply, markup = await self._pause_accounts_async(runner, account_id=None)

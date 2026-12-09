@@ -5,14 +5,14 @@ Strict Design Compliance (v3.2 Frozen Priors):
 - Volatility Targeting: 20-day causal realized annualized volatility from strictly
   closed daily bars (``observable_ts <= as_of_ts``), target_annual_vol=0.90,
   multiplier clamped to [0.50, 1.00].
-- Drawdown Brake with Hysteresis:
+- Drawdown Brake with Hysteresis (5-tier monotonic with SelfAudit L1=25% / L2=46%):
     * NORMAL:    1.00x
-    * CAUTION:   enter >= 15%, exit <= 12% -> 0.75x
-    * DEFENSIVE: enter >= 25%, exit <= 22% -> 0.50x
-    * SOFT_HALT: enter >= 35%, exit <= 30% -> 0.00x (all strategies smoothly DRAINING, Gate G5)
+    * CAUTION:   enter >= 28%, exit <= 22% -> 0.75x
+    * DEFENSIVE: enter >= 35%, exit <= 29% -> 0.50x
+    * SOFT_HALT: enter >= 42%, exit <= 36% -> 0.25x (deep risk-off throttle; hard L2 DRAINING at 46%)
 - Hard Survival & Exposure Caps:
-    * max_strategy_leverage = 2.00x
-    * max_gross_leverage = 2.20x (further capped by 25% single-day shock survival bound)
+    * max_strategy_leverage = 3.00x
+    * max_gross_leverage = 3.00x (further capped by 25% single-day shock survival bound)
     * max_alloc_stop_risk_pct = 0.12 (single-trade stop loss <= 12% of allocated equity)
     * min_effective_leverage = 0.0
 - Small-Cap Dust & TP Split Protection:
@@ -61,12 +61,12 @@ class DynamicLeverageConfig:
     dd_caution_exit_pct: float = 22.0
     dd_caution_mult: float = 0.75
 
-    dd_defensive_enter_pct: float = 36.0
-    dd_defensive_exit_pct: float = 30.0
+    dd_defensive_enter_pct: float = 35.0
+    dd_defensive_exit_pct: float = 29.0
     dd_defensive_mult: float = 0.50
 
-    dd_soft_halt_enter_pct: float = 45.0
-    dd_soft_halt_exit_pct: float = 38.0
+    dd_soft_halt_enter_pct: float = 42.0
+    dd_soft_halt_exit_pct: float = 36.0
     dd_soft_halt_mult: float = 0.25
 
     max_strategy_leverage: float = 3.00

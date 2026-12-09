@@ -693,6 +693,9 @@ def _policy_from_profile(profile: AccountProfile) -> AccountRiskPolicy:
         max_single_risk_pct=Decimal(str(raw["max_single_risk_pct"]))
         if raw.get("max_single_risk_pct") is not None
         else None,
+        max_daily_loss_pct=Decimal(str(raw["max_daily_loss_pct"]))
+        if raw.get("max_daily_loss_pct") is not None
+        else None,
     )
 
 
@@ -994,6 +997,8 @@ async def run_multi_account_daemon(
     health_port: Optional[int] = None,
     health_host: Optional[str] = None,
     install_signals: bool = True,
+    audit_state_dir: Optional[Union[str, Path]] = None,
+    audit_config: Optional[Any] = None,
 ) -> Dict[str, List[ReconcileSummary]]:
     """多账号多策略并发守护入口（P2-04 / P2-05 / P2-06 / P2-09）。"""
     resolved_accounts = accounts_source if accounts_source is not None else accounts_config
@@ -1032,6 +1037,16 @@ async def run_multi_account_daemon(
 
     public_ws_pool = PublicMarketWsPool() if ws_enabled else None
     resolved_health_port = _resolve_health_port(health_port)
+    from .audit_monitor import SelfAuditConfig, SelfAuditJournal, SelfAuditMonitor
+
+    state_dir = Path(audit_state_dir) if audit_state_dir is not None else Path("state")
+    audit_journal = SelfAuditJournal(
+        sqlite_path=state_dir / "self_audit.db",
+        jsonl_path=state_dir / "self_audit_journal.jsonl",
+    )
+    eff_audit_cfg = audit_config if isinstance(audit_config, SelfAuditConfig) else SelfAuditConfig()
+    audit_monitors: Dict[str, SelfAuditMonitor] = {}
+
     health_server: Optional[HealthMetricsServer] = None
     tg_task: Optional[asyncio.Task[Any]] = None
     tg_stop_event = asyncio.Event()
@@ -1071,10 +1086,14 @@ async def run_multi_account_daemon(
                     except Exception:  # noqa: BLE001
                         pass
             acc_bindings = [b for b in bindings if b.account_id == acc_id]
-            active_bindings = [b for b in acc_bindings if b.enabled] or acc_bindings
             atr_fn_by_strategy: Dict[str, Callable[[str], Any]] = {}
             atr_fn_by_symbol: Dict[str, Callable[[str], Any]] = {}
-            for b in active_bindings:
+            # P1-5: active bindings first so atr_fn_by_symbol prefers active strategy,
+            # while disabled bindings still register their dedicated atr_fn_by_strategy entry.
+            ordered_bindings = [b for b in acc_bindings if b.enabled] + [
+                b for b in acc_bindings if not b.enabled
+            ]
+            for b in ordered_bindings:
                 b_tf, b_floor_tf, b_floor_mult = _resolve_atr_params(
                     b.strategy_name,
                     atr_timeframe=b.extra.get("atr_timeframe"),
@@ -1152,6 +1171,14 @@ async def run_multi_account_daemon(
                     notifier=notifier,
                     shadow_mode=bool(acc_runner_cfg.shadow_mode),
                 )
+            acc_audit_monitor = SelfAuditMonitor(
+                account_id=acc_id,
+                config=eff_audit_cfg,
+                journal=audit_journal,
+            )
+            acc_audit_monitor.load_state()
+            audit_monitors[acc_id] = acc_audit_monitor
+
             runner = ExecutionRunner(
                 policy=acc_policy,
                 store=store,
@@ -1171,6 +1198,7 @@ async def run_multi_account_daemon(
                 regime_bridge=acc_rb,
                 virtual_ledger=acc_vl,
                 leverage_controller=acc_lc,
+                audit_monitor=acc_audit_monitor,
             )
             contexts[acc_id] = AccountContext(
                 account_id=acc_id,
@@ -1179,6 +1207,9 @@ async def run_multi_account_daemon(
                 runner=runner,
                 risk_guard=runner.risk_guard,
                 private_ws=private_ws,
+                audit_draining=bool(acc_audit_monitor.draining_active),
+                audit_draining_reason=acc_audit_monitor.draining_reason,
+                audit_monitor=acc_audit_monitor,
                 api_error_breaker=ApiErrorBreaker(threshold=int(api_error_pause_threshold)),
                 client_id_prefix=profile.client_id_prefix,
                 symbols=acc_symbols,
@@ -1226,6 +1257,7 @@ async def run_multi_account_daemon(
                     virtual_ledger=getattr(ctx_for_b.runner, "virtual_ledger", None) if ctx_for_b else None,
                     leverage_controller=getattr(ctx_for_b.runner, "leverage_controller", None) if ctx_for_b else None,
                     notify_fn=_notify_cb,
+                    audit_monitor=audit_monitors.get(b.account_id),
                 )
             )
 
@@ -1239,6 +1271,9 @@ async def run_multi_account_daemon(
             virtual_ledger=sup_vl,
             leverage_controller=sup_lc,
             notify_fn=getattr(notifier, "notify", None) if notifier is not None else None,
+            audit_monitors=audit_monitors,
+            audit_journal=audit_journal,
+            health_server=health_server,
         )
 
         if telegram_controller is not None:
@@ -1306,4 +1341,5 @@ async def run_multi_account_daemon(
         if cleanup_signals is not None:
             cleanup_signals()
         await router.close_all()
+        audit_journal.close()
         store.close()

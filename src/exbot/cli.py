@@ -101,6 +101,11 @@ def _load_policy(path: Optional[str]) -> AccountRiskPolicy:
             if raw.get("max_single_risk_pct") is not None
             else None
         ),
+        max_daily_loss_pct=(
+            to_decimal(raw["max_daily_loss_pct"])
+            if raw.get("max_daily_loss_pct") is not None
+            else None
+        ),
     )
 
 

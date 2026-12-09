@@ -77,6 +77,9 @@ class AccountContext:
     op_lock: Optional[asyncio.Lock] = None
     private_ws: Optional[PrivateAccountWsBridge] = None
     paused: bool = False
+    audit_draining: bool = False
+    audit_draining_reason: Optional[str] = None
+    audit_monitor: Optional[Any] = None
     api_error_breaker: ApiErrorBreaker = field(default_factory=ApiErrorBreaker)
     client_id_prefix: str = ""
     symbols: List[str] = field(default_factory=list)
@@ -122,9 +125,39 @@ class AccountContext:
         self.paused = True
         self.runner.pause(reason=f"{self.account_id}:{reason}")
 
-    def resume(self, *, reason: str = "manual") -> None:
-        """恢复该账号运行并重置 API 熔断状态。"""
+    def enter_audit_draining(self, *, reason: str) -> None:
+        """L2 自审自我保护：仅阻止开新仓，保持对账与移动止损持续运行。"""
+        self.audit_draining = True
+        self.audit_draining_reason = str(reason or "audit_l2_protect")
+
+    def clear_audit_draining(self) -> None:
+        """解除 L2 自审保护（通常在人工复盘确认后调用）。"""
+        self.audit_draining = False
+        self.audit_draining_reason = None
+
+    def resume(self, *, reason: str = "manual", clear_audit_draining: bool = False) -> None:
+        """恢复该账号运行并重置 API 熔断。
+
+        默认 ``clear_audit_draining=False``：绝不静默解除 L2 自审保护（须通过
+        ``/audit_ack`` 复盘解除）；仅当显式传入 ``clear_audit_draining=True`` 时
+        才双向同步重置 ``audit_monitor`` 与 ``audit_draining``。
+        """
         self.paused = False
+        if clear_audit_draining:
+            if self.audit_monitor is not None and callable(
+                getattr(self.audit_monitor, "acknowledge_and_reset_protection", None)
+            ):
+                self.audit_monitor.acknowledge_and_reset_protection(
+                    operator_note=f"ctx_resume:{reason}"
+                )
+            self.clear_audit_draining()
+        else:
+            if self.audit_monitor is not None and getattr(self.audit_monitor, "draining_active", False):
+                self.audit_draining = True
+                if not self.audit_draining_reason:
+                    self.audit_draining_reason = str(
+                        getattr(self.audit_monitor, "draining_reason", None) or "audit_l2_protect"
+                    )
         self.api_error_breaker.reset()
         self.runner.resume(reason=f"{self.account_id}:{reason}")
 
@@ -148,6 +181,8 @@ class AccountContext:
             "exchange": self.exchange,
             "environment": self.environment,
             "paused": bool(self.paused or self.runner.paused),
+            "audit_draining": bool(self.audit_draining),
+            "audit_draining_reason": self.audit_draining_reason,
             "active_positions": active_cnt,
             "non_terminal_intents": len(non_terminal),
             "daily_realized_pnl": str(daily_pnl),

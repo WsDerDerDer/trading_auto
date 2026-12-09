@@ -1,4 +1,4 @@
-# 本地双账号多策略配置（主账号原版单策略 RBOT；子账号 v3.2 双向持仓三策略动态路由）
+# 本地双账号多策略配置（主账号原版单策略 RBOT；子账号 v3.2 双向持仓双策略动态路由 RBOT+BBSS）
 accounts:
   bn_main_rbot:
     exchange: binance
@@ -22,9 +22,10 @@ accounts:
       chase_max_reprices: 36
       chase_fallback_to_taker: false
     policy:
-      max_single_risk_quote: "500.00"
+      max_single_risk_quote: "50000.00"   # 极端肥指天花板，实际由 max_single_risk_pct 主导复利
       max_single_risk_pct: "0.15"
-      max_daily_loss_quote: "30.00"
+      max_daily_loss_quote: "50000.00"    # 解除固定 30U 死锁，由 max_daily_loss_pct 复利约束
+      max_daily_loss_pct: "0.18"
       max_open_positions: 1
       max_leverage: "2.3"
       allow_live: true
@@ -44,7 +45,7 @@ accounts:
     recv_window_ms: 5000
     timeout_ms: 10000
     client_id_prefix: "tcs"
-    allow_virtual_subledger_concurrency: true      # 放行单账号 RBOT/DMRR/BBSS 虚拟子账本并发
+    allow_virtual_subledger_concurrency: true      # 放行单账号 RBOT/BBSS 虚拟子账本并发
     runner:
       shadow_mode: false                           # 显式关闭影子门控以放行实盘下单
       confirm_live: true
@@ -57,10 +58,11 @@ accounts:
       stop_limit_failsafe_pct: "0.008"             # 80bp 击穿硬止损且 Stop-Limit 未成交时触发市价兜底
       missing_stop_loss_policy: "replace"          # 检测到缺失止损单时自动补挂
     policy:
-      max_single_risk_quote: "120.00"              # 与 max_single_risk_pct 取较小值
+      max_single_risk_quote: "50000.00"            # 消除 1,000U 以上复利天花板，由 max_single_risk_pct 主导
       max_single_risk_pct: "0.12"                  # 与 v3.2 dynamic_leverage.max_alloc_stop_risk_pct=0.12 对齐
-      max_daily_loss_quote: "30.00"                # 保留你的日内亏损熔断上限（如资金增大可同步上调）
-      max_open_positions: 3                        # RBOT/DMRR/BBSS 三策略虚拟子账本上限
+      max_daily_loss_quote: "50000.00"             # 解除 30U 日损死锁，由 max_daily_loss_pct 复利约束
+      max_daily_loss_pct: "0.18"                   # 允许 RBOT/BBSS 并发正常止损，防单笔止损误锁
+      max_open_positions: 3                        # RBOT/BBSS 虚拟子账本上限
       max_leverage: "3.00"                         # 与方案 A dynamic_leverage.max_strategy_leverage=3.00 对齐
       allow_live: true
       kill_switch: false

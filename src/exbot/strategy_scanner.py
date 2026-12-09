@@ -222,6 +222,7 @@ class StrategyScanner:
         leverage_controller: Optional[Any] = None,
         daily_bars_provider: Optional[Callable[..., Any]] = None,
         notify_fn: Optional[Callable[..., Any]] = None,
+        audit_monitor: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.enabled: bool = bool(config.enabled)
@@ -232,6 +233,7 @@ class StrategyScanner:
         self.leverage_controller = leverage_controller
         self.daily_bars_provider = daily_bars_provider
         self.notify_fn = notify_fn
+        self.audit_monitor = audit_monitor
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
         self._last_exit_bar_ts: Optional[int] = None
@@ -280,6 +282,72 @@ class StrategyScanner:
                 await res
         except Exception as exc:  # noqa: BLE001
             logger.warning("v3.2 Telegram 通知回调异常 (%s): %s", event_type, exc)
+
+    @staticmethod
+    def _timeframe_to_sec(tf: str) -> float:
+        s = str(tf or "").strip().lower()
+        if not s:
+            return 3600.0
+        try:
+            if s.endswith("m"):
+                return float(int(s[:-1])) * 60.0
+            if s.endswith("h"):
+                return float(int(s[:-1])) * 3600.0
+            if s.endswith("d"):
+                return float(int(s[:-1])) * 86400.0
+            if s.endswith("s"):
+                return float(int(s[:-1]))
+        except ValueError:
+            pass
+        return 3600.0
+
+    async def _emit_audit_scanner_heartbeat(
+        self,
+        runner: Any,
+        *,
+        now_ms: int,
+        bar_ts_ms: Optional[int],
+        is_strategy_active: bool,
+        signal_generated: bool,
+        feed_ok: bool,
+    ) -> None:
+        mon = self.audit_monitor if self.audit_monitor is not None else getattr(runner, "audit_monitor", None)
+        if mon is None:
+            return
+        interval_sec = self._timeframe_to_sec(self.exec_timeframe)
+        if interval_sec >= 86400.0:
+            # Major-2: external 1d feed is excluded from scanner heartbeat
+            return
+        try:
+            from .audit_monitor import normalize_audit_strategy_id, safe_audit_invoke
+
+            raw_sid = (
+                self.config.strategy_id
+                if self.config.strategy_id != "default"
+                else self.config.strategy_name
+            )
+            sid = normalize_audit_strategy_id(raw_sid)
+            res = await safe_audit_invoke(
+                mon,
+                "record_scanner_heartbeat",
+                ts_ms=int(now_ms),
+                strategy_id=sid,
+                bar_ts_ms=int(bar_ts_ms) if bar_ts_ms is not None else None,
+                bar_interval_sec=interval_sec,
+                is_strategy_active=bool(is_strategy_active),
+                signal_generated=bool(signal_generated),
+                feed_ok=bool(feed_ok),
+            )
+            if res is not None:
+                for ev in getattr(res, "emitted_events", ()) or ():
+                    await self._emit_v32_notify(
+                        runner,
+                        f"self_audit_{ev.level.value.lower()}",
+                        ev.format_telegram(),
+                        ev.to_dict(),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("audit scanner heartbeat isolated: %s", exc)
 
     @property
     def last_result(self) -> Optional[ScanResult]:
@@ -1393,6 +1461,14 @@ class StrategyScanner:
                         },
                     )
             if not self.regime_bridge.is_strategy_allowed_new_entry(strat_key):
+                await self._emit_audit_scanner_heartbeat(
+                    runner,
+                    now_ms=now_ms,
+                    bar_ts_ms=None,
+                    is_strategy_active=False,
+                    signal_generated=False,
+                    feed_ok=True,
+                )
                 return _finish(
                     ScanResult(
                         status="regime_blocked",
@@ -1438,29 +1514,75 @@ class StrategyScanner:
             if callable(getattr(runner, "daily_realized_pnl", None))
             else runner.store.total_realized_pnl()
         )
-        if daily_pnl <= -runner.policy.max_daily_loss_quote:
+        # Major-5: Resolve equity_quote when max_daily_loss_pct is configured
+        eff_daily_cap = runner.policy.max_daily_loss_quote
+        if getattr(runner.policy, "max_daily_loss_pct", None) is not None and callable(
+            getattr(runner.policy, "effective_daily_loss_quote", None)
+        ):
+            eq_for_daily: Optional[Decimal] = None
+            if self.virtual_ledger is not None:
+                try:
+                    vl_eq = getattr(self.virtual_ledger, "total_equity", None)
+                    if vl_eq is not None and to_decimal(vl_eq) is not None and to_decimal(vl_eq) > ZERO:
+                        eq_for_daily = to_decimal(vl_eq)
+                except Exception:  # noqa: BLE001
+                    eq_for_daily = None
+            if eq_for_daily is None:
+                try:
+                    eq_for_daily = await self._resolve_equity(runner)
+                except Exception:  # noqa: BLE001
+                    eq_for_daily = None
+            eff_daily_cap = runner.policy.effective_daily_loss_quote(eq_for_daily)
+        if daily_pnl <= -eff_daily_cap:
             self._last_scan_ts_ms = now_ms
             return _finish(ScanResult(status="daily_loss_limit", **base_kw))
 
         self._last_scan_ts_ms = now_ms
 
         bars_by_tf: Dict[str, List[Bar]] = {}
-        for tf in self._timeframes:
-            raw_rows = await self._fetch_ohlcv(runner, tf)
-            bars_by_tf[tf] = bars_from_ohlcv_rows(
-                raw_rows,
-                symbol=self.config.symbol,
-                timeframe=tf,
+        try:
+            for tf in self._timeframes:
+                raw_rows = await self._fetch_ohlcv(runner, tf)
+                bars_by_tf[tf] = bars_from_ohlcv_rows(
+                    raw_rows,
+                    symbol=self.config.symbol,
+                    timeframe=tf,
+                    now_ms=now_ms,
+                )
+        except Exception:
+            await self._emit_audit_scanner_heartbeat(
+                runner,
                 now_ms=now_ms,
+                bar_ts_ms=None,
+                is_strategy_active=True,
+                signal_generated=False,
+                feed_ok=False,
             )
+            raise
 
         exec_bars = bars_by_tf.get(self.exec_timeframe, [])
         if len(exec_bars) < 2:
+            await self._emit_audit_scanner_heartbeat(
+                runner,
+                now_ms=now_ms,
+                bar_ts_ms=exec_bars[-1].ts if exec_bars else None,
+                is_strategy_active=True,
+                signal_generated=False,
+                feed_ok=True,
+            )
             return _finish(ScanResult(status="insufficient_bars", **base_kw))
 
         latest_bar = exec_bars[-1]
         prev_bar = exec_bars[-2]
         if self._last_eval_bar_ts == latest_bar.ts:
+            await self._emit_audit_scanner_heartbeat(
+                runner,
+                now_ms=now_ms,
+                bar_ts_ms=latest_bar.ts,
+                is_strategy_active=True,
+                signal_generated=False,
+                feed_ok=True,
+            )
             return _finish(ScanResult(status="already_evaluated", bar_ts=latest_bar.ts, **base_kw))
 
         intent_id = self._make_intent_id(latest_bar.ts)
@@ -1574,6 +1696,14 @@ class StrategyScanner:
         self._last_eval_bar_ts = latest_bar.ts
 
         if plan is None:
+            await self._emit_audit_scanner_heartbeat(
+                runner,
+                now_ms=now_ms,
+                bar_ts_ms=latest_bar.ts,
+                is_strategy_active=True,
+                signal_generated=False,
+                feed_ok=True,
+            )
             return _finish(ScanResult(status="no_signal", bar_ts=latest_bar.ts, **base_kw))
 
         direction = TradeDirection.LONG if plan.side is Side.BUY else TradeDirection.SHORT
@@ -1789,6 +1919,14 @@ class StrategyScanner:
                     "reason": rec.reject_reason,
                 },
             )
+        await self._emit_audit_scanner_heartbeat(
+            runner,
+            now_ms=now_ms,
+            bar_ts_ms=latest_bar.ts,
+            is_strategy_active=True,
+            signal_generated=True,
+            feed_ok=True,
+        )
         return _finish(
             ScanResult(
                 status=status,

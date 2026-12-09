@@ -1,9 +1,9 @@
 # 本地策略绑定配置（configs/local/ 已加入 .gitignore，不会提交到 Git）
 # 主账号 bn_main_rbot：原版单策略 RBOT，不受 v3.2 影响
-# 子账号 bn_sub_trackc：v3.2 三策略 HMM 动态路由（RBOT + DMRR + BBSS）
+# 子账号 bn_sub_trackc：v3.2 双策略 HMM 动态路由（RBOT + BBSS；DMRR 已废弃禁用）
 portfolio_risk:
   max_total_open_positions: 4
-  max_total_daily_loss_quote: "60.00"
+  max_total_daily_loss_quote: "50000.00"
   global_kill_switch_enabled: true
 
 routing_v32:
@@ -29,11 +29,11 @@ routing_v32:
     dd_caution_enter_pct: 28.0
     dd_caution_exit_pct: 22.0
     dd_caution_mult: 0.75
-    dd_defensive_enter_pct: 36.0
-    dd_defensive_exit_pct: 30.0
+    dd_defensive_enter_pct: 35.0
+    dd_defensive_exit_pct: 29.0
     dd_defensive_mult: 0.50
-    dd_soft_halt_enter_pct: 45.0
-    dd_soft_halt_exit_pct: 38.0
+    dd_soft_halt_enter_pct: 42.0
+    dd_soft_halt_exit_pct: 36.0
     dd_soft_halt_mult: 0.25
     max_strategy_leverage: 3.00
     max_gross_leverage: 3.00
@@ -47,7 +47,7 @@ routing_v32:
     tp_split_min_leg_buffer: 1.20
 
 strategies:
-  # ---------- 子账号：v3.2 三策略（由 HMM 路由决定实际激活哪两条） ----------
+  # ---------- 子账号：v3.2 策略（仅启用 RBOT + BBSS） ----------
   - strategy_id: "v32_rbot_soxl"
     enabled: true
     account_id: "bn_sub_trackc"
