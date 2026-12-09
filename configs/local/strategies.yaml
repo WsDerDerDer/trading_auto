@@ -1,0 +1,86 @@
+# 本地策略绑定配置（configs/local/ 已加入 .gitignore，不会提交到 Git）
+# 主账号 bn_main_rbot：原版单策略 RBOT，不受 v3.2 影响
+# 子账号 bn_sub_trackc：v3.2 三策略 HMM 动态路由（RBOT + DMRR + BBSS）
+portfolio_risk:
+  max_total_open_positions: 4
+  max_total_daily_loss_quote: "60.00"
+  global_kill_switch_enabled: true
+
+routing_v32:
+  enabled: true
+  # 账号级白名单：仅子账号启用 HMM 路由 + 虚拟子账本 + 动态杠杆
+  enabled_accounts:
+    - "bn_sub_trackc"
+  model: "M2_1d_2State_Eq"
+  mapping: "RBOT_ALWAYS_ON"
+  weight_mode: "ACTIVE_EQUAL"
+  refresh_utc_hhmm: "00:00"
+  snapshot_path: "state/regime_snapshot_v32.json"
+  virtual_ledger_path: "state/virtual_ledger_v32.json"
+  # 历史日线底座：仓库内置 TwelveData 多年快照（4213 根日线，2010-03-11 起）
+  daily_seed_path: "data/datasets/twelvedata_bundle/soxl_twelvedata_multiyear_snapshot.json"
+  min_history_bars: 260
+  dynamic_leverage:
+    enable_vol_targeting: false
+    vol_lookback_days: 20
+    target_annual_vol: 0.90
+    vol_mult_min: 0.50
+    vol_mult_max: 1.00
+    dd_caution_enter_pct: 15.0
+    dd_caution_exit_pct: 12.0
+    dd_caution_mult: 0.75
+    dd_defensive_enter_pct: 25.0
+    dd_defensive_exit_pct: 22.0
+    dd_defensive_mult: 0.50
+    dd_soft_halt_enter_pct: 35.0
+    dd_soft_halt_exit_pct: 30.0
+    dd_soft_halt_mult: 0.00
+    max_strategy_leverage: 2.00
+    max_gross_leverage: 2.20
+    min_effective_leverage: 0.0
+    single_day_shock_pct: 0.25
+    mmr: 0.025
+    liq_fee_rate: 0.005
+    survival_equity_buffer: 0.15
+    max_alloc_stop_risk_pct: 0.12
+    small_cap_min_notional: 10.00
+    tp_split_min_leg_buffer: 1.20
+
+strategies:
+  # ---------- 主账号：原版单策略，保持不变 ----------
+  - strategy_id: "strat_rbot_soxl"
+    enabled: true
+    account_id: "bn_main_rbot"
+    environment: live
+    strategy_name: "Regime_Breakout_OI_Trend"
+    symbol: "SOXL/USDT:USDT"
+    scan_interval_sec: 60
+
+  # ---------- 子账号：v3.2 三策略（由 HMM 路由决定实际激活哪两条） ----------
+  - strategy_id: "v32_rbot_soxl"
+    enabled: true
+    account_id: "bn_sub_trackc"
+    environment: live
+    strategy_name: "Regime_Breakout_OI_Trend"
+    symbol: "SOXL/USDT:USDT"
+    scan_interval_sec: 60
+
+  - strategy_id: "v32_dmrr_soxl"
+    enabled: true
+    account_id: "bn_sub_trackc"
+    environment: live
+    strategy_name: "Dual_Mode_Regime_Router"
+    symbol: "SOXL/USDT:USDT"
+    scan_interval_sec: 60
+    external_regime_override: false          # 门禁 G5：严禁改为 true
+    extra:
+      smooth_leverage: true
+      enable_enhanced_factors: true
+
+  - strategy_id: "v32_bbss_soxl"
+    enabled: true
+    account_id: "bn_sub_trackc"
+    environment: live
+    strategy_name: "Bear_BounceShort_30m"
+    symbol: "SOXL/USDT:USDT"
+    scan_interval_sec: 60

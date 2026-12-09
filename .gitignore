@@ -3,7 +3,14 @@
 .env.*
 !.env.example
 .secrets/
-configs/local/
+
+# 本地运行配置：纳入版本控制便于审查，仅排除密钥类文件（.env / .secrets 已在上方拦截）
+configs/local/*
+!configs/local/*.yaml
+!configs/local/*.yml
+!configs/local/*.json
+configs/local/*.bak*
+configs/local/*.local.*
 
 # Virtual environments & caches
 .venv/

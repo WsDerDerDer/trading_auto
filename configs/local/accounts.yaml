@@ -1,0 +1,53 @@
+# 本地双账号多策略配置（configs/local/ 已加入 .gitignore，不会提交到 Git）
+accounts:
+  bn_main_rbot:
+    exchange: binance
+    environment: live
+    env_file: ".env"
+    api_key_env: BINANCE_API_KEY
+    secret_env: BINANCE_API_SECRET
+    margin_mode: cross
+    default_type: "future"
+    default_symbol: "SOXL/USDT:USDT"
+    allow_position_mode_switch: false
+    recv_window_ms: 5000
+    timeout_ms: 10000
+    client_id_prefix: "rbm"
+    runner:
+      shadow_mode: false        # 显式关闭 v3.2 影子门控，否则 multi-watch 默认 True 会拦截全部实盘下单
+      confirm_live: true
+    policy:
+      max_single_risk_quote: "500.00"
+      max_single_risk_pct: "0.15"
+      max_daily_loss_quote: "30.00"
+      max_open_positions: 1
+      max_leverage: "2.3"
+      allow_live: true
+      kill_switch: false
+
+  bn_sub_trackc:
+    exchange: binance
+    environment: live
+    env_file: ".secrets/bn_sub_trackc.env"
+    api_key_env: BN_SUB_TRACKC_API_KEY
+    secret_env: BN_SUB_TRACKC_API_SECRET
+    margin_mode: cross
+    default_type: "future"
+    default_symbol: "SOXL/USDT:USDT"
+    allow_position_mode_switch: true
+    recv_window_ms: 5000
+    timeout_ms: 10000
+    client_id_prefix: "tcs"
+    # v3.2：允许同账号同标的多策略虚拟子账本并发
+    allow_virtual_subledger_concurrency: true
+    runner:
+      shadow_mode: false        # 显式关闭 v3.2 影子门控，否则 multi-watch 默认 True 会拦截全部实盘下单
+      confirm_live: true
+    policy:
+      max_single_risk_quote: "500.00"
+      max_single_risk_pct: "0.15"
+      max_daily_loss_quote: "30.00"
+      max_open_positions: 3
+      max_leverage: "2.3"
+      allow_live: true
+      kill_switch: false
