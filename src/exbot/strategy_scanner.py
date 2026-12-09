@@ -1639,7 +1639,7 @@ class StrategyScanner:
                 self.regime_bridge.sync_lifecycles_to_ledger(
                     self.virtual_ledger, soft_halt=lev_dec.soft_halt
                 )
-            if lev_dec.soft_halt:
+            if lev_dec.dd_tier.value == "SOFT_HALT":
                 mode_tag = self._mode_badge(runner)
                 cur_reg = (
                     self.regime_bridge.snapshot.regime.value
@@ -1648,10 +1648,15 @@ class StrategyScanner:
                 )
                 if not getattr(self.leverage_controller, "_soft_halt_notified", False):
                     setattr(self.leverage_controller, "_soft_halt_notified", True)
+                    notify_msg = (
+                        f"{mode_tag} 动态杠杆进入 SOFT_HALT（回撤保护，全策略平滑 DRAINING）"
+                        if lev_dec.soft_halt
+                        else f"{mode_tag} 动态杠杆进入 SOFT_HALT 深度回撤底仓保护（{lev_dec.leverage_multiplier:.2f}x 恢复底仓）"
+                    )
                     await self._emit_v32_notify(
                         runner,
                         "soft_halt",
-                        f"{mode_tag} 动态杠杆进入 SOFT_HALT（回撤保护，全策略平滑 DRAINING）",
+                        notify_msg,
                         {
                             "mode": mode_tag,
                             "strategy_id": strat_key,
@@ -1663,6 +1668,7 @@ class StrategyScanner:
                             "reason": lev_dec.reason,
                         },
                     )
+            if lev_dec.soft_halt:
                 return _finish(
                     ScanResult(
                         status="soft_halt",

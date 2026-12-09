@@ -31,6 +31,7 @@ from routing.m2_causal_hmm import CausalExpandingHMMRouter
 from routing.types import (
     ALL_STRATEGY_IDS,
     REGIME_ACTIVE_STRATEGIES_RBOT_ALWAYS_ON,
+    REGIME_TARGET_WEIGHTS,
     RegimeState,
     StrategyLifecycle,
 )
@@ -349,9 +350,13 @@ def _active_and_weights_for_regime(
 ) -> Tuple[Tuple[str, ...], Dict[str, float]]:
     if override != ManualRoutingOverride.AUTO:
         return (), {sid: 0.0 for sid in ALL_STRATEGY_IDS}
-    active = REGIME_ACTIVE_STRATEGIES_RBOT_ALWAYS_ON.get(regime, ("RBOT", "DMRR"))
-    w = 1.0 / len(active) if active else 0.0
-    weights = {sid: (w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+    active = REGIME_ACTIVE_STRATEGIES_RBOT_ALWAYS_ON.get(regime, ("RBOT",))
+    target = REGIME_TARGET_WEIGHTS.get(regime)
+    if target is not None:
+        weights = {sid: float(target.get(sid, 0.0)) for sid in ALL_STRATEGY_IDS}
+    else:
+        w = min(0.50, 1.0 / len(active)) if active else 0.0
+        weights = {sid: (w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
     return active, weights
 
 

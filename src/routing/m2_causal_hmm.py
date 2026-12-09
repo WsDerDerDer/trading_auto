@@ -57,6 +57,7 @@ from strategies.soxl_data import TF_MS
 from .types import (
     ALL_STRATEGY_IDS,
     REGIME_ACTIVE_STRATEGIES,
+    REGIME_TARGET_WEIGHTS,
     AllocationDecision,
     RegimeState,
 )
@@ -844,8 +845,12 @@ class CausalExpandingHMMRouter:
             self._last_eval_ts = ts
             default_state = RegimeState.NORMAL if self.n_states == 2 else RegimeState.RANGE_CHOP
             active = REGIME_ACTIVE_STRATEGIES[default_state]
-            eq_w = 1.0 / len(active)
-            weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+            target_w = REGIME_TARGET_WEIGHTS.get(default_state)
+            if target_w is not None:
+                weights = {sid: float(target_w.get(sid, 0.0)) for sid in ALL_STRATEGY_IDS}
+            else:
+                eq_w = min(0.50, 1.0 / len(active))
+                weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
             return AllocationDecision(
                 as_of_ts=ts,
                 regime=default_state,
@@ -902,8 +907,12 @@ class CausalExpandingHMMRouter:
 
         self._last_eval_ts = ts
         active = REGIME_ACTIVE_STRATEGIES[self._state]
-        eq_w = 1.0 / len(active)
-        weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+        target_w = REGIME_TARGET_WEIGHTS.get(self._state)
+        if target_w is not None:
+            weights = {sid: float(target_w.get(sid, 0.0)) for sid in ALL_STRATEGY_IDS}
+        else:
+            eq_w = min(0.50, 1.0 / len(active))
+            weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
 
         cur_fitted = (
             self._period_models.get(self._current_period)

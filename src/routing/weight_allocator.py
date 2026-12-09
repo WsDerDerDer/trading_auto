@@ -34,10 +34,12 @@ class WeightAllocator:
         shadow_daily_returns: Optional[Mapping[str, Sequence[Tuple[date, float]]]] = None,
         lookback_days: int = 60,
         vol_floor: float = 1e-4,
+        max_single_strategy_weight: float = 0.50,
     ) -> None:
         self.mode = mode
         self.lookback_days = int(lookback_days)
         self.vol_floor = float(vol_floor)
+        self.max_single_strategy_weight = float(max_single_strategy_weight)
 
         self._shadow_dates: Dict[str, List[date]] = {}
         self._shadow_rets: Dict[str, List[float]] = {}
@@ -84,7 +86,7 @@ class WeightAllocator:
             return {sid: 0.0 for sid in ALL_STRATEGY_IDS}
 
         if self.mode == WeightMode.ACTIVE_EQUAL or len(active) == 1:
-            eq = 1.0 / len(active)
+            eq = min(self.max_single_strategy_weight, 1.0 / len(active))
             return {sid: (eq if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
 
         # CAUSAL_INV_VOL

@@ -95,7 +95,7 @@ def test_m1_fast_4h_circuit_breaker_and_cooldown() -> None:
     # Before crash (bar 64) -> NORMAL -> {RBOT, DMRR}
     dec_pre = router.evaluate(bars_4h[64].ts + TF_MS["4h"])
     assert dec_pre.regime == RegimeState.NORMAL
-    assert dec_pre.active_strategies == ("RBOT", "DMRR")
+    assert dec_pre.active_strategies == ("RBOT",)
 
     # Crash bar (bar 65) -> BEAR_CRASH immediately, cooldown = 6, active = {RBOT, BBSS}
     dec_crash = router.evaluate(bars_4h[65].ts + TF_MS["4h"])
@@ -114,12 +114,12 @@ def test_m1_fast_4h_circuit_breaker_and_cooldown() -> None:
     dec_exit = router.evaluate(bars_4h[71].ts + TF_MS["4h"])
     assert dec_exit.diagnostics["cooldown_remaining"] == 0
     assert dec_exit.regime == RegimeState.NORMAL
-    assert dec_exit.active_strategies == ("RBOT", "DMRR")
+    assert dec_exit.active_strategies == ("RBOT",)
 
 
 def test_m1_3state_regime_strategy_mapping() -> None:
     """Verify 3-State regime-to-strategy mapping matches v3.1 spec."""
     assert REGIME_ACTIVE_STRATEGIES[RegimeState.TREND_BULL] == ("RBOT", "DMRR")
-    assert REGIME_ACTIVE_STRATEGIES[RegimeState.RANGE_CHOP] == ("DMRR",)
+    assert REGIME_ACTIVE_STRATEGIES[RegimeState.RANGE_CHOP] == ("RBOT",)
     assert REGIME_ACTIVE_STRATEGIES[RegimeState.BEAR_CRASH] == ("RBOT", "BBSS")
-    assert REGIME_ACTIVE_STRATEGIES[RegimeState.NORMAL] == ("RBOT", "DMRR")
+    assert REGIME_ACTIVE_STRATEGIES[RegimeState.NORMAL] == ("RBOT",)

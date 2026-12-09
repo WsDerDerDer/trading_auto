@@ -227,7 +227,9 @@ def test_regime_bridge_idempotent_refresh_override_and_g5(tmp_path: Path) -> Non
     assert s1.regime == RegimeState.NORMAL
     assert s1_again == s1
     assert bridge.is_strategy_allowed_new_entry("RBOT") is True
-    assert bridge.is_strategy_allowed_new_entry("DMRR") is True
+    assert bridge.is_strategy_allowed_new_entry("DMRR") is False
+    assert s1.weights["RBOT"] == pytest.approx(0.50)
+    assert s1.weights["RBOT"] != 1.0
     assert bridge.is_strategy_allowed_new_entry("BBSS") is False
     assert bridge.weight_for_strategy("RBOT") == 0.5
 
@@ -1300,7 +1302,9 @@ async def test_v321_telegram_notifications_regime_switch_soft_halt_drift_and_fai
     )
     sc_sh._factory = lambda feed, **kw: _FakeStrategy()
     res_sh = await sc_sh.scan_and_submit(runner, now_ms=d2 + 120_000)
-    assert res_sh.status == "soft_halt"
+    # Default OPT_Base dd_soft_halt_mult=0.25 allows 0.25x recovery entry while still emitting alert
+    assert res_sh.status == "submitted"
+    assert any(e[0] == "soft_halt" and "底仓保护" in e[1] for e in captured)
     sh_evs = [e for e in captured if e[0] == "soft_halt"]
     assert len(sh_evs) == 1
     assert "SOFT_HALT" in sh_evs[0][1]
@@ -2095,3 +2099,32 @@ async def test_telegram_v32_interactive_regime_panel_and_callbacks(tmp_path: Pat
         for btn in row
     ]
     assert "menu:regime" not in leg_cbs
+
+
+def test_opt_base_normal_weight_cap_50pct_and_dmrr_draining(tmp_path: Path) -> None:
+    """OPT_Base 防呆回归：NORMAL 严格锁死 RBOT 50%（绝不放大至 100%），DMRR 存量平滑 DRAINING。"""
+    from routing.types import REGIME_TARGET_WEIGHTS, WeightMode
+    from routing.weight_allocator import WeightAllocator
+
+    assert REGIME_TARGET_WEIGHTS[RegimeState.NORMAL] == {"RBOT": 0.50, "DMRR": 0.00, "BBSS": 0.00}
+    assert REGIME_TARGET_WEIGHTS[RegimeState.BEAR_CRASH] == {"RBOT": 0.50, "DMRR": 0.00, "BBSS": 0.50}
+
+    wa = WeightAllocator(mode=WeightMode.ACTIVE_EQUAL)
+    w_norm = wa.allocate(("RBOT",), decision_ts=1_700_000_000_000)
+    assert w_norm["RBOT"] == pytest.approx(0.50)
+    assert w_norm["RBOT"] != 1.0
+    assert w_norm["DMRR"] == 0.0
+
+    stub = _StubRouter(RegimeState.NORMAL)
+    bridge = LiveRegimeRouterBridge(router=stub, snapshot_path=tmp_path / "rb_opt.json")
+    ledger = PersistentVirtualLedger(state_path=tmp_path / "vl_opt.json")
+    # Existing DMRR position must enter DRAINING with hard_sl untouched (Gate G5)
+    ledger.record_fill("DMRR", signed_qty=Decimal("5"), price=Decimal("40"), hard_sl=Decimal("37"))
+    ts_ms = int(datetime(2026, 6, 1, 0, 5, tzinfo=timezone.utc).timestamp() * 1000)
+    snap = bridge.refresh_if_due(ts_ms)
+    assert snap.active_strategies == ("RBOT",)
+    assert snap.weights["RBOT"] == pytest.approx(0.50)
+    assert snap.weights["DMRR"] == 0.0
+    bridge.sync_lifecycles_to_ledger(ledger, soft_halt=False)
+    assert ledger.get_position("DMRR").lifecycle == StrategyLifecycle.DRAINING
+    assert ledger.get_position("DMRR").hard_sl == Decimal("37")

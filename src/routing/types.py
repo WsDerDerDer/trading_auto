@@ -53,17 +53,26 @@ STRATEGY_ID_TO_NAME: Dict[str, str] = {
 #    exclusively between DMRR and BBSS; active weights always sum to 100%).
 # - 3-State control: TREND_BULL -> (RBOT, DMRR), RANGE_CHOP -> (DMRR,), BEAR_CRASH -> (RBOT, BBSS).
 REGIME_ACTIVE_STRATEGIES: Dict[RegimeState, Tuple[str, ...]] = {
-    RegimeState.NORMAL: ("RBOT", "DMRR"),
+    RegimeState.NORMAL: ("RBOT",),
     RegimeState.TREND_BULL: ("RBOT", "DMRR"),
-    RegimeState.RANGE_CHOP: ("DMRR",),
+    RegimeState.RANGE_CHOP: ("RBOT",),
     RegimeState.BEAR_CRASH: ("RBOT", "BBSS"),
 }
 
 REGIME_ACTIVE_STRATEGIES_RBOT_ALWAYS_ON: Dict[RegimeState, Tuple[str, ...]] = {
-    RegimeState.NORMAL: ("RBOT", "DMRR"),
+    RegimeState.NORMAL: ("RBOT",),
     RegimeState.TREND_BULL: ("RBOT", "DMRR"),
-    RegimeState.RANGE_CHOP: ("RBOT", "DMRR"),
+    RegimeState.RANGE_CHOP: ("RBOT",),
     RegimeState.BEAR_CRASH: ("RBOT", "BBSS"),
+}
+
+# Explicit target capital weights per regime (OPT_Base):
+# NORMAL strictly caps RBOT at 50% with 50% cash buffer (never scaling single-active RBOT to 100%).
+REGIME_TARGET_WEIGHTS: Dict[RegimeState, Dict[str, float]] = {
+    RegimeState.NORMAL: {"RBOT": 0.50, "DMRR": 0.00, "BBSS": 0.00},
+    RegimeState.TREND_BULL: {"RBOT": 0.50, "DMRR": 0.50, "BBSS": 0.00},
+    RegimeState.RANGE_CHOP: {"RBOT": 0.50, "DMRR": 0.00, "BBSS": 0.00},
+    RegimeState.BEAR_CRASH: {"RBOT": 0.50, "DMRR": 0.00, "BBSS": 0.50},
 }
 
 
@@ -87,6 +96,7 @@ __all__ = [
     "STRATEGY_ID_TO_NAME",
     "REGIME_ACTIVE_STRATEGIES",
     "REGIME_ACTIVE_STRATEGIES_RBOT_ALWAYS_ON",
+    "REGIME_TARGET_WEIGHTS",
     "RegimeState",
     "StrategyLifecycle",
     "WeightMode",

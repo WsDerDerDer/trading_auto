@@ -446,7 +446,7 @@ _DD_TIER_CN: Dict[str, str] = {
     "NORMAL": "正常 (NORMAL)",
     "CAUTION": "谨慎降杠杆 (CAUTION)",
     "DEFENSIVE": "防御减半 (DEFENSIVE)",
-    "SOFT_HALT": "软熔断停开新仓 (SOFT_HALT)",
+    "SOFT_HALT": "深度回撤底仓保护 (SOFT_HALT)",
 }
 
 _OVERRIDE_CN: Dict[str, str] = {

@@ -50,7 +50,7 @@ routing_v32:
     dd_defensive_mult: 0.50
     dd_soft_halt_enter_pct: 35.0
     dd_soft_halt_exit_pct: 30.0
-    dd_soft_halt_mult: 0.00
+    dd_soft_halt_mult: 0.25
     max_strategy_leverage: 2.00
     max_gross_leverage: 2.20
     min_effective_leverage: 0.0

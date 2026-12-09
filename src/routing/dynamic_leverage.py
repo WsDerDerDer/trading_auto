@@ -67,7 +67,7 @@ class DynamicLeverageConfig:
 
     dd_soft_halt_enter_pct: float = 35.0
     dd_soft_halt_exit_pct: float = 30.0
-    dd_soft_halt_mult: float = 0.00
+    dd_soft_halt_mult: float = 0.25
 
     max_strategy_leverage: float = 2.00
     max_gross_leverage: float = 2.20
@@ -378,7 +378,7 @@ class DynamicLeverageController:
         else:
             vol_mult = 1.0
 
-        soft_halt = tier == DrawdownBrakeTier.SOFT_HALT
+        soft_halt = (tier == DrawdownBrakeTier.SOFT_HALT) and (cfg.dd_soft_halt_mult <= 0.0)
         lev_mult = 0.0 if soft_halt else (vol_mult * dd_mult)
 
         surv_cap = cfg.survival_leverage_cap()
