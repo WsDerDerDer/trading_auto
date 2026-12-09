@@ -73,9 +73,8 @@ strategies:
     symbol: "SOXL/USDT:USDT"
     scan_interval_sec: 60
     external_regime_override: false          # 门禁 G5：严禁改为 true
-    extra:
-      smooth_leverage: true
-      enable_enhanced_factors: true
+    smooth_leverage: true
+    enable_enhanced_factors: true
 
   - strategy_id: "v32_bbss_soxl"
     enabled: true

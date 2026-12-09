@@ -1,4 +1,4 @@
-# 本地双账号多策略配置（configs/local/ 已加入 .gitignore，不会提交到 Git）
+# 本地双账号多策略配置（主账号原版单策略 RBOT；子账号 v3.2 双向持仓三策略动态路由）
 accounts:
   bn_main_rbot:
     exchange: binance
@@ -31,23 +31,29 @@ accounts:
     env_file: ".secrets/bn_sub_trackc.env"
     api_key_env: BN_SUB_TRACKC_API_KEY
     secret_env: BN_SUB_TRACKC_API_SECRET
-    margin_mode: cross
+    margin_mode: cross                             # 全仓统一保证金池（UnifiedMarginLedger）
+    hedge_mode: true                               # 已在币安切为双向持仓，允许虚拟子账本同时持有多空腿
     default_type: "future"
     default_symbol: "SOXL/USDT:USDT"
-    allow_position_mode_switch: true
+    allow_position_mode_switch: false              # 已手动对齐双向持仓，禁止程序自动切换持仓模式
     recv_window_ms: 5000
     timeout_ms: 10000
     client_id_prefix: "tcs"
-    # v3.2：允许同账号同标的多策略虚拟子账本并发
-    allow_virtual_subledger_concurrency: true
+    allow_virtual_subledger_concurrency: true      # 放行单账号 RBOT/DMRR/BBSS 虚拟子账本并发
     runner:
-      shadow_mode: false        # 显式关闭 v3.2 影子门控，否则 multi-watch 默认 True 会拦截全部实盘下单
+      shadow_mode: false                           # 显式关闭影子门控以放行实盘下单
       confirm_live: true
+      chase_enabled: true                          # Maker-First 限价追单
+      chase_max_slippage_pct: "0.0025"             # 25bp 追单滑点上限（v3.2 实测最优）
+      chase_fallback_to_taker: false               # 严禁追单退化为市价吃单
+      stop_limit_slippage_pct: "0.004"             # 40bp 原生 Stop-Limit 限价保护宽容度
+      stop_limit_failsafe_pct: "0.008"             # 80bp 击穿硬止损且 Stop-Limit 未成交时触发市价兜底
+      missing_stop_loss_policy: "replace"          # 检测到缺失止损单时自动补挂
     policy:
-      max_single_risk_quote: "500.00"
-      max_single_risk_pct: "0.15"
-      max_daily_loss_quote: "30.00"
-      max_open_positions: 3
-      max_leverage: "2.3"
+      max_single_risk_quote: "120.00"              # 与 max_single_risk_pct 取较小值
+      max_single_risk_pct: "0.12"                  # 与 v3.2 dynamic_leverage.max_alloc_stop_risk_pct=0.12 对齐
+      max_daily_loss_quote: "30.00"                # 保留你的日内亏损熔断上限（如资金增大可同步上调）
+      max_open_positions: 3                        # RBOT/DMRR/BBSS 三策略虚拟子账本上限
+      max_leverage: "2.00"                         # 与 v3.2 dynamic_leverage.max_strategy_leverage=2.00 对齐
       allow_live: true
       kill_switch: false

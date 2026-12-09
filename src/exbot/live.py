@@ -458,6 +458,14 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
     """将 StrategyBinding.extra 中合法的 StrategyScannerConfig 可选字段安全透传。"""
     if not extra:
         return {}
+    merged: Dict[str, Any] = {}
+    nested = extra.get("extra")
+    if isinstance(nested, Mapping):
+        merged.update(nested)
+    for k, v in extra.items():
+        if k != "extra":
+            merged[k] = v
+    extra = merged
     out: Dict[str, Any] = {}
     decimal_fields = ("trailing_atr_mult", "trailing_activation_atr_mult", "atr_sl_mult", "equity_fallback")
     int_fields = ("entry_ttl_ms", "max_hold_ms", "cooldown_bars", "kline_limit")
