@@ -573,7 +573,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     chase_max_slippage_pct = to_decimal(getattr(args, "chase_max_slippage_pct", None))
     if chase_max_slippage_pct is None:
         chase_max_slippage_pct = Decimal("0.006")
-    chase_max_reprices = int(getattr(args, "chase_max_reprices", 12))
+    chase_max_reprices = int(getattr(args, "chase_max_reprices", 36))
     chase_fallback_taker = bool(getattr(args, "chase_fallback_taker", False))
     stop_limit_slippage_pct = to_decimal(getattr(args, "stop_limit_slippage_pct", None))
     if stop_limit_slippage_pct is None:
@@ -1195,8 +1195,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument(
         "--chase-max-reprices",
         type=int,
-        default=12,
-        help="单笔意图最大追价改单次数（默认 12）",
+        default=36,
+        help="单笔意图最大追价改单次数（默认 36）",
     )
     sp_watch.add_argument(
         "--chase-fallback-taker",

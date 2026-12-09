@@ -737,8 +737,14 @@ def runner_config_from_profile(
         kw["stop_limit_slippage_pct"] = Decimal(str(raw["stop_limit_slippage_pct"]))
     if raw.get("chase_enabled") is not None:
         kw["chase_enabled"] = _parse_bool_extra(raw["chase_enabled"])
+    if raw.get("chase_interval_sec") is not None:
+        kw["chase_interval_sec"] = float(raw["chase_interval_sec"])
     if raw.get("chase_max_slippage_pct") is not None:
         kw["chase_max_slippage_pct"] = Decimal(str(raw["chase_max_slippage_pct"]))
+    if raw.get("chase_max_reprices") is not None:
+        kw["chase_max_reprices"] = int(raw["chase_max_reprices"])
+    if raw.get("chase_min_step_ticks") is not None:
+        kw["chase_min_step_ticks"] = int(raw["chase_min_step_ticks"])
     if raw.get("chase_fallback_to_taker") is not None:
         kw["chase_fallback_to_taker"] = _parse_bool_extra(raw["chase_fallback_to_taker"])
     return RunnerConfig(**kw)

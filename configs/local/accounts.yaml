@@ -16,6 +16,11 @@ accounts:
     runner:
       shadow_mode: false        # 显式关闭 v3.2 影子门控，否则 multi-watch 默认 True 会拦截全部实盘下单
       confirm_live: true
+      chase_enabled: true
+      chase_interval_sec: 5.0
+      chase_max_slippage_pct: "0.005"
+      chase_max_reprices: 36
+      chase_fallback_to_taker: false
     policy:
       max_single_risk_quote: "500.00"
       max_single_risk_pct: "0.15"
@@ -44,7 +49,9 @@ accounts:
       shadow_mode: false                           # 显式关闭影子门控以放行实盘下单
       confirm_live: true
       chase_enabled: true                          # Maker-First 限价追单
-      chase_max_slippage_pct: "0.0025"             # 25bp 追单滑点上限（v3.2 实测最优）
+      chase_interval_sec: 5.0                      # 每 5 秒检查一次盘口
+      chase_max_slippage_pct: "0.005"              # 50bp 追单滑点上限（防 SOXL 单根波动即锁死）
+      chase_max_reprices: 36                       # 最多追价 36 次（覆盖 3 分钟活跃窗口）
       chase_fallback_to_taker: false               # 严禁追单退化为市价吃单
       stop_limit_slippage_pct: "0.004"             # 40bp 原生 Stop-Limit 限价保护宽容度
       stop_limit_failsafe_pct: "0.008"             # 80bp 击穿硬止损且 Stop-Limit 未成交时触发市价兜底

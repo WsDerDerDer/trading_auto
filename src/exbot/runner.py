@@ -159,7 +159,7 @@ class RunnerConfig:
     chase_enabled: bool = True
     chase_interval_sec: float = 5.0
     chase_max_slippage_pct: Decimal = Decimal("0.006")
-    chase_max_reprices: int = 12
+    chase_max_reprices: int = 36
     chase_min_step_ticks: int = 1
     chase_fallback_to_taker: bool = False
     stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT

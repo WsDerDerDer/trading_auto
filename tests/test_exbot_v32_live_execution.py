@@ -2128,3 +2128,29 @@ def test_opt_base_normal_weight_cap_50pct_and_dmrr_draining(tmp_path: Path) -> N
     bridge.sync_lifecycles_to_ledger(ledger, soft_halt=False)
     assert ledger.get_position("DMRR").lifecycle == StrategyLifecycle.DRAINING
     assert ledger.get_position("DMRR").hard_sl == Decimal("37")
+
+
+def test_runner_config_from_profile_propagates_all_chase_parameters() -> None:
+    """验证 runner_config_from_profile 正确透传 chase_interval_sec / chase_max_reprices / chase_min_step_ticks。"""
+    from types import SimpleNamespace
+    from exbot.live import runner_config_from_profile
+
+    profile = SimpleNamespace(
+        sandbox=False,
+        runner={
+            "shadow_mode": False,
+            "chase_enabled": True,
+            "chase_interval_sec": 3.5,
+            "chase_max_slippage_pct": "0.005",
+            "chase_max_reprices": 36,
+            "chase_min_step_ticks": 2,
+            "chase_fallback_to_taker": False,
+        },
+    )
+    cfg = runner_config_from_profile(profile, live=True, confirm_live=True)  # type: ignore[arg-type]
+    assert cfg.chase_enabled is True
+    assert cfg.chase_interval_sec == pytest.approx(3.5)
+    assert cfg.chase_max_slippage_pct == Decimal("0.005")
+    assert cfg.chase_max_reprices == 36
+    assert cfg.chase_min_step_ticks == 2
+    assert cfg.chase_fallback_to_taker is False
