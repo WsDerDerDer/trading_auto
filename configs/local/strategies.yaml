@@ -26,17 +26,17 @@ routing_v32:
     target_annual_vol: 0.90
     vol_mult_min: 0.50
     vol_mult_max: 1.00
-    dd_caution_enter_pct: 15.0
-    dd_caution_exit_pct: 12.0
+    dd_caution_enter_pct: 28.0
+    dd_caution_exit_pct: 22.0
     dd_caution_mult: 0.75
-    dd_defensive_enter_pct: 25.0
-    dd_defensive_exit_pct: 22.0
+    dd_defensive_enter_pct: 36.0
+    dd_defensive_exit_pct: 30.0
     dd_defensive_mult: 0.50
-    dd_soft_halt_enter_pct: 35.0
-    dd_soft_halt_exit_pct: 30.0
+    dd_soft_halt_enter_pct: 45.0
+    dd_soft_halt_exit_pct: 38.0
     dd_soft_halt_mult: 0.25
-    max_strategy_leverage: 2.00
-    max_gross_leverage: 2.20
+    max_strategy_leverage: 3.00
+    max_gross_leverage: 3.00
     min_effective_leverage: 0.0
     single_day_shock_pct: 0.25
     mmr: 0.025
@@ -57,7 +57,7 @@ strategies:
     scan_interval_sec: 60
 
   - strategy_id: "v32_dmrr_soxl"
-    enabled: true
+    enabled: false  # 已废弃策略，禁用
     account_id: "bn_sub_trackc"
     environment: live
     strategy_name: "Dual_Mode_Regime_Router"

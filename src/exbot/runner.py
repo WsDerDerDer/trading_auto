@@ -5349,21 +5349,31 @@ class ExecutionRunner:
     async def _resolve_symbol_atr(
         self,
         symbol: str,
-        atr_fn: Optional[Callable[[str], Any]],
+        atr_fn: Optional[Callable[..., Any]],
         cache: Dict[str, Tuple[Optional[Decimal], Optional[str]]],
+        *,
+        strategy_id: Optional[str] = None,
     ) -> Tuple[Optional[Decimal], Optional[str]]:
-        if symbol in cache:
-            return cache[symbol]
+        cache_key = f"{strategy_id}::{symbol}" if strategy_id else symbol
+        if cache_key in cache:
+            return cache[cache_key]
         atr_val: Optional[Decimal] = None
         err: Optional[str] = None
         if atr_fn is not None:
             try:
-                raw = await self._maybe_await(atr_fn, symbol)
+                if strategy_id is not None:
+                    try:
+                        res = atr_fn(symbol, strategy_id=strategy_id)
+                        raw = await res if inspect.isawaitable(res) else res
+                    except TypeError:
+                        raw = await self._maybe_await(atr_fn, symbol)
+                else:
+                    raw = await self._maybe_await(atr_fn, symbol)
                 if raw is not None:
                     atr_val = raw if isinstance(raw, Decimal) else to_decimal(str(raw))
             except Exception as exc:
                 err = str(exc)
-        cache[symbol] = (atr_val, err)
+        cache[cache_key] = (atr_val, err)
         return atr_val, err
 
     async def _evaluate_and_execute_exits(
@@ -5473,7 +5483,7 @@ class ExecutionRunner:
                         }
 
             if trigger_reason is None and rec.intent.invalidation_max_atr is not None:
-                cur_atr, atr_err = await self._resolve_symbol_atr(rec.intent.symbol, atr_fn, atr_cache)
+                cur_atr, atr_err = await self._resolve_symbol_atr(rec.intent.symbol, atr_fn, atr_cache, strategy_id=rec.strategy_id or rec.intent.strategy_id)
                 if atr_err is not None:
                     exit_errors.append(
                         {
@@ -5576,7 +5586,7 @@ class ExecutionRunner:
                         "error": px_err,
                     }
                 )
-            cur_atr, atr_err = await self._resolve_symbol_atr(rec.intent.symbol, atr_fn, atr_cache)
+            cur_atr, atr_err = await self._resolve_symbol_atr(rec.intent.symbol, atr_fn, atr_cache, strategy_id=rec.strategy_id or rec.intent.strategy_id)
             if atr_err is not None:
                 trail_errors.append(
                     {

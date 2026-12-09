@@ -61,6 +61,6 @@ accounts:
       max_single_risk_pct: "0.12"                  # 与 v3.2 dynamic_leverage.max_alloc_stop_risk_pct=0.12 对齐
       max_daily_loss_quote: "30.00"                # 保留你的日内亏损熔断上限（如资金增大可同步上调）
       max_open_positions: 3                        # RBOT/DMRR/BBSS 三策略虚拟子账本上限
-      max_leverage: "2.00"                         # 与 v3.2 dynamic_leverage.max_strategy_leverage=2.00 对齐
+      max_leverage: "3.00"                         # 与方案 A dynamic_leverage.max_strategy_leverage=3.00 对齐
       allow_live: true
       kill_switch: false

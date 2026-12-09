@@ -57,20 +57,20 @@ class DynamicLeverageConfig:
     vol_mult_min: float = 0.50
     vol_mult_max: float = 1.00
 
-    dd_caution_enter_pct: float = 15.0
-    dd_caution_exit_pct: float = 12.0
+    dd_caution_enter_pct: float = 28.0
+    dd_caution_exit_pct: float = 22.0
     dd_caution_mult: float = 0.75
 
-    dd_defensive_enter_pct: float = 25.0
-    dd_defensive_exit_pct: float = 22.0
+    dd_defensive_enter_pct: float = 36.0
+    dd_defensive_exit_pct: float = 30.0
     dd_defensive_mult: float = 0.50
 
-    dd_soft_halt_enter_pct: float = 35.0
-    dd_soft_halt_exit_pct: float = 30.0
+    dd_soft_halt_enter_pct: float = 45.0
+    dd_soft_halt_exit_pct: float = 38.0
     dd_soft_halt_mult: float = 0.25
 
-    max_strategy_leverage: float = 2.00
-    max_gross_leverage: float = 2.20
+    max_strategy_leverage: float = 3.00
+    max_gross_leverage: float = 3.00
     min_effective_leverage: float = 0.0
 
     single_day_shock_pct: float = 0.25

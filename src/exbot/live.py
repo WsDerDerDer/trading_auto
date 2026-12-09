@@ -1072,10 +1072,9 @@ async def run_multi_account_daemon(
                         pass
             acc_bindings = [b for b in bindings if b.account_id == acc_id]
             active_bindings = [b for b in acc_bindings if b.enabled] or acc_bindings
+            atr_fn_by_strategy: Dict[str, Callable[[str], Any]] = {}
             atr_fn_by_symbol: Dict[str, Callable[[str], Any]] = {}
             for b in active_bindings:
-                if b.symbol in atr_fn_by_symbol:
-                    continue
                 b_tf, b_floor_tf, b_floor_mult = _resolve_atr_params(
                     b.strategy_name,
                     atr_timeframe=b.extra.get("atr_timeframe"),
@@ -1086,12 +1085,16 @@ async def run_multi_account_daemon(
                         else Decimal("0.65")
                     ),
                 )
-                atr_fn_by_symbol[b.symbol] = make_live_atr_fn(
+                fn_for_binding = make_live_atr_fn(
                     backend,
                     timeframe=b_tf,
                     floor_timeframe=b_floor_tf,
                     floor_mult=b_floor_mult,
                 )
+                if b.strategy_id:
+                    atr_fn_by_strategy[b.strategy_id] = fn_for_binding
+                if b.symbol not in atr_fn_by_symbol:
+                    atr_fn_by_symbol[b.symbol] = fn_for_binding
             default_atr_fn = (
                 next(iter(atr_fn_by_symbol.values()))
                 if atr_fn_by_symbol
@@ -1100,10 +1103,16 @@ async def run_multi_account_daemon(
 
             async def _dispatch_atr_fn(
                 sym: str,
-                _map: Dict[str, Callable[[str], Any]] = atr_fn_by_symbol,
+                strategy_id: Optional[str] = None,
+                _strat_map: Dict[str, Callable[[str], Any]] = atr_fn_by_strategy,
+                _sym_map: Dict[str, Callable[[str], Any]] = atr_fn_by_symbol,
                 _default: Callable[[str], Any] = default_atr_fn,
             ) -> Decimal:
-                fn = _map.get(sym, _default)
+                fn = (
+                    _strat_map.get(strategy_id)
+                    if strategy_id and strategy_id in _strat_map
+                    else _sym_map.get(sym, _default)
+                )
                 res = fn(sym)
                 if inspect.isawaitable(res):
                     res = await res
