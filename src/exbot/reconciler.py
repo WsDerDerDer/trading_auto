@@ -79,7 +79,8 @@ def compute_expected_positions(
         )
         if not has_exp:
             continue
-        exp_qty = Decimal(rec.filled_qty)
+        closed_qty = Decimal(getattr(rec, "closed_qty", "0") or "0")
+        exp_qty = max(ZERO, Decimal(rec.filled_qty) - closed_qty)
         if exp_qty <= ZERO:
             continue
         exp_side = "long" if rec.intent.direction == TradeDirection.LONG else "short"

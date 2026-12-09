@@ -23,7 +23,8 @@ from exbot.regime_bridge import (
 )
 from exbot.risk import AccountRiskPolicy, RiskCheckContext, RiskGuard
 from exbot.runner import DryRunBackend, ExecutionRunner, RunnerConfig
-from exbot.store import IntentStore
+from types import SimpleNamespace
+from exbot.store import IntentRecord, IntentStore
 from exbot.strategy_scanner import StrategyScanner, StrategyScannerConfig
 from exbot.supervisor import MultiAccountSupervisor
 from exbot.telegram import TelegramBotController, TelegramConfig
@@ -1648,3 +1649,319 @@ def test_mixed_legacy_and_v32_supervisor_isolation(tmp_path: Path) -> None:
     assert res["bridges_updated"] == 1
     assert runner_leg.regime_bridge is None
     assert runner_leg.virtual_ledger is None
+
+
+@pytest.mark.asyncio
+async def test_partial_tp_fill_syncs_closed_qty_and_eliminates_false_position_drift(
+    tmp_path: Path,
+) -> None:
+    """复现线上 1.45 vs 1.02：TP1 部分止盈 0.43 成交后，预期净仓位自动扣减至 1.02，不再误报 position_qty_drift。"""
+    db_path = tmp_path / "intents_tp1.db"
+    store = IntentStore(db_path)
+    intent = _make_intent(intent_id="tp1_drift_fix")
+
+    rec = IntentRecord(
+        intent_id=intent.intent_id,
+        status=IntentStatus.ACTIVE,
+        intent=intent,
+        dry_run=False,
+        suggested_qty="1.45",
+        effective_leverage="2",
+        entry_order_id="entry_1",
+        stop_order_id="sl_1",
+        tp_order_ids=["tp_1", "tp_2"],
+        filled_qty="1.45",
+        avg_entry_price="30.00",
+        account_id="bn_sub_v32",
+    )
+    store.upsert_intent(rec)
+
+    class _PartialTpBackend(_FakeLiveSimBackend):
+        async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
+            if order_id == "entry_1":
+                return OrderResult(
+                    id="entry_1",
+                    client_id="c_entry_1",
+                    symbol=symbol,
+                    side=Side.BUY,
+                    order_type="limit",
+                    amount=Decimal("1.45"),
+                    filled=Decimal("1.45"),
+                    remaining=Decimal("0"),
+                    price=Decimal("30.00"),
+                    avg_price=Decimal("30.00"),
+                    status=OrderStatus.CLOSED,
+                )
+            if order_id == "tp_1":
+                return OrderResult(
+                    id="tp_1",
+                    client_id="c_tp_1",
+                    symbol=symbol,
+                    side=Side.SELL,
+                    order_type="limit",
+                    amount=Decimal("0.43"),
+                    filled=Decimal("0.43"),
+                    remaining=Decimal("0"),
+                    price=Decimal("33.00"),
+                    avg_price=Decimal("33.00"),
+                    status=OrderStatus.CLOSED,
+                )
+            if order_id == "tp_2":
+                return OrderResult(
+                    id="tp_2",
+                    client_id="c_tp_2",
+                    symbol=symbol,
+                    side=Side.SELL,
+                    order_type="limit",
+                    amount=Decimal("1.02"),
+                    filled=Decimal("0"),
+                    remaining=Decimal("1.02"),
+                    price=Decimal("36.00"),
+                    avg_price=None,
+                    status=OrderStatus.OPEN,
+                )
+            if order_id == "sl_1":
+                return OrderResult(
+                    id="sl_1",
+                    client_id="c_sl_1",
+                    symbol=symbol,
+                    side=Side.SELL,
+                    order_type="stop_limit",
+                    amount=Decimal("1.02"),
+                    filled=Decimal("0"),
+                    remaining=Decimal("1.02"),
+                    price=Decimal("30.05"),
+                    stop_price=Decimal("30.05"),
+                    status=OrderStatus.OPEN,
+                )
+            return await super().fetch_order(order_id, symbol)
+
+        async def fetch_positions(self) -> List[Any]:
+            return [
+                SimpleNamespace(
+                    symbol=intent.symbol,
+                    side="long",
+                    contracts=Decimal("1.02"),
+                    entry_price=Decimal("30.00"),
+                )
+            ]
+
+    backend = _PartialTpBackend()
+    runner = ExecutionRunner(
+        policy=_make_policy(),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False, shadow_mode=False),
+        account_id="bn_sub_v32",
+    )
+
+    prec = MarketPrecision(price_tick=Decimal("0.01"), amount_step=Decimal("0.01"), min_notional=Decimal("5"))
+    summary = await runner.reconcile_all(
+        precision_by_symbol={intent.symbol: prec},
+        symbols=[intent.symbol],
+    )
+    assert summary.orphan_positions == ()
+
+    updated = store.get_intent(intent.intent_id)
+    assert updated is not None
+    assert updated.filled_qty == "1.45"
+    assert updated.closed_qty == "0.43"
+    assert updated.remaining_qty == Decimal("1.02")
+
+    orphan_evs = [
+        ev
+        for ev in store.list_events("__reconcile__", account_id="bn_sub_v32")
+        if ev.get("event_type") == "orphan_position_detected"
+    ]
+    assert orphan_evs == []
+
+    # Verify persistence across DB reopen
+    store2 = IntentStore(db_path)
+    reloaded = store2.get_intent(intent.intent_id)
+    assert reloaded is not None
+    assert reloaded.closed_qty == "0.43"
+    assert reloaded.remaining_qty == Decimal("1.02")
+
+
+@pytest.mark.asyncio
+async def test_orphan_position_detected_deduplicated_across_ticks_and_restarts(
+    tmp_path: Path,
+) -> None:
+    """外部真实仓位漂移在同一指纹下不每 15s 重复刷写 audit_events，且重启后保持去重；变化或恢复时记录。"""
+    db_path = tmp_path / "intents_dedup.db"
+    store = IntentStore(db_path)
+    intent = _make_intent(intent_id="manual_drift_1")
+    store.upsert_intent(
+        IntentRecord(
+            intent_id=intent.intent_id,
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="1.45",
+            effective_leverage="2",
+            entry_order_id="entry_1",
+            stop_order_id="sl_1",
+            tp_order_ids=[],
+            filled_qty="1.45",
+            avg_entry_price="30.00",
+            account_id="bn_sub_v32",
+        )
+    )
+
+    class _DriftBackend(_FakeLiveSimBackend):
+        def __init__(self, pos_qty: Decimal) -> None:
+            super().__init__()
+            self.pos_qty = pos_qty
+
+        async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
+            if order_id == "entry_1":
+                return OrderResult(
+                    id="entry_1",
+                    client_id="c_entry_1",
+                    symbol=symbol,
+                    side=Side.BUY,
+                    order_type="limit",
+                    amount=Decimal("1.45"),
+                    filled=Decimal("1.45"),
+                    remaining=Decimal("0"),
+                    price=Decimal("30.00"),
+                    avg_price=Decimal("30.00"),
+                    status=OrderStatus.CLOSED,
+                )
+            return OrderResult(
+                id=order_id,
+                client_id=f"c_{order_id}",
+                symbol=symbol,
+                side=Side.SELL,
+                order_type="stop_limit",
+                amount=Decimal("1.45"),
+                filled=Decimal("0"),
+                remaining=Decimal("1.45"),
+                price=Decimal("28.00"),
+                stop_price=Decimal("28.00"),
+                status=OrderStatus.OPEN,
+            )
+
+        async def fetch_positions(self) -> List[Any]:
+            return [
+                SimpleNamespace(
+                    symbol=intent.symbol,
+                    side="long",
+                    contracts=self.pos_qty,
+                    entry_price=Decimal("30.00"),
+                )
+            ]
+
+    prec = MarketPrecision(price_tick=Decimal("0.01"), amount_step=Decimal("0.01"), min_notional=Decimal("5"))
+    backend = _DriftBackend(Decimal("1.02"))
+    runner1 = ExecutionRunner(
+        policy=_make_policy(),
+        store=store,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False, shadow_mode=False),
+        account_id="bn_sub_v32",
+    )
+
+    # 3 consecutive reconcile ticks with identical 1.02 vs 1.45 drift -> only 1 event recorded
+    for _ in range(3):
+        s = await runner1.reconcile_all(precision_by_symbol={intent.symbol: prec}, symbols=[intent.symbol])
+        assert len(s.orphan_positions) == 1
+        assert s.orphan_positions[0]["reason"] == "position_qty_drift"
+
+    def _reconcile_events(st: IntentStore) -> List[Dict[str, Any]]:
+        return st.list_events("__reconcile__", account_id="bn_sub_v32")
+
+    det_evs = [e for e in _reconcile_events(store) if e["event_type"] == "orphan_position_detected"]
+    assert len(det_evs) == 1
+
+    # Simulate process restart: new IntentStore + new ExecutionRunner on same DB
+    store_restarted = IntentStore(db_path)
+    runner2 = ExecutionRunner(
+        policy=_make_policy(),
+        store=store_restarted,
+        backend=backend,
+        config=RunnerConfig(confirm_live=False, shadow_mode=False),
+        account_id="bn_sub_v32",
+    )
+    for _ in range(2):
+        s2 = await runner2.reconcile_all(precision_by_symbol={intent.symbol: prec}, symbols=[intent.symbol])
+        assert len(s2.orphan_positions) == 1
+
+    det_evs_after_restart = [
+        e for e in _reconcile_events(store_restarted) if e["event_type"] == "orphan_position_detected"
+    ]
+    assert len(det_evs_after_restart) == 1
+
+    # Drift magnitude changes (1.02 -> 0.80) -> records 2nd detected event
+    backend.pos_qty = Decimal("0.80")
+    await runner2.reconcile_all(precision_by_symbol={intent.symbol: prec}, symbols=[intent.symbol])
+    det_evs_changed = [
+        e for e in _reconcile_events(store_restarted) if e["event_type"] == "orphan_position_detected"
+    ]
+    assert len(det_evs_changed) == 2
+
+    # Drift resolves (0.80 -> 1.45) -> records single orphan_position_resolved event
+    backend.pos_qty = Decimal("1.45")
+    s_ok = await runner2.reconcile_all(precision_by_symbol={intent.symbol: prec}, symbols=[intent.symbol])
+    assert s_ok.orphan_positions == ()
+    res_evs = [
+        e for e in _reconcile_events(store_restarted) if e["event_type"] == "orphan_position_resolved"
+    ]
+    assert len(res_evs) == 1
+
+
+def test_store_migrates_legacy_intents_table_without_closed_qty(tmp_path: Path) -> None:
+    """旧版 SQLite 数据库无 closed_qty 列时，IntentStore 自动平滑迁移且默认 closed_qty='0'。"""
+    import sqlite3
+
+    db_path = tmp_path / "legacy_no_closed_qty.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE intents (
+            intent_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            dry_run INTEGER NOT NULL,
+            intent_json TEXT NOT NULL,
+            suggested_qty TEXT NOT NULL,
+            effective_leverage TEXT NOT NULL,
+            entry_order_id TEXT,
+            stop_order_id TEXT,
+            tp_order_ids_json TEXT NOT NULL DEFAULT '[]',
+            filled_qty TEXT NOT NULL DEFAULT '0',
+            avg_entry_price TEXT,
+            realized_pnl TEXT NOT NULL DEFAULT '0',
+            reject_reason TEXT,
+            activated_ts_ms INTEGER,
+            created_ts_ms INTEGER NOT NULL,
+            updated_ts_ms INTEGER NOT NULL,
+            client_order_ids_json TEXT NOT NULL DEFAULT '{}',
+            entry_order_ids_json TEXT NOT NULL DEFAULT '[]',
+            close_order_id TEXT,
+            account_id TEXT NOT NULL DEFAULT 'default',
+            strategy_id TEXT,
+            version INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = IntentStore(db_path)
+    intent = _make_intent(intent_id="legacy_mig_1")
+    store.upsert_intent(
+        IntentRecord(
+            intent_id=intent.intent_id,
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="1.45",
+            effective_leverage="2",
+            filled_qty="1.45",
+            account_id="bn_sub_v32",
+        )
+    )
+    loaded = store.get_intent("legacy_mig_1")
+    assert loaded is not None
+    assert loaded.closed_qty == "0"
+    assert loaded.remaining_qty == Decimal("1.45")

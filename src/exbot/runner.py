@@ -724,6 +724,9 @@ class ExecutionRunner:
         #: 缓存最近一次 run_loop / reconcile_all 的精度表与标的列表，供 Telegram /reconcile 复用（P1-05）。
         self._cached_precision_by_symbol: Dict[str, MarketPrecision] = {}
         self._cached_symbols: List[str] = []
+        #: 对账持仓漂移去重状态（跨重启从 audit_events 恢复），避免每 15s 重复刷写 orphan_position_detected。
+        self._last_orphan_drift_fingerprints: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        self._orphan_drift_hydrated: bool = False
 
     # -- WebSocket 增量状态 ------------------------------------------------ #
 
@@ -2303,6 +2306,43 @@ class ExecutionRunner:
         # 注意：若意图原本已是 ACTIVE 但 stop_order_id 为空（如提交中途崩溃），保留给 reconcile_all 报 missing_stop_loss_detected
         just_activated = prev_status == IntentStatus.ENTERING and rec.status == IntentStatus.ACTIVE
         effective_filled = total_filled if total_filled > ZERO else Decimal(rec.filled_qty)
+
+        # 1.6 同步已部分成交的止盈量至 rec.closed_qty，避免 TP1 部分平仓后对账误报 position_qty_drift
+        if tp_ords:
+            tp_filled_total = sum((o.filled for o in tp_ords), ZERO)
+            prev_closed_dec = Decimal(getattr(rec, "closed_qty", "0") or "0")
+            if not tp_fetch_incomplete:
+                synced_closed = (
+                    min(effective_filled, tp_filled_total)
+                    if effective_filled > ZERO
+                    else tp_filled_total
+                )
+            else:
+                synced_closed = max(prev_closed_dec, tp_filled_total)
+            if synced_closed != prev_closed_dec:
+                rec.closed_qty = str(synced_closed)
+                rec.updated_ts_ms = now_ms
+                self.store.upsert_intent(rec)
+                rem_after_tp = max(ZERO, effective_filled - synced_closed)
+                self.store.record_event(
+                    intent_id,
+                    "partial_exit_synced",
+                    {
+                        "filled_qty": rec.filled_qty,
+                        "closed_qty": rec.closed_qty,
+                        "remaining_qty": str(rem_after_tp),
+                    },
+                    ts_ms=now_ms,
+                )
+                if rem_after_tp > ZERO and rec.status == IntentStatus.ACTIVE:
+                    self._sync_virtual_ledger_open(
+                        rec,
+                        open_qty=rem_after_tp,
+                        entry_price=Decimal(rec.avg_entry_price)
+                        if rec.avg_entry_price
+                        else rec.intent.entry_price,
+                        ts_ms=now_ms,
+                    )
         if effective_filled > ZERO:
             if just_activated and rec.stop_order_id is None:
                 sl_req = _build_sl_order(
@@ -2958,6 +2998,22 @@ class ExecutionRunner:
                     },
                 )
                 return rec
+            if (
+                close_ord is not None
+                and close_ord.status != OrderStatus.CLOSED
+                and close_ord.filled > ZERO
+            ):
+                tp_filled_so_far = sum((o.filled for o in tp_ords), ZERO)
+                prev_closed_dec = Decimal(getattr(rec, "closed_qty", "0") or "0")
+                synced_closed = (
+                    min(effective_filled, tp_filled_so_far + close_ord.filled)
+                    if effective_filled > ZERO
+                    else tp_filled_so_far + close_ord.filled
+                )
+                if synced_closed > prev_closed_dec:
+                    rec.closed_qty = str(synced_closed)
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
             if close_ord is not None and close_ord.is_terminal and close_ord.status != OrderStatus.CLOSED:
                 old_close_id = rec.close_order_id
                 rec.status = IntentStatus.ACTIVE
@@ -3450,6 +3506,32 @@ class ExecutionRunner:
         )
         return rec
 
+    def _hydrate_orphan_drift_fingerprints(self) -> None:
+        """重启后从 audit_events 恢复最近的持仓漂移指纹，防止未变化的漂移每 15s 重复写入。"""
+        self._orphan_drift_hydrated = True
+        try:
+            events = self.store.list_events("__reconcile__", account_id=self.account_id)
+        except Exception:  # noqa: BLE001
+            return
+        for ev in events:
+            ev_type = ev.get("event_type")
+            payload = ev.get("payload")
+            if not isinstance(payload, Mapping):
+                continue
+            sym = payload.get("symbol")
+            side = payload.get("side")
+            if not sym or not side:
+                continue
+            d_key = (str(sym), str(side))
+            if ev_type == "orphan_position_detected":
+                self._last_orphan_drift_fingerprints[d_key] = (
+                    str(payload.get("contracts") or ""),
+                    str(payload.get("expected_contracts") or ""),
+                    str(payload.get("reason") or ""),
+                )
+            elif ev_type == "orphan_position_resolved":
+                self._last_orphan_drift_fingerprints.pop(d_key, None)
+
     async def reconcile_all(
         self,
         *,
@@ -3574,11 +3656,13 @@ class ExecutionRunner:
 
         fetch_positions_fn = getattr(self.backend, "fetch_positions", None)
         if callable(fetch_positions_fn):
+            positions_fetch_ok = True
             try:
                 positions = await fetch_positions_fn()
             except GridNotSupported:
                 positions = []
             except Exception as exc:
+                positions_fetch_ok = False
                 errors.append(
                     {
                         "stage": "fetch_positions",
@@ -3595,21 +3679,51 @@ class ExecutionRunner:
                 precision_by_symbol=precision_by_symbol,
                 default_precision=default_precision,
             )
+            if not self._orphan_drift_hydrated:
+                self._hydrate_orphan_drift_fingerprints()
+            current_drift_keys: Set[Tuple[str, str]] = set()
             for item in detected_drifts:
                 orphan_positions.append(item)
-                self.store.record_event(
-                    "__reconcile__",
-                    "orphan_position_detected",
-                    {
-                        "symbol": item["symbol"],
-                        "side": item["side"],
-                        "contracts": item["contracts"],
-                        "expected_contracts": item["expected_contracts"],
-                        "drift": item["drift"],
-                        "reason": item["reason"],
-                    },
-                    account_id=self.account_id,
+                d_key = (str(item["symbol"]), str(item["side"]))
+                d_fp = (
+                    str(item["contracts"]),
+                    str(item["expected_contracts"]),
+                    str(item["reason"]),
                 )
+                current_drift_keys.add(d_key)
+                if self._last_orphan_drift_fingerprints.get(d_key) != d_fp:
+                    self._last_orphan_drift_fingerprints[d_key] = d_fp
+                    self.store.record_event(
+                        "__reconcile__",
+                        "orphan_position_detected",
+                        {
+                            "symbol": item["symbol"],
+                            "side": item["side"],
+                            "contracts": item["contracts"],
+                            "expected_contracts": item["expected_contracts"],
+                            "drift": item["drift"],
+                            "reason": item["reason"],
+                        },
+                        account_id=self.account_id,
+                    )
+            if positions_fetch_ok:
+                for r_key in [
+                    k for k in list(self._last_orphan_drift_fingerprints)
+                    if k not in current_drift_keys
+                ]:
+                    prev_fp = self._last_orphan_drift_fingerprints.pop(r_key, None)
+                    self.store.record_event(
+                        "__reconcile__",
+                        "orphan_position_resolved",
+                        {
+                            "symbol": r_key[0],
+                            "side": r_key[1],
+                            "previous_contracts": prev_fp[0] if prev_fp else None,
+                            "previous_expected_contracts": prev_fp[1] if prev_fp else None,
+                            "previous_reason": prev_fp[2] if prev_fp else None,
+                        },
+                        account_id=self.account_id,
+                    )
 
             if self.virtual_ledger is not None:
                 vl_sym = getattr(self.virtual_ledger, "symbol", None)

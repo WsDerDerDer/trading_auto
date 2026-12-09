@@ -40,6 +40,7 @@ class IntentRecord:
     stop_order_id: Optional[str] = None
     tp_order_ids: List[str] = field(default_factory=list)
     filled_qty: str = "0"
+    closed_qty: str = "0"
     avg_entry_price: Optional[str] = None
     realized_pnl: str = "0"
     reject_reason: Optional[str] = None
@@ -109,6 +110,20 @@ class IntentRecord:
             return [oid for oid in str(self.entry_order_id).split(",") if oid]
         return []
 
+    @property
+    def remaining_qty(self) -> Decimal:
+        """当前剩余净持仓量：``max(0, filled_qty - closed_qty)``。"""
+        try:
+            filled = Decimal(self.filled_qty or "0")
+        except Exception:  # noqa: BLE001
+            filled = Decimal("0")
+        try:
+            closed = Decimal(self.closed_qty or "0")
+        except Exception:  # noqa: BLE001
+            closed = Decimal("0")
+        rem = filled - closed
+        return rem if rem > Decimal("0") else Decimal("0")
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "intent_id": self.intent_id,
@@ -127,6 +142,7 @@ class IntentRecord:
             "close_order_id": self.close_order_id,
             "client_order_ids": dict(self.client_order_ids),
             "filled_qty": self.filled_qty,
+            "closed_qty": self.closed_qty,
             "avg_entry_price": self.avg_entry_price,
             "realized_pnl": self.realized_pnl,
             "reject_reason": self.reject_reason,
@@ -178,6 +194,7 @@ class IntentStore:
                     stop_order_id TEXT,
                     tp_order_ids_json TEXT NOT NULL DEFAULT '[]',
                     filled_qty TEXT NOT NULL DEFAULT '0',
+                    closed_qty TEXT NOT NULL DEFAULT '0',
                     avg_entry_price TEXT,
                     realized_pnl TEXT NOT NULL DEFAULT '0',
                     reject_reason TEXT,
@@ -205,6 +222,7 @@ class IntentStore:
                 ("account_id", "TEXT NOT NULL DEFAULT 'default'"),
                 ("strategy_id", "TEXT"),
                 ("version", "INTEGER NOT NULL DEFAULT 0"),
+                ("closed_qty", "TEXT NOT NULL DEFAULT '0'"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in cols:
@@ -371,11 +389,11 @@ class IntentStore:
             INSERT INTO intents (
                 intent_id, status, dry_run, intent_json, suggested_qty,
                 effective_leverage, entry_order_id, stop_order_id,
-                tp_order_ids_json, filled_qty, avg_entry_price,
+                tp_order_ids_json, filled_qty, closed_qty, avg_entry_price,
                 realized_pnl, reject_reason, activated_ts_ms, created_ts_ms, updated_ts_ms,
                 client_order_ids_json, entry_order_ids_json, close_order_id,
                 account_id, strategy_id, version
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(intent_id) DO UPDATE SET
                 status=excluded.status,
                 dry_run=excluded.dry_run,
@@ -386,6 +404,7 @@ class IntentStore:
                 stop_order_id=excluded.stop_order_id,
                 tp_order_ids_json=excluded.tp_order_ids_json,
                 filled_qty=excluded.filled_qty,
+                closed_qty=excluded.closed_qty,
                 avg_entry_price=excluded.avg_entry_price,
                 realized_pnl=excluded.realized_pnl,
                 reject_reason=excluded.reject_reason,
@@ -409,6 +428,7 @@ class IntentStore:
                 rec.stop_order_id,
                 json.dumps(rec.tp_order_ids, ensure_ascii=False),
                 rec.filled_qty,
+                rec.closed_qty,
                 rec.avg_entry_price,
                 rec.realized_pnl,
                 rec.reject_reason,
@@ -533,6 +553,7 @@ class IntentStore:
             stop_order_id=row["stop_order_id"],
             tp_order_ids=json.loads(row["tp_order_ids_json"]),
             filled_qty=row["filled_qty"],
+            closed_qty=str(row["closed_qty"]) if ("closed_qty" in keys and row["closed_qty"] is not None) else "0",
             avg_entry_price=row["avg_entry_price"],
             realized_pnl=row["realized_pnl"],
             reject_reason=row["reject_reason"],
