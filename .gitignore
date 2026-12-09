@@ -41,3 +41,8 @@ data/backups/
 Thumbs.db
 .vscode/
 .idea/
+
+# Runtime state (v3.2 路由快照/虚拟账本) 与 SQLite WAL
+state/
+*.sqlite-shm
+*.sqlite-wal
