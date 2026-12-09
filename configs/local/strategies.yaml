@@ -47,9 +47,9 @@ routing_v32:
     tp_split_min_leg_buffer: 1.20
 
 strategies:
-  # ---------- 主账号：原版单策略，保持不变 ----------
+  # ---------- 主账号：已手动停止（2026-12-09 08:26 平仓，保留绑定便于恢复） ----------
   - strategy_id: "strat_rbot_soxl"
-    enabled: true
+    enabled: false
     account_id: "bn_main_rbot"
     environment: live
     strategy_name: "Regime_Breakout_OI_Trend"
