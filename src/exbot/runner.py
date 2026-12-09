@@ -1622,6 +1622,7 @@ class ExecutionRunner:
                             filled_qty,
                             client_id=make_client_id("exem", intent.symbol, 0, extra=intent.intent_id[:8]),
                         )
+                        close_res = await self._resolve_exit_fill(close_res, intent.symbol)
                         rec.realized_pnl = str(
                             self._calc_realized_pnl(
                                 intent.direction,
@@ -1631,6 +1632,7 @@ class ExecutionRunner:
                             )
                         )
                         self._set_status(rec, IntentStatus.CLOSED)
+                        rec.closed_qty = str(filled_qty)
                         rec.updated_ts_ms = now_ms
                         self.store.upsert_intent(rec)
                         self.store.record_event(
@@ -1718,6 +1720,34 @@ class ExecutionRunner:
         )
         return rec
 
+    async def _resolve_exit_fill(
+        self,
+        order: OrderResult,
+        symbol: str,
+        *,
+        attempts: int = 3,
+        delay_sec: float = 0.2,
+    ) -> OrderResult:
+        """补齐平仓单的真实成交均价。
+
+        Binance 市价单首次返回的 ``avgPrice`` 常为 0，若直接用它计算已实现盈亏会得到 0，
+        进而让 ``max_daily_loss_quote`` 日内熔断低估亏损。此处对已成交但缺价的单子
+        重新拉取快照，取不到时保留原值由调用方兜底。
+        """
+        if order.filled <= ZERO:
+            return order
+        if order.avg_price is not None and order.avg_price > ZERO:
+            return order
+        for _ in range(max(1, attempts)):
+            try:
+                fresh = await self.backend.fetch_order(order.id, symbol)
+            except Exception:  # noqa: BLE001
+                break
+            if fresh.filled > ZERO and fresh.avg_price is not None and fresh.avg_price > ZERO:
+                return fresh
+            await asyncio.sleep(delay_sec)
+        return order
+
     @staticmethod
     def _calc_realized_pnl(
         direction: TradeDirection,
@@ -1796,6 +1826,7 @@ class ExecutionRunner:
                 qty,
                 client_id=make_client_id("exem", rec.intent.symbol, 0, extra=rec.intent_id[:8]),
             )
+            close_res = await self._resolve_exit_fill(close_res, rec.intent.symbol)
         except Exception as close_exc:
             self._record_api_error("emergency_close_market", str(close_exc))
             self.store.record_event(
@@ -1831,6 +1862,9 @@ class ExecutionRunner:
             )
         )
         self._set_status(rec, IntentStatus.CLOSED)
+        prev_closed = Decimal(getattr(rec, "closed_qty", "0") or "0")
+        total_closed = sum((o.filled for o in (prior_exit_orders or ())), ZERO) + close_res.filled
+        rec.closed_qty = str(max(prev_closed, total_closed))
         rec.reject_reason = reason
         rec.updated_ts_ms = now_ms
         self.store.upsert_intent_with_event(
@@ -5090,8 +5124,18 @@ class ExecutionRunner:
                     )
                     if close_res.status != OrderStatus.CLOSED and close_res.filled < rem_qty:
                         close_pending = True
+                close_res = await self._resolve_exit_fill(close_res, rec.intent.symbol)
                 close_order_id = close_res.id
                 exit_orders.append(close_res)
+                if close_res.filled > ZERO:
+                    prev_closed_qty = Decimal(getattr(rec, "closed_qty", "0") or "0")
+                    synced_qty = max(
+                        prev_closed_qty,
+                        total_tp_filled + close_res.filled,
+                    )
+                    if effective_filled > ZERO:
+                        synced_qty = min(effective_filled, synced_qty)
+                    rec.closed_qty = str(synced_qty)
             except Exception as close_exc:
                 self.store.record_event(
                     intent_id,
@@ -5161,6 +5205,7 @@ class ExecutionRunner:
             return rec
 
         self._set_status(rec, IntentStatus.CLOSED)
+        rec.closed_qty = str(effective_filled)
         rec.close_order_id = close_order_id
         rec.reject_reason = reason
         self.store.upsert_intent(rec)

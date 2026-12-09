@@ -3526,3 +3526,167 @@ async def test_closing_unwedges_if_force_exit_canceled_and_short_zero_slippage(t
     assert req_sent.price == Decimal("29.06")
     assert req_sent.reduce_only is True
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_force_exit_market_backfills_avg_price_and_closed_qty(tmp_path: Path) -> None:
+    """市价平仓首包 avgPrice=0 时必须回查成交均价，并回写 closed_qty（否则日内熔断低估亏损）。"""
+    from unittest.mock import AsyncMock, MagicMock
+    from exbot.runner import AdapterBackend
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, Side
+
+    store = IntentStore(tmp_path / "state-fill.sqlite")
+    intent = _sample_soxl_intent(intent_id="exit-fill-001", dry_run=False)
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="exit-fill-001",
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.00",
+            entry_order_id="e-1",
+            stop_order_id=None,
+            tp_order_ids=[],
+            filled_qty="10.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    e_closed = OrderResult(
+        id="e-1",
+        client_id="c-e1",
+        status=OrderStatus.CLOSED,
+        side=Side.BUY,
+        price=Decimal("30.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.00"),
+    )
+    market_zero = OrderResult(
+        id="mkt-fill-1",
+        client_id="c-mkt-fill",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=None,
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("0"),
+    )
+    market_filled = OrderResult(
+        id="mkt-fill-1",
+        client_id="c-mkt-fill",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=None,
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.50"),
+    )
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(
+        side_effect=lambda oid, _sym: e_closed if oid == "e-1" else market_filled
+    )
+    mock_adapter.create_market_order = AsyncMock(return_value=market_zero)
+    mock_adapter.cancel_order = AsyncMock()
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True, shadow_mode=False),
+    )
+    rec = await runner.force_exit_intent("exit-fill-001", reason="manual_stop", emergency=True)
+
+    assert rec.status == IntentStatus.CLOSED
+    assert Decimal(rec.closed_qty) == Decimal("10.00")
+    assert Decimal(rec.realized_pnl) == Decimal("5.0000")
+    assert store.total_realized_pnl() == Decimal("5.0000")
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_force_exit_market_backfills_avg_price_and_closed_qty(tmp_path: Path) -> None:
+    """市价平仓首包 avgPrice=0 时必须回查成交均价，并回写 closed_qty（否则日内熔断低估亏损）。"""
+    from unittest.mock import AsyncMock, MagicMock
+    from exbot.runner import AdapterBackend
+    from exbot.store import IntentRecord
+    from exexec.models import OrderResult, Side
+
+    store = IntentStore(tmp_path / "state-fill.sqlite")
+    intent = _sample_soxl_intent(intent_id="exit-fill-001", dry_run=False)
+    store.upsert_intent(
+        IntentRecord(
+            intent_id="exit-fill-001",
+            status=IntentStatus.ACTIVE,
+            intent=intent,
+            dry_run=False,
+            suggested_qty="10.00",
+            effective_leverage="2.00",
+            entry_order_id="e-1",
+            stop_order_id=None,
+            tp_order_ids=[],
+            filled_qty="10.00",
+            avg_entry_price="30.00",
+            created_ts_ms=1000,
+            updated_ts_ms=1000,
+        )
+    )
+    e_closed = OrderResult(
+        id="e-1",
+        client_id="c-e1",
+        status=OrderStatus.CLOSED,
+        side=Side.BUY,
+        price=Decimal("30.00"),
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.00"),
+    )
+    market_zero = OrderResult(
+        id="mkt-fill-1",
+        client_id="c-mkt-fill",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=None,
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("0"),
+    )
+    market_filled = OrderResult(
+        id="mkt-fill-1",
+        client_id="c-mkt-fill",
+        status=OrderStatus.CLOSED,
+        side=Side.SELL,
+        price=None,
+        amount=Decimal("10.00"),
+        filled=Decimal("10.00"),
+        remaining=Decimal("0"),
+        avg_price=Decimal("30.50"),
+    )
+    mock_adapter = MagicMock()
+    mock_adapter.fetch_order = AsyncMock(
+        side_effect=lambda oid, _sym: e_closed if oid == "e-1" else market_filled
+    )
+    mock_adapter.create_market_order = AsyncMock(return_value=market_zero)
+    mock_adapter.cancel_order = AsyncMock()
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=True),
+        store=store,
+        backend=AdapterBackend(mock_adapter),
+        config=RunnerConfig(confirm_live=True, shadow_mode=False),
+    )
+    rec = await runner.force_exit_intent("exit-fill-001", reason="manual_stop", emergency=True)
+
+    assert rec.status == IntentStatus.CLOSED
+    assert Decimal(rec.closed_qty) == Decimal("10.00")
+    assert Decimal(rec.realized_pnl) == Decimal("5.0000")
+    assert store.total_realized_pnl() == Decimal("5.0000")
+    store.close()
