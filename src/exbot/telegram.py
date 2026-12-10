@@ -514,6 +514,31 @@ _STRATEGY_FRIENDLY_CN: Dict[str, str] = {
     "BBSS_C1": "BBSS_C1 熊市反弹空C1",
 }
 
+# 各策略信号视图的解读指南（纯展示文案，不影响任何交易逻辑）
+_SIGNAL_GUIDE_CN: Dict[str, List[str]] = {
+    "BMOM_B2_Session_ORB_1h": [
+        "纯多美盘 ORB 特种兵：突破美东 09:30-10:30 开盘区间高点后做多并持有。",
+        "入场窗口 10:00-15:00 ET，每交易日最多 1 笔；ORB 宽度须在 0.25~2.40×ATR1h。",
+        "触发条件：4h EMA20>EMA50 多头闸 + 4h RSI 44~82 + 1h 收盘≥EMA20 + 放量确认；",
+        "止损锚定 OR 低点（1.35~2.15×ATR1h），12 根 1h 内未到 TP1 则时间止盈离场。",
+    ],
+    "BBSS_C1_4hEMA50_Gate": [
+        "纯空熊市反弹特种兵（BBSS P1/P2 入场）+ v4.3 熊转牛结构门控。",
+        "P1：24bar 假跌破弱阳陷阱；P2：美盘 4h 供给带超买拒收（10-18 ET）。",
+        "C1 门控：连续 4h 收盘站上 EMA50 且 EMA20 上翘时，禁止新空单（持仓照常管理）。",
+        "4h 密度自动缩放：币安 24x7 约 6 根/日 → EMA150/EMA60，等价 TwelveData EMA50/EMA20。",
+    ],
+    "Regime_Breakout_OI_Trend": [
+        "趋势突破：30m 通道突破 + 30m EMA 顺势 + 1h/4h 共振 + 放量，双向交易。",
+    ],
+    "Dual_Mode_Regime_Router": [
+        "双模路由：内部趋势/震荡模式自切换，30m 执行，双向交易。",
+    ],
+    "Bear_BounceShort_30m": [
+        "纯空熊市反弹：P1 假跌破弱阳陷阱 / P2 美盘 4h 供给带超买拒收。",
+    ],
+}
+
 # 底层订单号等技术字段在常规推送中折叠隐藏，减少手机屏干扰
 _HIDDEN_NOTIFY_KEYS = frozenset({"stop_order_id", "tp_order_ids", "close_order_id", "daily_seed_path"})
 
@@ -2827,8 +2852,12 @@ class TelegramBotController:
         if s_info is not None:
             s_badge = "ON" if s_info.get("enabled") else "OFF"
             lines.append(
-                f"- 自动扫盘: {s_badge} | 最近={s_info.get('last_status') or '-'}"
+                f"- 自动扫盘: {s_badge} | 最近={_cn_scan_status(s_info.get('last_status'))}"
             )
+        guide = _SIGNAL_GUIDE_CN.get(str(strategy_name))
+        if guide:
+            lines.append("- 📖 信号解读:")
+            lines.extend(f"    {g}" for g in guide)
 
         metrics = snap.get("metrics") or {}
         ch = metrics.get("channel") or {}
@@ -2974,7 +3003,10 @@ class TelegramBotController:
             cfg = getattr(scanner, "config", None)
             acc_id = str(getattr(cfg, "account_id", "") or "")
             sid = str(getattr(cfg, "strategy_id", "") or strategy_id)
-            prefix = f"【{acc_id} / {sid}】\n" if (acc_id or sid) else ""
+            sid_disp = _STRATEGY_FRIENDLY_CN.get(sid.upper(), sid)
+            prefix = f"【{acc_id} / {sid_disp}】\n" if (acc_id or sid) else ""
+            route_ctx = _scanner_regime_ctx(scanner, s_info)
+            route_line = f"\n🧭 路由{route_ctx.lstrip('｜')}" if route_ctx else ""
             if snap is None:
                 reply = (
                     f"{prefix}📡 策略信号状态 ({s_info.get('strategy_name')} @ {s_info.get('exec_timeframe')})\n"
@@ -2982,10 +3014,12 @@ class TelegramBotController:
                 )
                 if refresh_err:
                     reply += f"\n- 刷新失败: {refresh_err}"
+                reply += route_line
             else:
                 reply = prefix + self._format_signal_snapshot(snap, s_info=s_info)
                 if refresh_err:
                     reply += f"\n⚠️ 本次实时刷新失败，显示上次缓存: {refresh_err}"
+                reply += route_line
             enabled = bool(s_info.get("enabled"))
             markup = {
                 "inline_keyboard": [
@@ -3072,7 +3106,9 @@ class TelegramBotController:
                 summary_line = snap.get("summary_line") or "-"
                 lines.append(f"  • K线: {bar_bj} | {summary_line}")
             else:
-                lines.append(f"  • 暂无快照 (最近状态={s_info.get('last_status') or '-'})")
+                lines.append(
+                    f"  • 暂无快照 (最近={_cn_scan_status(s_info.get('last_status'))}){_scanner_regime_ctx(scanner, s_info)}"
+                )
             if refresh_err:
                 lines.append(f"  ⚠️ 刷新失败: {refresh_err[:120]}")
             btn_row.append(
