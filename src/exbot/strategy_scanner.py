@@ -785,6 +785,124 @@ class StrategyScanner:
             )
             return payload
 
+        if self.config.strategy_name == "BMOM_B2_Session_ORB_1h":
+            # v4.3 P0-1: 美盘 ORB 只读信号快照（复用策略冻结参数与 OR 提取静态方法，口径一致）
+            from exbot.guards import to_et_datetime
+            from strategies.soxl_bull_orb import BMOM_B2_Session_ORB_1h as _BMOM
+
+            OR_SRC_CN = {
+                "1h_0930_et": "1h 09:30ET bar",
+                "30m_0930_1030_et": "30m 09:30+10:00拼装",
+                "1h_0900_fallback": "1h 09:00兜底",
+            }
+            t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume"]) or {}
+            t4 = snap.technicals("4h", groups=["trend", "momentum"]) or {}
+            bars1 = snap.bars("1h", limit=16)
+            atr_1h = (t1.get("volatility") or {}).get("atr14")
+            e20_1 = (t1.get("trend") or {}).get("ema20")
+            e50_1 = (t1.get("trend") or {}).get("ema50")
+            vol_ratio = ((t1.get("volume") or {}).get("vol20") or {}).get("ratio") or 1.0
+            tr4 = t4.get("trend") or {}
+            mom4 = t4.get("momentum") or {}
+            e20_4 = tr4.get("ema20")
+            e50_4 = tr4.get("ema50")
+            rsi4 = mom4.get("rsi14")
+            macd4_hist = (mom4.get("macd") or {}).get("hist")
+
+            dt_et = to_et_datetime(ts_ms)
+            today_et = dt_et.date()
+            minutes = dt_et.hour * 60 + dt_et.minute
+            in_entry_window = 10 * 60 <= minutes < 15 * 60     # us_cash_only 入场窗口
+            in_hold_window = 9 * 60 + 30 <= minutes < 16 * 60  # 持仓窗口
+            weekend_blocked = dt_et.weekday() == 5 or (dt_et.weekday() == 6 and dt_et.hour < 20)
+            traded_today = getattr(self, "_last_orb_date", None) == today_et
+
+            or_res = None
+            if len(bars1) >= 6:
+                try:
+                    or_res = _BMOM._extract_opening_range(latest_bar, bars1, snap, today_et)
+                except Exception:  # noqa: BLE001
+                    or_res = None
+            or_high = float(or_res[0]) if or_res else None
+            or_low = float(or_res[1]) if or_res else None
+            or_src = OR_SRC_CN.get(str(or_res[2]) if or_res else "", "-")
+
+            orb_width_ok = False
+            if or_high is not None and or_low is not None and atr_1h and float(atr_1h) > 0:
+                orb_w = or_high - or_low
+                orb_width_ok = 0.25 * float(atr_1h) <= orb_w <= 2.40 * float(atr_1h)
+
+            rng = max(float(latest_bar.high) - float(latest_bar.low), 1e-9)
+            close_pos = (close_px - float(latest_bar.low)) / rng
+            breakout_ok = bool(
+                or_high is not None
+                and close_px > or_high
+                and close_px > open_px
+                and close_pos >= 0.52
+            )
+            chase_ok = bool(
+                or_high is not None and atr_1h and float(atr_1h) > 0
+                and (close_px - or_high) <= 1.35 * float(atr_1h)
+            )
+
+            payload["metrics"] = {
+                "1h": {"ema20": e20_1, "ema50": e50_1, "atr14": atr_1h, "vol_ratio": vol_ratio},
+                "4h": {"ema20": e20_4, "ema50": e50_4, "rsi14": rsi4, "macd_hist": macd4_hist},
+                "orb": {"low": or_low, "high": or_high, "source": or_src},
+                "et_session": {
+                    "et_time": dt_et.strftime("%a %H:%M ET"),
+                    "entry_window": in_entry_window,
+                    "hold_window": in_hold_window,
+                },
+            }
+
+            long_conds = [
+                {"label": "美盘入场窗口", "met": in_entry_window and not weekend_blocked,
+                 "current": dt_et.strftime("%a %H:%M ET"),
+                 "target": "10:00-15:00 ET (持仓 09:30-16:00 ET)"},
+                {"label": "当日ORB未交易", "met": not traded_today,
+                 "current": "已交易" if traded_today else "未交易",
+                 "target": "每美东交易日最多1笔"},
+                {"label": "4h EMA多头总闸", "met": bool(e20_4 is not None and e50_4 is not None and float(e20_4) > float(e50_4)),
+                 "current": f"E20={self._fmt_num(e20_4)}/E50={self._fmt_num(e50_4)}",
+                 "target": "4h E20 > E50"},
+                {"label": "4h RSI带宽", "met": bool(rsi4 is not None and 44.0 <= float(rsi4) <= 82.0),
+                 "current": self._fmt_num(rsi4, 1), "target": "44 ≤ RSI4 ≤ 82"},
+                {"label": "1h收盘≥EMA20", "met": bool(e20_1 is not None and close_px >= float(e20_1)),
+                 "current": f"${close_px:.2f} vs EMA20={self._fmt_num(e20_1)}",
+                 "target": "close ≥ 1h EMA20"},
+                {"label": "ORB宽度门控", "met": orb_width_ok,
+                 "current": (
+                     f"[{or_low:.2f},{or_high:.2f}]={float(or_high) - float(or_low):.2f}"
+                     if (or_high is not None and or_low is not None)
+                     else "OR不可用"
+                 ),
+                 "target": "0.25~2.40 × ATR1h"},
+                {"label": "ORB向上突破", "met": breakout_ok,
+                 "current": f"close_pos={close_pos:.2f}",
+                 "target": "close>OR高 & 阳线 & 实体位≥52%"},
+                {"label": "突破未过热", "met": chase_ok,
+                 "current": f"距OR高{(close_px - or_high):+.2f}" if or_high is not None else "-",
+                 "target": "close-OR高 ≤ 1.35×ATR1h"},
+                {"label": "量能确认(加分)", "met": bool(vol_ratio >= 1.10),
+                 "current": f"{vol_ratio:.2f}x", "target": "≥1.10x"},
+            ]
+            l_met = sum(1 for c in long_conds if c["met"])
+            payload["long_conditions"] = long_conds
+            payload["short_conditions"] = []
+            payload["long_score"] = (l_met, len(long_conds))
+            payload["short_score"] = (0, 0)
+
+            orb_txt = f"ORB[{or_low:.2f},{or_high:.2f}]({or_src})" if or_res else "ORB待形成"
+            sess_txt = "美盘可入场" if in_entry_window else ("持仓时段" if in_hold_window else "非美盘时段")
+            if traded_today:
+                sess_txt += "·当日已交易"
+            payload["notes"].append("纯多美盘ORB特种兵 | 突破09:30-10:30 ET开盘区间后持有")
+            if not in_hold_window:
+                payload["notes"].append(f"⏸️ 非美盘持仓时段 (当前 {dt_et.strftime('%H:%M ET')})")
+            payload["summary_line"] = f"${close_px:.2f} | {orb_txt} | {sess_txt} | 多 {l_met}/{len(long_conds)}"
+            return payload
+
         if self.config.strategy_name == "Dual_Mode_Regime_Router":
             t30 = snap.technicals("30m", groups=["trend", "momentum", "volatility", "volume"]) or {}
             t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume"]) or {}
@@ -918,7 +1036,7 @@ class StrategyScanner:
             )
             return payload
 
-        if self.config.strategy_name == "Bear_BounceShort_30m":
+        if self.config.strategy_name in ("Bear_BounceShort_30m", "BBSS_C1_4hEMA50_Gate"):
             from exbot.guards import to_et_datetime
 
             t30 = snap.technicals("30m", groups=["trend", "momentum", "volatility"]) or {}
@@ -995,6 +1113,47 @@ class StrategyScanner:
             payload["short_score"] = (s_met, len(short_conds))
             gate_txt = "4h空头(允许做空)" if is_4h_bear else "4h非空头(观望)"
             payload["notes"].append(f"纯空熊市特种兵 | {gate_txt}")
+
+            if self.config.strategy_name == "BBSS_C1_4hEMA50_Gate":
+                # v4.3 P0-2: 时标不变 4h EMA50 熊转牛结构门控（只读快照，供信号视图展示拦截原因）
+                from strategies.soxl_bear_short_c1 import extract_causal_4h_state
+
+                st4 = extract_causal_4h_state(snap)
+                if st4 is not None:
+                    gate_blocked = bool(st4["above_50_consec"] and st4["ema20_rising"])
+                    short_conds.insert(
+                        0,
+                        {
+                            "label": "C1门控: 4h未熊转牛",
+                            "met": not gate_blocked,
+                            "current": (
+                                f"4hEMA50={float(st4['ema50_4h']):.2f} | "
+                                f"连续{int(st4['eff_consec'])}bar站上={st4['above_50_consec']} | "
+                                f"EMA{int(st4['eff_ema_fast'])}上翘={st4['ema20_rising']}"
+                            ),
+                            "target": "未连续站上EMA50，或EMA20未上翘",
+                        },
+                    )
+                    s_met = sum(1 for c in short_conds if c["met"])
+                    payload["short_score"] = (s_met, len(short_conds))
+                    payload["metrics"]["c1_gate"] = {
+                        "density_scale": st4["density_scale"],
+                        "eff_ema_fast": st4["eff_ema_fast"],
+                        "eff_ema_slow": st4["eff_ema_slow"],
+                        "eff_consec": st4["eff_consec"],
+                        "above_50_consec": st4["above_50_consec"],
+                        "ema20_rising": st4["ema20_rising"],
+                        "blocked": gate_blocked,
+                    }
+                    payload["notes"].append(
+                        f"C1 密度缩放 {st4['density_scale']}x → 4h EMA{st4['eff_ema_fast']}/EMA{st4['eff_ema_slow']} "
+                        f"(consec={st4['eff_consec']})｜熊转牛拦截: {'是 (禁止新空单)' if gate_blocked else '否'}"
+                    )
+                    gate_txt = (
+                        "C1门控拦截新空单"
+                        if gate_blocked
+                        else ("4h空头(允许做空)" if is_4h_bear else "4h非空头(观望)")
+                    )
             payload["summary_line"] = f"${close_px:.2f} | {gate_txt} | 空 {s_met}/{len(short_conds)}"
             return payload
 
