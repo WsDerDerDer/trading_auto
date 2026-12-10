@@ -1647,6 +1647,14 @@ class CausalSnapshot:
     def latest_bar(self, tf: str) -> Optional[Bar]:
         return self._feed._latest_bar(tf, self.decision_ts)
 
+    def reference_bars(
+        self, symbol: str, tf: str, limit: Optional[int] = None
+    ) -> List[Bar]:
+        return self._feed._visible_reference_bars(symbol, tf, self.decision_ts, limit=limit)
+
+    def reference_latest_bar(self, symbol: str, tf: str) -> Optional[Bar]:
+        return self._feed._latest_reference_bar(symbol, tf, self.decision_ts)
+
     def technicals(
         self, tf: str, *, groups: Optional[Sequence[str]] = None
     ) -> Optional[Dict[str, Any]]:
@@ -1764,6 +1772,9 @@ class CausalMarketFeed:
         long_short_by_tf: Optional[
             Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]]
         ] = None,
+        reference_bars_by_symbol: Optional[
+            Mapping[str, Mapping[str, Sequence[Bar]]]
+        ] = None,
         enable_derivatives: bool = True,
         enable_funding: bool = True,
         htf_slice_limit: int = 600,
@@ -1781,6 +1792,20 @@ class CausalMarketFeed:
                 [b for b in raw_bars if b.closed], key=lambda b: b.ts
             )
             self._tf_idx[tf] = _CausalTFIndex(closed_bars, tf)
+
+        # Cross-asset reference bars (strictly causal by symbol & tf)
+        self._ref_tf_idx: Dict[str, Dict[str, _CausalTFIndex]] = {}
+        if reference_bars_by_symbol:
+            for ref_sym, ref_tf_map in reference_bars_by_symbol.items():
+                if not ref_tf_map:
+                    continue
+                sym_idx: Dict[str, _CausalTFIndex] = {}
+                for tf, raw_bars in ref_tf_map.items():
+                    closed_bars = sorted(
+                        [b for b in raw_bars if b.closed], key=lambda b: b.ts
+                    )
+                    sym_idx[tf] = _CausalTFIndex(closed_bars, tf)
+                self._ref_tf_idx[str(ref_sym)] = sym_idx
 
         # Funding
         if enable_funding and funding_rows:
@@ -1840,6 +1865,9 @@ class CausalMarketFeed:
         snapshot: SOXLSnapshot,
         *,
         bars_by_tf: Optional[Mapping[str, Sequence[Bar]]] = None,
+        reference_bars_by_symbol: Optional[
+            Mapping[str, Mapping[str, Sequence[Bar]]]
+        ] = None,
         enable_derivatives: bool = True,
         enable_funding: bool = True,
         htf_slice_limit: int = 600,
@@ -1850,6 +1878,7 @@ class CausalMarketFeed:
             funding_rows=snapshot.funding_raw,
             open_interest_by_tf=snapshot.open_interest,
             long_short_by_tf=snapshot.long_short,
+            reference_bars_by_symbol=reference_bars_by_symbol,
             enable_derivatives=enable_derivatives,
             enable_funding=enable_funding,
             htf_slice_limit=htf_slice_limit,
@@ -1882,6 +1911,34 @@ class CausalMarketFeed:
         if idx <= 0:
             return None
         return self._tf_idx[tf].bars[idx - 1]
+
+    def _visible_reference_bar_end_idx(
+        self, symbol: str, tf: str, decision_ts: int
+    ) -> int:
+        sym_map = self._ref_tf_idx.get(symbol)
+        if not sym_map:
+            return 0
+        tf_idx = sym_map.get(tf)
+        if tf_idx is None:
+            return 0
+        return bisect_right(tf_idx.close_ts, decision_ts)
+
+    def _visible_reference_bars(
+        self, symbol: str, tf: str, decision_ts: int, limit: Optional[int] = None
+    ) -> List[Bar]:
+        idx = self._visible_reference_bar_end_idx(symbol, tf, decision_ts)
+        if idx <= 0:
+            return []
+        start = max(0, idx - limit) if limit is not None else 0
+        return self._ref_tf_idx[symbol][tf].bars[start:idx]
+
+    def _latest_reference_bar(
+        self, symbol: str, tf: str, decision_ts: int
+    ) -> Optional[Bar]:
+        idx = self._visible_reference_bar_end_idx(symbol, tf, decision_ts)
+        if idx <= 0:
+            return None
+        return self._ref_tf_idx[symbol][tf].bars[idx - 1]
 
     def _technicals_at(
         self, tf: str, decision_ts: int, groups: Optional[Sequence[str]] = None

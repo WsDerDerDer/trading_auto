@@ -826,6 +826,7 @@ class ExecutionRunner:
         leverage_controllers: Optional[Mapping[str, Any]] = None,
         asset_profiles: Optional[Mapping[str, Any]] = None,
         asset_profile_registry: Optional[Any] = None,
+        portfolio_allocator: Optional[Any] = None,
     ) -> None:
         self.policy = policy
         self.store = store or IntentStore(":memory:")
@@ -846,6 +847,7 @@ class ExecutionRunner:
         self.leverage_controllers: Dict[str, Any] = dict(leverage_controllers or {})
         self.asset_profiles: Dict[str, Any] = dict(asset_profiles or {})
         self.asset_profile_registry: Optional[Any] = asset_profile_registry
+        self.portfolio_allocator: Optional[Any] = portfolio_allocator
         self.regime_bridge: Optional[Any] = (
             regime_bridge
             if regime_bridge is not None

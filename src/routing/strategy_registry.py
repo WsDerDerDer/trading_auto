@@ -278,9 +278,94 @@ def register_soxl_v43_specs(
     return reg
 
 
+ETH_BUILTIN_STRATEGY_SPECS: Tuple[StrategySpec, ...] = (
+    StrategySpec(
+        canonical_id="ETH_TREND_A1",
+        strategy_name="ETH_MTF_Keltner_Asym",
+        timeframe="1h",
+        client_id_tag="ethklt",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=4.0,
+        aliases=("A1", "ETH_MTF_KELTNER_ASYM"),
+    ),
+    StrategySpec(
+        canonical_id="ETH_CRISIS_C1",
+        strategy_name="ETH_Crisis_Breakdown_Short",
+        timeframe="1h",
+        client_id_tag="ethc1s",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=2.5,
+        aliases=("C1", "ETH_CRISIS_BREAKDOWN_SHORT"),
+    ),
+    StrategySpec(
+        canonical_id="ETH_BEAR_C2",
+        strategy_name="ETH_Bear_Mainwave_Short",
+        timeframe="1h",
+        client_id_tag="ethc2s",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=2.5,
+        aliases=("C2", "ETH_BEAR_MAINWAVE_SHORT"),
+    ),
+    StrategySpec(
+        canonical_id="ETH_FLOW_D1",
+        strategy_name="ETH_OFI_Funding_Momentum",
+        timeframe="1h",
+        client_id_tag="ethd1f",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=6.0,
+        aliases=("D1", "ETH_OFI_FUNDING_MOMENTUM"),
+    ),
+    StrategySpec(
+        canonical_id="ETH_FUND_D2",
+        strategy_name="ETH_Funding_Crowding_Squeeze",
+        timeframe="1h",
+        client_id_tag="ethd2s",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=6.0,
+        aliases=("D2", "ETH_FUNDING_CROWDING_SQUEEZE"),
+    ),
+    StrategySpec(
+        canonical_id="ETH_XASSET_E1",
+        strategy_name="ETH_CrossAsset_EMA_RS",
+        timeframe="1d",
+        client_id_tag="ethe1x",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=2.0,
+        aliases=("E1", "ETH_CROSSASSET_EMA_RS"),
+    ),
+    StrategySpec(
+        canonical_id="ETH_SQUEEZE_F1",
+        strategy_name="ETH_BBKC_Squeeze_MTF",
+        timeframe="4h",
+        client_id_tag="ethf1q",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=None,
+        aliases=("F1", "ETH_BBKC_SQUEEZE_MTF"),
+    ),
+)
+
+
+def register_eth_builtin_specs(
+    registry: Optional[StrategyRegistry] = None,
+) -> StrategyRegistry:
+    """Register the 7 locked ETH perpetual strategies (v4.2) into ``registry``."""
+    reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
+    for spec in ETH_BUILTIN_STRATEGY_SPECS:
+        reg.register(spec, overwrite=True)
+    return reg
+
+
 DEFAULT_STRATEGY_REGISTRY: StrategyRegistry = StrategyRegistry.default()
 register_btc_builtin_specs(DEFAULT_STRATEGY_REGISTRY)
 register_soxl_v43_specs(DEFAULT_STRATEGY_REGISTRY)
+register_eth_builtin_specs(DEFAULT_STRATEGY_REGISTRY)
 
 
 def resolve_canonical_strategy_id(
@@ -297,8 +382,10 @@ __all__ = [
     "BUILTIN_STRATEGY_SPECS",
     "BTC_BUILTIN_STRATEGY_SPECS",
     "SOXL_V43_STRATEGY_SPECS",
+    "ETH_BUILTIN_STRATEGY_SPECS",
     "DEFAULT_STRATEGY_REGISTRY",
     "register_btc_builtin_specs",
     "register_soxl_v43_specs",
+    "register_eth_builtin_specs",
     "resolve_canonical_strategy_id",
 ]

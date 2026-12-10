@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -190,6 +190,7 @@ class MultiAccountSupervisor:
         self.audit_journal: Optional[Any] = audit_journal
         self.health_server: Optional[Any] = health_server
         self._last_audit_daily_date: Dict[str, str] = {}
+        self._last_allocator_daily_date: Dict[str, str] = {}
         self._last_margin_sample_ts_ms: Dict[str, int] = {}
         self._margin_sample_interval_ms: int = 30_000
 
@@ -835,6 +836,75 @@ class MultiAccountSupervisor:
         self._last_audit_daily_date[ctx.account_id] = utc_date
         await self._apply_audit_result(ctx, res)
 
+    async def _refresh_account_portfolio_allocator(self, ctx: AccountContext, ts_ms: int) -> None:
+        """每日 UTC 00:00 聚合分品种策略净值日收益并刷新 PortfolioRiskAllocator（严格 Opt-In / 故障隔离）。"""
+        alloc = getattr(ctx.runner, "portfolio_allocator", None)
+        if alloc is None or not bool(getattr(alloc, "enabled", False)):
+            return
+        utc_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+        utc_date = utc_dt.strftime("%Y-%m-%d")
+        if self._last_allocator_daily_date.get(ctx.account_id) == utc_date:
+            return
+        try:
+            prev_dt = utc_dt - timedelta(days=1)
+            prev_date = prev_dt.strftime("%Y-%m-%d")
+            prev_day_start_ms = int(
+                prev_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
+            )
+            prev_day_end_ms = prev_day_start_ms + 86_400_000
+
+            realized_by_sym: Dict[str, float] = {}
+            list_fn = getattr(ctx.runner.store, "list_intents", None)
+            if callable(list_fn):
+                for rec in list_fn(account_id=ctx.account_id) or ():
+                    if getattr(rec, "status", None) != IntentStatus.CLOSED:
+                        continue
+                    closed_ts = int(getattr(rec, "updated_ts_ms", 0) or 0)
+                    if prev_day_start_ms <= closed_ts < prev_day_end_ms:
+                        sym_k = str(getattr(getattr(rec, "intent", None), "symbol", "") or "")
+                        pnl_raw = getattr(rec, "realized_pnl_quote", None)
+                        if sym_k and pnl_raw is not None:
+                            realized_by_sym[sym_k] = realized_by_sym.get(sym_k, 0.0) + float(pnl_raw)
+
+            unrealized_by_sym: Dict[str, float] = {}
+            vl = getattr(ctx.runner, "virtual_ledger", None)
+            mark_map = dict(getattr(ctx.runner, "_last_mark_prices", None) or {})
+            if vl is not None:
+                for pos in getattr(vl, "positions", {}).values():
+                    if not getattr(pos, "is_open", False):
+                        continue
+                    sym_k = str(getattr(pos, "symbol", "") or "")
+                    px = mark_map.get(sym_k) or getattr(pos, "entry_price", None)
+                    if sym_k and px is not None and Decimal(str(px)) > Decimal("0"):
+                        u = float(pos.qty * (Decimal(str(px)) - pos.entry_price))
+                        unrealized_by_sym[sym_k] = unrealized_by_sym.get(sym_k, 0.0) + u
+
+            eq_val: Optional[float] = None
+            if vl is not None and float(getattr(vl, "total_equity", 0) or 0) > 0.0:
+                eq_val = float(vl.total_equity)
+            elif callable(getattr(ctx.runner.backend, "fetch_balance", None)):
+                try:
+                    bal = await ctx.runner.backend.fetch_balance("USDT")
+                    tot = getattr(bal, "total", None)
+                    if tot is not None and float(tot) > 0.0:
+                        eq_val = float(tot)
+                except Exception:  # noqa: BLE001
+                    eq_val = None
+
+            if eq_val is not None and eq_val > 0.0 and callable(getattr(alloc, "record_sleeve_daily_pnl", None)):
+                alloc.record_sleeve_daily_pnl(
+                    prev_date,
+                    realized_pnl_by_symbol=realized_by_sym,
+                    unrealized_pnl_by_symbol=unrealized_by_sym,
+                    total_equity=eq_val,
+                    persist=False,
+                )
+            if callable(getattr(alloc, "refresh_if_due", None)):
+                alloc.refresh_if_due(ts_ms, persist=True)
+            self._last_allocator_daily_date[ctx.account_id] = utc_date
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("账号 %s PortfolioRiskAllocator 每日刷新异常（已隔离）: %s", ctx.account_id, exc)
+
     async def panic_account(
         self,
         account_id: str,
@@ -992,6 +1062,7 @@ class MultiAccountSupervisor:
                         + ({"account_id": account_id, "stage": "trailing_stop", "error": str(exc)},),
                     )
 
+            await self._refresh_account_portfolio_allocator(ctx, ts)
             mon = self.audit_monitors.get(ctx.account_id) or ctx.audit_monitor
             if mon is not None:
                 await self._sample_account_margin_audit(ctx, mon, ts)

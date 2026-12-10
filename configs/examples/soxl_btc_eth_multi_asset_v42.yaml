@@ -1,0 +1,330 @@
+# =============================================================================
+# SOXL + BTC + ETH 三资产联合部署生产配置模板（推荐多账号物理隔离范式 — Stage 4B 审定）
+# 推荐资金配比（Stage 3A 联合优化）：SOXL 50% / BTC 25% / ETH 25%（各自独立子账号保证金隔离）
+# =============================================================================
+
+accounts:
+  soxl_perp_prod:
+    exchange: binance
+    environment: sandbox
+    api_key_env: BINANCE_SOXL_API_KEY
+    secret_env: BINANCE_SOXL_API_SECRET
+    margin_mode: cross
+    hedge_mode: false
+    allow_position_mode_switch: false
+    allow_virtual_subledger_concurrency: true
+    client_id_prefix: soxlv42
+    default_symbol: "SOXL/USDT:USDT"
+    leverage: 3
+    policy:
+      allow_live: false
+      kill_switch: false
+      max_leverage: 3.0
+      max_account_gross_leverage: 3.0
+      max_symbol_gross_leverage: 3.0
+      max_open_positions: 6
+      max_single_risk_pct: 0.12
+      max_single_risk_quote: 5000.0
+      max_daily_loss_pct: 0.18
+      max_daily_loss_quote: 5000.0
+    runner:
+      confirm_live: false
+      shadow_mode: true
+      shadow_audit_path: "state/soxl_shadow_audit.jsonl"
+      missing_stop_loss_policy: replace
+
+  btc_perp_prod:
+    exchange: binance
+    environment: sandbox
+    api_key_env: BINANCE_BTC_API_KEY
+    secret_env: BINANCE_BTC_API_SECRET
+    margin_mode: cross
+    hedge_mode: true
+    allow_position_mode_switch: false
+    allow_virtual_subledger_concurrency: true
+    client_id_prefix: btcv42
+    default_symbol: "BTC/USDT:USDT"
+    leverage: 3
+    policy:
+      allow_live: false
+      kill_switch: false
+      max_leverage: 2.5
+      max_account_gross_leverage: 2.5
+      max_symbol_gross_leverage: 2.5
+      max_open_positions: 6
+      max_single_risk_pct: 0.15
+      max_single_risk_quote: 5000.0
+      max_daily_loss_pct: 0.18
+      max_daily_loss_quote: 5000.0
+    runner:
+      confirm_live: false
+      shadow_mode: true
+      shadow_audit_path: "state/btc_shadow_audit.jsonl"
+      missing_stop_loss_policy: replace
+
+  eth_perp_prod:
+    exchange: binance
+    environment: sandbox
+    api_key_env: BINANCE_ETH_API_KEY
+    secret_env: BINANCE_ETH_API_SECRET
+    margin_mode: cross
+    hedge_mode: true
+    allow_position_mode_switch: false
+    allow_virtual_subledger_concurrency: true
+    client_id_prefix: ethv42
+    default_symbol: "ETH/USDT:USDT"
+    leverage: 3
+    policy:
+      allow_live: false
+      kill_switch: false
+      max_leverage: 2.5
+      max_account_gross_leverage: 2.5
+      max_symbol_gross_leverage: 2.5
+      max_open_positions: 14
+      max_single_risk_pct: 0.35
+      max_single_risk_quote: 10000.0
+      max_daily_loss_pct: 0.25
+      max_daily_loss_quote: 10000.0
+    runner:
+      confirm_live: false
+      shadow_mode: true
+      shadow_audit_path: "state/eth_shadow_audit.jsonl"
+      missing_stop_loss_policy: replace
+
+portfolio_risk:
+  max_total_open_positions: 26
+  max_total_daily_loss_quote: 20000.0
+  global_kill_switch_enabled: true
+  global_kill_switch: false
+
+asset_profiles:
+  "SOXL/USDT:USDT":
+    preset: tradfi_leveraged_etf_3x
+    daily_seed_path: "data/datasets/twelvedata_bundle/soxl_twelvedata_multiyear_snapshot.json"
+    min_history_bars: 260
+    cold_start_policy: fail_closed
+  "BTC/USDT:USDT":
+    preset: crypto_major
+    single_day_shock_pct: 0.20
+    target_annual_vol: 0.65
+    daily_seed_path: "data/btc_1d_seed.json"
+    min_history_bars: 60
+    cold_start_policy: fail_closed
+    enable_funding_feed: true
+    enable_derivatives_feed: false
+  "ETH/USDT:USDT":
+    preset: crypto_major
+    single_day_shock_pct: 0.25
+    mmr: 0.005
+    liq_fee_rate: 0.005
+    target_annual_vol: 1.00
+    daily_seed_path: "data/eth_1d_seed.json"
+    min_history_bars: 60
+    cold_start_policy: fail_closed
+    enable_funding_feed: true
+    enable_derivatives_feed: false
+    audit_profile:
+      daily_shock_warn_pct: 15.0
+      daily_shock_protect_pct: 25.0
+      rv20_low_warn_pct: 25.0
+      rv20_high_warn_pct: 145.0
+      rv20_extreme_protect_pct: 220.0
+      neg_funding_rate_bp: -5.0
+      neg_funding_streak_warn: 4
+      baseline_daily_std: 0.03251
+      cusum_warn_sigma: 8.0
+      cusum_protect_sigma: 12.5
+      cusum_recovery_sigma: 4.0
+      max_underwater_days_warn: 365
+      dd_warn_pct: 28.0
+      dd_recovery_pct: 22.0
+      dd_protect_pct: 52.0
+      shock_protect_adverse_eq_ret_pct: -12.0
+      shock_protect_dd_pct: 36.0
+      baseline_win_rate: 0.42
+      portfolio_signal_drought_warn_days: 45.0
+
+routing_v32:
+  enabled: true
+  enabled_accounts:
+    - soxl_perp_prod
+    - btc_perp_prod
+    - eth_perp_prod
+  snapshot_path: "state/regime_snapshot_{account_id}.json"
+  virtual_ledger_path: "state/virtual_ledger_{account_id}.json"
+  by_symbol:
+    "SOXL/USDT:USDT":
+      router_type: hmm_2state
+      min_history_bars: 260
+    "BTC/USDT:USDT":
+      router_type: btc_causal_3state
+      min_dwell_days: 7
+      min_history_bars: 60
+      routing_policy:
+        strategy_ids: [BTC_TREND_A, BTC_CRISIS_C, BTC_FLOW_D]
+        regime_active_strategies:
+          NORMAL: [BTC_TREND_A, BTC_CRISIS_C, BTC_FLOW_D]
+          TREND_BULL: [BTC_TREND_A, BTC_CRISIS_C, BTC_FLOW_D]
+          RANGE_CHOP: [BTC_TREND_A, BTC_CRISIS_C, BTC_FLOW_D]
+          BEAR_CRASH: [BTC_CRISIS_C, BTC_FLOW_D]
+        regime_target_weights:
+          NORMAL: {BTC_TREND_A: 0.33, BTC_CRISIS_C: 0.33, BTC_FLOW_D: 0.34}
+          TREND_BULL: {BTC_TREND_A: 0.45, BTC_CRISIS_C: 0.15, BTC_FLOW_D: 0.40}
+          RANGE_CHOP: {BTC_TREND_A: 0.25, BTC_CRISIS_C: 0.15, BTC_FLOW_D: 0.60}
+          BEAR_CRASH: {BTC_TREND_A: 0.00, BTC_CRISIS_C: 0.45, BTC_FLOW_D: 0.55}
+    "ETH/USDT:USDT":
+      router_type: eth_causal_4state
+      refresh_utc_hhmm: "00:00"
+      min_dwell_days: 7
+      min_history_bars: 60
+      daily_seed_path: "data/eth_1d_seed.json"
+      routing_policy:
+        strategy_ids: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+        regime_active_strategies:
+          NORMAL: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+          TREND_BULL: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+          RANGE_CHOP: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+          BEAR_CRASH: [ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+        regime_target_weights:
+          NORMAL: {ETH_TREND_A1: 0.1430, ETH_CRISIS_C1: 0.1430, ETH_BEAR_C2: 0.1430, ETH_FLOW_D1: 0.1430, ETH_FUND_D2: 0.1430, ETH_XASSET_E1: 0.1430, ETH_SQUEEZE_F1: 0.1420}
+          TREND_BULL: {ETH_TREND_A1: 0.1773, ETH_CRISIS_C1: 0.0851, ETH_BEAR_C2: 0.1135, ETH_FLOW_D1: 0.1560, ETH_FUND_D2: 0.1418, ETH_XASSET_E1: 0.1702, ETH_SQUEEZE_F1: 0.1561}
+          RANGE_CHOP: {ETH_TREND_A1: 0.1232, ETH_CRISIS_C1: 0.1232, ETH_BEAR_C2: 0.1232, ETH_FLOW_D1: 0.1667, ETH_FUND_D2: 0.1812, ETH_XASSET_E1: 0.1667, ETH_SQUEEZE_F1: 0.1158}
+          BEAR_CRASH: {ETH_TREND_A1: 0.0000, ETH_CRISIS_C1: 0.1691, ETH_BEAR_C2: 0.1691, ETH_FLOW_D1: 0.1985, ETH_FUND_D2: 0.1691, ETH_XASSET_E1: 0.1471, ETH_SQUEEZE_F1: 0.1471}
+      dynamic_leverage:
+        enable_vol_targeting: true
+        vol_lookback_days: 20
+        vol_slow_lookback_days: 60
+        trading_days_per_year: 365
+        target_annual_vol: 1.00
+        vol_mult_min: 0.60
+        vol_mult_max: 1.25
+        dd_caution_enter_pct: 36.0
+        dd_caution_exit_pct: 28.0
+        dd_caution_mult: 0.80
+        dd_defensive_enter_pct: 42.0
+        dd_defensive_exit_pct: 34.0
+        dd_defensive_mult: 0.55
+        dd_soft_halt_enter_pct: 48.0
+        dd_soft_halt_exit_pct: 40.0
+        dd_soft_halt_mult: 0.30
+        max_strategy_leverage: 2.50
+        max_gross_leverage: 2.50
+        single_day_shock_pct: 0.25
+        mmr: 0.005
+        liq_fee_rate: 0.005
+        survival_equity_buffer: 0.15
+        max_alloc_stop_risk_pct: 0.35
+
+strategies:
+  # --- SOXL (50% 独立子账号) ---
+  - strategy_id: RBOT
+    enabled: true
+    account_id: soxl_perp_prod
+    environment: sandbox
+    strategy_name: Regime_Breakout_OI_Trend
+    symbol: "SOXL/USDT:USDT"
+    scan_interval_sec: 60.0
+  - strategy_id: BBSS
+    enabled: true
+    account_id: soxl_perp_prod
+    environment: sandbox
+    strategy_name: Bear_BounceShort_30m
+    symbol: "SOXL/USDT:USDT"
+    scan_interval_sec: 60.0
+
+  # --- BTC (25% 独立子账号) ---
+  - strategy_id: BTC_TREND_A
+    enabled: true
+    account_id: btc_perp_prod
+    environment: sandbox
+    strategy_name: BTC_Asym_Macro_Breakout
+    symbol: "BTC/USDT:USDT"
+    scan_interval_sec: 300.0
+    max_leverage: 2.5
+  - strategy_id: BTC_CRISIS_C
+    enabled: true
+    account_id: btc_perp_prod
+    environment: sandbox
+    strategy_name: BTC_Crisis_VolExpansion_Short
+    symbol: "BTC/USDT:USDT"
+    scan_interval_sec: 120.0
+    max_leverage: 2.5
+  - strategy_id: BTC_FLOW_D
+    enabled: true
+    account_id: btc_perp_prod
+    environment: sandbox
+    strategy_name: Perp_Flow_Carry_Adaptive
+    symbol: "BTC/USDT:USDT"
+    scan_interval_sec: 120.0
+    max_leverage: 2.5
+    enable_funding: true
+
+  # --- ETH (25% 独立子账号) ---
+  - strategy_id: ETH_TREND_A1
+    enabled: true
+    account_id: eth_perp_prod
+    environment: sandbox
+    strategy_name: ETH_MTF_Keltner_Asym
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: true
+  - strategy_id: ETH_CRISIS_C1
+    enabled: true
+    account_id: eth_perp_prod
+    environment: sandbox
+    strategy_name: ETH_Crisis_Breakdown_Short
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: true
+  - strategy_id: ETH_BEAR_C2
+    enabled: true
+    account_id: eth_perp_prod
+    environment: sandbox
+    strategy_name: ETH_Bear_Mainwave_Short
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: true
+  - strategy_id: ETH_FLOW_D1
+    enabled: true
+    account_id: eth_perp_prod
+    environment: sandbox
+    strategy_name: ETH_OFI_Funding_Momentum
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 1000
+    enable_funding: true
+  - strategy_id: ETH_FUND_D2
+    enabled: true
+    account_id: eth_perp_prod
+    environment: sandbox
+    strategy_name: ETH_Funding_Crowding_Squeeze
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 1000
+    enable_funding: true
+  - strategy_id: ETH_XASSET_E1
+    enabled: true
+    account_id: eth_perp_prod
+    environment: sandbox
+    strategy_name: ETH_CrossAsset_EMA_RS
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 300.0
+    max_leverage: 2.5
+    kline_limit: 500
+  - strategy_id: ETH_SQUEEZE_F1
+    enabled: true
+    account_id: eth_perp_prod
+    environment: sandbox
+    strategy_name: ETH_BBKC_Squeeze_MTF
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 120.0
+    max_leverage: 2.5
+    kline_limit: 500

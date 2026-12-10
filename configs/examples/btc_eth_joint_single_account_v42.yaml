@@ -1,0 +1,457 @@
+# =============================================================================
+# 单账号内部记账 BTC v4.1 + ETH v4.2 联合组合生产配置模板（Stage P1-Review 审定）
+# 架构：单 Binance 全仓双向持仓账号 (btc_eth_joint_prod) + 10 策略虚拟子账本并发
+#       + PortfolioRiskAllocator (7d 90d-InvVol [30%~50% BTC / 50%~70% ETH]
+#                                 + 每日 20d VolTgt 50% + 60d Corr>0.55->0.85x)
+# 安全红线：
+#   1. Git 基线模板恒为 environment=sandbox, allow_live=false, confirm_live=false, shadow_mode=true
+#   2. 严禁真实划转：全部资金分配与周度再平衡通过虚拟子账本内部记账完成
+#   3. 必须保持 margin_mode=cross, hedge_mode=true, allow_virtual_subledger_concurrency=true
+# =============================================================================
+
+accounts:
+  btc_eth_joint_prod:
+    exchange: binance
+    environment: sandbox                 # 实盘切换为 live
+    env_file: ".secrets/btc_eth_joint_prod.env"  # chmod 600
+    api_key_env: BN_JOINT_PERP_API_KEY
+    secret_env: BN_JOINT_PERP_API_SECRET
+    margin_mode: cross
+    hedge_mode: true                     # 必须为 true（10 策略多空并发）
+    allow_position_mode_switch: false
+    allow_virtual_subledger_concurrency: true
+    recv_window_ms: 5000
+    timeout_ms: 10000
+    client_id_prefix: "jnt1"             # <=4 位 ASCII 前缀
+    default_symbol: "BTC/USDT:USDT"
+    leverage: 3                          # 交易所账号杠杆档位 >= BTC 3.0x / ETH 2.5x
+    policy:
+      allow_live: false                  # Git 基线恒为 false，实盘切换为 true
+      kill_switch: false
+      max_leverage: 3.0
+      max_account_gross_leverage: 2.75
+      max_open_positions: 14             # 3 BTC + 7 ETH + 4 缓冲
+      max_single_risk_pct: 0.35          # 相对 alloc_equity，不误截断 BTC 12% / ETH 35%
+      max_single_risk_quote: 25000.0     # 按账户资金规模同步调整
+      max_daily_loss_pct: 0.20
+      max_daily_loss_quote: 25000.0
+    runner:
+      confirm_live: false                # Git 基线恒为 false，实盘切换为 true
+      shadow_mode: true                  # 首阶段影子模式观测，实盘切换为 false
+      shadow_audit_path: "logs/shadow_audit_btc_eth_joint_v42.jsonl"
+      chase_enabled: true
+      chase_max_slippage_pct: "0.0025"
+      chase_fallback_to_taker: true
+      stop_limit_slippage_pct: "0.0035"
+      stop_limit_failsafe_pct: "0.0080"
+      missing_stop_loss_policy: "replace"
+
+portfolio_risk:
+  max_total_open_positions: 14
+  max_total_daily_loss_quote: "25000.00"
+  global_kill_switch_enabled: true
+  global_kill_switch: false
+
+portfolio_allocator:
+  enabled: true                          # 仅联合组合模板 Opt-In 开启（默认 false）
+  enabled_accounts:
+    - "btc_eth_joint_prod"
+  btc_symbol: "BTC/USDT:USDT"
+  eth_symbol: "ETH/USDT:USDT"
+  rebalance_period_days: 7
+  rebalance_weekday_utc: 6               # 周日 00:00 UTC 再平衡
+  inv_vol_window_days: 90
+  inv_vol_min_periods_days: 10
+  btc_weight_min: 0.30
+  btc_weight_max: 0.50
+  eth_weight_min: 0.50
+  eth_weight_max: 0.70
+  warmup_btc_weight: 0.50                # P1-2: 与 asset_profiles.capital_weight (0.50/0.50) 对齐
+  portfolio_vol_window_days: 20
+  portfolio_vol_min_periods_days: 5
+  portfolio_target_annual_vol: 0.50
+  vol_mult_min: 0.65
+  vol_mult_max: 1.00
+  vol_mult_step: 0.05
+  corr_window_days: 60
+  corr_min_periods_days: 20
+  corr_threshold: 0.55
+  corr_high_mult: 0.85
+  trading_days_per_year: 365
+  refresh_utc_hhmm: "00:00"
+  seed_sleeve_returns_path: "data/joint_sleeve_returns_seed.json"
+  state_path: "state/portfolio_allocator_{account_id}.json"
+  forbid_spot_ohlcv_fallback: true       # P0-2: 严禁静默回退现货 OHLCV 收益率
+
+asset_profiles:
+  "BTC/USDT:USDT":
+    preset: "crypto_major"
+    asset_class: "crypto"
+    capital_weight: 0.50                 # P1-2: 静态回退与冷启动 50/50 对齐
+    trading_days_per_year: 365
+    session_mode: "24x7"
+    us_open_cap_enabled: false
+    macro_blackout_enabled: true
+    event_blackouts: []
+    single_day_shock_pct: 0.20
+    mmr: 0.005
+    liq_fee_rate: 0.005
+    target_annual_vol: 0.85
+    correlation_group: "crypto_major"
+    min_history_bars: 35
+    cold_start_policy: "fallback_fixed_weights"
+    fallback_weights:
+      BTC_TREND_A: 0.40
+      BTC_CRISIS_C: 0.30
+      BTC_FLOW_D: 0.30
+    enable_funding_feed: true
+    enable_derivatives_feed: true
+    audit_profile:
+      daily_shock_warn_pct: 12.0
+      daily_shock_protect_pct: 20.0
+      rv20_low_warn_pct: 20.0
+      rv20_high_warn_pct: 115.0
+      rv20_extreme_protect_pct: 150.0
+      hmm_switches_14d_warn: 5
+      hmm_switches_30d_warn: 7
+      neg_funding_rate_bp: -5.0
+      neg_funding_streak_warn: 4
+      baseline_daily_std: 0.0245
+      cusum_warn_sigma: 8.0
+      cusum_protect_sigma: 12.5
+      cusum_recovery_sigma: 4.0
+      max_underwater_days_warn: 500
+      dd_warn_pct: 20.0
+      dd_recovery_pct: 15.0
+      dd_protect_pct: 42.0
+      baseline_win_rate: 0.450
+      strategy_baseline_win_rates:
+        PORTFOLIO: 0.450
+        BTC_TREND_A: 0.4769
+        BTC_CRISIS_C: 0.4324
+        BTC_FLOW_D: 0.4403
+      portfolio_signal_drought_warn_days: 45.0
+      strategy_signal_drought_warn_days:
+        BTC_TREND_A: 120.0
+        BTC_CRISIS_C: 240.0
+        BTC_FLOW_D: 45.0
+
+  "ETH/USDT:USDT":
+    preset: "crypto_major"
+    asset_class: "crypto"
+    capital_weight: 0.50                 # P1-2: 静态回退与冷启动 50/50 对齐
+    trading_days_per_year: 365
+    session_mode: "24x7"
+    us_open_cap_enabled: false
+    macro_blackout_enabled: true
+    event_blackouts: []
+    single_day_shock_pct: 0.25
+    mmr: 0.005
+    liq_fee_rate: 0.005
+    target_annual_vol: 1.00
+    correlation_group: "crypto_major"
+    daily_seed_path: "data/eth_1d_seed.json"
+    min_history_bars: 60
+    cold_start_policy: "fail_closed"
+    enable_funding_feed: true
+    enable_derivatives_feed: false
+    audit_profile:
+      daily_shock_warn_pct: 15.0
+      daily_shock_protect_pct: 25.0
+      rv20_low_warn_pct: 25.0
+      rv20_high_warn_pct: 145.0
+      rv20_extreme_protect_pct: 220.0
+      hmm_switches_14d_warn: 5
+      hmm_switches_30d_warn: 7
+      neg_funding_rate_bp: -5.0
+      neg_funding_streak_warn: 4
+      baseline_daily_std: 0.03251
+      cusum_allowance_sigma: 0.10
+      cusum_warn_sigma: 8.0
+      cusum_protect_sigma: 12.5
+      cusum_recovery_sigma: 4.0
+      max_underwater_days_warn: 365
+      dd_warn_pct: 28.0
+      dd_recovery_pct: 22.0
+      dd_protect_pct: 52.0
+      shock_protect_adverse_eq_ret_pct: -12.0
+      shock_protect_dd_pct: 36.0
+      trade_window_size: 20
+      min_trades_for_stat: 20
+      baseline_win_rate: 0.42
+      portfolio_signal_drought_warn_days: 45.0
+      strategy_baseline_win_rates:
+        PORTFOLIO: 0.42
+        ETH_TREND_A1: 0.233
+        ETH_CRISIS_C1: 0.40
+        ETH_BEAR_C2: 0.46
+        ETH_FLOW_D1: 0.44
+        ETH_FUND_D2: 0.50
+        ETH_XASSET_E1: 0.42
+        ETH_SQUEEZE_F1: 0.44
+      strategy_signal_drought_warn_days:
+        ETH_TREND_A1: 90.0
+        ETH_CRISIS_C1: 240.0
+        ETH_BEAR_C2: 180.0
+        ETH_FLOW_D1: 45.0
+        ETH_FUND_D2: 60.0
+        ETH_XASSET_E1: 60.0
+        ETH_SQUEEZE_F1: 60.0
+
+routing_v32:
+  enabled: true
+  enabled_accounts:
+    - "btc_eth_joint_prod"
+  refresh_utc_hhmm: "00:00"
+  snapshot_path: "state/btc_eth_joint_prod/regime_snapshot.json"
+  virtual_ledger_path: "state/btc_eth_joint_prod/virtual_ledger.json"
+  by_symbol:
+    "BTC/USDT:USDT":
+      router_type: "btc_causal_3state"
+      refresh_utc_hhmm: "00:00"
+      min_dwell_days: 7
+      min_history_bars: 35
+      routing_policy:
+        strategy_ids:
+          - "BTC_TREND_A"
+          - "BTC_CRISIS_C"
+          - "BTC_FLOW_D"
+        regime_target_weights:
+          TREND_BULL:
+            BTC_TREND_A: 0.45
+            BTC_CRISIS_C: 0.15
+            BTC_FLOW_D: 0.40
+          BEAR_CRASH:
+            BTC_TREND_A: 0.00
+            BTC_CRISIS_C: 0.45
+            BTC_FLOW_D: 0.55
+          RANGE_CHOP:
+            BTC_TREND_A: 0.25
+            BTC_CRISIS_C: 0.15
+            BTC_FLOW_D: 0.60
+          NORMAL:
+            BTC_TREND_A: 0.33
+            BTC_CRISIS_C: 0.33
+            BTC_FLOW_D: 0.34
+      dynamic_leverage:
+        enable_vol_targeting: true
+        vol_lookback_days: 20
+        vol_slow_lookback_days: 60
+        trading_days_per_year: 365
+        target_annual_vol: 0.85
+        vol_mult_min: 0.55
+        vol_mult_max: 1.90
+        single_day_shock_pct: 0.20
+        mmr: 0.005
+        liq_fee_rate: 0.005
+        max_strategy_leverage: 3.00
+        max_gross_leverage: 3.00
+        max_alloc_stop_risk_pct: 0.15
+        dd_caution_enter_pct: 22.0
+        dd_caution_exit_pct: 16.0
+        dd_caution_mult: 0.75
+        dd_defensive_enter_pct: 30.0
+        dd_defensive_exit_pct: 24.0
+        dd_defensive_mult: 0.50
+        dd_soft_halt_enter_pct: 38.0
+        dd_soft_halt_exit_pct: 30.0
+        dd_soft_halt_mult: 0.25
+
+    "ETH/USDT:USDT":
+      router_type: "eth_causal_4state"
+      refresh_utc_hhmm: "00:00"
+      min_dwell_days: 7
+      min_history_bars: 60
+      daily_seed_path: "data/eth_1d_seed.json"
+      routing_policy:
+        strategy_ids:
+          - "ETH_TREND_A1"
+          - "ETH_CRISIS_C1"
+          - "ETH_BEAR_C2"
+          - "ETH_FLOW_D1"
+          - "ETH_FUND_D2"
+          - "ETH_XASSET_E1"
+          - "ETH_SQUEEZE_F1"
+        regime_active_strategies:
+          NORMAL: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+          TREND_BULL: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+          RANGE_CHOP: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+          BEAR_CRASH: [ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+        regime_target_weights:
+          NORMAL:
+            ETH_TREND_A1: 0.1430
+            ETH_CRISIS_C1: 0.1430
+            ETH_BEAR_C2: 0.1430
+            ETH_FLOW_D1: 0.1430
+            ETH_FUND_D2: 0.1430
+            ETH_XASSET_E1: 0.1430
+            ETH_SQUEEZE_F1: 0.1420
+          TREND_BULL:
+            ETH_TREND_A1: 0.1773
+            ETH_CRISIS_C1: 0.0851
+            ETH_BEAR_C2: 0.1135
+            ETH_FLOW_D1: 0.1560
+            ETH_FUND_D2: 0.1418
+            ETH_XASSET_E1: 0.1702
+            ETH_SQUEEZE_F1: 0.1561
+          RANGE_CHOP:
+            ETH_TREND_A1: 0.1232
+            ETH_CRISIS_C1: 0.1232
+            ETH_BEAR_C2: 0.1232
+            ETH_FLOW_D1: 0.1667
+            ETH_FUND_D2: 0.1812
+            ETH_XASSET_E1: 0.1667
+            ETH_SQUEEZE_F1: 0.1158
+          BEAR_CRASH:
+            ETH_TREND_A1: 0.0000
+            ETH_CRISIS_C1: 0.1691
+            ETH_BEAR_C2: 0.1691
+            ETH_FLOW_D1: 0.1985
+            ETH_FUND_D2: 0.1691
+            ETH_XASSET_E1: 0.1471
+            ETH_SQUEEZE_F1: 0.1471
+      dynamic_leverage:
+        enable_vol_targeting: true
+        vol_lookback_days: 20
+        vol_slow_lookback_days: 60
+        trading_days_per_year: 365
+        target_annual_vol: 1.00
+        vol_mult_min: 0.60
+        vol_mult_max: 1.25
+        dd_caution_enter_pct: 36.0
+        dd_caution_exit_pct: 28.0
+        dd_caution_mult: 0.80
+        dd_defensive_enter_pct: 42.0
+        dd_defensive_exit_pct: 34.0
+        dd_defensive_mult: 0.55
+        dd_soft_halt_enter_pct: 48.0
+        dd_soft_halt_exit_pct: 40.0
+        dd_soft_halt_mult: 0.30
+        max_strategy_leverage: 2.50
+        max_gross_leverage: 2.50
+        min_effective_leverage: 0.0
+        single_day_shock_pct: 0.25
+        mmr: 0.005
+        liq_fee_rate: 0.005
+        survival_equity_buffer: 0.15
+        max_alloc_stop_risk_pct: 0.35
+        small_cap_min_notional: 10.0
+        tp_split_min_leg_buffer: 1.20
+
+strategies:
+  # ---- BTC v4.1 (3 Strategies) ---------------------------------------------
+  - strategy_id: "BTC_TREND_A"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "BTC_Asym_Macro_Breakout"
+    symbol: "BTC/USDT:USDT"
+    scan_interval_sec: 60
+    enable_funding: true
+    max_leverage: 3.0
+    max_risk_per_trade: 0.12
+
+  - strategy_id: "BTC_CRISIS_C"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "BTC_Crisis_VolExpansion_Short"
+    symbol: "BTC/USDT:USDT"
+    scan_interval_sec: 60
+    enable_funding: true
+    max_leverage: 3.0
+
+  - strategy_id: "BTC_FLOW_D"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "Perp_Flow_Carry_Adaptive"
+    symbol: "BTC/USDT:USDT"
+    scan_interval_sec: 60
+    enable_funding: true
+    max_leverage: 3.0
+
+  # ---- ETH v4.2 (7 Strategies) ---------------------------------------------
+  - strategy_id: "ETH_TREND_A1"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_MTF_Keltner_Asym"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: true
+    enable_derivatives: false
+
+  - strategy_id: "ETH_CRISIS_C1"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_Crisis_Breakdown_Short"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: true
+    enable_derivatives: false
+
+  - strategy_id: "ETH_BEAR_C2"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_Bear_Mainwave_Short"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: true
+    enable_derivatives: false
+
+  - strategy_id: "ETH_FLOW_D1"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_OFI_Funding_Momentum"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 1000
+    enable_funding: true
+    enable_derivatives: false
+
+  - strategy_id: "ETH_FUND_D2"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_Funding_Crowding_Squeeze"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60.0
+    max_leverage: 2.5
+    kline_limit: 1000
+    enable_funding: true
+    enable_derivatives: false
+
+  - strategy_id: "ETH_XASSET_E1"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_CrossAsset_EMA_RS"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 300.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: false
+    enable_derivatives: false
+
+  - strategy_id: "ETH_SQUEEZE_F1"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_BBKC_Squeeze_MTF"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 120.0
+    max_leverage: 2.5
+    kline_limit: 500
+    enable_funding: false
+    enable_derivatives: false

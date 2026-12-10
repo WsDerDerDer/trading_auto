@@ -427,8 +427,13 @@ def _resolve_atr_params(
             try:
                 from strategies.soxl_paradigms import STRATEGY_REGISTRY
                 from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
+                from strategies.eth_perp_strategies import ETH_STRATEGY_REGISTRY
 
-                entry = STRATEGY_REGISTRY.get(strategy_name) or BTC_STRATEGY_REGISTRY.get(strategy_name)
+                entry = (
+                    STRATEGY_REGISTRY.get(strategy_name)
+                    or BTC_STRATEGY_REGISTRY.get(strategy_name)
+                    or ETH_STRATEGY_REGISTRY.get(strategy_name)
+                )
                 if entry is not None:
                     eff_tf = str(entry["exec_timeframe"])
                 else:
@@ -979,9 +984,13 @@ def build_routing_v32_components(
         raw_min_bars = routing_cfg.get("min_history_bars")
     min_history_bars = int(raw_min_bars) if raw_min_bars is not None else int(asset_prof.min_history_bars)
 
-    from routing.strategy_registry import register_btc_builtin_specs
+    from routing.strategy_registry import (
+        register_btc_builtin_specs,
+        register_eth_builtin_specs,
+    )
 
     register_btc_builtin_specs()
+    register_eth_builtin_specs()
     router_type = str(
         sym_routing_cfg.get("router_type")
         or routing_cfg.get("router_type")
@@ -1041,6 +1050,42 @@ def build_routing_v32_components(
     init_bars = daily_bars or getattr(regime_bridge, "_history_bars", ())
     leverage_controller = DynamicLeverageController(init_bars, config=lev_cfg)
     return regime_bridge, virtual_ledger, leverage_controller
+
+
+def build_portfolio_allocator(
+    strategies_source: Union[str, Path, Mapping[str, Any]],
+    *,
+    account_id: str = "default",
+) -> Optional[Any]:
+    """按配置可选构建 :class:`~routing.portfolio_allocator.PortfolioRiskAllocator`（严格 Opt-In）。
+
+    支持顶层 ``portfolio_allocator`` 或 ``routing_v32.portfolio_allocator`` 区块；
+    未配置或 ``enabled: false`` 时返回 ``None``，确保既有 SOXL/BTC/ETH 100% 零回归。
+    """
+    raw = _load_raw_strategies_dict(strategies_source)
+    palloc_raw = raw.get("portfolio_allocator")
+    if not isinstance(palloc_raw, Mapping):
+        routing_cfg = raw.get("routing_v32")
+        if isinstance(routing_cfg, Mapping) and isinstance(routing_cfg.get("portfolio_allocator"), Mapping):
+            palloc_raw = routing_cfg.get("portfolio_allocator")
+    if not isinstance(palloc_raw, Mapping):
+        return None
+    if not _parse_bool_extra(palloc_raw.get("enabled", False)):
+        return None
+
+    norm_acc = str(account_id).strip() or "default"
+    raw_enabled_accs = palloc_raw.get("enabled_accounts")
+    if isinstance(raw_enabled_accs, (list, tuple, set)):
+        allowed = {str(x).strip() for x in raw_enabled_accs if str(x).strip()}
+        if allowed and norm_acc not in allowed:
+            return None
+
+    from routing.portfolio_allocator import PortfolioRiskAllocator, PortfolioRiskAllocatorConfig
+
+    cfg = PortfolioRiskAllocatorConfig.from_dict(palloc_raw, account_id=norm_acc)
+    if not cfg.enabled:
+        return None
+    return PortfolioRiskAllocator(cfg)
 
 
 async def _bootstrap_regime_bridge_on_startup(
@@ -1392,26 +1437,38 @@ async def run_multi_account_daemon(
 
             if not profile.hedge_mode:
                 from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
+                from strategies.eth_perp_strategies import ETH_STRATEGY_REGISTRY
 
-                btc_counts_by_sym: Dict[str, int] = {}
+                perp_counts_by_sym: Dict[str, int] = {}
                 for _sc in raw_strategies_dict.get("strategies", []) or []:
+                    _sname = str(_sc.get("strategy_name") or "") if isinstance(_sc, Mapping) else ""
                     if (
                         isinstance(_sc, Mapping)
                         and str(_sc.get("account_id") or "") == acc_id
                         and bool(_sc.get("enabled", True))
-                        and str(_sc.get("strategy_name") or "") in BTC_STRATEGY_REGISTRY
+                        and (_sname in BTC_STRATEGY_REGISTRY or _sname in ETH_STRATEGY_REGISTRY)
                     ):
                         _s = str(_sc.get("symbol") or "")
-                        btc_counts_by_sym[_s] = btc_counts_by_sym.get(_s, 0) + 1
-                for _s, _cnt in btc_counts_by_sym.items():
+                        perp_counts_by_sym[_s] = perp_counts_by_sym.get(_s, 0) + 1
+                for _s, _cnt in perp_counts_by_sym.items():
                     if _cnt >= 2:
                         logger.warning(
-                            "账号 %s 标的 %s 绑定了 %d 个 BTC 双向/多空策略但 hedge_mode=False，"
+                            "账号 %s 标的 %s 绑定了 %d 个永续双向/多空策略但 hedge_mode=False，"
                             "反向开仓将被单向持仓拦截，建议开启 hedge_mode: true",
                             acc_id,
                             _s,
                             _cnt,
                         )
+
+            acc_portfolio_allocator = build_portfolio_allocator(
+                resolved_strategies,
+                account_id=acc_id,
+            )
+            if acc_portfolio_allocator is not None:
+                try:
+                    acc_portfolio_allocator.refresh_if_due(int(time.time() * 1000))
+                except Exception as _pa_exc:  # noqa: BLE001
+                    logger.warning("账号 %s PortfolioRiskAllocator 启动刷新异常（已隔离）: %s", acc_id, _pa_exc)
 
             runner = ExecutionRunner(
                 policy=acc_policy,
@@ -1437,6 +1494,7 @@ async def run_multi_account_daemon(
                 audit_monitor=acc_audit_monitor,
                 asset_profiles=acc_asset_profiles or None,
                 asset_profile_registry=asset_profile_registry,
+                portfolio_allocator=acc_portfolio_allocator,
             )
             contexts[acc_id] = AccountContext(
                 account_id=acc_id,
@@ -1520,6 +1578,7 @@ async def run_multi_account_daemon(
                     notify_fn=_notify_cb,
                     audit_monitor=audit_monitors.get(b.account_id),
                     asset_profile=b_asset_profile,
+                    portfolio_allocator=getattr(b_runner, "portfolio_allocator", None) if b_runner is not None else None,
                 )
             )
 

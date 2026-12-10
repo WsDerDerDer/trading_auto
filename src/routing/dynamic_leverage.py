@@ -177,6 +177,7 @@ class DynamicLeverageDecision:
     remaining_gross_notional: float
     survival_leverage_cap: float
     reason: str = ""
+    gross_equity_base: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -407,6 +408,7 @@ class DynamicLeverageController:
         total_equity: float,
         gross_notional_open: float = 0.0,
         regime: Optional[str] = None,
+        gross_equity_base: Optional[float] = None,
     ) -> DynamicLeverageDecision:
         """Evaluate causal volatility target, drawdown hysteresis brake, and gross headroom."""
         cfg = self.config
@@ -444,7 +446,8 @@ class DynamicLeverageController:
         surv_cap = cfg.survival_leverage_cap()
         eff_gross_cap = min(cfg.max_gross_leverage, surv_cap)
         eff_strat_cap = min(cfg.max_strategy_leverage, eff_gross_cap)
-        rem_gross = max(0.0, eq * eff_gross_cap - gross_open)
+        cap_eq = eq if gross_equity_base is None else max(0.0, float(gross_equity_base))
+        rem_gross = max(0.0, cap_eq * eff_gross_cap - gross_open)
 
         reason_parts = [f"dd_tier={tier.value}({dd_pct:.2f}%)"]
         if realized_vol is not None:
@@ -472,6 +475,7 @@ class DynamicLeverageController:
             remaining_gross_notional=rem_gross,
             survival_leverage_cap=surv_cap,
             reason=";".join(reason_parts),
+            gross_equity_base=cap_eq if gross_equity_base is not None else None,
         )
         self._last_decision = dec
         return dec
@@ -580,7 +584,12 @@ class DynamicLeverageController:
 
         same_dir_exhausted = False
         if cfg.max_same_dir_net_leverage is not None and same_dir_notional_open is not None:
-            same_dir_cap_notional = max(0.0, float(decision.current_equity) * float(cfg.max_same_dir_net_leverage))
+            _cap_eq_for_sd = (
+                decision.gross_equity_base
+                if decision.gross_equity_base is not None
+                else decision.current_equity
+            )
+            same_dir_cap_notional = max(0.0, float(_cap_eq_for_sd) * float(cfg.max_same_dir_net_leverage))
             remaining_same_dir = max(0.0, same_dir_cap_notional - max(0.0, float(same_dir_notional_open)))
             if target_notional > remaining_same_dir:
                 target_notional = remaining_same_dir

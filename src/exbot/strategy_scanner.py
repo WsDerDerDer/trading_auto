@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -35,9 +36,11 @@ from strategies.soxl_data import CausalMarketFeed, TF_MS
 def _strategy_registry() -> Dict[str, Dict[str, Any]]:
     from strategies.soxl_paradigms import STRATEGY_REGISTRY
     from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
+    from strategies.eth_perp_strategies import ETH_STRATEGY_REGISTRY
 
     merged = dict(STRATEGY_REGISTRY)
     merged.update(BTC_STRATEGY_REGISTRY)
+    merged.update(ETH_STRATEGY_REGISTRY)
     return merged
 
 from .intent import ExecutionMode, IntentStatus, TakeProfitTarget, TradeDirection, TradeIntent
@@ -253,6 +256,7 @@ class StrategyScanner:
         notify_fn: Optional[Callable[..., Any]] = None,
         audit_monitor: Optional[Any] = None,
         asset_profile: Optional[Any] = None,
+        portfolio_allocator: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.enabled: bool = bool(config.enabled)
@@ -265,6 +269,7 @@ class StrategyScanner:
         self.notify_fn = notify_fn
         self.audit_monitor = audit_monitor
         self.asset_profile = asset_profile if asset_profile is not None else config.asset_profile
+        self.portfolio_allocator = portfolio_allocator
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
         self._last_exit_bar_ts: Optional[int] = None
@@ -287,6 +292,18 @@ class StrategyScanner:
         self._fail_closed_no_tbv: bool = bool(
             entry.get("fail_closed_without_taker_buy_volume", False)
         )
+        self._requires_funding: bool = bool(entry.get("requires_funding_rate", False))
+        self._fail_closed_no_funding: bool = bool(
+            entry.get("fail_closed_without_funding_rate", False)
+        )
+        self._min_funding_history: int = int(entry.get("min_funding_history", 45) or 45)
+        self._funding_stale_max_hours: int = int(entry.get("funding_stale_max_hours", 16) or 16)
+        self._reference_symbols: Tuple[str, ...] = tuple(entry.get("reference_symbols") or ())
+        self._fail_closed_no_ref_bars: bool = bool(
+            entry.get("fail_closed_without_reference_bars", False)
+        )
+        self._ref_bars_stale_max_hours: int = int(entry.get("ref_bars_stale_max_hours", 48) or 48)
+        self._min_kline_limit: int = int(entry.get("kline_limit", 0) or 0)
         self._supports_open_pos_eval: bool = hasattr(self._factory, "evaluate_open_position")
         self._funding_cache_rows: List[Dict[str, Any]] = []
         self._funding_cache_ts_ms: Optional[int] = None
@@ -1234,27 +1251,40 @@ class StrategyScanner:
         base = f"auto-{acc_slug}-{strat_slug}-{sym_slug}-{self.exec_timeframe}-{bar_ts}"
         return f"{base}-{suffix}" if suffix else base
 
-    async def _fetch_ohlcv(self, runner: Any, tf: str) -> List[List[Any]]:
+    async def _fetch_ohlcv(
+        self,
+        runner: Any,
+        tf: str,
+        *,
+        symbol: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[List[Any]]:
+        eff_sym = symbol if symbol is not None else self.config.symbol
+        eff_limit = int(
+            limit
+            if limit is not None
+            else max(int(self.config.kline_limit), int(self._min_kline_limit))
+        )
         if self._ohlcv_fn is not None:
-            res = self._ohlcv_fn(self.config.symbol, tf, self.config.kline_limit)
+            res = self._ohlcv_fn(eff_sym, tf, eff_limit)
             if inspect.isawaitable(res):
                 res = await res
             return list(res or [])
-        if self._requires_tbv:
+        if self._requires_tbv and eff_sym == self.config.symbol:
             ext_fn = getattr(runner.backend, "fetch_ohlcv_extended", None)
             if callable(ext_fn):
                 try:
                     return list(
                         await ext_fn(
-                            self.config.symbol,
+                            eff_sym,
                             timeframe=tf,
-                            limit=self.config.kline_limit,
+                            limit=eff_limit,
                         )
                     )
                 except Exception as exc:  # noqa: BLE001 - 回退标准 fetch_ohlcv
                     logger.warning(
                         "fetch_ohlcv_extended(%s, %s) 失败，回退标准 fetch_ohlcv: %s",
-                        self.config.symbol,
+                        eff_sym,
                         tf,
                         exc,
                     )
@@ -1263,9 +1293,9 @@ class StrategyScanner:
             raise RuntimeError("当前执行后端不支持 fetch_ohlcv，无法运行自动策略扫盘")
         return list(
             await fetch_fn(
-                self.config.symbol,
+                eff_sym,
                 timeframe=tf,
-                limit=self.config.kline_limit,
+                limit=eff_limit,
             )
         )
 
@@ -2079,15 +2109,16 @@ class StrategyScanner:
                         "reason": "missing_taker_buy_volume",
                     },
                 )
-                self._last_eval_bar_ts = latest_bar.ts
-                return _finish(
-                    ScanResult(
-                        status="data_degraded_skip",
-                        bar_ts=latest_bar.ts,
-                        detail="missing_taker_buy_volume",
-                        **base_kw,
+                if open_pos is None:
+                    self._last_eval_bar_ts = latest_bar.ts
+                    return _finish(
+                        ScanResult(
+                            status="data_degraded_skip",
+                            bar_ts=latest_bar.ts,
+                            detail="missing_taker_buy_volume",
+                            **base_kw,
+                        )
                     )
-                )
             elif _latest_tbv_valid and self.regime_bridge is not None and callable(
                 getattr(self.regime_bridge, "mark_strategy_degraded", None)
             ):
@@ -2166,17 +2197,51 @@ class StrategyScanner:
         if hasattr(runner, "_last_mark_prices") and isinstance(runner._last_mark_prices, dict):
             runner._last_mark_prices[self.config.symbol] = latest_bar.close
 
-        # v3.2/v4.0 Virtual Sub-Ledger available equity, capital_weight & regime weight allocation (P1-1)
+        # v3.2/v4.0/v4.2 Virtual Sub-Ledger + optional PortfolioRiskAllocator (Stage P1-Review P0-3 / P0-4)
         alloc_equity = equity
+        avail_eq = equity
+        sym_cap_w = Decimal(
+            str(getattr(eff_profile, "capital_weight", 1.0) if eff_profile is not None else 1.0)
+        )
+        overlay_mult_dec = ONE
+        _raw_palloc = (
+            self.portfolio_allocator
+            if self.portfolio_allocator is not None
+            else getattr(runner, "portfolio_allocator", None)
+        )
+        eff_portfolio_allocator = (
+            _raw_palloc
+            if (_raw_palloc is not None and bool(getattr(_raw_palloc, "enabled", True)))
+            else None
+        )
+        if eff_portfolio_allocator is not None:
+            try:
+                _pw, _pov = eff_portfolio_allocator.get_allocation(self.config.symbol)
+                _fw, _fov = float(_pw), float(_pov)
+                if not (
+                    math.isfinite(_fw)
+                    and 0.0 < _fw <= 1.0
+                    and math.isfinite(_fov)
+                    and 0.0 < _fov <= 1.0
+                ):
+                    raise ValueError(f"invalid portfolio allocation: w={_pw!r}, overlay={_pov!r}")
+                sym_cap_w = Decimal(str(_fw))
+                overlay_mult_dec = Decimal(str(_fov))
+            except Exception as _alloc_exc:  # noqa: BLE001
+                logger.warning(
+                    "PortfolioRiskAllocator.get_allocation(%s) 异常，回退静态 capital_weight=%.4f / overlay=1.0: %s",
+                    self.config.symbol,
+                    float(sym_cap_w),
+                    _alloc_exc,
+                )
+                overlay_mult_dec = ONE
+
         if self.virtual_ledger is not None:
             avail_eq = self.virtual_ledger.available_equity_for_active(equity, mark_prices_map)
-            sym_cap_w = Decimal(
-                str(getattr(eff_profile, "capital_weight", 1.0) if eff_profile is not None else 1.0)
-            )
             w = Decimal("1")
             if self.regime_bridge is not None:
                 w = Decimal(str(self.regime_bridge.weight_for_strategy(strat_key)))
-            alloc_equity = avail_eq * sym_cap_w * w
+            alloc_equity = avail_eq * sym_cap_w * overlay_mult_dec * w
             if alloc_equity <= ZERO and open_pos is None:
                 return _finish(
                     ScanResult(
@@ -2186,17 +2251,31 @@ class StrategyScanner:
                         **base_kw,
                     )
                 )
+        elif eff_portfolio_allocator is not None:
+            alloc_equity = equity * sym_cap_w * overlay_mult_dec
+            if alloc_equity <= ZERO and open_pos is None:
+                return _finish(
+                    ScanResult(
+                        status="zero_allocated_equity",
+                        bar_ts=latest_bar.ts,
+                        detail="portfolio_allocator_equity_exhausted",
+                        **base_kw,
+                    )
+                )
 
-        # P0-4: Optional funding rate history feed when enabled via config or AssetProfile
+        # P0-4: Optional funding rate history feed when enabled via config, AssetProfile, or strategy metadata
         eff_enable_funding = bool(
             self.config.enable_funding
+            or self._requires_funding
+            or self._fail_closed_no_funding
             or (eff_profile is not None and getattr(eff_profile, "enable_funding_feed", False))
         )
         funding_rows: List[Dict[str, Any]] = []
+        _fr_fetch_limit = max(90, self._min_funding_history + 10)
         if eff_enable_funding:
             _cache_valid = (
                 self._funding_cache_ts_ms is not None
-                and len(self._funding_cache_rows) >= 21
+                and len(self._funding_cache_rows) >= max(21, self._min_funding_history if self._fail_closed_no_funding else 21)
                 and (now_ms - self._funding_cache_ts_ms) < 600_000
             )
             if _cache_valid:
@@ -2206,7 +2285,7 @@ class StrategyScanner:
                 fr_hist_fn = getattr(backend_ref, "fetch_funding_rate_history", None)
                 if callable(fr_hist_fn):
                     try:
-                        raw_frs = await fr_hist_fn(self.config.symbol, limit=90)
+                        raw_frs = await fr_hist_fn(self.config.symbol, limit=_fr_fetch_limit)
                         for fr_item in raw_frs or ():
                             if isinstance(fr_item, Mapping):
                                 fr_ts = fr_item.get("ts")
@@ -2228,6 +2307,136 @@ class StrategyScanner:
                         if self._funding_cache_rows:
                             funding_rows = list(self._funding_cache_rows)
 
+        # Stage 4B P0-5: Funding rate Fail-Closed degradation (blocks flat entries only, never open_pos exits)
+        if self._fail_closed_no_funding:
+            from .regime_bridge import canonical_strategy_id as _canon_sid_fr
+
+            _canon_fr = _canon_sid_fr(strat_key)
+            _fr_ok = False
+            if len(funding_rows) >= self._min_funding_history:
+                _latest_fr_ts = max(int(r["ts"]) for r in funding_rows if r.get("ts") is not None)
+                _fr_stale_ms = self._funding_stale_max_hours * 3_600_000
+                _fr_ok = ((latest_bar.ts + TF_MS.get(self.exec_timeframe, 3_600_000)) - _latest_fr_ts) <= _fr_stale_ms
+            if not _fr_ok:
+                if self.regime_bridge is not None and callable(
+                    getattr(self.regime_bridge, "mark_strategy_degraded", None)
+                ):
+                    self.regime_bridge.mark_strategy_degraded(
+                        _canon_fr,
+                        True,
+                        ledger=self.virtual_ledger,
+                        symbol=self.config.symbol,
+                        as_of_ts=now_ms,
+                    )
+                await self._emit_v32_notify(
+                    runner,
+                    "data_degraded_skip",
+                    f"{self._mode_badge(runner)} {strat_key} 资金费率历史缺失或陈旧，触发 Fail-Closed 降级",
+                    {
+                        "strategy_id": strat_key,
+                        "symbol": self.config.symbol,
+                        "bar_ts": latest_bar.ts,
+                        "funding_count": len(funding_rows),
+                        "reason": "missing_or_stale_funding_rate",
+                    },
+                )
+                if open_pos is None:
+                    self._last_eval_bar_ts = latest_bar.ts
+                    return _finish(
+                        ScanResult(
+                            status="data_degraded_skip",
+                            bar_ts=latest_bar.ts,
+                            detail="missing_or_stale_funding_rate",
+                            **base_kw,
+                        )
+                    )
+            elif self.regime_bridge is not None and callable(
+                getattr(self.regime_bridge, "mark_strategy_degraded", None)
+            ):
+                self.regime_bridge.mark_strategy_degraded(
+                    _canon_fr,
+                    False,
+                    ledger=self.virtual_ledger,
+                    symbol=self.config.symbol,
+                    as_of_ts=now_ms,
+                )
+
+        # Stage 4B P1-2 + P0-5: Cross-asset reference_bars fetch & Fail-Closed isolation
+        reference_bars_by_symbol: Dict[str, Dict[str, List[Bar]]] = {}
+        if self._reference_symbols:
+            ref_ok = True
+            for ref_sym in self._reference_symbols:
+                ref_tf_map: Dict[str, List[Bar]] = {}
+                try:
+                    raw_ref_1d = await self._fetch_ohlcv(runner, "1d", symbol=ref_sym)
+                    ref_1d_bars = bars_from_ohlcv_rows(
+                        raw_ref_1d,
+                        symbol=ref_sym,
+                        timeframe="1d",
+                        now_ms=now_ms,
+                    )
+                    ref_tf_map["1d"] = ref_1d_bars
+                    if not ref_1d_bars:
+                        ref_ok = False
+                    else:
+                        eth_1d_bars = bars_by_tf.get("1d", [])
+                        if eth_1d_bars:
+                            lag_ms = int(eth_1d_bars[-1].ts) - int(ref_1d_bars[-1].ts)
+                            if lag_ms > self._ref_bars_stale_max_hours * 3_600_000:
+                                ref_ok = False
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("拉取参考标的 %s 1d K线失败，隔离降级: %s", ref_sym, exc)
+                    ref_ok = False
+                reference_bars_by_symbol[ref_sym] = ref_tf_map
+
+            if self._fail_closed_no_ref_bars:
+                from .regime_bridge import canonical_strategy_id as _canon_sid_ref
+
+                _canon_ref = _canon_sid_ref(strat_key)
+                if not ref_ok:
+                    if self.regime_bridge is not None and callable(
+                        getattr(self.regime_bridge, "mark_strategy_degraded", None)
+                    ):
+                        self.regime_bridge.mark_strategy_degraded(
+                            _canon_ref,
+                            True,
+                            ledger=self.virtual_ledger,
+                            symbol=self.config.symbol,
+                            as_of_ts=now_ms,
+                        )
+                    await self._emit_v32_notify(
+                        runner,
+                        "data_degraded_skip",
+                        f"{self._mode_badge(runner)} {strat_key} 参考标的 K线缺失或滞后，触发 Fail-Closed 降级",
+                        {
+                            "strategy_id": strat_key,
+                            "symbol": self.config.symbol,
+                            "reference_symbols": list(self._reference_symbols),
+                            "bar_ts": latest_bar.ts,
+                            "reason": "missing_or_stale_reference_bars",
+                        },
+                    )
+                    if open_pos is None:
+                        self._last_eval_bar_ts = latest_bar.ts
+                        return _finish(
+                            ScanResult(
+                                status="data_degraded_skip",
+                                bar_ts=latest_bar.ts,
+                                detail="missing_or_stale_reference_bars",
+                                **base_kw,
+                            )
+                        )
+                elif self.regime_bridge is not None and callable(
+                    getattr(self.regime_bridge, "mark_strategy_degraded", None)
+                ):
+                    self.regime_bridge.mark_strategy_degraded(
+                        _canon_ref,
+                        False,
+                        ledger=self.virtual_ledger,
+                        symbol=self.config.symbol,
+                        as_of_ts=now_ms,
+                    )
+
         last_exit_ts = self._resolve_last_exit_ts(runner)
         last_orb_date = (
             self._resolve_last_orb_date(runner)
@@ -2237,17 +2446,22 @@ class StrategyScanner:
         exec_guard = getattr(runner, "execution_guard", None)
 
         def _evaluate_strategy_sync() -> Tuple[Dict[str, Any], Any, Any]:
+            eff_slice = max(int(self.config.kline_limit), int(self._min_kline_limit))
             feed_kwargs: Dict[str, Any] = {
                 "bars_by_tf": bars_by_tf,
                 "enable_derivatives": self.config.enable_derivatives,
                 "enable_funding": eff_enable_funding and bool(funding_rows),
+                "exec_slice_limit": max(300, eff_slice),
+                "htf_slice_limit": max(600, eff_slice),
             }
-            if funding_rows:
-                _cmf_params = inspect.signature(CausalMarketFeed).parameters
-                if "funding_rows" in _cmf_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _cmf_params.values()
-                ):
-                    feed_kwargs["funding_rows"] = funding_rows
+            _cmf_params = inspect.signature(CausalMarketFeed).parameters
+            _has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _cmf_params.values()
+            )
+            if funding_rows and ("funding_rows" in _cmf_params or _has_varkw):
+                feed_kwargs["funding_rows"] = funding_rows
+            if reference_bars_by_symbol and ("reference_bars_by_symbol" in _cmf_params or _has_varkw):
+                feed_kwargs["reference_bars_by_symbol"] = reference_bars_by_symbol
             feed = CausalMarketFeed(**feed_kwargs)
             factory_kwargs: Dict[str, Any] = {
                 "symbol": self.config.symbol,
@@ -2560,23 +2774,40 @@ class StrategyScanner:
         notional_override: Optional[Decimal] = None
         collapse_tp_override: bool = False
         if self.leverage_controller is not None:
-            gn_val = (
-                self.virtual_ledger.gross_notional(mark_prices_map)
-                if self.virtual_ledger is not None
-                else ZERO
-            )
+            if eff_portfolio_allocator is not None:
+                gn_val = (
+                    self.virtual_ledger.gross_notional(mark_prices_map, symbol=self.config.symbol)
+                    if self.virtual_ledger is not None
+                    else ZERO
+                )
+            else:
+                gn_val = (
+                    self.virtual_ledger.gross_notional(mark_prices_map)
+                    if self.virtual_ledger is not None
+                    else ZERO
+                )
             gross_open = float(gn_val if gn_val is not None else ZERO)
             cur_regime_str = (
                 self.regime_bridge.snapshot.regime.value
                 if (self.regime_bridge is not None and self.regime_bridge.snapshot is not None)
                 else None
             )
-            lev_dec = self.leverage_controller.evaluate(
-                now_ms,
-                total_equity=float(equity),
-                gross_notional_open=gross_open,
-                regime=cur_regime_str,
-            )
+            if eff_portfolio_allocator is not None:
+                _sleeve_gross_base = float(avail_eq * sym_cap_w * overlay_mult_dec)
+                lev_dec = self.leverage_controller.evaluate(
+                    now_ms,
+                    total_equity=float(equity),
+                    gross_notional_open=gross_open,
+                    regime=cur_regime_str,
+                    gross_equity_base=_sleeve_gross_base,
+                )
+            else:
+                lev_dec = self.leverage_controller.evaluate(
+                    now_ms,
+                    total_equity=float(equity),
+                    gross_notional_open=gross_open,
+                    regime=cur_regime_str,
+                )
             if self.regime_bridge is not None and self.virtual_ledger is not None:
                 self.regime_bridge.sync_lifecycles_to_ledger(
                     self.virtual_ledger, soft_halt=lev_dec.soft_halt, symbol=self.config.symbol
@@ -2631,13 +2862,23 @@ class StrategyScanner:
                     mark_prices_map, direction, symbol=self.config.symbol
                 )
                 same_dir_open = float(sd_val if sd_val is not None else ZERO)
+            req_lev = plan.sizing.target_leverage
+            if self.regime_bridge is not None and callable(
+                getattr(self.regime_bridge, "gross_budget_multiplier", None)
+            ):
+                from strategies.eth_perp_strategies import ETH_STRATEGY_REGISTRY as _ETH_REG
+
+                if self.config.strategy_name in _ETH_REG:
+                    _gbm = float(self.regime_bridge.gross_budget_multiplier())
+                    if _gbm > 0.0 and abs(_gbm - 1.0) > 1e-6:
+                        req_lev = req_lev * Decimal(f"{_gbm:.4f}")
             adj = self.leverage_controller.cap_entry_sizing(
                 decision=lev_dec,
                 side=plan.side,
                 entry_price=ref_entry_px,
                 hard_sl=plan.hard_sl,
                 allocated_equity=alloc_equity,
-                requested_leverage=plan.sizing.target_leverage,
+                requested_leverage=req_lev,
                 precision=prec,
                 tp1_price=getattr(plan, "tp1_price", None),
                 tp2_price=getattr(plan, "tp2_price", None),

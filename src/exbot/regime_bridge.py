@@ -28,6 +28,7 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from routing.btc_causal_router import BTCCausalRegimeRouter
+from routing.eth_causal_router import ETHCausalRegimeRouter
 from routing.m2_causal_hmm import CausalExpandingHMMRouter
 from routing.soxl_directional_router import SOXLDirectionalRegimeRouter
 from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY, StrategyRegistry
@@ -303,6 +304,7 @@ class RegimeSnapshot:
     prev_regime: Optional[str] = None
     account_id: str = ""
     symbol: str = ""
+    gross_budget_multiplier: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -319,6 +321,7 @@ class RegimeSnapshot:
             "min_diag_A": round(float(self.min_diag_A), 6) if self.min_diag_A is not None else None,
             "regime_switched": bool(self.regime_switched),
             "prev_regime": self.prev_regime,
+            "gross_budget_multiplier": round(float(self.gross_budget_multiplier), 4),
         }
 
     @classmethod
@@ -347,6 +350,7 @@ class RegimeSnapshot:
             prev_regime=str(raw_prev) if raw_prev is not None else None,
             account_id=str(raw.get("account_id") or ""),
             symbol=str(raw.get("symbol") or ""),
+            gross_budget_multiplier=float(raw.get("gross_budget_multiplier", 1.0) or 1.0),
         )
 
 
@@ -474,9 +478,23 @@ class LiveRegimeRouterBridge:
         canon = canonical_strategy_id(strategy_id, registry=self.registry)
         return canon in self._degraded_strategies
 
+    def gross_budget_multiplier(self) -> float:
+        if self._snapshot is None:
+            return 1.0
+        val = float(getattr(self._snapshot, "gross_budget_multiplier", 1.0) or 1.0)
+        return val if val > 0.0 else 1.0
+
     def _build_router(self, bars: Sequence[DailyBar]) -> Any:
         if self.router_type == "btc_causal_3state":
             return BTCCausalRegimeRouter(
+                daily_bars=bars,
+                min_dwell_days=self.min_dwell_days,
+                trading_days_per_year=self.trading_days_per_year,
+                routing_policy=self.routing_policy,
+                min_warmup_bars=min(35, self.min_history_bars) if self.min_history_bars < 35 else 35,
+            )
+        if self.router_type == "eth_causal_4state":
+            return ETHCausalRegimeRouter(
                 daily_bars=bars,
                 min_dwell_days=self.min_dwell_days,
                 trading_days_per_year=self.trading_days_per_year,
@@ -614,6 +632,7 @@ class LiveRegimeRouterBridge:
 
         sids = self.routing_policy.strategy_ids if self.routing_policy is not None else ALL_STRATEGY_IDS
         min_diag_a: Optional[float] = None
+        gross_budget_mult: float = 1.0
         if self._router is None:
             regime = RegimeState.NORMAL
             alpha_probs = {RegimeState.NORMAL.value: 0.0, RegimeState.BEAR_CRASH.value: 0.0}
@@ -636,6 +655,9 @@ class LiveRegimeRouterBridge:
             diag = getattr(dec, "diagnostics", None) or {}
             raw_min_diag = diag.get("min_diag_A")
             min_diag_a = float(raw_min_diag) if raw_min_diag is not None else None
+            raw_gbm = diag.get("gross_budget_multiplier")
+            if raw_gbm is not None:
+                gross_budget_mult = float(raw_gbm)
             has_train_samples = "train_samples" in diag and diag.get("train_samples") is not None
             train_samples = int(diag["train_samples"]) if has_train_samples else None
             # P0-3: Seedless cross-year cold start guard when HMM reports train_samples == 0
@@ -665,6 +687,16 @@ class LiveRegimeRouterBridge:
                         self._manual_override,
                         routing_policy=self.routing_policy,
                     )
+            elif (
+                self.router_type == "eth_causal_4state"
+                and self._manual_override == ManualRoutingOverride.AUTO
+                and getattr(dec, "weights", None)
+            ):
+                weights = {str(k): float(v) for k, v in dec.weights.items()}
+                active = tuple(
+                    str(sid) for sid in (dec.active_strategies or ())
+                    if float(weights.get(str(sid), 0.0)) > 0.0
+                )
             else:
                 active, weights = _active_and_weights_for_regime(
                     regime,
@@ -703,6 +735,7 @@ class LiveRegimeRouterBridge:
             prev_regime=prev_regime.value if prev_regime is not None else None,
             account_id=self.account_id,
             symbol=self.symbol,
+            gross_budget_multiplier=gross_budget_mult,
         )
         self._snapshot = snap
         self.last_refresh_triggered = True
