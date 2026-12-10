@@ -1776,6 +1776,49 @@ class OkxAdapter(ExchangeAdapter):
             raw=dict(data),
         )
 
+    async def fetch_funding_rate_history(
+        self,
+        symbol: str,
+        *,
+        limit: int = 30,
+    ) -> List[FundingRate]:
+        """查询 OKX 永续合约历史资金费率序列，不可用时回退单点查询。"""
+        self._require_markets("fetch_funding_rate_history")
+        if not hasattr(self._ex, "fetch_funding_rate_history"):
+            return [await self.fetch_funding_rate(symbol)]
+        await self._acquire_limit()
+        try:
+            rows = await self._ex.fetch_funding_rate_history(symbol, limit=max(1, int(limit)))
+        except Exception:  # noqa: BLE001
+            return [await self.fetch_funding_rate(symbol)]
+        finally:
+            self._report_rate_headers()
+        if not isinstance(rows, Sequence) or not rows:
+            return [await self.fetch_funding_rate(symbol)]
+        out: List[FundingRate] = []
+        for item in rows:
+            if not isinstance(item, Mapping):
+                continue
+            info = item.get("info") if isinstance(item.get("info"), Mapping) else {}
+            fr = decimal_str(first_present(item, "fundingRate"))
+            if fr is None:
+                fr = decimal_str(first_present(info, "fundingRate"))
+            out.append(
+                FundingRate(
+                    symbol=str(item.get("symbol") or symbol),
+                    funding_rate=fr,
+                    next_funding_rate=None,
+                    funding_timestamp=coerce_int_ts(
+                        first_present(item, "timestamp")
+                        or first_present(info, "fundingTime")
+                    ),
+                    mark_price=None,
+                    index_price=None,
+                    raw=dict(item),
+                )
+            )
+        return out or [await self.fetch_funding_rate(symbol)]
+
     # -- WebSocket --------------------------------------------------------- #
 
     def supports_ws(self) -> bool:

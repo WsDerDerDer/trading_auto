@@ -24,6 +24,13 @@ from .soxl_common import (
 from .soxl_data import SYMBOL, CausalMarketFeed, CausalSnapshot
 
 
+def _safe_short_tp_floor(entry_price: Decimal, price_tick: Decimal) -> Decimal:
+    """Relative short TP floor compatible with micro-priced coins and non-10^k ticks (P1-3)."""
+    tick = price_tick if price_tick > ZERO else Decimal("0.01")
+    rel = quantize_to_step(entry_price * Decimal("0.01"), tick)
+    return max(tick, rel)
+
+
 def _q(val: Decimal, tick: Decimal) -> Decimal:
     return quantize_to_step(val, tick)
 
@@ -32,12 +39,13 @@ def _is_weekend_utc(ts_ms: int) -> bool:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).weekday() >= 5
 
 
-def _is_blocked_session(ts_ms: int) -> bool:
+def _is_blocked_session(ts_ms: int, *, asset_profile: Optional[Any] = None) -> bool:
     """Block weekend thin-liquidity drift and us_after (16:00-20:00 ET) high-volatility lag.
 
-    Monday Asian / US overnight open begins at Sunday 20:00 ET (Monday 09:00 BJ in winter,
-    08:00 BJ in summer), so Sunday >= 20:00 ET is allowed once UTC has entered Monday.
+    For 24/7 continuous assets (AssetProfile.is_24x7), session blocking is bypassed.
     """
+    if asset_profile is not None and getattr(asset_profile, "is_24x7", False):
+        return False
     if _is_weekend_utc(ts_ms):
         return True
     from exbot.guards import to_et_datetime
@@ -446,7 +454,7 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
     def _eval_signal(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
-        if _is_blocked_session(bar.ts):
+        if _is_blocked_session(bar.ts, asset_profile=getattr(self, "asset_profile", None)):
             return None
 
         t1 = snap.technicals("1h")
@@ -621,8 +629,9 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
 
                     hard_sl = _q(bar.close + Decimal("2.1") * eff_atr_dec, tick)
                     risk_f = float(hard_sl - bar.close)
-                    tp1_f = max(close_f - 1.0 * risk_f, 0.05)
-                    tp2_f = max(close_f - 3.0 * risk_f, 0.05)
+                    floor_f = float(_safe_short_tp_floor(bar.close, tick))
+                    tp1_f = max(close_f - 1.0 * risk_f, floor_f)
+                    tp2_f = max(close_f - 3.0 * risk_f, floor_f)
 
                     sizing = compute_dynamic_sizing(
                         side=Side.SELL,
@@ -714,7 +723,7 @@ class MTF_SR_Flow_Reversal(SOXLBaseStrategy):
                 score = 1.15 + d_bonus + (0.45 if (e20_4 is not None and e50_4 is not None and e20_4 < e50_4) else 0.0) + 0.30
                 reasons = ["sr_vp_breakout_short", "1h_ema_bear"] + d_reasons
                 hard_sl = _q(bar.close + Decimal("2.1") * eff_atr_dec, tick)
-                tp2_f = max(close_f - 5.5 * eff_atr, 0.05)
+                tp2_f = max(close_f - 5.5 * eff_atr, float(_safe_short_tp_floor(bar.close, tick)))
                 sizing = compute_dynamic_sizing(
                     side=Side.SELL,
                     ref_entry=bar.close,
@@ -861,7 +870,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
     def _eval_breakout(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
-        if _is_blocked_session(bar.ts):
+        if _is_blocked_session(bar.ts, asset_profile=getattr(self, "asset_profile", None)):
             return None
 
         t1 = snap.technicals("1h", groups=["trend", "momentum", "volatility", "volume"])
@@ -966,7 +975,7 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
                 reasons.append("4h_adx_strong")
 
             hard_sl = _q(bar.close + self.sl_atr_mult * atr_dec, tick)
-            tp2 = _q(max(bar.close - self.tp2_atr_mult * atr_dec, Decimal("0.05")), tick)
+            tp2 = _q(max(bar.close - self.tp2_atr_mult * atr_dec, _safe_short_tp_floor(bar.close, tick)), tick)
             sizing = compute_dynamic_sizing(
                 side=Side.SELL,
                 ref_entry=bar.close,
@@ -1210,7 +1219,7 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
     def _eval_router(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
-        if _is_blocked_session(bar.ts):
+        if _is_blocked_session(bar.ts, asset_profile=getattr(self, "asset_profile", None)):
             return None
         bars30 = snap.bars("30m", limit=max(34, self.bo_channel_bars + 2))
         if len(bars30) < 2:
@@ -1439,8 +1448,8 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                                 return _EntryPlan(
                                     side=Side.SELL,
                                     hard_sl=hard_sl,
-                                    tp1_price=_q(Decimal(str(max(tp1_f, 0.05))), tick),
-                                    tp2_price=_q(Decimal(str(max(tp2_f, 0.05))), tick),
+                                    tp1_price=_q(max(Decimal(str(tp1_f)), _safe_short_tp_floor(bar.close, tick)), tick),
+                                    tp2_price=_q(max(Decimal(str(tp2_f)), _safe_short_tp_floor(bar.close, tick)), tick),
                                     tp1_frac=Decimal("0.5"),
                                     sizing=sizing,
                                     equity_before=eq,
@@ -1534,8 +1543,9 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
 
                     hard_sl = _q(bar.close + sl_m * atr_dec, tick)
                     risk_f = float(hard_sl - bar.close)
-                    tp1_f = max(close_f - 1.0 * risk_f, 0.05)
-                    tp2_f = max(close_f - 3.6 * risk_f, 0.05)
+                    floor_f = float(_safe_short_tp_floor(bar.close, tick))
+                    tp1_f = max(close_f - 1.0 * risk_f, floor_f)
+                    tp2_f = max(close_f - 3.6 * risk_f, floor_f)
                     sizing = compute_dynamic_sizing(
                         side=Side.SELL,
                         ref_entry=bar.close,
@@ -1734,8 +1744,9 @@ class Dual_Mode_Regime_Router(SOXLBaseStrategy):
                 else:
                     hard_sl = _q(bar.close + sl_m * atr_dec, tick)
                     risk_f = float(hard_sl - bar.close)
-                    tp1_p = _q(Decimal(str(max(close_f - 1.0 * risk_f, 0.05))), tick) if self.tp1_frac_trend > ZERO else None
-                    tp2_p = _q(Decimal(str(max(close_f - 3.6 * risk_f, 0.05))), tick)
+                    floor_f = float(_safe_short_tp_floor(bar.close, tick))
+                    tp1_p = _q(Decimal(str(max(close_f - 1.0 * risk_f, floor_f))), tick) if self.tp1_frac_trend > ZERO else None
+                    tp2_p = _q(Decimal(str(max(close_f - 3.6 * risk_f, floor_f))), tick)
 
                 sizing = compute_dynamic_sizing(
                     side=bo_side,
@@ -1956,7 +1967,7 @@ class Dual30mV3(SOXLBaseStrategy):
     def _eval_dual(
         self, ctx: BacktestContext, bar: Bar, snap: CausalSnapshot
     ) -> Optional[_EntryPlan]:
-        if _is_blocked_session(bar.ts):
+        if _is_blocked_session(bar.ts, asset_profile=getattr(self, "asset_profile", None)):
             return None
 
         bars30 = snap.bars("30m", limit=self.channel_bars + 2)
@@ -2133,8 +2144,9 @@ class Dual30mV3(SOXLBaseStrategy):
         else:
             hard_sl = _q(bar.close + Decimal(str(self.sl_atr_mult)) * eff_atr_dec, tick)
             risk_dec = hard_sl - bar.close
-            tp1 = _q(max(bar.close - Decimal(str(self.tp1_r_mult)) * risk_dec, Decimal("0.05")), tick)
-            tp2 = _q(max(bar.close - Decimal(str(tp2_mult)) * eff_atr_dec, Decimal("0.05")), tick)
+            tp_floor = _safe_short_tp_floor(bar.close, tick)
+            tp1 = _q(max(bar.close - Decimal(str(self.tp1_r_mult)) * risk_dec, tp_floor), tick)
+            tp2 = _q(max(bar.close - Decimal(str(tp2_mult)) * eff_atr_dec, tp_floor), tick)
 
         sizing = compute_dynamic_sizing(
             side=chosen_side,

@@ -139,6 +139,8 @@ class StrategyScannerConfig:
     strategy_id: str = "default"
     account_id: str = "default"
     environment: str = "sandbox"
+    enable_funding: bool = False
+    asset_profile: Optional[Any] = None
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -223,6 +225,7 @@ class StrategyScanner:
         daily_bars_provider: Optional[Callable[..., Any]] = None,
         notify_fn: Optional[Callable[..., Any]] = None,
         audit_monitor: Optional[Any] = None,
+        asset_profile: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.enabled: bool = bool(config.enabled)
@@ -234,6 +237,7 @@ class StrategyScanner:
         self.daily_bars_provider = daily_bars_provider
         self.notify_fn = notify_fn
         self.audit_monitor = audit_monitor
+        self.asset_profile = asset_profile if asset_profile is not None else config.asset_profile
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
         self._last_exit_bar_ts: Optional[int] = None
@@ -337,6 +341,7 @@ class StrategyScanner:
                 is_strategy_active=bool(is_strategy_active),
                 signal_generated=bool(signal_generated),
                 feed_ok=bool(feed_ok),
+                symbol=self.config.symbol,
             )
             if res is not None:
                 for ev in getattr(res, "emitted_events", ()) or ():
@@ -1386,7 +1391,7 @@ class StrategyScanner:
             ):
                 try:
                     raw_1d = await runner.backend.fetch_ohlcv(
-                        self.config.symbol, timeframe="1d", limit=365
+                        self.config.symbol, timeframe="1d", limit=1000
                     )
                     if raw_1d:
                         stitched_1d = _stitch_1d(
@@ -1414,7 +1419,7 @@ class StrategyScanner:
                     if self.virtual_ledger is not None and hasattr(
                         self.regime_bridge, "sync_lifecycles_to_ledger"
                     ):
-                        lcs = self.regime_bridge.sync_lifecycles_to_ledger(self.virtual_ledger)
+                        lcs = self.regime_bridge.sync_lifecycles_to_ledger(self.virtual_ledger, symbol=self.config.symbol)
                         draining_list = [
                             sid for sid, lc in sorted(lcs.items()) if str(lc.value) == "DRAINING"
                         ]
@@ -1619,14 +1624,29 @@ class StrategyScanner:
                 )
             )
 
-        # v3.2 Virtual Sub-Ledger available equity & regime weight allocation
+        # Resolve effective AssetProfile (scanner -> runner -> None)
+        eff_profile = self.asset_profile
+        if eff_profile is None:
+            runner_profs = getattr(runner, "asset_profiles", None) or {}
+            eff_profile = runner_profs.get(self.config.symbol)
+
+        # Build multi-symbol mark_prices map for virtual ledger queries (P1-5)
+        mark_prices_map: Dict[str, Decimal] = dict(getattr(runner, "_last_mark_prices", None) or {})
+        mark_prices_map[self.config.symbol] = latest_bar.close
+        if hasattr(runner, "_last_mark_prices") and isinstance(runner._last_mark_prices, dict):
+            runner._last_mark_prices[self.config.symbol] = latest_bar.close
+
+        # v3.2/v4.0 Virtual Sub-Ledger available equity, capital_weight & regime weight allocation (P1-1)
         alloc_equity = equity
         if self.virtual_ledger is not None:
-            avail_eq = self.virtual_ledger.available_equity_for_active(equity, latest_bar.close)
+            avail_eq = self.virtual_ledger.available_equity_for_active(equity, mark_prices_map)
+            sym_cap_w = Decimal(
+                str(getattr(eff_profile, "capital_weight", 1.0) if eff_profile is not None else 1.0)
+            )
             w = Decimal("1")
             if self.regime_bridge is not None:
                 w = Decimal(str(self.regime_bridge.weight_for_strategy(strat_key)))
-            alloc_equity = avail_eq * w
+            alloc_equity = avail_eq * sym_cap_w * w
             if alloc_equity <= ZERO:
                 return _finish(
                     ScanResult(
@@ -1637,15 +1657,50 @@ class StrategyScanner:
                     )
                 )
 
+        # P0-4: Optional funding rate history feed when enabled via config or AssetProfile
+        eff_enable_funding = bool(
+            self.config.enable_funding
+            or (eff_profile is not None and getattr(eff_profile, "enable_funding_feed", False))
+        )
+        funding_rows: List[Dict[str, Any]] = []
+        if eff_enable_funding:
+            backend_ref = getattr(runner, "backend", None)
+            fr_hist_fn = getattr(backend_ref, "fetch_funding_rate_history", None)
+            if callable(fr_hist_fn):
+                try:
+                    raw_frs = await fr_hist_fn(self.config.symbol, limit=30)
+                    for fr_item in raw_frs or ():
+                        if isinstance(fr_item, Mapping):
+                            fr_ts = fr_item.get("ts")
+                            if fr_ts is None:
+                                fr_ts = fr_item.get("funding_timestamp")
+                            fr_val = fr_item.get("funding_rate")
+                        else:
+                            fr_ts = getattr(fr_item, "funding_timestamp", None)
+                            if fr_ts is None:
+                                fr_ts = getattr(fr_item, "ts", None)
+                            fr_val = getattr(fr_item, "funding_rate", None)
+                        if fr_ts is not None and fr_val is not None:
+                            funding_rows.append({"ts": int(fr_ts), "funding_rate": float(fr_val)})
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("拉取 %s 资金费率历史失败，优雅降级: %s", self.config.symbol, exc)
+
         last_exit_ts = self._resolve_last_exit_ts(runner)
         exec_guard = getattr(runner, "execution_guard", None)
 
         def _evaluate_strategy_sync() -> Tuple[Dict[str, Any], Any]:
-            feed = CausalMarketFeed(
-                bars_by_tf=bars_by_tf,
-                enable_derivatives=self.config.enable_derivatives,
-                enable_funding=False,
-            )
+            feed_kwargs: Dict[str, Any] = {
+                "bars_by_tf": bars_by_tf,
+                "enable_derivatives": self.config.enable_derivatives,
+                "enable_funding": eff_enable_funding and bool(funding_rows),
+            }
+            if funding_rows:
+                _cmf_params = inspect.signature(CausalMarketFeed).parameters
+                if "funding_rows" in _cmf_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _cmf_params.values()
+                ):
+                    feed_kwargs["funding_rows"] = funding_rows
+            feed = CausalMarketFeed(**feed_kwargs)
             factory_kwargs: Dict[str, Any] = {
                 "symbol": self.config.symbol,
                 "eval_start_ts": 0,
@@ -1662,6 +1717,8 @@ class StrategyScanner:
                     factory_kwargs["external_regime_override"] = False
                 if "execution_guard" in sig_params:
                     factory_kwargs["execution_guard"] = exec_guard
+                if "asset_profile" in sig_params and eff_profile is not None:
+                    factory_kwargs["asset_profile"] = eff_profile
                 if "enable_derivatives" in sig_params:
                     factory_kwargs["enable_derivatives"] = self.config.enable_derivatives
                 if self.config.cooldown_bars is not None and "cooldown_bars" in sig_params:
@@ -1713,7 +1770,7 @@ class StrategyScanner:
             from .regime_bridge import canonical_strategy_id
 
             canon_sid = canonical_strategy_id(strat_key)
-            if self.virtual_ledger.has_opposite_direction_position(canon_sid, direction):
+            if self.virtual_ledger.has_opposite_direction_position(canon_sid, direction, symbol=self.config.symbol):
                 mode_tag = self._mode_badge(runner)
                 cur_reg = (
                     self.regime_bridge.snapshot.regime.value
@@ -1755,11 +1812,12 @@ class StrategyScanner:
         notional_override: Optional[Decimal] = None
         collapse_tp_override: bool = False
         if self.leverage_controller is not None:
-            gross_open = (
-                float(self.virtual_ledger.gross_notional(latest_bar.close))
+            gn_val = (
+                self.virtual_ledger.gross_notional(mark_prices_map)
                 if self.virtual_ledger is not None
-                else 0.0
+                else ZERO
             )
+            gross_open = float(gn_val if gn_val is not None else ZERO)
             lev_dec = self.leverage_controller.evaluate(
                 now_ms,
                 total_equity=float(equity),
@@ -1767,7 +1825,7 @@ class StrategyScanner:
             )
             if self.regime_bridge is not None and self.virtual_ledger is not None:
                 self.regime_bridge.sync_lifecycles_to_ledger(
-                    self.virtual_ledger, soft_halt=lev_dec.soft_halt
+                    self.virtual_ledger, soft_halt=lev_dec.soft_halt, symbol=self.config.symbol
                 )
             if lev_dec.dd_tier.value == "SOFT_HALT":
                 mode_tag = self._mode_badge(runner)

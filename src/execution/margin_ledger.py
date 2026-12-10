@@ -19,14 +19,43 @@ Strict Design Compliance (v3.1):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Mapping, Optional, Union
 
 from routing.types import ALL_STRATEGY_IDS, FundingProfile, StrategyLifecycle
 
 
+MarkPriceInput = Union[float, Mapping[str, float]]
+
+
+def make_position_key(strategy_id: str, symbol: Optional[str] = None) -> str:
+    """Build composite key ``symbol::strategy_id`` when symbol is provided; keep legacy bare key otherwise."""
+    sid = str(strategy_id).strip()
+    if not symbol or "::" in sid:
+        return sid
+    return f"{str(symbol).strip()}::{sid}"
+
+
+def _resolve_pos_mark(mark_price: MarkPriceInput, pos: "VirtualPosition") -> float:
+    if isinstance(mark_price, Mapping):
+        if pos.symbol and pos.symbol in mark_price:
+            return float(mark_price[pos.symbol])
+        if "::" in pos.strategy_id:
+            sym = pos.strategy_id.split("::", 1)[0]
+            if sym in mark_price:
+                return float(mark_price[sym])
+        if "default" in mark_price:
+            return float(mark_price["default"])
+        if len(mark_price) == 1:
+            return float(next(iter(mark_price.values())))
+        raise KeyError(
+            f"Missing mark price for symbol={pos.symbol!r} (position={pos.strategy_id!r})"
+        )
+    return float(mark_price)
+
+
 @dataclass
 class VirtualPosition:
-    """Independent virtual position held by one strategy inside the shared margin pool."""
+    """Independent virtual position held by one strategy (optionally scoped by symbol) inside the shared margin pool."""
 
     strategy_id: str
     qty: float = 0.0  # signed: >0 long, <0 short, 0 flat
@@ -37,6 +66,7 @@ class VirtualPosition:
     realized_pnl_accum: float = 0.0
     fees_accum: float = 0.0
     funding_accum: float = 0.0
+    symbol: Optional[str] = None
 
     @property
     def is_open(self) -> bool:
@@ -60,6 +90,7 @@ class VirtualFill:
     fee: float
     realized_pnl: float
     is_maker: bool = False
+    symbol: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +100,7 @@ class RoundTripRecord:
     exit_ts: int
     side: str
     net_pnl: float
+    symbol: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -121,40 +153,78 @@ class UnifiedMarginLedger:
         self.round_trips: List[RoundTripRecord] = []
         self.liquidations: List[LiquidationRecord] = []
 
-    def get_position(self, strategy_id: str) -> VirtualPosition:
-        if strategy_id not in self.positions:
-            self.positions[strategy_id] = VirtualPosition(
-                strategy_id=strategy_id, leverage=self.account_leverage
+    def get_position(
+        self, strategy_id: str, *, symbol: Optional[str] = None
+    ) -> VirtualPosition:
+        key = make_position_key(strategy_id, symbol=symbol)
+        if key not in self.positions:
+            sym = symbol
+            if sym is None and "::" in key:
+                sym = key.split("::", 1)[0]
+            self.positions[key] = VirtualPosition(
+                strategy_id=key, leverage=self.account_leverage, symbol=sym
             )
-        return self.positions[strategy_id]
+        return self.positions[key]
 
-    def set_lifecycle(self, strategy_id: str, lifecycle: StrategyLifecycle) -> None:
-        self.get_position(strategy_id).lifecycle = lifecycle
+    def positions_for_symbol(self, symbol: str) -> Dict[str, VirtualPosition]:
+        sym = str(symbol).strip()
+        return {
+            k: v
+            for k, v in self.positions.items()
+            if v.symbol == sym or k.startswith(f"{sym}::")
+        }
 
-    def unrealized_pnl(self, strategy_id: str, mark_price: float) -> float:
-        pos = self.get_position(strategy_id)
+    def gross_notional(
+        self, mark_price: MarkPriceInput, *, symbol: Optional[str] = None
+    ) -> float:
+        total = 0.0
+        for pos in self.positions.values():
+            if not pos.is_open:
+                continue
+            if symbol is not None and pos.symbol != symbol and not pos.strategy_id.startswith(f"{symbol}::"):
+                continue
+            p = _resolve_pos_mark(mark_price, pos)
+            total += abs(pos.qty) * p
+        return total
+
+    def set_lifecycle(
+        self,
+        strategy_id: str,
+        lifecycle: StrategyLifecycle,
+        *,
+        symbol: Optional[str] = None,
+    ) -> None:
+        self.get_position(strategy_id, symbol=symbol).lifecycle = lifecycle
+
+    def unrealized_pnl(
+        self,
+        strategy_id: str,
+        mark_price: MarkPriceInput,
+        *,
+        symbol: Optional[str] = None,
+    ) -> float:
+        pos = self.get_position(strategy_id, symbol=symbol)
         if not pos.is_open:
             return 0.0
-        return pos.qty * (float(mark_price) - pos.entry_price)
+        p = _resolve_pos_mark(mark_price, pos)
+        return pos.qty * (p - pos.entry_price)
 
-    def total_unrealized_pnl(self, mark_price: float) -> float:
-        p = float(mark_price)
+    def total_unrealized_pnl(self, mark_price: MarkPriceInput) -> float:
         return sum(
-            pos.qty * (p - pos.entry_price)
+            pos.qty * (_resolve_pos_mark(mark_price, pos) - pos.entry_price)
             for pos in self.positions.values()
             if pos.is_open
         )
 
-    def total_equity(self, mark_price: float) -> float:
+    def total_equity(self, mark_price: MarkPriceInput) -> float:
         return self.cash + self.total_unrealized_pnl(mark_price)
 
     def compute_e_drain(
         self,
-        mark_price: float,
+        mark_price: MarkPriceInput,
         draining_ids: Optional[Iterable[str]] = None,
     ) -> float:
-        """Compute E_drain = sum_{j in DRAINING} (|q_j| * P / L_j + max(0, -U_j))."""
-        p = float(mark_price)
+        """Compute E_drain = sum_{j in DRAINING} (|q_j| * P_j / L_j + max(0, -U_j))."""
         if draining_ids is not None:
             target_set = set(draining_ids)
         else:
@@ -169,6 +239,7 @@ class UnifiedMarginLedger:
             pos = self.positions.get(sid)
             if pos is None or not pos.is_open:
                 continue
+            p = _resolve_pos_mark(mark_price, pos)
             u = pos.qty * (p - pos.entry_price)
             im = abs(pos.qty) * p / max(pos.leverage, 1e-9)
             loss_buf = max(0.0, -u)
@@ -177,7 +248,7 @@ class UnifiedMarginLedger:
 
     def available_equity_for_active(
         self,
-        mark_price: float,
+        mark_price: MarkPriceInput,
         draining_ids: Optional[Iterable[str]] = None,
     ) -> float:
         """Free equity available to allocate across ACTIVE strategies: max(0, E_t - E_drain)."""
@@ -185,21 +256,19 @@ class UnifiedMarginLedger:
         e_drain = self.compute_e_drain(mark_price, draining_ids=draining_ids)
         return max(0.0, eq - e_drain)
 
-    def total_initial_margin(self, mark_price: float) -> float:
-        p = float(mark_price)
+    def total_initial_margin(self, mark_price: MarkPriceInput) -> float:
         return sum(
-            abs(pos.qty) * p / max(pos.leverage, 1e-9)
+            abs(pos.qty) * _resolve_pos_mark(mark_price, pos) / max(pos.leverage, 1e-9)
             for pos in self.positions.values()
             if pos.is_open
         )
 
-    def available_margin(self, mark_price: float) -> float:
+    def available_margin(self, mark_price: MarkPriceInput) -> float:
         return max(0.0, self.total_equity(mark_price) - self.total_initial_margin(mark_price))
 
-    def maintenance_margin(self, mark_price: float) -> float:
-        p = float(mark_price)
+    def maintenance_margin(self, mark_price: MarkPriceInput) -> float:
         return sum(
-            abs(pos.qty) * p * self.mmr
+            abs(pos.qty) * _resolve_pos_mark(mark_price, pos) * self.mmr
             for pos in self.positions.values()
             if pos.is_open
         )
@@ -213,11 +282,12 @@ class UnifiedMarginLedger:
         ts: int = 0,
         is_maker: bool = False,
         leverage: Optional[float] = None,
+        symbol: Optional[str] = None,
     ) -> VirtualFill:
-        """Apply a virtual fill for ``strategy_id`` to the shared cash pool."""
+        """Apply a virtual fill for ``strategy_id`` (optionally scoped by ``symbol``) to the shared cash pool."""
         dq = float(signed_qty)
         px = float(fill_price)
-        pos = self.get_position(strategy_id)
+        pos = self.get_position(strategy_id, symbol=symbol)
 
         fee_rate = self.maker_fee_rate if is_maker else self.taker_fee_rate
         notional = abs(dq) * px
@@ -265,11 +335,12 @@ class UnifiedMarginLedger:
                 net_rt_pnl = pos.realized_pnl_accum - pos.fees_accum + pos.funding_accum
                 self.round_trips.append(
                     RoundTripRecord(
-                        strategy_id=strategy_id,
+                        strategy_id=pos.strategy_id,
                         entry_ts=pos.entry_ts or int(ts),
                         exit_ts=int(ts),
                         side="long" if old_qty > 0 else "short",
                         net_pnl=net_rt_pnl,
+                        symbol=pos.symbol,
                     )
                 )
                 pos.qty = 0.0
@@ -283,11 +354,12 @@ class UnifiedMarginLedger:
                 net_rt_pnl = pos.realized_pnl_accum - pos.fees_accum + pos.funding_accum
                 self.round_trips.append(
                     RoundTripRecord(
-                        strategy_id=strategy_id,
+                        strategy_id=pos.strategy_id,
                         entry_ts=pos.entry_ts or int(ts),
                         exit_ts=int(ts),
                         side="long" if old_qty > 0 else "short",
                         net_pnl=net_rt_pnl,
+                        symbol=pos.symbol,
                     )
                 )
                 pos.qty = new_qty
@@ -302,13 +374,14 @@ class UnifiedMarginLedger:
                 pos.qty = new_qty
 
         vf = VirtualFill(
-            strategy_id=strategy_id,
+            strategy_id=pos.strategy_id,
             ts=int(ts),
             signed_qty=dq,
             price=px,
             fee=fee,
             realized_pnl=realized,
             is_maker=is_maker,
+            symbol=pos.symbol,
         )
         self.fills.append(vf)
         return vf
@@ -321,19 +394,33 @@ class UnifiedMarginLedger:
             return -0.0001  # -0.01% / 8h
         return 0.0001  # +0.01% / 8h
 
-    def settle_funding(self, ts_ms: int, mark_price: float, *, is_bear: bool) -> float:
+    def settle_funding(
+        self,
+        ts_ms: int,
+        mark_price: MarkPriceInput,
+        *,
+        is_bear: bool,
+        funding_rates: Optional[Mapping[str, float]] = None,
+        is_bear_by_symbol: Optional[Mapping[str, bool]] = None,
+    ) -> float:
         """Settle 8h UTC funding across all open virtual positions.
 
         payment = -q * P * rate:
           - rate > 0: longs pay (-), shorts receive (+)
           - rate < 0: longs receive (+), shorts pay (-)
         """
-        rate = self.funding_rate_for_regime(is_bear=is_bear)
-        p = float(mark_price)
+        default_rate = self.funding_rate_for_regime(is_bear=is_bear)
         net_payment = 0.0
         for pos in self.positions.values():
             if not pos.is_open:
                 continue
+            p = _resolve_pos_mark(mark_price, pos)
+            if funding_rates is not None and pos.symbol and pos.symbol in funding_rates:
+                rate = float(funding_rates[pos.symbol])
+            elif is_bear_by_symbol is not None and pos.symbol and pos.symbol in is_bear_by_symbol:
+                rate = self.funding_rate_for_regime(is_bear=bool(is_bear_by_symbol[pos.symbol]))
+            else:
+                rate = default_rate
             payment = -pos.qty * p * rate
             self.cash += payment
             self.total_funding_pnl += payment
@@ -341,22 +428,25 @@ class UnifiedMarginLedger:
             net_payment += payment
         return net_payment
 
-    def check_and_liquidate(self, ts_ms: int, mark_price: float) -> bool:
+    def check_and_liquidate(self, ts_ms: int, mark_price: MarkPriceInput) -> bool:
         """Check account-level maintenance margin; liquidate all positions if E_t <= MM_t."""
-        p = float(mark_price)
-        mm = self.maintenance_margin(p)
+        mm = self.maintenance_margin(mark_price)
         if mm <= 0.0:
             return False
-        eq = self.total_equity(p)
+        eq = self.total_equity(mark_price)
         if eq > mm:
             return False
 
         # Trigger account-level liquidation
         closed_map: Dict[str, float] = {}
         total_notional = 0.0
+        first_mark = 0.0
         for sid, pos in self.positions.items():
             if not pos.is_open:
                 continue
+            p = _resolve_pos_mark(mark_price, pos)
+            if first_mark == 0.0:
+                first_mark = p
             closed_map[sid] = pos.qty
             notional = abs(pos.qty) * p
             total_notional += notional
@@ -372,6 +462,7 @@ class UnifiedMarginLedger:
                     exit_ts=int(ts_ms),
                     side="long" if pos.qty > 0 else "short",
                     net_pnl=net_rt_pnl,
+                    symbol=pos.symbol,
                 )
             )
             pos.qty = 0.0
@@ -392,7 +483,7 @@ class UnifiedMarginLedger:
         self.liquidations.append(
             LiquidationRecord(
                 ts=int(ts_ms),
-                mark_price=p,
+                mark_price=first_mark if isinstance(mark_price, Mapping) else float(mark_price),
                 equity_before=eq,
                 maintenance_margin=mm,
                 liquidation_fee=liq_fee,
@@ -403,6 +494,8 @@ class UnifiedMarginLedger:
 
 
 __all__ = [
+    "MarkPriceInput",
+    "make_position_key",
     "VirtualPosition",
     "VirtualFill",
     "RoundTripRecord",

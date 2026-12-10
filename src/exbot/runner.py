@@ -544,6 +544,32 @@ class AdapterBackend:
     async def fetch_margin_info(self, symbol: str) -> Any:
         return await self._adapter.fetch_margin_info(symbol)
 
+    async def fetch_funding_rate_history(
+        self,
+        symbol: str,
+        *,
+        since: Optional[int] = None,
+        limit: int = 30,
+    ) -> List[Any]:
+        fn = getattr(self._adapter, "fetch_funding_rate_history", None)
+        if callable(fn):
+            try:
+                sig = inspect.signature(fn)
+                kwargs: Dict[str, Any] = {"limit": limit}
+                if since is not None and (
+                    "since" in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                ):
+                    kwargs["since"] = since
+                return list(await fn(symbol, **kwargs))
+            except (TypeError, ValueError):
+                return list(await fn(symbol, limit=limit))
+        fr_fn = getattr(self._adapter, "fetch_funding_rate", None)
+        if callable(fr_fn):
+            latest = await fr_fn(symbol)
+            return [latest] if latest is not None else []
+        return []
+
     async def fetch_ohlcv(
         self,
         symbol: str,
@@ -708,6 +734,7 @@ class ExecutionRunner:
                 realized_pnl=float(realized_pnl),
                 account_equity=eq_val,
                 intent_id=rec.intent_id,
+                symbol=getattr(rec.intent, "symbol", None),
             )
             await self._dispatch_audit_eval_result(res)
         except Exception as exc:  # noqa: BLE001
@@ -751,6 +778,7 @@ class ExecutionRunner:
                 side=side_str,
                 chase_filled=bool(chase_filled),
                 intent_id=rec.intent_id,
+                symbol=getattr(rec.intent, "symbol", None),
             )
             await self._dispatch_audit_eval_result(res)
         except Exception as exc:  # noqa: BLE001
@@ -777,6 +805,10 @@ class ExecutionRunner:
         virtual_ledger: Optional[Any] = None,
         leverage_controller: Optional[Any] = None,
         audit_monitor: Optional[Any] = None,
+        regime_bridges: Optional[Mapping[str, Any]] = None,
+        leverage_controllers: Optional[Mapping[str, Any]] = None,
+        asset_profiles: Optional[Mapping[str, Any]] = None,
+        asset_profile_registry: Optional[Any] = None,
     ) -> None:
         self.policy = policy
         self.store = store or IntentStore(":memory:")
@@ -793,10 +825,23 @@ class ExecutionRunner:
         self.portfolio_risk_guard: Optional[PortfolioRiskGuard] = portfolio_risk_guard
         self.hedge_mode: bool = bool(hedge_mode)
         self.allow_virtual_subledger_concurrency: bool = bool(allow_virtual_subledger_concurrency)
-        self.regime_bridge: Optional[Any] = regime_bridge
+        self.regime_bridges: Dict[str, Any] = dict(regime_bridges or {})
+        self.leverage_controllers: Dict[str, Any] = dict(leverage_controllers or {})
+        self.asset_profiles: Dict[str, Any] = dict(asset_profiles or {})
+        self.asset_profile_registry: Optional[Any] = asset_profile_registry
+        self.regime_bridge: Optional[Any] = (
+            regime_bridge
+            if regime_bridge is not None
+            else (next(iter(self.regime_bridges.values())) if self.regime_bridges else None)
+        )
         self.virtual_ledger: Optional[Any] = virtual_ledger
-        self.leverage_controller: Optional[Any] = leverage_controller
+        self.leverage_controller: Optional[Any] = (
+            leverage_controller
+            if leverage_controller is not None
+            else (next(iter(self.leverage_controllers.values())) if self.leverage_controllers else None)
+        )
         self.audit_monitor: Optional[Any] = audit_monitor
+        self._last_mark_prices: Dict[str, Decimal] = {}
         self._audited_closed_intents: Set[str] = set()
         self._audited_entry_intents: Set[str] = set()
         self._atr_fn_accepts_strategy_id_cache: Dict[int, bool] = {}
@@ -1486,6 +1531,132 @@ class ExecutionRunner:
             if open_positions_count is not None
             else self.store.active_count(dry_run=intent.dry_run, account_id=eff_account_id)
         )
+        if reference_price is not None and reference_price > ZERO:
+            self._last_mark_prices[intent.symbol] = reference_price
+
+        # v4.0 P0-2: Resolve AssetProfile, active symbols, and cross-symbol gross notionals (Fail-Closed)
+        def _resolve_profile_for_symbol(sym_key: str) -> Optional[Any]:
+            prof_local = self.asset_profiles.get(sym_key)
+            if prof_local is not None:
+                return prof_local
+            reg_ref = self.asset_profile_registry
+            if reg_ref is None:
+                from .asset_profile import AssetProfileRegistry
+
+                reg_ref = AssetProfileRegistry()
+            try:
+                return reg_ref.resolve(sym_key)
+            except Exception:  # noqa: BLE001
+                return None
+
+        resolved_profile = self.asset_profiles.get(intent.symbol)
+        if resolved_profile is None and self.asset_profile_registry is not None:
+            try:
+                resolved_profile = self.asset_profile_registry.resolve(intent.symbol)
+            except Exception:  # noqa: BLE001
+                resolved_profile = None
+        if resolved_profile is None and getattr(self.policy, "correlated_group_max_leverage", None) is not None:
+            resolved_profile = _resolve_profile_for_symbol(intent.symbol)
+
+        active_syms_set: Set[str] = set()
+        if hasattr(self.store, "list_active"):
+            try:
+                for act_rec in self.store.list_active(dry_run=intent.dry_run, account_id=eff_account_id):
+                    if getattr(act_rec, "intent_id", None) == intent.intent_id:
+                        continue
+                    sym_a = getattr(act_rec, "symbol", None) or getattr(
+                        getattr(act_rec, "intent", None), "symbol", None
+                    )
+                    if sym_a:
+                        active_syms_set.add(str(sym_a))
+            except Exception:  # noqa: BLE001
+                pass
+
+        acct_gross_notional: Optional[Decimal] = None
+        sym_gross_notional: Optional[Decimal] = None
+        grp_gross_notional: Optional[Decimal] = None
+        needs_notional_check = any(
+            getattr(self.policy, f, None) is not None
+            for f in (
+                "max_account_gross_leverage",
+                "max_symbol_gross_leverage",
+                "correlated_group_max_leverage",
+            )
+        )
+        if needs_notional_check:
+            if self.virtual_ledger is not None and hasattr(self.virtual_ledger, "gross_notional_by_symbol"):
+                mark_map: Dict[str, Decimal] = dict(self._last_mark_prices)
+                if reference_price is not None and reference_price > ZERO:
+                    mark_map[intent.symbol] = reference_price
+                vl_active_syms = (
+                    self.virtual_ledger.active_symbols()
+                    if hasattr(self.virtual_ledger, "active_symbols")
+                    else ()
+                )
+                for asym in vl_active_syms:
+                    if asym not in mark_map and hasattr(self.backend, "fetch_ticker"):
+                        try:
+                            tk = await self.backend.fetch_ticker(asym)
+                            px = getattr(tk, "last", None) or getattr(tk, "mark_price", None)
+                            if px is not None and Decimal(str(px)) > ZERO:
+                                mark_map[asym] = Decimal(str(px))
+                                self._last_mark_prices[asym] = mark_map[asym]
+                        except Exception:  # noqa: BLE001
+                            pass
+                by_sym = self.virtual_ledger.gross_notional_by_symbol(mark_map, strict=True)
+                if by_sym is not None:
+                    acct_gross_notional = sum(by_sym.values(), ZERO)
+                    sym_gross_notional = by_sym.get(intent.symbol, ZERO)
+                    corr_grp = (
+                        getattr(resolved_profile, "correlation_group", None)
+                        if resolved_profile is not None
+                        else None
+                    )
+                    if corr_grp:
+                        grp_total = ZERO
+                        for s_k, s_val in by_sym.items():
+                            s_prof = _resolve_profile_for_symbol(s_k)
+                            if s_prof is not None and getattr(s_prof, "correlation_group", None) == corr_grp:
+                                grp_total += s_val
+                        grp_gross_notional = grp_total
+            elif hasattr(self.backend, "fetch_positions"):
+                try:
+                    ex_positions = await self.backend.fetch_positions()
+                    by_sym_ex: Dict[str, Decimal] = {}
+                    for ep in ex_positions or ():
+                        ct = abs(Decimal(str(getattr(ep, "contracts", 0) or 0)))
+                        if ct <= ZERO:
+                            continue
+                        px = (
+                            getattr(ep, "mark_price", None)
+                            or getattr(ep, "entry_price", None)
+                            or self._last_mark_prices.get(ep.symbol)
+                        )
+                        if px is None or Decimal(str(px)) <= ZERO:
+                            by_sym_ex = None  # type: ignore[assignment]
+                            break
+                        raw_cs = getattr(ep, "contract_size", None)
+                        cs_val = Decimal(str(raw_cs)) if raw_cs is not None and Decimal(str(raw_cs)) > ZERO else Decimal("1")
+                        by_sym_ex[ep.symbol] = by_sym_ex.get(ep.symbol, ZERO) + ct * Decimal(str(px)) * cs_val
+                    if by_sym_ex is not None:
+                        acct_gross_notional = sum(by_sym_ex.values(), ZERO)
+                        sym_gross_notional = by_sym_ex.get(intent.symbol, ZERO)
+                        corr_grp = (
+                            getattr(resolved_profile, "correlation_group", None)
+                            if resolved_profile is not None
+                            else None
+                        )
+                        if corr_grp:
+                            grp_total = ZERO
+                            for s_k, s_val in by_sym_ex.items():
+                                s_prof = _resolve_profile_for_symbol(s_k)
+                                if s_prof is not None and getattr(s_prof, "correlation_group", None) == corr_grp:
+                                    grp_total += s_val
+                            grp_gross_notional = grp_total
+                except Exception:  # noqa: BLE001
+                    # Keep None -> RiskGuard enforces strict Fail-Closed when open_cnt > 0
+                    pass
+
         ctx = RiskCheckContext(
             daily_realized_pnl=pnl,
             open_positions_count=open_cnt,
@@ -1494,8 +1665,13 @@ class ExecutionRunner:
             ts_ms=now_ms,
             available_margin_quote=avail_margin,
             equity_quote=resolved_equity if resolved_equity is not None else avail_margin,
+            active_symbols_for_account=frozenset(active_syms_set),
             hedge_mode=self.hedge_mode,
             allow_virtual_subledger_concurrency=self.allow_virtual_subledger_concurrency,
+            account_gross_notional_quote=acct_gross_notional,
+            symbol_gross_notional_quote=sym_gross_notional,
+            group_gross_notional_quote=grp_gross_notional,
+            asset_profile=resolved_profile,
         )
         risk_res = self.risk_guard.validate(intent, ctx)
         if not risk_res.approved:

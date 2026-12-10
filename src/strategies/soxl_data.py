@@ -44,6 +44,124 @@ DEFAULT_SNAPSHOT_PATH = (
 )
 
 
+@dataclass(frozen=True)
+class InstrumentSpec:
+    """Generalized perpetual futures instrument specification (v4.0 multi-asset)."""
+
+    symbol: str = SYMBOL
+    native_symbol: str = NATIVE_SYMBOL
+    exchange: str = EXCHANGE
+    market_type: str = MARKET_TYPE
+    base_currency: str = "SOXL"
+    quote_currency: str = "USDT"
+    settle_currency: str = "USDT"
+    amount_step: Decimal = Decimal("0.01")
+    price_tick: Decimal = Decimal("0.01")
+    min_notional: Decimal = Decimal("5")
+    min_amount: Decimal = Decimal("0.01")
+    contract_size: Decimal = Decimal("1")
+    maintenance_margin_rate: Decimal = Decimal("0.025")
+    funding_interval_hours: Decimal = Decimal("8")
+    trading_days_per_year: int = 252
+    is_24x7: bool = False
+
+    def to_instrument_config(self, *, leverage: float = 5.0) -> InstrumentConfig:
+        from exexec.models import MarketPrecision
+
+        return InstrumentConfig(
+            symbol=self.symbol,
+            exchange=self.exchange,
+            market_type=self.market_type,
+            precision=MarketPrecision(
+                amount_step=self.amount_step,
+                price_tick=self.price_tick,
+                min_notional=self.min_notional,
+                contract_size=self.contract_size,
+                min_amount=self.min_amount,
+            ),
+            is_inverse=False,
+            leverage=Decimal(str(leverage)),
+            margin_mode=MarginMode.CROSS,
+            maintenance_margin_rate=self.maintenance_margin_rate,
+            funding_interval_hours=self.funding_interval_hours,
+            base_currency=self.base_currency,
+            quote_currency=self.quote_currency,
+            settle_currency=self.settle_currency,
+        )
+
+    @classmethod
+    def from_asset_profile(cls, profile: Any) -> "InstrumentSpec":
+        sym = str(getattr(profile, "symbol", SYMBOL) or SYMBOL)
+        base = sym.split("/", 1)[0].strip().upper() if "/" in sym else sym.upper()
+        quote = "USDT"
+        settle = "USDT"
+        if "/" in sym:
+            rhs = sym.split("/", 1)[1]
+            if ":" in rhs:
+                quote, settle = rhs.split(":", 1)
+            else:
+                quote = rhs
+                settle = rhs
+        native = f"{base}{quote.upper()}"
+        pf = getattr(profile, "precision_fallback", None) or {}
+        return cls(
+            symbol=sym,
+            native_symbol=native,
+            exchange=str(getattr(profile, "exchange", EXCHANGE) or EXCHANGE),
+            market_type=MARKET_TYPE,
+            base_currency=base,
+            quote_currency=quote.upper(),
+            settle_currency=settle.upper(),
+            amount_step=Decimal(str(pf.get("amount_step", "0.01"))),
+            price_tick=Decimal(str(pf.get("price_tick", "0.01"))),
+            min_notional=Decimal(str(pf.get("min_notional", "5"))),
+            min_amount=Decimal(str(pf.get("min_amount", pf.get("amount_step", "0.01")))),
+            contract_size=Decimal(str(pf.get("contract_size", "1"))),
+            maintenance_margin_rate=Decimal("0.025"),
+            funding_interval_hours=Decimal("8"),
+            trading_days_per_year=int(getattr(profile, "trading_days_per_year", 252) or 252),
+            is_24x7=bool(getattr(profile, "is_24x7", False)),
+        )
+
+
+SOXL_INSTRUMENT_SPEC = InstrumentSpec()
+
+
+def make_instrument_spec(
+    symbol: str = SYMBOL,
+    *,
+    asset_profile: Optional[Any] = None,
+    **overrides: Any,
+) -> InstrumentSpec:
+    """Construct an ``InstrumentSpec`` from an ``AssetProfile`` or symbol defaults."""
+    if asset_profile is not None:
+        base_spec = InstrumentSpec.from_asset_profile(asset_profile)
+    elif symbol == SYMBOL:
+        base_spec = SOXL_INSTRUMENT_SPEC
+    else:
+        base = symbol.split("/", 1)[0].strip().upper() if "/" in symbol else symbol.upper()
+        quote = "USDT"
+        settle = "USDT"
+        if "/" in symbol:
+            rhs = symbol.split("/", 1)[1]
+            if ":" in rhs:
+                quote, settle = rhs.split(":", 1)
+            else:
+                quote = rhs
+                settle = rhs
+        base_spec = InstrumentSpec(
+            symbol=symbol,
+            native_symbol=f"{base}{quote.upper()}",
+            base_currency=base,
+            quote_currency=quote.upper(),
+            settle_currency=settle.upper(),
+        )
+    if not overrides:
+        return base_spec
+    from dataclasses import replace
+    return replace(base_spec, **overrides)
+
+
 def parse_utc_ms(val: Any) -> int:
     """Parse ISO8601 UTC string or epoch ms into UTC epoch milliseconds."""
     if isinstance(val, (int, float)) and not isinstance(val, bool):

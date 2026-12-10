@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""v3.2 Persistent Virtual Sub-Ledger for Single-Account Multi-Strategy Live Execution.
+"""v3.2/v4.0 Persistent Virtual Sub-Ledger for Single-Account Multi-Symbol Multi-Strategy Live Execution.
 
 Maintains independent virtual positions, native TP/SL prices, lifecycles (Gate G5),
-and exchange order IDs for ``RBOT``, ``DMRR``, and ``BBSS`` sharing a single exchange
-margin account, with atomic JSON persistence (``tempfile -> flush + fsync -> os.replace``)
-and Hedge-Mode / One-Way-Mode exchange reconciliation.
+and exchange order IDs for arbitrary strategies across one or multiple symbols sharing
+a single exchange margin account, with atomic JSON persistence
+(``tempfile -> flush + fsync -> os.replace``) and Hedge-Mode / One-Way-Mode reconciliation.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -21,12 +22,18 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from exexec.models import ZERO, Position, to_decimal
 from routing.types import ALL_STRATEGY_IDS, StrategyLifecycle
 
+from .asset_profile import symbol_to_slug
 from .intent import TradeDirection
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "VirtualStrategyPosition",
     "VirtualReconcileReport",
     "PersistentVirtualLedger",
+    "make_ledger_key",
+    "split_ledger_key",
+    "migrate_legacy_v32_state_if_needed",
 ]
 
 
@@ -43,9 +50,23 @@ def _opt_dec(val: Any) -> Optional[Decimal]:
     return to_decimal(val)
 
 
+def make_ledger_key(symbol: str, strategy_id: str) -> str:
+    """Build composite multi-symbol ledger key ``<symbol>::<strategy_id>``."""
+    return f"{str(symbol).strip()}::{str(strategy_id).strip()}"
+
+
+def split_ledger_key(key: str, default_symbol: str = "SOXL/USDT:USDT") -> Tuple[str, str]:
+    """Split a ledger key into ``(symbol, strategy_id)``."""
+    s = str(key or "").strip()
+    if "::" in s:
+        sym, sid = s.split("::", 1)
+        return (sym.strip() or default_symbol, sid.strip())
+    return (default_symbol, s)
+
+
 @dataclass
 class VirtualStrategyPosition:
-    """Independent virtual position state for one strategy inside a shared live account."""
+    """Independent virtual position state for one (symbol, strategy) inside a shared live account."""
 
     strategy_id: str
     symbol: str = "SOXL/USDT:USDT"
@@ -161,8 +182,30 @@ class VirtualReconcileReport:
         }
 
 
+def _resolve_mark_price(
+    mark_price: Union[Decimal, float, str, Mapping[str, Union[Decimal, float, str]]],
+    symbol: str,
+) -> Optional[Decimal]:
+    """Resolve mark price for ``symbol`` from either a scalar or a ``{symbol: price}`` mapping."""
+    if isinstance(mark_price, Mapping):
+        if symbol not in mark_price:
+            return None
+        val = _dec(mark_price[symbol], ZERO)
+        return val if val > ZERO else None
+    val = _dec(mark_price, ZERO)
+    return val if val > ZERO else None
+
+
 class PersistentVirtualLedger:
-    """Atomic JSON-persisted virtual sub-ledger for RBOT/DMRR/BBSS on one account."""
+    """Atomic JSON-persisted virtual sub-ledger supporting multi-symbol and custom strategies.
+
+    Backward compatibility:
+      - When accessed with bare ``strategy_id`` on the primary ``self.symbol``, maps seamlessly
+        to the bare key if present (or creates it under ``strategy_id`` for single-symbol compat).
+      - When accessed with a different ``symbol`` (or explicit composite key ``symbol::strategy_id``),
+        stores under ``f"{symbol}::{strategy_id}"`` so concurrent symbols on the same account
+        never collide.
+    """
 
     def __init__(
         self,
@@ -178,6 +221,7 @@ class PersistentVirtualLedger:
         self.symbol: str = str(symbol)
         self.account_id: str = str(account_id)
         self.default_leverage: Decimal = _dec(default_leverage, Decimal("2.0"))
+        self.last_known_equity: Decimal = ZERO
         self.positions: Dict[str, VirtualStrategyPosition] = {
             str(sid): VirtualStrategyPosition(
                 strategy_id=str(sid),
@@ -190,24 +234,74 @@ class PersistentVirtualLedger:
         if auto_load and self.state_path is not None and self.state_path.exists():
             self.load()
 
-    def get_position(self, strategy_id: str) -> VirtualStrategyPosition:
-        sid = str(strategy_id)
-        if sid not in self.positions:
-            self.positions[sid] = VirtualStrategyPosition(
+    @property
+    def total_equity(self) -> Decimal:
+        """Latest observed account total equity (P1-2)."""
+        return self.last_known_equity
+
+    def update_equity(self, equity: Union[Decimal, float, str]) -> Decimal:
+        val = _dec(equity, ZERO)
+        if val > ZERO:
+            self.last_known_equity = val
+        return self.last_known_equity
+
+    def _storage_key(self, strategy_id: str, symbol: Optional[str] = None) -> Tuple[str, str, str]:
+        """Return ``(storage_key, resolved_symbol, resolved_strategy_id)``."""
+        raw_sid = str(strategy_id).strip()
+        if "::" in raw_sid:
+            sym, sid = split_ledger_key(raw_sid, default_symbol=self.symbol)
+            if symbol and str(symbol).strip():
+                sym = str(symbol).strip()
+            comp = make_ledger_key(sym, sid)
+            if sym == self.symbol and sid in self.positions and comp not in self.positions:
+                return (sid, sym, sid)
+            return (comp, sym, sid)
+
+        sym = str(symbol).strip() if symbol else self.symbol
+        comp = make_ledger_key(sym, raw_sid)
+        if comp in self.positions:
+            return (comp, sym, raw_sid)
+        if sym == self.symbol:
+            return (raw_sid, sym, raw_sid)
+        return (comp, sym, raw_sid)
+
+    def get_position(
+        self,
+        strategy_id: str,
+        *,
+        symbol: Optional[str] = None,
+    ) -> VirtualStrategyPosition:
+        key, sym, sid = self._storage_key(strategy_id, symbol=symbol)
+        if key not in self.positions:
+            self.positions[key] = VirtualStrategyPosition(
                 strategy_id=sid,
-                symbol=self.symbol,
+                symbol=sym,
                 leverage=self.default_leverage,
             )
-        return self.positions[sid]
+        return self.positions[key]
+
+    def positions_for_symbol(self, symbol: str) -> Dict[str, VirtualStrategyPosition]:
+        """Return ``{strategy_id: position}`` for all entries belonging to ``symbol``."""
+        sym = str(symbol).strip()
+        out: Dict[str, VirtualStrategyPosition] = {}
+        for pos in self.positions.values():
+            if pos.symbol == sym:
+                out[pos.strategy_id] = pos
+        return out
+
+    def active_symbols(self) -> Tuple[str, ...]:
+        """Return sorted unique symbols that currently hold an open virtual position."""
+        return tuple(sorted({pos.symbol for pos in self.positions.values() if pos.is_open}))
 
     def set_lifecycle(
         self,
         strategy_id: str,
         lifecycle: StrategyLifecycle,
         *,
+        symbol: Optional[str] = None,
         persist: bool = True,
     ) -> None:
-        pos = self.get_position(strategy_id)
+        pos = self.get_position(strategy_id, symbol=symbol)
         if pos.lifecycle != lifecycle:
             pos.lifecycle = lifecycle
             pos.updated_ts_ms = int(time.time() * 1000)
@@ -220,6 +314,7 @@ class PersistentVirtualLedger:
         *,
         signed_qty: Union[Decimal, float, str],
         price: Union[Decimal, float, str],
+        symbol: Optional[str] = None,
         leverage: Optional[Union[Decimal, float, str]] = None,
         hard_sl: Optional[Union[Decimal, float, str]] = None,
         tp1_price: Optional[Union[Decimal, float, str]] = None,
@@ -232,7 +327,7 @@ class PersistentVirtualLedger:
         persist: bool = True,
     ) -> VirtualStrategyPosition:
         """Apply a fill to a strategy's virtual position and persist atomically."""
-        pos = self.get_position(strategy_id)
+        pos = self.get_position(strategy_id, symbol=symbol)
         dq = _dec(signed_qty, ZERO)
         px = _dec(price, ZERO)
         now = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
@@ -292,10 +387,11 @@ class PersistentVirtualLedger:
         self,
         strategy_id: str,
         *,
+        symbol: Optional[str] = None,
         ts_ms: Optional[int] = None,
         persist: bool = True,
     ) -> VirtualStrategyPosition:
-        pos = self.get_position(strategy_id)
+        pos = self.get_position(strategy_id, symbol=symbol)
         pos.qty = ZERO
         pos.entry_price = ZERO
         pos.hard_sl = None
@@ -312,27 +408,33 @@ class PersistentVirtualLedger:
 
     def compute_e_drain(
         self,
-        mark_price: Union[Decimal, float, str],
+        mark_price: Union[Decimal, float, str, Mapping[str, Union[Decimal, float, str]]],
         *,
         draining_ids: Optional[Iterable[str]] = None,
+        symbol: Optional[str] = None,
     ) -> Decimal:
-        """Compute E_drain = sum_{j in DRAINING} (|q_j| * P / L_j + max(0, -U_j))."""
-        p = _dec(mark_price, ZERO)
-        if p <= ZERO:
-            return ZERO
-        if draining_ids is not None:
-            target_set = {str(s) for s in draining_ids}
-        else:
-            target_set = {
-                sid
-                for sid, pos in self.positions.items()
-                if pos.lifecycle == StrategyLifecycle.DRAINING
-            }
+        """Compute E_drain = sum_{j in DRAINING} (|q_j| * P_j / L_j + max(0, -U_j)).
 
+        Supports scalar ``mark_price`` (single-symbol) or ``{symbol: price}`` dict (multi-symbol).
+        """
+        target_set: Optional[set] = {str(s) for s in draining_ids} if draining_ids is not None else None
         e_drain = ZERO
-        for sid in target_set:
-            pos = self.positions.get(sid)
-            if pos is None or not pos.is_open:
+        for key, pos in self.positions.items():
+            if not pos.is_open:
+                continue
+            if symbol is not None and pos.symbol != symbol:
+                continue
+            if target_set is not None:
+                if key not in target_set and pos.strategy_id not in target_set and make_ledger_key(pos.symbol, pos.strategy_id) not in target_set:
+                    continue
+            elif pos.lifecycle != StrategyLifecycle.DRAINING:
+                continue
+
+            p = _resolve_mark_price(mark_price, pos.symbol)
+            if p is None:
+                # Conservative fallback to entry_price if mark price for another symbol is unavailable
+                p = pos.entry_price if pos.entry_price > ZERO else ZERO
+            if p <= ZERO:
                 continue
             lev = pos.leverage if pos.leverage > ZERO else self.default_leverage
             u = pos.qty * (p - pos.entry_price)
@@ -344,36 +446,83 @@ class PersistentVirtualLedger:
     def available_equity_for_active(
         self,
         total_equity: Union[Decimal, float, str],
-        mark_price: Union[Decimal, float, str],
+        mark_price: Union[Decimal, float, str, Mapping[str, Union[Decimal, float, str]]],
         *,
         draining_ids: Optional[Iterable[str]] = None,
+        symbol: Optional[str] = None,
     ) -> Decimal:
         """Return free equity available for ACTIVE strategies: max(0, E_t - E_drain)."""
         eq = _dec(total_equity, ZERO)
-        e_drain = self.compute_e_drain(mark_price, draining_ids=draining_ids)
+        if eq > ZERO:
+            self.last_known_equity = eq
+        e_drain = self.compute_e_drain(mark_price, draining_ids=draining_ids, symbol=symbol)
         return max(ZERO, eq - e_drain)
 
-    def gross_notional(self, mark_price: Union[Decimal, float, str]) -> Decimal:
-        """Sum of |q_j| * P across all open virtual strategy positions."""
-        p = _dec(mark_price, ZERO)
-        if p <= ZERO:
-            return ZERO
-        return sum((abs(pos.qty) * p for pos in self.positions.values() if pos.is_open), ZERO)
+    def gross_notional(
+        self,
+        mark_price: Union[Decimal, float, str, Mapping[str, Union[Decimal, float, str]]],
+        *,
+        symbol: Optional[str] = None,
+        strict: bool = False,
+    ) -> Optional[Decimal]:
+        """Sum of |q_j| * P_j across open positions (all symbols or filtered to ``symbol``).
+
+        When ``strict=True`` and ``mark_price`` is a mapping missing any open position's symbol,
+        returns ``None`` so callers can enforce Fail-Closed risk checks (P0-2).
+        """
+        total = ZERO
+        for pos in self.positions.values():
+            if not pos.is_open:
+                continue
+            if symbol is not None and pos.symbol != symbol:
+                continue
+            p = _resolve_mark_price(mark_price, pos.symbol)
+            if p is None:
+                if strict:
+                    return None
+                continue
+            total += abs(pos.qty) * p
+        return total
+
+    def gross_notional_by_symbol(
+        self,
+        mark_prices: Mapping[str, Union[Decimal, float, str]],
+        *,
+        strict: bool = False,
+    ) -> Optional[Dict[str, Decimal]]:
+        """Return ``{symbol: gross_notional}`` across all symbols with open virtual positions."""
+        out: Dict[str, Decimal] = {}
+        for pos in self.positions.values():
+            if not pos.is_open:
+                continue
+            p = _resolve_mark_price(mark_prices, pos.symbol)
+            if p is None:
+                if strict:
+                    return None
+                continue
+            out[pos.symbol] = out.get(pos.symbol, ZERO) + abs(pos.qty) * p
+        return out
 
     def has_opposite_direction_position(
         self,
         strategy_id: str,
         direction: Union[TradeDirection, str],
+        *,
+        symbol: Optional[str] = None,
     ) -> bool:
-        """Return True if another strategy holds an open position in the opposite direction."""
+        """Return True if another strategy on the SAME symbol holds an open opposite position."""
+        sym = str(symbol).strip() if symbol else self.symbol
+        _, _, target_sid = self._storage_key(strategy_id, symbol=sym)
         target = (
             direction.value.lower()
             if isinstance(direction, TradeDirection)
             else str(direction).strip().lower()
         )
         want_long = target in ("long", "buy")
-        for sid, pos in self.positions.items():
-            if sid == str(strategy_id) or not pos.is_open:
+        for pos in self.positions.values():
+            if pos.symbol != sym or not pos.is_open:
+                continue
+            if pos.strategy_id == target_sid:
                 continue
             if want_long and pos.qty < ZERO:
                 return True
@@ -463,12 +612,13 @@ class PersistentVirtualLedger:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "version": "v3.2",
+            "version": "v3.3",
             "account_id": self.account_id,
             "symbol": self.symbol,
             "default_leverage": str(self.default_leverage),
+            "last_known_equity": str(self.last_known_equity),
             "positions": {
-                sid: pos.to_dict() for sid, pos in sorted(self.positions.items())
+                key: pos.to_dict() for key, pos in sorted(self.positions.items())
             },
         }
 
@@ -497,27 +647,35 @@ class PersistentVirtualLedger:
             raise
 
     def load(self) -> None:
-        """Load persisted ledger JSON from ``self.state_path``."""
+        """Load persisted ledger JSON (v3.2 or v3.3) from ``self.state_path``."""
         if self.state_path is None or not self.state_path.exists():
             return
         raw = json.loads(self.state_path.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
             raise ValueError(f"Invalid virtual ledger JSON at {self.state_path}")
+        if raw.get("last_known_equity") is not None:
+            self.last_known_equity = _dec(raw.get("last_known_equity"), ZERO)
         raw_pos = raw.get("positions") or {}
         if isinstance(raw_pos, Mapping):
-            for sid, item in raw_pos.items():
+            for key, item in raw_pos.items():
                 if isinstance(item, Mapping):
                     pos = VirtualStrategyPosition.from_dict(item)
-                    self.positions[str(sid)] = pos
+                    self.positions[str(key)] = pos
 
-    def summary(self, mark_price: Optional[Union[Decimal, float]] = None) -> Dict[str, Any]:
+    def summary(
+        self,
+        mark_price: Optional[Union[Decimal, float, Mapping[str, Union[Decimal, float]]]] = None,
+    ) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "account_id": self.account_id,
             "symbol": self.symbol,
+            "last_known_equity": str(self.last_known_equity),
             "strategies": {},
         }
-        for sid, pos in sorted(self.positions.items()):
-            out["strategies"][sid] = {
+        for key, pos in sorted(self.positions.items()):
+            out["strategies"][key] = {
+                "symbol": pos.symbol,
+                "strategy_id": pos.strategy_id,
                 "lifecycle": pos.lifecycle.value,
                 "side": pos.side or "flat",
                 "qty": str(pos.qty),
@@ -525,6 +683,95 @@ class PersistentVirtualLedger:
                 "hard_sl": str(pos.hard_sl) if pos.hard_sl is not None else None,
             }
         if mark_price is not None:
-            out["gross_notional"] = str(self.gross_notional(mark_price))
+            gn = self.gross_notional(mark_price)
+            out["gross_notional"] = str(gn if gn is not None else ZERO)
             out["e_drain"] = str(self.compute_e_drain(mark_price))
         return out
+
+
+def _atomic_copy_json(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    payload = src.read_bytes()
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dst.parent),
+        prefix=f".{dst.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def migrate_legacy_v32_state_if_needed(
+    state_dir: Union[str, Path],
+    account_id: str,
+    symbol: str,
+) -> Dict[str, Optional[Path]]:
+    """Atomically & idempotently migrate legacy v3.2 state files to deterministic v3.3 names (P1-5).
+
+    Safety guarantees:
+      - Never overwrites an already-existing v3.3 target file (idempotent).
+      - Strictly verifies ``account_id`` and ``symbol`` inside legacy JSON before copying so
+        a secondary account or a non-SOXL symbol NEVER inherits another account/symbol's state.
+      - For legacy ``regime_snapshot_v32.json`` that predates ``account_id``/``symbol`` fields,
+        cross-checks ``virtual_ledger_v32.json`` in the same ``state_dir`` and requires an exact
+        match on both ``account_id`` and ``symbol`` (and only permits SOXL if ledger is absent
+        and account_id is default/primary).
+    """
+    base = Path(state_dir)
+    slug = symbol_to_slug(symbol)
+    acc = str(account_id or "default").strip()
+    sym = str(symbol or "").strip()
+    migrated: Dict[str, Optional[Path]] = {"virtual_ledger": None, "regime_snapshot": None}
+
+    legacy_vl = base / "virtual_ledger_v32.json"
+    new_vl = base / f"virtual_ledger_{acc}.json"
+    legacy_vl_meta: Optional[Mapping[str, Any]] = None
+    if legacy_vl.exists():
+        try:
+            parsed = json.loads(legacy_vl.read_text(encoding="utf-8"))
+            if isinstance(parsed, Mapping):
+                legacy_vl_meta = parsed
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to parse legacy virtual_ledger_v32.json: %s", exc)
+
+    if legacy_vl_meta is not None and not new_vl.exists():
+        l_acc = str(legacy_vl_meta.get("account_id") or "").strip()
+        if l_acc == acc:
+            _atomic_copy_json(legacy_vl, new_vl)
+            migrated["virtual_ledger"] = new_vl
+
+    legacy_rs = base / "regime_snapshot_v32.json"
+    new_rs = base / f"regime_snapshot_{acc}_{slug}.json"
+    if legacy_rs.exists() and not new_rs.exists():
+        try:
+            rs_data = json.loads(legacy_rs.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to parse legacy regime_snapshot_v32.json: %s", exc)
+            rs_data = None
+        if isinstance(rs_data, Mapping):
+            rs_acc = str(rs_data.get("account_id") or "").strip()
+            rs_sym = str(rs_data.get("symbol") or "").strip()
+            allowed = False
+            if rs_acc and rs_sym:
+                allowed = (rs_acc == acc and rs_sym == sym)
+            elif legacy_vl_meta is not None:
+                l_acc = str(legacy_vl_meta.get("account_id") or "").strip()
+                l_sym = str(legacy_vl_meta.get("symbol") or "").strip()
+                allowed = (l_acc == acc and l_sym == sym)
+            elif slug.startswith("soxl") and acc in ("default", "primary", "main"):
+                allowed = True
+            if allowed:
+                _atomic_copy_json(legacy_rs, new_rs)
+                migrated["regime_snapshot"] = new_rs
+
+    return migrated

@@ -469,7 +469,7 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     decimal_fields = ("trailing_atr_mult", "trailing_activation_atr_mult", "atr_sl_mult", "equity_fallback")
     int_fields = ("entry_ttl_ms", "max_hold_ms", "cooldown_bars", "kline_limit")
-    bool_fields = ("enable_derivatives", "enable_enhanced_factors", "smooth_leverage")
+    bool_fields = ("enable_derivatives", "enable_enhanced_factors", "smooth_leverage", "enable_funding")
     for k in decimal_fields:
         if k in extra and extra[k] is not None:
             out[k] = Decimal(str(extra[k]))
@@ -532,6 +532,8 @@ async def run_live_daemon(
     regime_bridge: Optional[Any] = None,
     virtual_ledger: Optional[Any] = None,
     leverage_controller: Optional[Any] = None,
+    asset_profile: Optional[Any] = None,
+    asset_profile_registry: Optional[Any] = None,
 ) -> list[ReconcileSummary]:
     """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram/健康服务 -> 执行 run_loop。"""
     if not confirm_live or not policy.allow_live:
@@ -584,6 +586,26 @@ async def run_live_daemon(
         for sym in target_symbols:
             precision_by_symbol[sym] = await backend.market_precision(sym)
 
+        from .asset_profile import AssetProfileRegistry
+        from .virtual_ledger import migrate_legacy_v32_state_if_needed
+
+        if str(state_db).strip() and str(state_db).strip() != ":memory:":
+            single_state_dir = Path(state_db).parent
+            if single_state_dir.exists():
+                for sym in target_symbols:
+                    try:
+                        migrate_legacy_v32_state_if_needed(single_state_dir, "default", sym)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("单账号状态迁移检查失败 (%s): %s", sym, exc)
+
+        eff_profile_reg = asset_profile_registry or AssetProfileRegistry()
+        single_asset_profiles: Dict[str, Any] = {}
+        for sym in target_symbols:
+            if asset_profile is not None and sym == symbol:
+                single_asset_profiles[sym] = asset_profile
+            else:
+                single_asset_profiles[sym] = eff_profile_reg.resolve(sym)
+
         if regime_bridge is not None and getattr(regime_bridge, "_router", None) is None:
             await _bootstrap_regime_bridge_on_startup(
                 regime_bridge,
@@ -617,6 +639,8 @@ async def run_live_daemon(
             regime_bridge=regime_bridge,
             virtual_ledger=virtual_ledger,
             leverage_controller=leverage_controller,
+            asset_profiles=single_asset_profiles or None,
+            asset_profile_registry=eff_profile_reg,
         )
         price_fn = make_live_price_fn(backend)
         scanner_strat = getattr(getattr(strategy_scanner, "config", None), "strategy_name", None)
@@ -695,6 +719,15 @@ def _policy_from_profile(profile: AccountProfile) -> AccountRiskPolicy:
         else None,
         max_daily_loss_pct=Decimal(str(raw["max_daily_loss_pct"]))
         if raw.get("max_daily_loss_pct") is not None
+        else None,
+        max_account_gross_leverage=Decimal(str(raw["max_account_gross_leverage"]))
+        if raw.get("max_account_gross_leverage") is not None
+        else None,
+        max_symbol_gross_leverage=Decimal(str(raw["max_symbol_gross_leverage"]))
+        if raw.get("max_symbol_gross_leverage") is not None
+        else None,
+        correlated_group_max_leverage=Decimal(str(raw["correlated_group_max_leverage"]))
+        if raw.get("correlated_group_max_leverage") is not None
         else None,
     )
 
@@ -839,6 +872,7 @@ def build_routing_v32_components(
     symbol: str = "SOXL/USDT:USDT",
     daily_bars: Optional[Sequence[Any]] = None,
     daily_bars_provider: Optional[Callable[..., Any]] = None,
+    multi_symbol_scoped: bool = False,
 ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
     """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。
 
@@ -860,27 +894,75 @@ def build_routing_v32_components(
         return None, None, None
 
     from routing.dynamic_leverage import DynamicLeverageConfig, DynamicLeverageController
+    from routing.types import RoutingPolicy
+    from .asset_profile import AssetProfileRegistry, symbol_to_slug
     from .regime_bridge import LiveRegimeRouterBridge
-    from .virtual_ledger import PersistentVirtualLedger
+    from .virtual_ledger import PersistentVirtualLedger, migrate_legacy_v32_state_if_needed
+
+    raw_profiles = raw.get("asset_profiles") if isinstance(raw.get("asset_profiles"), Mapping) else None
+    by_symbol_cfg = routing_cfg.get("by_symbol") if isinstance(routing_cfg.get("by_symbol"), Mapping) else None
+    profile_reg = AssetProfileRegistry.from_config(
+        raw_profiles,
+        routing_global=routing_cfg,
+        routing_by_symbol=by_symbol_cfg,
+    )
+    asset_prof = profile_reg.resolve(symbol)
+    sym_routing_cfg = (
+        by_symbol_cfg.get(symbol)
+        if (isinstance(by_symbol_cfg, Mapping) and isinstance(by_symbol_cfg.get(symbol), Mapping))
+        else {}
+    )
+
+    raw_rp = sym_routing_cfg.get("routing_policy") or routing_cfg.get("routing_policy")
+    routing_policy = RoutingPolicy.from_dict(raw_rp) if isinstance(raw_rp, Mapping) else None
 
     multi_account_scoped = enabled_accounts is not None and len(enabled_accounts) > 1
+    raw_sym_snap = sym_routing_cfg.get("snapshot_path")
     snap_path = _scope_v32_state_path(
-        routing_cfg.get("snapshot_path"),
+        raw_sym_snap or routing_cfg.get("snapshot_path"),
         norm_account_id,
         multi_account_scoped=multi_account_scoped,
     )
+    if snap_path and multi_symbol_scoped and not raw_sym_snap:
+        sp_p = Path(snap_path)
+        sym_slug = symbol_to_slug(symbol)
+        if not sp_p.stem.endswith(f"_{sym_slug}"):
+            snap_path = str(sp_p.with_name(f"{sp_p.stem}_{sym_slug}{sp_p.suffix}"))
     vl_path = _scope_v32_state_path(
         routing_cfg.get("virtual_ledger_path"),
         norm_account_id,
         multi_account_scoped=multi_account_scoped,
     )
-    if "daily_seed_path" in routing_cfg:
-        raw_seed = routing_cfg.get("daily_seed_path")
+    seen_mig_dirs: set[str] = set()
+    for _p_str in (snap_path, vl_path):
+        if _p_str:
+            _parent = Path(_p_str).parent
+            _parent_key = str(_parent)
+            if _parent_key not in seen_mig_dirs and _parent.exists():
+                seen_mig_dirs.add(_parent_key)
+                try:
+                    migrate_legacy_v32_state_if_needed(_parent, norm_account_id, symbol)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("build_routing_v32_components 状态迁移检查失败 (%s/%s): %s", norm_account_id, symbol, exc)
+    if asset_prof.daily_seed_path is not None:
+        daily_seed_path: Optional[str] = asset_prof.daily_seed_path
+    elif "daily_seed_path" in sym_routing_cfg:
+        raw_seed = sym_routing_cfg.get("daily_seed_path")
         daily_seed_path = str(raw_seed).strip() if raw_seed not in (None, "") else None
+    elif "daily_seed_path" in routing_cfg:
+        raw_seed = routing_cfg.get("daily_seed_path")
+        daily_seed_path = (
+            str(raw_seed).strip()
+            if (raw_seed not in (None, "") and asset_prof.base_currency == "SOXL")
+            else None
+        )
     else:
-        daily_seed_path = _resolve_default_daily_seed_path()
-    raw_min_bars = routing_cfg.get("min_history_bars")
-    min_history_bars = int(raw_min_bars) if raw_min_bars is not None else 260
+        daily_seed_path = _resolve_default_daily_seed_path() if asset_prof.base_currency == "SOXL" else None
+
+    raw_min_bars = sym_routing_cfg.get("min_history_bars")
+    if raw_min_bars is None:
+        raw_min_bars = routing_cfg.get("min_history_bars")
+    min_history_bars = int(raw_min_bars) if raw_min_bars is not None else int(asset_prof.min_history_bars)
 
     regime_bridge = LiveRegimeRouterBridge(
         daily_bars=daily_bars,
@@ -888,15 +970,26 @@ def build_routing_v32_components(
         snapshot_path=snap_path,
         daily_seed_path=daily_seed_path,
         min_history_bars=min_history_bars,
+        account_id=norm_account_id,
+        symbol=symbol,
+        asset_profile=asset_prof,
+        routing_policy=routing_policy,
     )
     virtual_ledger = PersistentVirtualLedger(
         state_path=vl_path,
         symbol=symbol,
         account_id=account_id,
+        strategy_ids=routing_policy.strategy_ids if routing_policy is not None else ("RBOT", "DMRR", "BBSS"),
     )
 
-    dyn_raw = routing_cfg.get("dynamic_leverage")
-    dyn_kwargs: Dict[str, Any] = {}
+    dyn_raw = sym_routing_cfg.get("dynamic_leverage") or routing_cfg.get("dynamic_leverage")
+    dyn_kwargs: Dict[str, Any] = {
+        "trading_days_per_year": asset_prof.trading_days_per_year,
+        "single_day_shock_pct": asset_prof.single_day_shock_pct,
+        "mmr": asset_prof.mmr,
+        "liq_fee_rate": asset_prof.liq_fee_rate,
+        "target_annual_vol": asset_prof.target_annual_vol,
+    }
     if isinstance(dyn_raw, Mapping):
         valid_fields = set(DynamicLeverageConfig.__dataclass_fields__.keys())
         for k, v in dyn_raw.items():
@@ -904,7 +997,7 @@ def build_routing_v32_components(
                 continue
             if k == "enable_vol_targeting":
                 dyn_kwargs[k] = _parse_bool_extra(v)
-            elif k == "vol_lookback_days":
+            elif k in ("vol_lookback_days", "trading_days_per_year"):
                 dyn_kwargs[k] = int(v)
             else:
                 dyn_kwargs[k] = float(v)
@@ -934,7 +1027,7 @@ async def _bootstrap_regime_bridge_on_startup(
     fetch_fn = getattr(backend, "fetch_ohlcv", None)
     if callable(fetch_fn):
         try:
-            raw_1d = await fetch_fn(symbol, timeframe="1d", limit=365)
+            raw_1d = await fetch_fn(symbol, timeframe="1d", limit=1000)
             if raw_1d:
                 exchange_ohlcv_1d = raw_1d
         except Exception as exc:  # noqa: BLE001
@@ -1037,7 +1130,31 @@ async def run_multi_account_daemon(
 
     public_ws_pool = PublicMarketWsPool() if ws_enabled else None
     resolved_health_port = _resolve_health_port(health_port)
+    from .asset_profile import AssetProfileRegistry, build_audit_config
     from .audit_monitor import SelfAuditConfig, SelfAuditJournal, SelfAuditMonitor
+    from .virtual_ledger import migrate_legacy_v32_state_if_needed
+
+    raw_strategies_dict = _load_raw_strategies_dict(resolved_strategies)
+    raw_profiles_cfg = (
+        raw_strategies_dict.get("asset_profiles")
+        if isinstance(raw_strategies_dict.get("asset_profiles"), Mapping)
+        else None
+    )
+    routing_v32_cfg = (
+        raw_strategies_dict.get("routing_v32")
+        if isinstance(raw_strategies_dict.get("routing_v32"), Mapping)
+        else None
+    )
+    routing_by_symbol_cfg = (
+        routing_v32_cfg.get("by_symbol")
+        if (isinstance(routing_v32_cfg, Mapping) and isinstance(routing_v32_cfg.get("by_symbol"), Mapping))
+        else None
+    )
+    asset_profile_registry = AssetProfileRegistry.from_config(
+        raw_profiles_cfg,
+        routing_global=routing_v32_cfg,
+        routing_by_symbol=routing_by_symbol_cfg,
+    )
 
     state_dir = Path(audit_state_dir) if audit_state_dir is not None else Path("state")
     audit_journal = SelfAuditJournal(
@@ -1157,24 +1274,66 @@ async def run_multi_account_daemon(
                 missing_stop_loss_policy=missing_stop_loss_policy,
                 api_error_pause_threshold=api_error_pause_threshold,
             )
-            acc_v32_sym = acc_symbols[0] if acc_symbols else (profile.default_symbol or "SOXL/USDT:USDT")
-            acc_rb, acc_vl, acc_lc = build_routing_v32_components(
-                resolved_strategies,
-                account_id=acc_id,
-                symbol=acc_v32_sym,
+            acc_target_symbols = (
+                list(acc_symbols)
+                if acc_symbols
+                else [profile.default_symbol or "SOXL/USDT:USDT"]
             )
-            if acc_rb is not None and getattr(acc_rb, "_router", None) is None:
-                await _bootstrap_regime_bridge_on_startup(
-                    acc_rb,
-                    backend,
-                    acc_v32_sym,
-                    notifier=notifier,
-                    shadow_mode=bool(acc_runner_cfg.shadow_mode),
+            mig_dirs: List[Path] = [state_dir]
+            if str(state_db).strip() and str(state_db).strip() != ":memory:":
+                db_parent = Path(state_db).parent
+                if db_parent != state_dir:
+                    mig_dirs.append(db_parent)
+            for mig_dir in mig_dirs:
+                if mig_dir.exists():
+                    for sym in acc_target_symbols:
+                        try:
+                            migrate_legacy_v32_state_if_needed(mig_dir, acc_id, sym)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("多账号状态迁移检查失败 (%s/%s): %s", acc_id, sym, exc)
+
+            acc_asset_profiles: Dict[str, Any] = {}
+            acc_symbol_audit_configs: Dict[str, SelfAuditConfig] = {}
+            acc_regime_bridges: Dict[str, Any] = {}
+            acc_leverage_controllers: Dict[str, Any] = {}
+            acc_rb: Optional[Any] = None
+            acc_vl: Optional[Any] = None
+            acc_lc: Optional[Any] = None
+            is_multi_sym_acc = len(acc_target_symbols) > 1
+            for sym in acc_target_symbols:
+                sym_prof = asset_profile_registry.resolve(sym)
+                acc_asset_profiles[sym] = sym_prof
+                acc_symbol_audit_configs[sym] = build_audit_config(sym_prof, eff_audit_cfg)
+                sym_rb, sym_vl, sym_lc = build_routing_v32_components(
+                    resolved_strategies,
+                    account_id=acc_id,
+                    symbol=sym,
+                    multi_symbol_scoped=is_multi_sym_acc,
                 )
+                if sym_rb is not None:
+                    if getattr(sym_rb, "_router", None) is None:
+                        await _bootstrap_regime_bridge_on_startup(
+                            sym_rb,
+                            backend,
+                            sym,
+                            notifier=notifier,
+                            shadow_mode=bool(acc_runner_cfg.shadow_mode),
+                        )
+                    acc_regime_bridges[sym] = sym_rb
+                    if acc_rb is None:
+                        acc_rb = sym_rb
+                if sym_vl is not None and acc_vl is None:
+                    acc_vl = sym_vl
+                if sym_lc is not None:
+                    acc_leverage_controllers[sym] = sym_lc
+                    if acc_lc is None:
+                        acc_lc = sym_lc
+
             acc_audit_monitor = SelfAuditMonitor(
                 account_id=acc_id,
                 config=eff_audit_cfg,
                 journal=audit_journal,
+                symbol_configs=acc_symbol_audit_configs or None,
             )
             acc_audit_monitor.load_state()
             audit_monitors[acc_id] = acc_audit_monitor
@@ -1196,9 +1355,13 @@ async def run_multi_account_daemon(
                 public_ws_pool=public_ws_pool,
                 private_ws_bridge=private_ws,
                 regime_bridge=acc_rb,
+                regime_bridges=acc_regime_bridges or None,
                 virtual_ledger=acc_vl,
                 leverage_controller=acc_lc,
+                leverage_controllers=acc_leverage_controllers or None,
                 audit_monitor=acc_audit_monitor,
+                asset_profiles=acc_asset_profiles or None,
+                asset_profile_registry=asset_profile_registry,
             )
             contexts[acc_id] = AccountContext(
                 account_id=acc_id,
@@ -1235,6 +1398,28 @@ async def run_multi_account_daemon(
         for b in bindings:
             profile = registry.get(b.account_id)
             ctx_for_b = contexts.get(b.account_id)
+            b_runner = ctx_for_b.runner if ctx_for_b is not None else None
+            b_asset_profile = (
+                (getattr(b_runner, "asset_profiles", None) or {}).get(b.symbol)
+                if b_runner is not None
+                else None
+            )
+            if b_asset_profile is None:
+                b_asset_profile = asset_profile_registry.resolve(b.symbol)
+            b_rb = (
+                (getattr(b_runner, "regime_bridges", None) or {}).get(b.symbol)
+                if b_runner is not None
+                else None
+            )
+            if b_rb is None and b_runner is not None:
+                b_rb = getattr(b_runner, "regime_bridge", None)
+            b_lc = (
+                (getattr(b_runner, "leverage_controllers", None) or {}).get(b.symbol)
+                if b_runner is not None
+                else None
+            )
+            if b_lc is None and b_runner is not None:
+                b_lc = getattr(b_runner, "leverage_controller", None)
             sc_cfg = StrategyScannerConfig(
                 strategy_id=b.strategy_id,
                 account_id=b.account_id,
@@ -1247,17 +1432,19 @@ async def run_multi_account_daemon(
                 enabled=b.enabled,
                 scan_interval_sec=b.scan_interval_sec,
                 max_capital_quote=b.max_capital_quote,
+                asset_profile=b_asset_profile,
                 **_scanner_kwargs_from_extra(b.extra),
             )
             _notify_cb = getattr(notifier, "notify", None) if notifier is not None else None
             scanners.append(
                 StrategyScanner(
                     sc_cfg,
-                    regime_bridge=getattr(ctx_for_b.runner, "regime_bridge", None) if ctx_for_b else None,
-                    virtual_ledger=getattr(ctx_for_b.runner, "virtual_ledger", None) if ctx_for_b else None,
-                    leverage_controller=getattr(ctx_for_b.runner, "leverage_controller", None) if ctx_for_b else None,
+                    regime_bridge=b_rb,
+                    virtual_ledger=getattr(b_runner, "virtual_ledger", None) if b_runner is not None else None,
+                    leverage_controller=b_lc,
                     notify_fn=_notify_cb,
                     audit_monitor=audit_monitors.get(b.account_id),
+                    asset_profile=b_asset_profile,
                 )
             )
 

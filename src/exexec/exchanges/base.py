@@ -337,6 +337,16 @@ class ExchangeAdapter(abc.ABC):
         """查询永续合约当前资金费率；现货或未实现时抛 :class:`GridNotSupported`。"""
         raise GridNotSupported(self.id, "fetch_funding_rate", "当前适配器未实现资金费率查询")
 
+    async def fetch_funding_rate_history(
+        self,
+        symbol: str,
+        *,
+        limit: int = 30,
+    ) -> List[FundingRate]:
+        """查询永续合约历史资金费率序列（默认安全回退为单点 fetch_funding_rate）。"""
+        latest = await self.fetch_funding_rate(symbol)
+        return [latest]
+
     # -- WebSocket --------------------------------------------------------- #
 
     @abc.abstractmethod

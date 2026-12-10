@@ -60,6 +60,7 @@ from .types import (
     REGIME_TARGET_WEIGHTS,
     AllocationDecision,
     RegimeState,
+    RoutingPolicy,
 )
 
 logger = logging.getLogger(__name__)
@@ -339,6 +340,7 @@ def _extract_causal_1d_features(
     closes: Sequence[float],
     *,
     n_states: int,
+    vol_ema_span: int = 252,
 ) -> Tuple[List[int], np.ndarray]:
     """Build strictly causal M2-1d feature matrix (T_valid, D) and aligned observable timestamps.
 
@@ -371,7 +373,7 @@ def _extract_causal_1d_features(
             park[i] = PARKINSON_SCALE * math.log(hl_ratio)
 
     ema_park252 = np.empty(n, dtype=np.float64)
-    alpha_252 = 2.0 / 253.0
+    alpha_252 = 2.0 / (max(2, int(vol_ema_span)) + 1.0)
     ema_park252[0] = park[0]
     for i in range(1, n):
         ema_park252[i] = alpha_252 * park[i] + (1.0 - alpha_252) * ema_park252[i - 1]
@@ -578,6 +580,8 @@ class CausalExpandingHMMRouter:
         min_diag_persistence: float = 0.50,
         min_train_samples: int = 60,
         oos_start_ts: Optional[int] = None,
+        trading_days_per_year: int = 252,
+        routing_policy: Optional[RoutingPolicy] = None,
     ) -> None:
         if timeframe not in ("1d", "4h"):
             raise ValueError(f"timeframe must be '1d' or '4h', got {timeframe!r}")
@@ -596,6 +600,8 @@ class CausalExpandingHMMRouter:
         self.min_diag_persistence = float(min_diag_persistence)
         self.min_train_samples = int(min_train_samples)
         self.oos_start_ts = int(oos_start_ts) if oos_start_ts is not None else None
+        self.trading_days_per_year = max(2, int(trading_days_per_year))
+        self.routing_policy: Optional[RoutingPolicy] = routing_policy
 
         obs_ts: List[int]
         highs: List[float]
@@ -612,7 +618,12 @@ class CausalExpandingHMMRouter:
             lows = [float(b.low) for b in ordered]
             closes = [float(b.close) for b in ordered]
             self._obs_ts, self._raw_X = _extract_causal_1d_features(
-                obs_ts, highs, lows, closes, n_states=self.n_states
+                obs_ts,
+                highs,
+                lows,
+                closes,
+                n_states=self.n_states,
+                vol_ema_span=self.trading_days_per_year,
             )
         else:
             if not bars_4h:
@@ -844,13 +855,17 @@ class CausalExpandingHMMRouter:
         if self.oos_start_ts is not None and ts < self.oos_start_ts:
             self._last_eval_ts = ts
             default_state = RegimeState.NORMAL if self.n_states == 2 else RegimeState.RANGE_CHOP
-            active = REGIME_ACTIVE_STRATEGIES[default_state]
-            target_w = REGIME_TARGET_WEIGHTS.get(default_state)
-            if target_w is not None:
-                weights = {sid: float(target_w.get(sid, 0.0)) for sid in ALL_STRATEGY_IDS}
+            if self.routing_policy is not None:
+                active = self.routing_policy.active_for(default_state)
+                weights = self.routing_policy.weights_for(default_state)
             else:
-                eq_w = min(0.50, 1.0 / len(active))
-                weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+                active = REGIME_ACTIVE_STRATEGIES[default_state]
+                target_w = REGIME_TARGET_WEIGHTS.get(default_state)
+                if target_w is not None:
+                    weights = {sid: float(target_w.get(sid, 0.0)) for sid in ALL_STRATEGY_IDS}
+                else:
+                    eq_w = min(0.50, 1.0 / len(active))
+                    weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
             return AllocationDecision(
                 as_of_ts=ts,
                 regime=default_state,
@@ -906,13 +921,17 @@ class CausalExpandingHMMRouter:
             self._cursor += 1
 
         self._last_eval_ts = ts
-        active = REGIME_ACTIVE_STRATEGIES[self._state]
-        target_w = REGIME_TARGET_WEIGHTS.get(self._state)
-        if target_w is not None:
-            weights = {sid: float(target_w.get(sid, 0.0)) for sid in ALL_STRATEGY_IDS}
+        if self.routing_policy is not None:
+            active = self.routing_policy.active_for(self._state)
+            weights = self.routing_policy.weights_for(self._state)
         else:
-            eq_w = min(0.50, 1.0 / len(active))
-            weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+            active = REGIME_ACTIVE_STRATEGIES[self._state]
+            target_w = REGIME_TARGET_WEIGHTS.get(self._state)
+            if target_w is not None:
+                weights = {sid: float(target_w.get(sid, 0.0)) for sid in ALL_STRATEGY_IDS}
+            else:
+                eq_w = min(0.50, 1.0 / len(active))
+                weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
 
         cur_fitted = (
             self._period_models.get(self._current_period)

@@ -472,6 +472,7 @@ class SOXLBaseStrategy(BacktestStrategy):
     """
 
     exec_timeframe: str = "1h"
+    asset_profile: Optional[Any] = None
 
     def __init__(
         self,
@@ -484,6 +485,7 @@ class SOXLBaseStrategy(BacktestStrategy):
         risk_budget: RiskBudget = RiskBudget(),
         execution_guard: Optional[ExecutionGuard] = None,
         exchange_stop_loss: bool = False,
+        asset_profile: Optional[Any] = None,
     ) -> None:
         self.feed = feed
         self.symbol = symbol
@@ -495,6 +497,7 @@ class SOXLBaseStrategy(BacktestStrategy):
         self.risk_budget = risk_budget
         self.execution_guard = execution_guard
         self.exchange_stop_loss = bool(exchange_stop_loss)
+        self.asset_profile = asset_profile
 
         self.audit_log: List[TradeAuditRecord] = []
         self._active_audit: Optional[TradeAuditRecord] = None
@@ -556,7 +559,9 @@ class SOXLBaseStrategy(BacktestStrategy):
         if bar.ts < self.eval_start_ts:
             return True
         if self.execution_guard is not None:
-            if not self.execution_guard.evaluate(bar.ts).allow_entry:
+            if not self.execution_guard.evaluate(
+                bar.ts, symbol=self.symbol, asset_profile=getattr(self, "asset_profile", None)
+            ).allow_entry:
                 return True
         if self.eval_end_decision_ts is None:
             return False
@@ -573,7 +578,10 @@ class SOXLBaseStrategy(BacktestStrategy):
         if self.execution_guard is None:
             return plan
         eval_res = self.execution_guard.evaluate(
-            bar.ts, requested_leverage=plan.sizing.target_leverage
+            bar.ts,
+            requested_leverage=plan.sizing.target_leverage,
+            symbol=self.symbol,
+            asset_profile=getattr(self, "asset_profile", None),
         )
         if not eval_res.allow_entry:
             return None

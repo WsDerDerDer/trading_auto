@@ -534,10 +534,15 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     atr_timeframe = getattr(args, "atr_timeframe", None)
     if not atr_timeframe:
         if strategy_name:
+            from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY
             from strategies.soxl_paradigms import STRATEGY_REGISTRY
 
             entry = STRATEGY_REGISTRY.get(strategy_name)
-            atr_timeframe = str(entry["exec_timeframe"]) if entry else "4h"
+            if entry:
+                atr_timeframe = str(entry["exec_timeframe"])
+            else:
+                spec = DEFAULT_STRATEGY_REGISTRY.get(strategy_name)
+                atr_timeframe = str(spec.timeframe) if spec is not None else "4h"
         else:
             atr_timeframe = "4h"
     trailing_mult = to_decimal(getattr(args, "trailing_atr_mult", "2.0"))

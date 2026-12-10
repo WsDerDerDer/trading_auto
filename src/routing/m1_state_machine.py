@@ -34,6 +34,7 @@ from .types import (
     REGIME_ACTIVE_STRATEGIES,
     AllocationDecision,
     RegimeState,
+    RoutingPolicy,
 )
 
 CALIB_START_DATE = date(2010, 1, 1)
@@ -265,6 +266,7 @@ class CausalM1Router:
         z4h_enter: float = -2.5,
         z4h_exit: float = -1.0,
         cooldown_4h_bars: int = 6,
+        routing_policy: Optional[RoutingPolicy] = None,
     ) -> None:
         if n_states not in (2, 3):
             raise ValueError(f"n_states must be 2 or 3, got {n_states}")
@@ -273,6 +275,7 @@ class CausalM1Router:
         self.z4h_enter = float(z4h_enter)
         self.z4h_exit = float(z4h_exit)
         self.cooldown_4h_bars = int(cooldown_4h_bars)
+        self.routing_policy: Optional[RoutingPolicy] = routing_policy
 
         self._daily_pts = compute_causal_daily_features(daily_bars)
         self._bar4h_pts = compute_causal_4h_features(bars_4h)
@@ -402,9 +405,13 @@ class CausalM1Router:
             self._cursor += 1
 
         self._last_eval_ts = ts
-        active = REGIME_ACTIVE_STRATEGIES[self._state]
-        eq_w = 1.0 / len(active)
-        weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+        if self.routing_policy is not None:
+            active = self.routing_policy.active_for(self._state)
+            weights = self.routing_policy.weights_for(self._state)
+        else:
+            active = REGIME_ACTIVE_STRATEGIES[self._state]
+            eq_w = 1.0 / len(active)
+            weights = {sid: (eq_w if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
 
         dp = self._latest_daily
         bp = self._latest_4h

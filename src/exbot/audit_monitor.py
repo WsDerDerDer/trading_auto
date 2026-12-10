@@ -55,16 +55,47 @@ _CANON_STRATEGY_MAP: Dict[str, str] = {
 
 
 def normalize_audit_strategy_id(raw_id: Optional[str]) -> str:
-    """Normalize strategy ID to canonical scope (PORTFOLIO / RBOT / BBSS / DMRR / upper)."""
+    """Normalize strategy ID to canonical scope (PORTFOLIO / RBOT / BBSS / DMRR / custom upper)."""
     s = str(raw_id or "").strip().upper()
     if not s:
         return "PORTFOLIO"
     if s in _CANON_STRATEGY_MAP:
         return _CANON_STRATEGY_MAP[s]
+    try:
+        from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY
+
+        resolved = DEFAULT_STRATEGY_REGISTRY.resolve_canonical_id(s)
+        if resolved:
+            return resolved
+    except Exception:
+        pass
     for token in ("RBOT", "BBSS", "DMRR"):
         if token in s:
             return token
     return s
+
+
+def normalize_audit_scope(strategy_id: Optional[str], symbol: Optional[str] = None) -> str:
+    """Build scoped audit key: L0='PORTFOLIO', L1='<symbol>', L2='<symbol>::<strategy_id>'."""
+    canon = normalize_audit_strategy_id(strategy_id)
+    sym = str(symbol or "").strip()
+    if not sym:
+        return canon
+    if canon == "PORTFOLIO":
+        return sym
+    return f"{sym}::{canon}"
+
+
+@dataclass(frozen=True)
+class SymbolDailyMarketSample:
+    """Per-symbol daily market structure metrics for multi-symbol self-audit (P0-1)."""
+
+    market_daily_ret_pct: Optional[float] = None
+    rv20_ann_pct: Optional[float] = None
+    hmm_regime: Optional[str] = None
+    hmm_switches_14d: Optional[int] = None
+    hmm_switches_30d: Optional[int] = None
+    funding_rate_8h_bp: Optional[float] = None
 
 
 def _utc_date_str(ts_ms: int) -> str:
@@ -711,13 +742,14 @@ class StrategyTradeLedger:
 
 @dataclass
 class AuditEvaluationResult:
-    """Outcome of a single monitor evaluation cycle."""
+    """Outcome of a single monitor evaluation cycle (P0-1: L0 account vs L1/L2 scoped draining)."""
 
     highest_level: AuditLevel
     should_enter_draining: bool
     draining_reason: Optional[str]
     emitted_events: Tuple[AuditEvent, ...] = ()
     snapshot: Dict[str, Any] = field(default_factory=dict)
+    draining_scopes: Tuple[str, ...] = ()
 
 
 class SelfAuditMonitor:
@@ -731,9 +763,11 @@ class SelfAuditMonitor:
         *,
         config: Optional[SelfAuditConfig] = None,
         journal: Optional[SelfAuditJournal] = None,
+        symbol_configs: Optional[Mapping[str, SelfAuditConfig]] = None,
     ) -> None:
         self.account_id = str(account_id)
         self.config = config or SelfAuditConfig()
+        self.symbol_configs: Dict[str, SelfAuditConfig] = dict(symbol_configs or {})
         self.journal = journal or SelfAuditJournal()
         self._state_lock = threading.RLock()
 
@@ -775,8 +809,15 @@ class SelfAuditMonitor:
         self._last_emitted_ts_ms: Dict[str, int] = {}
         self._draining_active: bool = False
         self._draining_reason: Optional[str] = None
+        self._draining_by_scope: Dict[str, str] = {}
+        self._slippage_bps_by_symbol: Dict[str, Deque[float]] = {}
         self._last_market_context: Dict[str, Any] = {}
         self._last_persist_ts_ms: int = 0
+
+    def _config_for_symbol(self, symbol: Optional[str]) -> SelfAuditConfig:
+        if symbol and symbol in self.symbol_configs:
+            return self.symbol_configs[symbol]
+        return self.config
 
     @property
     def draining_active(self) -> bool:
@@ -787,6 +828,33 @@ class SelfAuditMonitor:
     def draining_reason(self) -> Optional[str]:
         with self._state_lock:
             return self._draining_reason
+
+    @property
+    def draining_scopes(self) -> Tuple[str, ...]:
+        with self._state_lock:
+            return tuple(sorted(self._draining_by_scope.keys()))
+
+    def is_entry_blocked(
+        self,
+        symbol: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Check whether new entries are blocked for (symbol, strategy_id) under L0/L1/L2 draining (P0-1)."""
+        with self._state_lock:
+            if self._draining_active:
+                return (True, self._draining_reason)
+            sym = str(symbol or "").strip()
+            if sym and sym in self._draining_by_scope:
+                return (True, self._draining_by_scope[sym])
+            if sym and strategy_id:
+                scoped = normalize_audit_scope(strategy_id, sym)
+                if scoped in self._draining_by_scope:
+                    return (True, self._draining_by_scope[scoped])
+            if strategy_id:
+                canon = normalize_audit_strategy_id(strategy_id)
+                if canon in self._draining_by_scope:
+                    return (True, self._draining_by_scope[canon])
+            return (False, None)
 
     def _get_or_create_ledger(self, scope: str) -> StrategyTradeLedger:
         led = self._ledgers.get(scope)
@@ -808,7 +876,7 @@ class SelfAuditMonitor:
 
     def _serialize_state_locked(self, ts_ms: int) -> Dict[str, Any]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "account_id": self.account_id,
             "updated_ts_ms": int(ts_ms),
             "equity_curve": {
@@ -824,6 +892,7 @@ class SelfAuditMonitor:
             "protection": {
                 "draining_active": self._draining_active,
                 "draining_reason": self._draining_reason,
+                "draining_by_scope": dict(self._draining_by_scope),
                 "active_rules": {k: v.value for k, v in self._active_rules.items()},
                 "last_emitted_ts_ms": dict(self._last_emitted_ts_ms),
             },
@@ -861,7 +930,7 @@ class SelfAuditMonitor:
             cusum_sigma=self._cusum_sigma,
             underwater_days=self._underwater_days,
             state_dict=state_dict,
-            schema_version=2,
+            schema_version=3,
         )
         self._last_persist_ts_ms = int(ts_ms)
 
@@ -929,6 +998,11 @@ class SelfAuditMonitor:
                         if isinstance(raw_emitted, dict):
                             self._last_emitted_ts_ms = {
                                 str(k): int(v) for k, v in raw_emitted.items() if v is not None
+                            }
+                        raw_scoped = prot.get("draining_by_scope") or {}
+                        if isinstance(raw_scoped, dict):
+                            self._draining_by_scope = {
+                                str(k): str(v) for k, v in raw_scoped.items() if v is not None
                             }
 
                     ledgers_raw = st.get("trade_ledgers") or {}
@@ -1019,13 +1093,46 @@ class SelfAuditMonitor:
         *,
         ts_ms: Optional[int] = None,
         operator_note: str = "manual_ack",
+        scope: Optional[str] = None,
     ) -> AuditEvent:
-        """Explicit human acknowledgment after post-mortem review to clear L2 protection."""
+        """Explicit human acknowledgment after post-mortem review to clear L2 protection (account or scoped)."""
         with self._state_lock:
             now = int(ts_ms if ts_ms is not None else time.time() * 1000)
+            target_scope = str(scope or "").strip()
+            if target_scope:
+                removed: Dict[str, str] = {}
+                for k in list(self._draining_by_scope.keys()):
+                    if k == target_scope or k.startswith(f"{target_scope}::"):
+                        removed[k] = self._draining_by_scope.pop(k)
+                for lk, ledger in self._ledgers.items():
+                    if lk == target_scope or lk.startswith(f"{target_scope}::"):
+                        ledger.consec_losses = 0
+                for rk in list(self._active_rules.keys()):
+                    if rk.startswith(f"{target_scope}:"):
+                        self._active_rules.pop(rk, None)
+                prev_reason = "; ".join(f"{k}={v}" for k, v in removed.items()) or "none"
+                ev = AuditEvent(
+                    ts_ms=now,
+                    account_id=self.account_id,
+                    strategy_id=target_scope,
+                    level=AuditLevel.OK,
+                    category=AuditCategory.INTEGRITY,
+                    rule_id="MANUAL_ACK_RESUME",
+                    summary=f"人工复盘确认，解除局部 L2 保护 ({target_scope})",
+                    reason_detail=f"scope={target_scope}; prev_reason={prev_reason}; operator_note={operator_note}",
+                    action_taken="RECOVERED",
+                    metrics={"cleared_scopes": sorted(removed.keys())},
+                    thresholds={},
+                    market_context=dict(self._last_market_context),
+                )
+                self.journal.record(ev)
+                self._persist_state_locked(now, force=True)
+                return ev
+
             prev_reason = self._draining_reason or "none"
             self._draining_active = False
             self._draining_reason = None
+            self._draining_by_scope.clear()
             self._cusum_sigma = 0.0
             for ledger in self._ledgers.values():
                 ledger.consec_losses = 0
@@ -1062,6 +1169,7 @@ class SelfAuditMonitor:
         thresholds: Dict[str, Any],
         market_context: Dict[str, Any],
         cooldown_sec: Optional[float] = None,
+        draining_scope: Optional[str] = None,
     ) -> Optional[AuditEvent]:
         key = f"{strategy_id}:{rule_id}"
         prev_level = self._active_rules.get(key, AuditLevel.OK)
@@ -1082,8 +1190,12 @@ class SelfAuditMonitor:
         self._last_emitted_ts_ms[key] = ts_ms
         action = "ENTER_DRAINING" if level == AuditLevel.L2_PROTECT else "ALERT_ONLY"
         if level == AuditLevel.L2_PROTECT:
-            self._draining_active = True
-            self._draining_reason = f"{rule_id}: {summary}"
+            if draining_scope and draining_scope != "PORTFOLIO":
+                self._draining_by_scope[str(draining_scope)] = f"{rule_id}: {summary}"
+                action = f"ENTER_SCOPED_DRAINING:{draining_scope}"
+            else:
+                self._draining_active = True
+                self._draining_reason = f"{rule_id}: {summary}"
 
         ev = AuditEvent(
             ts_ms=ts_ms,
@@ -1153,6 +1265,8 @@ class SelfAuditMonitor:
         hmm_switches_14d: Optional[int] = None,
         hmm_switches_30d: Optional[int] = None,
         funding_rate_8h_bp: Optional[float] = None,
+        symbol: Optional[str] = None,
+        market_by_symbol: Optional[Mapping[str, Any]] = None,
     ) -> AuditEvaluationResult:
         """Evaluate daily equity curve (active-day log CUSUM / DD / underwater) & market regime drift."""
         with self._state_lock:
@@ -1222,6 +1336,75 @@ class SelfAuditMonitor:
                     self._cusum_sigma = max(0.0, self._cusum_sigma - z - cfg.cusum_allowance_sigma)
                 # Idle flat day: strictly freeze self._cusum_sigma
             self._last_equity = eq_val
+
+            # v4.0 P0-1: Multi-symbol per-symbol market structure audit (L1 symbol-scoped draining)
+            if market_by_symbol:
+                daily_eq_ret_pct_ms = daily_eq_ret * 100.0
+                for sym_k, sample in market_by_symbol.items():
+                    scfg = self._config_for_symbol(sym_k)
+                    s_ret = (
+                        sample.get("market_daily_ret_pct")
+                        if isinstance(sample, Mapping)
+                        else getattr(sample, "market_daily_ret_pct", None)
+                    )
+                    s_rv20 = (
+                        sample.get("rv20_ann_pct")
+                        if isinstance(sample, Mapping)
+                        else getattr(sample, "rv20_ann_pct", None)
+                    )
+                    if s_ret is not None:
+                        abs_s_ret = abs(float(s_ret))
+                        dmg = (
+                            daily_eq_ret_pct_ms <= scfg.shock_protect_adverse_eq_ret_pct
+                            or dd_pct >= scfg.shock_protect_dd_pct
+                        )
+                        if abs_s_ret >= scfg.daily_shock_protect_pct and dmg:
+                            ev = self._maybe_emit(
+                                ts_ms=ts_ms,
+                                strategy_id=sym_k,
+                                level=AuditLevel.L2_PROTECT,
+                                category=AuditCategory.MARKET,
+                                rule_id="MKT_EXTREME_DAILY_SHOCK",
+                                summary=f"[{sym_k}] 单日极端波动 {s_ret:+.2f}% 叠加组合受损，触发标的级保护",
+                                reason_detail=f"symbol={sym_k}, |ret|={abs_s_ret:.2f}% >= {scfg.daily_shock_protect_pct:.1f}%",
+                                metrics={"symbol": sym_k, "market_daily_ret_pct": round(float(s_ret), 3), "dd_pct": round(dd_pct, 2)},
+                                thresholds={"protect_pct": scfg.daily_shock_protect_pct},
+                                market_context=dict(mctx),
+                                draining_scope=sym_k,
+                            )
+                            if ev:
+                                emitted.append(ev)
+                        elif abs_s_ret >= scfg.daily_shock_warn_pct:
+                            ev = self._maybe_emit(
+                                ts_ms=ts_ms,
+                                strategy_id=sym_k,
+                                level=AuditLevel.L1_WARN,
+                                category=AuditCategory.MARKET,
+                                rule_id="MKT_DAILY_SHOCK_WARN",
+                                summary=f"[{sym_k}] 单日大幅波动 {s_ret:+.2f}%",
+                                reason_detail=f"symbol={sym_k}, |ret|={abs_s_ret:.2f}% >= {scfg.daily_shock_warn_pct:.1f}%",
+                                metrics={"symbol": sym_k, "market_daily_ret_pct": round(float(s_ret), 3)},
+                                thresholds={"warn_pct": scfg.daily_shock_warn_pct},
+                                market_context=dict(mctx),
+                            )
+                            if ev:
+                                emitted.append(ev)
+                    if s_rv20 is not None and float(s_rv20) >= scfg.rv20_extreme_protect_pct:
+                        ev = self._maybe_emit(
+                            ts_ms=ts_ms,
+                            strategy_id=sym_k,
+                            level=AuditLevel.L2_PROTECT,
+                            category=AuditCategory.MARKET,
+                            rule_id="MKT_RV20_EXTREME_PROTECT",
+                            summary=f"[{sym_k}] RV20 极端飙升 {float(s_rv20):.1f}%，触发标的级保护",
+                            reason_detail=f"symbol={sym_k}, rv20={float(s_rv20):.1f}% >= {scfg.rv20_extreme_protect_pct:.1f}%",
+                            metrics={"symbol": sym_k, "rv20_ann_pct": round(float(s_rv20), 2)},
+                            thresholds={"extreme_protect_pct": scfg.rv20_extreme_protect_pct},
+                            market_context=dict(mctx),
+                            draining_scope=sym_k,
+                        )
+                        if ev:
+                            emitted.append(ev)
 
             # Rule M1: Market Single-Day Extreme Shock (L2 requires portfolio damage co-confirmation)
             if market_daily_ret_pct is not None:
@@ -1437,6 +1620,7 @@ class SelfAuditMonitor:
         ts_ms: int,
         account_equity: Optional[float],
         emitted: List[AuditEvent],
+        draining_scope: Optional[str] = None,
     ) -> None:
         cfg = self.config
         is_portfolio = scope == "PORTFOLIO"
@@ -1449,6 +1633,7 @@ class SelfAuditMonitor:
                 ts_ms=ts_ms,
                 strategy_id=scope,
                 level=AuditLevel.L2_PROTECT,
+                    draining_scope=draining_scope,
                 category=AuditCategory.STRATEGY,
                 rule_id="STRAT_CONSEC_LOSS_PROTECT",
                 summary=f"[{scope}] 连续亏损达 {ledger.consec_losses} 笔，触发异常连败保护",
@@ -1507,6 +1692,7 @@ class SelfAuditMonitor:
                 ts_ms=ts_ms,
                 strategy_id=scope,
                 level=AuditLevel.L2_PROTECT,
+                    draining_scope=draining_scope,
                 category=AuditCategory.STRATEGY,
                 rule_id="STRAT_STAT_EDGE_COLLAPSE",
                 summary=f"[{scope}] 近 {n} 笔胜率 ({wins/n*100:.1f}%, p={pval:.4f}) 与 PF ({pf:.2f}) 双重显著恶化",
@@ -1563,6 +1749,7 @@ class SelfAuditMonitor:
                     ts_ms=ts_ms,
                     strategy_id=scope,
                     level=AuditLevel.L2_PROTECT,
+                    draining_scope=draining_scope,
                     category=AuditCategory.STRATEGY,
                     rule_id="STRAT_PF_SEVERE_COLLAPSE",
                     summary=f"[{scope}] 滚动 {n} 笔 PF={pf:.2f} 且窗口净损达权益 {window_net_loss_pct:.1f}%，触发偏度巨亏 L2 保护",
@@ -1623,8 +1810,9 @@ class SelfAuditMonitor:
         realized_pnl: float,
         account_equity: Optional[float] = None,
         intent_id: Optional[str] = None,
+        symbol: Optional[str] = None,
     ) -> AuditEvaluationResult:
-        """Evaluate closed-trade dual-tier ledgers (PORTFOLIO + per-strategy) with intent_id dedup."""
+        """Evaluate closed-trade dual-tier ledgers (PORTFOLIO + per-strategy/scoped) with intent_id dedup."""
         with self._state_lock:
             emitted: List[AuditEvent] = []
             if intent_id:
@@ -1634,13 +1822,16 @@ class SelfAuditMonitor:
 
             pnl = float(realized_pnl)
             canon_sid = normalize_audit_strategy_id(strategy_id)
+            scoped_sid = normalize_audit_scope(strategy_id, symbol)
 
-            # Update PORTFOLIO ledger always, plus per-strategy ledger if distinct
-            scopes: List[str] = ["PORTFOLIO"]
-            if canon_sid != "PORTFOLIO":
-                scopes.append(canon_sid)
+            # Update PORTFOLIO ledger always, plus per-strategy (or symbol::strategy) ledger if distinct
+            targets: List[Tuple[str, Optional[str]]] = [("PORTFOLIO", None)]
+            if symbol and canon_sid != "PORTFOLIO":
+                targets.append((scoped_sid, scoped_sid))
+            elif canon_sid != "PORTFOLIO":
+                targets.append((canon_sid, None))
 
-            for sc in scopes:
+            for sc, d_scope in targets:
                 ledger = self._get_or_create_ledger(sc)
                 ledger.record(pnl)
                 self._evaluate_trade_ledger_locked(
@@ -1649,6 +1840,7 @@ class SelfAuditMonitor:
                     ts_ms=ts_ms,
                     account_equity=account_equity,
                     emitted=emitted,
+                    draining_scope=d_scope,
                 )
 
             self._persist_state_locked(ts_ms, force=True)
@@ -1664,10 +1856,11 @@ class SelfAuditMonitor:
         side: str,
         chase_filled: bool = True,
         intent_id: Optional[str] = None,
+        symbol: Optional[str] = None,
     ) -> AuditEvaluationResult:
         """Track implementation shortfall (adverse slippage in bp) and chase fill rate."""
         with self._state_lock:
-            cfg = self.config
+            cfg = self._config_for_symbol(symbol)
             emitted: List[AuditEvent] = []
 
             if intent_id:
@@ -1688,6 +1881,13 @@ class SelfAuditMonitor:
                     else ((ref_price - fill_price) / ref_price * 10_000.0)
                 )
                 self._slippage_bps.append(adverse_bp)
+                if symbol:
+                    sym_dq = self._slippage_bps_by_symbol.setdefault(
+                        symbol, deque(maxlen=max(cfg.slippage_window_size, 20))
+                    )
+                    sym_dq.append(adverse_bp)
+                else:
+                    sym_dq = self._slippage_bps
 
                 if adverse_bp >= cfg.slippage_single_warn_bp:
                     ev = self._maybe_emit(
@@ -1705,21 +1905,22 @@ class SelfAuditMonitor:
                     if ev:
                         emitted.append(ev)
 
-                if len(self._slippage_bps) >= cfg.min_fills_for_slip:
-                    recent = list(self._slippage_bps)[-cfg.slippage_window_size :]
+                if len(sym_dq) >= cfg.min_fills_for_slip:
+                    recent = list(sym_dq)[-cfg.slippage_window_size :]
                     avg_bp = sum(recent) / len(recent)
                     if avg_bp >= cfg.slippage_avg_protect_bp:
                         ev = self._maybe_emit(
                             ts_ms=ts_ms,
-                            strategy_id=canon_sid,
+                            strategy_id=symbol or canon_sid,
                             level=AuditLevel.L2_PROTECT,
                             category=AuditCategory.EXECUTION,
                             rule_id="EXEC_SLIPPAGE_BLOWUP",
                             summary=f"近 {len(recent)} 笔平均不利滑点飙升至 {avg_bp:.1f}bp，触发流动性保护",
                             reason_detail=f"avg_slip={avg_bp:.1f}bp >= {cfg.slippage_avg_protect_bp:.1f}bp（已突破2倍成本压力线）",
-                            metrics={"avg_slip_bp": round(avg_bp, 2), "n_fills": len(recent)},
+                            metrics={"avg_slip_bp": round(avg_bp, 2), "n_fills": len(recent), "symbol": symbol},
                             thresholds={"protect_bp": cfg.slippage_avg_protect_bp},
                             market_context=dict(self._last_market_context),
+                            draining_scope=symbol if symbol else None,
                         )
                         if ev:
                             emitted.append(ev)
@@ -1770,6 +1971,7 @@ class SelfAuditMonitor:
         is_strategy_active: bool,
         signal_generated: bool,
         feed_ok: bool,
+        symbol: Optional[str] = None,
     ) -> AuditEvaluationResult:
         """P2-1 + Major-2: Track data feed staleness and active-state signal drought."""
         with self._state_lock:
@@ -1796,6 +1998,7 @@ class SelfAuditMonitor:
                             ts_ms=ts_ms,
                             strategy_id=sid,
                             level=AuditLevel.L2_PROTECT,
+                        draining_scope=symbol if symbol else None,
                             category=AuditCategory.INTEGRITY,
                             rule_id="INTEGRITY_DATA_FEED_STALE_PROTECT",
                             summary=f"[{sid}] K线长时间停更 ({bar_lag_sec/60.0:.1f} 分钟)，触发 L2 保护",
@@ -1833,6 +2036,7 @@ class SelfAuditMonitor:
                         ts_ms=ts_ms,
                         strategy_id="PORTFOLIO",
                         level=AuditLevel.L2_PROTECT,
+                        draining_scope=symbol if symbol else None,
                         category=AuditCategory.INTEGRITY,
                         rule_id="INTEGRITY_DATA_FEED_STALE_PROTECT",
                         summary=f"行情数据源持续断流达 {feed_gap_sec/60.0:.1f} 分钟，触发 L2 保护",
@@ -2039,7 +2243,11 @@ class SelfAuditMonitor:
         dd_pct: Optional[float] = None,
     ) -> AuditEvaluationResult:
         highest = AuditLevel.OK
-        if self._draining_active or any(e.level == AuditLevel.L2_PROTECT for e in emitted):
+        if (
+            self._draining_active
+            or self._draining_by_scope
+            or any(e.level == AuditLevel.L2_PROTECT for e in emitted)
+        ):
             highest = AuditLevel.L2_PROTECT
         elif any(e.level == AuditLevel.L1_WARN for e in emitted) or any(
             lvl == AuditLevel.L1_WARN for lvl in self._active_rules.values()
@@ -2051,6 +2259,7 @@ class SelfAuditMonitor:
             draining_reason=self._draining_reason,
             emitted_events=tuple(emitted),
             snapshot=self._status_snapshot_locked(dd_pct=dd_pct),
+            draining_scopes=tuple(sorted(self._draining_by_scope.keys())),
         )
 
     def _status_snapshot_locked(self, *, dd_pct: Optional[float] = None) -> Dict[str, Any]:
@@ -2077,6 +2286,8 @@ class SelfAuditMonitor:
             "level": highest_level,
             "draining_active": self._draining_active,
             "draining_reason": self._draining_reason,
+            "draining_scopes": sorted(self._draining_by_scope.keys()),
+            "draining_by_scope": dict(self._draining_by_scope),
             "peak_equity": round(self._peak_equity, 2),
             "last_equity": round(self._last_equity, 2) if self._last_equity is not None else None,
             "dd_pct": round(computed_dd, 2) if computed_dd is not None else None,
@@ -2136,5 +2347,7 @@ __all__ = [
     "AuditEvaluationResult",
     "SelfAuditMonitor",
     "normalize_audit_strategy_id",
+    "normalize_audit_scope",
+    "SymbolDailyMarketSample",
     "safe_audit_invoke",
 ]

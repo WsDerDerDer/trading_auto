@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import hashlib
 import json
 import logging
@@ -2013,10 +2014,12 @@ class TelegramBotController:
         runner: Any,
         account_id: Optional[str] = None,
         operator_note: str = "telegram_ack",
+        scope: Optional[str] = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        """执行 /audit_ack 双向原子解除 L2 自审保护。"""
+        """执行 /audit_ack 双向原子解除 L2 自审保护（支持可选 scope 局部解除）。"""
         sup = self._resolve_supervisor(runner)
         note = str(operator_note or "telegram_ack").strip() or "telegram_ack"
+        scope_clean = str(scope).strip() if scope else None
         if sup is not None and callable(getattr(sup, "acknowledge_audit_protection", None)):
             all_ids = self._list_account_ids(runner)
             target = (account_id or "").strip()
@@ -2027,7 +2030,12 @@ class TelegramBotController:
                     f"⚠️ 未找到账号: {target}（已注册: {', '.join(all_ids) or '无'}）",
                     {"inline_keyboard": [[{"text": "🔎 查看自审详情", "callback_data": "menu:audit"}]]},
                 )
-            res = await sup.acknowledge_audit_protection(target, operator_note=note)
+            try:
+                res = await sup.acknowledge_audit_protection(
+                    target, operator_note=note, scope=scope_clean
+                )
+            except TypeError:
+                res = await sup.acknowledge_audit_protection(target, operator_note=note)
             lines = ["✅ 已完成人工复盘确认，L2 自我保护已解除："]
             for aid, info in (res.get("results") or {}).items():
                 prev_r = info.get("prev_reason") or "无"
@@ -2048,7 +2056,12 @@ class TelegramBotController:
         # Single-account fallback
         mon = getattr(runner, "audit_monitor", None)
         if mon is not None and callable(getattr(mon, "acknowledge_and_reset_protection", None)):
-            ev = mon.acknowledge_and_reset_protection(operator_note=note)
+            try:
+                ev = mon.acknowledge_and_reset_protection(
+                    operator_note=note, scope=scope_clean
+                )
+            except TypeError:
+                ev = mon.acknowledge_and_reset_protection(operator_note=note)
             return (
                 f"✅ 已解除单账号 L2 自我保护（备注：{note}）。\n{ev.reason_detail}",
                 {"inline_keyboard": [[{"text": "🔎 查看自审详情", "callback_data": "menu:audit"}]]},
@@ -4143,22 +4156,30 @@ class TelegramBotController:
         if cmd == "/audit_ack":
             all_ids = self._list_account_ids(runner)
             ack_acc: Optional[str] = None
-            ack_note = "telegram_ack"
+            ack_scope: Optional[str] = None
+            rest_tokens: List[str] = []
             if len(parts) >= 2:
                 cand = parts[1].strip()
                 if cand.lower() == "all" or cand in all_ids:
                     ack_acc = cand
-                    if len(parts) >= 3:
-                        ack_note = " ".join(parts[2:]).strip() or "telegram_ack"
-                elif len(all_ids) == 1:
-                    ack_acc = all_ids[0]
-                    ack_note = " ".join(parts[1:]).strip() or "telegram_ack"
+                    rest_tokens = [p.strip() for p in parts[2:] if p.strip()]
+                elif len(all_ids) <= 1:
+                    ack_acc = all_ids[0] if all_ids else None
+                    rest_tokens = [p.strip() for p in parts[1:] if p.strip()]
                 else:
                     ack_acc = cand
-                    if len(parts) >= 3:
-                        ack_note = " ".join(parts[2:]).strip() or "telegram_ack"
+                    rest_tokens = [p.strip() for p in parts[2:] if p.strip()]
+            note_tokens: List[str] = []
+            for idx_tok, tok in enumerate(rest_tokens):
+                if tok.lower().startswith("scope=") and ack_scope is None:
+                    ack_scope = tok.split("=", 1)[1].strip() or None
+                elif idx_tok == 0 and ack_scope is None and ("/" in tok or "::" in tok):
+                    ack_scope = tok
+                else:
+                    note_tokens.append(tok)
+            ack_note = " ".join(note_tokens).strip() or "telegram_ack"
             reply, markup = await self._ack_audit_accounts_async(
-                runner, account_id=ack_acc, operator_note=ack_note
+                runner, account_id=ack_acc, operator_note=ack_note, scope=ack_scope
             )
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
@@ -4348,59 +4369,93 @@ class TelegramBotController:
             reply, markup = self._build_regime_view(runner)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
-        if cmd == "/drain":
+        if cmd in ("/drain", "/auto_route"):
+            is_drain = cmd == "/drain"
+            cmd_tokens = [p.strip() for p in parts[1:] if p.strip()]
             target = self._resolve_supervisor(runner) if is_multi else runner
-            if target is not None and callable(getattr(target, "force_draining_all", None)):
-                res_d = target.force_draining_all(reason="telegram")
-                if int(res_d.get("bridges_updated") or 0) <= 0:
-                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /drain（不影响当前单策略正常运行）。"
-                else:
+            method_name = "force_draining_all" if is_drain else "restore_auto_routing"
+            method_fn = getattr(target, method_name, None) if target is not None else None
+            if callable(method_fn):
+                all_ids = set(self._list_account_ids(runner)) if is_multi else set()
+                target_acc: Optional[str] = None
+                target_sym: Optional[str] = None
+                if len(cmd_tokens) >= 2:
+                    target_acc = None if cmd_tokens[0].lower() == "all" else cmd_tokens[0]
+                    target_sym = None if cmd_tokens[1].lower() == "all" else cmd_tokens[1]
+                elif len(cmd_tokens) == 1:
+                    tok = cmd_tokens[0]
+                    if tok.lower() != "all":
+                        if tok in all_ids:
+                            target_acc = tok
+                        else:
+                            target_sym = tok
+                call_kw: Dict[str, Any] = {"reason": "telegram"}
+                try:
+                    sig_m = inspect.signature(method_fn)
+                    if target_acc is not None and "account_id" in sig_m.parameters:
+                        call_kw["account_id"] = target_acc
+                    if target_sym is not None and "symbol" in sig_m.parameters:
+                        call_kw["symbol"] = target_sym
+                except (TypeError, ValueError):
+                    if target_acc is not None:
+                        call_kw["account_id"] = target_acc
+                    if target_sym is not None:
+                        call_kw["symbol"] = target_sym
+                res_op = method_fn(**call_kw)
+                if int(res_op.get("bridges_updated") or 0) <= 0:
+                    if target_acc is not None or target_sym is not None:
+                        reply = (
+                            f"⚠️ 未找到匹配的账号或标的（account={target_acc or 'all'}, "
+                            f"symbol={target_sym or 'all'}），未执行 {cmd}。"
+                        )
+                    else:
+                        reply = f"ℹ️ 当前未启用 v3.2 动态路由，无法执行 {cmd}（不影响当前单策略正常运行）。"
+                elif is_drain:
                     reply = (
                         f"🛑 已切换至 FORCE_DRAINING（严守 Gate G5：停止新开仓，已持仓保留原生 TP/SL 平滑退出）。\n"
-                        f"- lifecycles: {res_d.get('lifecycles') or {}}"
+                        f"- lifecycles: {res_op.get('lifecycles') or {}}"
                     )
-            else:
-                rb = getattr(runner, "regime_bridge", None)
-                vl = getattr(runner, "virtual_ledger", None)
-                if rb is not None:
-                    from .regime_bridge import ManualRoutingOverride
-
-                    rb.set_manual_override(ManualRoutingOverride.FORCE_DRAINING, reason="telegram")
-                    lcs = rb.sync_lifecycles_to_ledger(vl) if vl is not None else {}
-                    reply = (
-                        f"🛑 已切换至 FORCE_DRAINING（严守 Gate G5：停止新开仓，已持仓保留原生 TP/SL 平滑退出）。\n"
-                        f"- lifecycles: { {k: v.value for k, v in lcs.items()} }"
-                    )
-                else:
-                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /drain（不影响当前单策略正常运行）。"
-            markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
-            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
-            return reply
-        if cmd == "/auto_route":
-            target = self._resolve_supervisor(runner) if is_multi else runner
-            if target is not None and callable(getattr(target, "restore_auto_routing", None)):
-                res_a = target.restore_auto_routing(reason="telegram")
-                if int(res_a.get("bridges_updated") or 0) <= 0:
-                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /auto_route（不影响当前单策略正常运行）。"
                 else:
                     reply = (
                         f"▶️ 已恢复 HMM 自动状态路由 (AUTO)。\n"
-                        f"- lifecycles: {res_a.get('lifecycles') or {}}"
+                        f"- lifecycles: {res_op.get('lifecycles') or {}}"
                     )
             else:
+                rbs_map = dict(getattr(runner, "regime_bridges", None) or {})
                 rb = getattr(runner, "regime_bridge", None)
+                if not rbs_map and rb is not None:
+                    rbs_map = {getattr(rb, "symbol", "default"): rb}
                 vl = getattr(runner, "virtual_ledger", None)
-                if rb is not None:
+                if rbs_map:
                     from .regime_bridge import ManualRoutingOverride
 
-                    rb.set_manual_override(ManualRoutingOverride.AUTO, reason="telegram")
-                    lcs = rb.sync_lifecycles_to_ledger(vl) if vl is not None else {}
-                    reply = (
-                        f"▶️ 已恢复 HMM 自动状态路由 (AUTO)。\n"
-                        f"- lifecycles: { {k: v.value for k, v in lcs.items()} }"
-                    )
+                    target_sym = cmd_tokens[0] if cmd_tokens else None
+                    if target_sym and target_sym.lower() == "all":
+                        target_sym = None
+                    if target_sym is not None and target_sym not in rbs_map:
+                        available_syms = ", ".join(sorted(str(k) for k in rbs_map.keys()))
+                        reply = f"⚠️ 未找到标的: {target_sym}（可用标的: {available_syms}），未执行 {cmd}。"
+                    else:
+                        targets = {target_sym: rbs_map[target_sym]} if target_sym is not None else rbs_map
+                        ov_val = ManualRoutingOverride.FORCE_DRAINING if is_drain else ManualRoutingOverride.AUTO
+                        all_lcs: Dict[str, Any] = {}
+                        for sym_k, bridge_i in targets.items():
+                            bridge_i.set_manual_override(ov_val, reason="telegram")
+                            if vl is not None:
+                                lcs_i = bridge_i.sync_lifecycles_to_ledger(vl, symbol=getattr(bridge_i, "symbol", sym_k))
+                                all_lcs[sym_k] = {k: v.value for k, v in lcs_i.items()}
+                        if is_drain:
+                            reply = (
+                                f"🛑 已切换至 FORCE_DRAINING（严守 Gate G5：停止新开仓，已持仓保留原生 TP/SL 平滑退出）。\n"
+                                f"- lifecycles: {all_lcs}"
+                            )
+                        else:
+                            reply = (
+                                f"▶️ 已恢复 HMM 自动状态路由 (AUTO)。\n"
+                                f"- lifecycles: {all_lcs}"
+                            )
                 else:
-                    reply = "ℹ️ 当前未启用 v3.2 动态路由，无法执行 /auto_route（不影响当前单策略正常运行）。"
+                    reply = f"ℹ️ 当前未启用 v3.2 动态路由，无法执行 {cmd}（不影响当前单策略正常运行）。"
             markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
@@ -4501,14 +4556,18 @@ class TelegramBotController:
                     res_d = target.force_draining_all(reason="telegram")
                     cb_notice = "🛑 已切换为只减不增" if int(res_d.get("bridges_updated") or 0) > 0 else "未启用动态路由"
                 else:
+                    rbs_map = dict(getattr(runner, "regime_bridges", None) or {})
                     rb = getattr(runner, "regime_bridge", None)
+                    if not rbs_map and rb is not None:
+                        rbs_map = {getattr(rb, "symbol", "default"): rb}
                     vl = getattr(runner, "virtual_ledger", None)
-                    if rb is not None:
+                    if rbs_map:
                         from .regime_bridge import ManualRoutingOverride
 
-                        rb.set_manual_override(ManualRoutingOverride.FORCE_DRAINING, reason="telegram")
-                        if vl is not None:
-                            rb.sync_lifecycles_to_ledger(vl)
+                        for sym_k, bridge_i in rbs_map.items():
+                            bridge_i.set_manual_override(ManualRoutingOverride.FORCE_DRAINING, reason="telegram")
+                            if vl is not None:
+                                bridge_i.sync_lifecycles_to_ledger(vl, symbol=getattr(bridge_i, "symbol", sym_k))
                         cb_notice = "🛑 已切换为只减不增"
                     else:
                         cb_notice = "未启用动态路由"
@@ -4519,14 +4578,18 @@ class TelegramBotController:
                     res_a = target.restore_auto_routing(reason="telegram")
                     cb_notice = "▶️ 已恢复自动路由" if int(res_a.get("bridges_updated") or 0) > 0 else "未启用动态路由"
                 else:
+                    rbs_map = dict(getattr(runner, "regime_bridges", None) or {})
                     rb = getattr(runner, "regime_bridge", None)
+                    if not rbs_map and rb is not None:
+                        rbs_map = {getattr(rb, "symbol", "default"): rb}
                     vl = getattr(runner, "virtual_ledger", None)
-                    if rb is not None:
+                    if rbs_map:
                         from .regime_bridge import ManualRoutingOverride
 
-                        rb.set_manual_override(ManualRoutingOverride.AUTO, reason="telegram")
-                        if vl is not None:
-                            rb.sync_lifecycles_to_ledger(vl)
+                        for sym_k, bridge_i in rbs_map.items():
+                            bridge_i.set_manual_override(ManualRoutingOverride.AUTO, reason="telegram")
+                            if vl is not None:
+                                bridge_i.sync_lifecycles_to_ledger(vl, symbol=getattr(bridge_i, "symbol", sym_k))
                         cb_notice = "▶️ 已恢复自动路由"
                     else:
                         cb_notice = "未启用动态路由"

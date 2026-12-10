@@ -28,15 +28,18 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from routing.m2_causal_hmm import CausalExpandingHMMRouter
+from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY, StrategyRegistry
 from routing.types import (
     ALL_STRATEGY_IDS,
     REGIME_ACTIVE_STRATEGIES_RBOT_ALWAYS_ON,
     REGIME_TARGET_WEIGHTS,
     RegimeState,
+    RoutingPolicy,
     StrategyLifecycle,
 )
 from strategies.macro_regime_gate import DailyBar
 
+from .asset_profile import AssetProfile, ColdStartPolicy
 from .virtual_ledger import PersistentVirtualLedger
 
 logger = logging.getLogger(__name__)
@@ -69,15 +72,14 @@ _NAME_TO_CANON: Dict[str, str] = {
 }
 
 
-def canonical_strategy_id(raw_id: str) -> str:
-    """Normalize strategy ID or strategy class name to canonical ``RBOT`` / ``DMRR`` / ``BBSS``."""
-    s = str(raw_id or "").strip().upper()
-    if s in _NAME_TO_CANON:
-        return _NAME_TO_CANON[s]
-    for token in ("RBOT", "DMRR", "BBSS"):
-        if token in s:
-            return token
-    return s
+def canonical_strategy_id(
+    raw_id: str,
+    *,
+    registry: Optional[StrategyRegistry] = None,
+) -> str:
+    """Normalize strategy ID or strategy class name via StrategyRegistry (preserving custom IDs)."""
+    reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
+    return reg.resolve_canonical_id(raw_id)
 
 
 def _utc_today(now_ms: int) -> date:
@@ -297,9 +299,13 @@ class RegimeSnapshot:
     min_diag_A: Optional[float] = None
     regime_switched: bool = False
     prev_regime: Optional[str] = None
+    account_id: str = ""
+    symbol: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "account_id": self.account_id,
+            "symbol": self.symbol,
             "utc_date": self.utc_date,
             "as_of_ts": int(self.as_of_ts),
             "regime": self.regime.value,
@@ -337,6 +343,8 @@ class RegimeSnapshot:
             min_diag_A=min_diag_a,
             regime_switched=bool(raw.get("regime_switched", False)),
             prev_regime=str(raw_prev) if raw_prev is not None else None,
+            account_id=str(raw.get("account_id") or ""),
+            symbol=str(raw.get("symbol") or ""),
         )
 
 
@@ -347,9 +355,14 @@ def _utc_date_str(ts_ms: int) -> str:
 def _active_and_weights_for_regime(
     regime: RegimeState,
     override: ManualRoutingOverride,
+    *,
+    routing_policy: Optional[RoutingPolicy] = None,
 ) -> Tuple[Tuple[str, ...], Dict[str, float]]:
+    sids = routing_policy.strategy_ids if routing_policy is not None else ALL_STRATEGY_IDS
     if override != ManualRoutingOverride.AUTO:
-        return (), {sid: 0.0 for sid in ALL_STRATEGY_IDS}
+        return (), {sid: 0.0 for sid in sids}
+    if routing_policy is not None:
+        return routing_policy.active_for(regime), routing_policy.weights_for(regime)
     active = REGIME_ACTIVE_STRATEGIES_RBOT_ALWAYS_ON.get(regime, ("RBOT",))
     target = REGIME_TARGET_WEIGHTS.get(regime)
     if target is not None:
@@ -374,7 +387,48 @@ class LiveRegimeRouterBridge:
         min_history_bars: int = 260,
         oos_start_ts: Optional[int] = None,
         auto_load: bool = True,
+        account_id: str = "default",
+        symbol: str = "SOXL/USDT:USDT",
+        asset_profile: Optional[AssetProfile] = None,
+        routing_policy: Optional[RoutingPolicy] = None,
+        trading_days_per_year: Optional[int] = None,
+        cold_start_policy: Optional[ColdStartPolicy] = None,
+        fallback_weights: Optional[Mapping[str, float]] = None,
+        registry: Optional[StrategyRegistry] = None,
     ) -> None:
+        self.account_id: str = str(account_id or "default")
+        self.symbol: str = str(
+            symbol or (asset_profile.symbol if asset_profile is not None else "SOXL/USDT:USDT")
+        )
+        self.asset_profile: Optional[AssetProfile] = asset_profile
+        self.routing_policy: Optional[RoutingPolicy] = routing_policy
+        self.registry: StrategyRegistry = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
+        self.trading_days_per_year: int = int(
+            trading_days_per_year
+            if trading_days_per_year is not None
+            else (asset_profile.trading_days_per_year if asset_profile is not None else 252)
+        )
+        self._cold_start_policy_explicit: bool = (
+            cold_start_policy is not None or asset_profile is not None
+        )
+        if isinstance(cold_start_policy, str):
+            self.cold_start_policy = ColdStartPolicy(cold_start_policy.strip())
+        elif cold_start_policy is not None:
+            self.cold_start_policy = cold_start_policy
+        elif asset_profile is not None:
+            self.cold_start_policy = asset_profile.cold_start_policy
+        else:
+            self.cold_start_policy = ColdStartPolicy.FAIL_CLOSED
+        raw_fb = (
+            fallback_weights
+            if fallback_weights is not None
+            else (asset_profile.fallback_weights if asset_profile is not None else {})
+        )
+        self.fallback_weights: Dict[str, float] = {
+            self.registry.resolve_canonical_id(str(k)): float(v)
+            for k, v in (raw_fb or {}).items()
+        }
+
         self.snapshot_path: Optional[Path] = (
             Path(snapshot_path) if snapshot_path is not None else None
         )
@@ -393,6 +447,8 @@ class LiveRegimeRouterBridge:
                 n_states=2,
                 use_hysteresis=True,
                 oos_start_ts=oos_start_ts,
+                trading_days_per_year=self.trading_days_per_year,
+                routing_policy=self.routing_policy,
             )
         self._manual_override: ManualRoutingOverride = ManualRoutingOverride.AUTO
         self._snapshot: Optional[RegimeSnapshot] = None
@@ -440,6 +496,8 @@ class LiveRegimeRouterBridge:
                 n_states=2,
                 use_hysteresis=True,
                 oos_start_ts=self._oos_start_ts,
+                trading_days_per_year=self.trading_days_per_year,
+                routing_policy=self.routing_policy,
             )
             self.last_error = None
         else:
@@ -510,17 +568,27 @@ class LiveRegimeRouterBridge:
                     n_states=2,
                     use_hysteresis=True,
                     oos_start_ts=self._oos_start_ts,
+                    trading_days_per_year=self.trading_days_per_year,
+                    routing_policy=self.routing_policy,
                 )
                 self.last_error = None
 
+        sids = self.routing_policy.strategy_ids if self.routing_policy is not None else ALL_STRATEGY_IDS
         min_diag_a: Optional[float] = None
         if self._router is None:
-            # Strict Fail-Closed guard: no router -> forbid all new entries
             regime = RegimeState.NORMAL
             alpha_probs = {RegimeState.NORMAL.value: 0.0, RegimeState.BEAR_CRASH.value: 0.0}
-            reason = "fail_closed_no_router"
-            active: Tuple[str, ...] = ()
-            weights: Dict[str, float] = {sid: 0.0 for sid in ALL_STRATEGY_IDS}
+            if (
+                self.cold_start_policy == ColdStartPolicy.FALLBACK_FIXED_WEIGHTS
+                and self._manual_override == ManualRoutingOverride.AUTO
+            ):
+                weights = self._resolve_cold_start_fallback_weights(sids)
+                active = tuple(sid for sid, w in weights.items() if float(w) > 0.0)
+                reason = "cold_start_fallback_fixed_weights"
+            else:
+                reason = "fail_closed_no_router"
+                active = ()
+                weights = {sid: 0.0 for sid in sids}
         else:
             dec = self._router.evaluate(ts)
             regime = dec.regime
@@ -529,7 +597,41 @@ class LiveRegimeRouterBridge:
             diag = getattr(dec, "diagnostics", None) or {}
             raw_min_diag = diag.get("min_diag_A")
             min_diag_a = float(raw_min_diag) if raw_min_diag is not None else None
-            active, weights = _active_and_weights_for_regime(regime, self._manual_override)
+            has_train_samples = "train_samples" in diag and diag.get("train_samples") is not None
+            train_samples = int(diag["train_samples"]) if has_train_samples else None
+            # P0-3: Seedless cross-year cold start guard when HMM reports train_samples == 0
+            if (
+                train_samples is not None
+                and train_samples <= 0
+                and str(reason) != "warmup_pre_oos"
+            ):
+                if (
+                    self.cold_start_policy == ColdStartPolicy.FAIL_CLOSED
+                    and self._cold_start_policy_explicit
+                ):
+                    active = ()
+                    weights = {sid: 0.0 for sid in sids}
+                    reason = "cold_start_unfitted_period"
+                    self.last_error = (
+                        f"cold_start_unfitted_period: train_samples=0 for {self.symbol} "
+                        f"(history_bars={len(self._history_bars)})"
+                    )
+                elif self._manual_override == ManualRoutingOverride.AUTO:
+                    weights = self._resolve_cold_start_fallback_weights(sids)
+                    active = tuple(sid for sid, w in weights.items() if float(w) > 0.0)
+                    reason = "cold_start_unfitted_fallback_weights"
+                else:
+                    active, weights = _active_and_weights_for_regime(
+                        regime,
+                        self._manual_override,
+                        routing_policy=self.routing_policy,
+                    )
+            else:
+                active, weights = _active_and_weights_for_regime(
+                    regime,
+                    self._manual_override,
+                    routing_policy=self.routing_policy,
+                )
         if self._manual_override != ManualRoutingOverride.AUTO:
             reason = f"override:{self._manual_override.value}|{reason}"
 
@@ -556,6 +658,8 @@ class LiveRegimeRouterBridge:
             min_diag_A=min_diag_a,
             regime_switched=regime_switched,
             prev_regime=prev_regime.value if prev_regime is not None else None,
+            account_id=self.account_id,
+            symbol=self.symbol,
         )
         self._snapshot = snap
         self.last_refresh_triggered = True
@@ -580,7 +684,9 @@ class LiveRegimeRouterBridge:
             else {RegimeState.NORMAL.value: 1.0, RegimeState.BEAR_CRASH.value: 0.0}
         )
         utc_day = self._snapshot.utc_date if self._snapshot is not None else _utc_date_str(ts)
-        active, weights = _active_and_weights_for_regime(base_regime, override)
+        active, weights = _active_and_weights_for_regime(
+            base_regime, override, routing_policy=self.routing_policy
+        )
         snap = RegimeSnapshot(
             utc_date=utc_day,
             as_of_ts=ts,
@@ -591,10 +697,25 @@ class LiveRegimeRouterBridge:
             manual_override=override,
             reason=f"override:{override.value}:{reason}",
             min_diag_A=self._snapshot.min_diag_A if self._snapshot is not None else None,
+            account_id=self.account_id,
+            symbol=self.symbol,
         )
         self._snapshot = snap
         self.save_snapshot()
         return snap
+
+    def _resolve_cold_start_fallback_weights(self, strategy_ids: Sequence[str]) -> Dict[str, float]:
+        weights: Dict[str, float] = {sid: 0.0 for sid in strategy_ids}
+        if self.fallback_weights:
+            for sid, w in self.fallback_weights.items():
+                weights[sid] = float(w)
+            return weights
+        if self.routing_policy is not None:
+            return self.routing_policy.weights_for(RegimeState.NORMAL)
+        if strategy_ids:
+            eq = min(0.50, 1.0 / len(strategy_ids))
+            return {sid: eq for sid in strategy_ids}
+        return weights
 
     def is_strategy_allowed_new_entry(self, strategy_id: str) -> bool:
         """Return True iff the strategy is ACTIVE under current regime and not overridden."""
@@ -602,14 +723,14 @@ class LiveRegimeRouterBridge:
             return False
         if self._snapshot is None:
             return False
-        canon = canonical_strategy_id(strategy_id)
+        canon = canonical_strategy_id(strategy_id, registry=self.registry)
         return canon in self._snapshot.active_strategies
 
     def weight_for_strategy(self, strategy_id: str) -> float:
         """Return target capital allocation weight in [0, 1] for ``strategy_id``."""
         if self._manual_override != ManualRoutingOverride.AUTO or self._snapshot is None:
             return 0.0
-        canon = canonical_strategy_id(strategy_id)
+        canon = canonical_strategy_id(strategy_id, registry=self.registry)
         return float(self._snapshot.weights.get(canon, 0.0))
 
     def sync_lifecycles_to_ledger(
@@ -617,11 +738,14 @@ class LiveRegimeRouterBridge:
         ledger: PersistentVirtualLedger,
         *,
         soft_halt: bool = False,
+        symbol: Optional[str] = None,
     ) -> Dict[str, StrategyLifecycle]:
         """Synchronize ACTIVE / DRAINING / OFF lifecycles to virtual ledger (strict Gate G5).
 
         Never force-closes open positions or rewrites native TP/SL.
         """
+        target_sym = symbol or self.symbol
+        sids = self.routing_policy.strategy_ids if self.routing_policy is not None else ALL_STRATEGY_IDS
         active_set = (
             set(self._snapshot.active_strategies)
             if (
@@ -632,15 +756,15 @@ class LiveRegimeRouterBridge:
             else set()
         )
         result: Dict[str, StrategyLifecycle] = {}
-        for sid in ALL_STRATEGY_IDS:
-            pos = ledger.get_position(sid)
+        for sid in sids:
+            pos = ledger.get_position(sid, symbol=target_sym)
             if sid in active_set:
                 lc = StrategyLifecycle.ACTIVE
             elif pos.is_open:
                 lc = StrategyLifecycle.DRAINING
             else:
                 lc = StrategyLifecycle.OFF
-            ledger.set_lifecycle(sid, lc, persist=False)
+            ledger.set_lifecycle(sid, lc, symbol=target_sym, persist=False)
             result[sid] = lc
         ledger.save()
         return result

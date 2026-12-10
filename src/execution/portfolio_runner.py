@@ -48,7 +48,14 @@ from routing.dynamic_leverage import (
     DynamicLeverageDecision,
 )
 from routing.weight_allocator import WeightAllocator
-from strategies.soxl_data import SYMBOL, TF_MS, CausalMarketFeed, EvalWindow, SOXLSnapshot
+from strategies.soxl_data import (
+    SYMBOL,
+    TF_MS,
+    CausalMarketFeed,
+    EvalWindow,
+    InstrumentSpec,
+    SOXLSnapshot,
+)
 from strategies.soxl_paradigms import STRATEGY_REGISTRY
 
 from .margin_ledger import UnifiedMarginLedger
@@ -85,14 +92,15 @@ class _VirtualSubBroker:
     ) -> None:
         self._ledger = ledger
         self._instrument = inst
+        self.symbol = inst.symbol
         self.config = config
-        self.last_prices: Dict[str, Decimal] = {SYMBOL: Decimal("0")}
+        self.last_prices: Dict[str, Decimal] = {self.symbol: Decimal("0")}
 
     def _inst(self, symbol: str) -> InstrumentConfig:
         return self._instrument
 
     def _futures_available_margin(self, settle_currency: str) -> Decimal:
-        px = float(self.last_prices.get(SYMBOL, ZERO))
+        px = float(self.last_prices.get(self.symbol, ZERO))
         avail = self._ledger.available_margin(px) if px > 0 else self._ledger.cash
         return Decimal(f"{max(0.0, avail):.6f}")
 
@@ -154,7 +162,7 @@ class _VirtualStrategyContext:
     ) -> None:
         self.now_ts = bar.ts
         self.current_mark = bar.close
-        self.broker.last_prices[SYMBOL] = bar.close
+        self.broker.last_prices[self.broker.symbol] = bar.close
         self.allocated_equity_quote = max(0.0, float(allocated_equity))
         self.allow_new_entries = bool(allow_new_entries)
         self._bars_history.append(bar)
@@ -187,7 +195,7 @@ class _VirtualStrategyContext:
         )
 
     def positions(self, symbol: Optional[str] = None, *, include_zero: bool = False) -> List[_VirtualPosView]:
-        p = self.position(symbol or SYMBOL)
+        p = self.position(symbol or self.broker.symbol)
         return [p] if p is not None else []
 
     def open_orders(self, symbol: Optional[str] = None) -> List[_QueuedOrder]:
@@ -244,7 +252,7 @@ class _VirtualStrategyContext:
         return Fill(
             trade_id=f"{oid}_fill",
             order_id=oid,
-            symbol=SYMBOL,
+            symbol=self.broker.symbol,
             side=side,
             price=Decimal(f"{vf.price:.6f}"),
             amount=Decimal(f"{abs(vf.signed_qty):.8f}"),
@@ -454,27 +462,31 @@ def _build_inst_and_cfg(
     continuous_perp: bool,
     cost_multiplier: float,
     account_leverage: float = 5.0,
+    instrument_spec: Optional[InstrumentSpec] = None,
 ) -> Tuple[InstrumentConfig, BacktestConfig]:
-    inst = InstrumentConfig(
-        symbol=SYMBOL,
-        exchange="binance",
-        market_type="futures",
-        precision=MarketPrecision(
-            amount_step=Decimal("0.01"),
-            price_tick=Decimal("0.01"),
-            min_notional=Decimal("5"),
-            contract_size=Decimal("1"),
-            min_amount=Decimal("0.01"),
-        ),
-        is_inverse=False,
-        leverage=Decimal(str(account_leverage)),
-        margin_mode=MarginMode.CROSS,
-        maintenance_margin_rate=Decimal("0.025"),
-        funding_interval_hours=Decimal("8"),
-        base_currency="SOXL",
-        quote_currency="USDT",
-        settle_currency="USDT",
-    )
+    if instrument_spec is not None:
+        inst = instrument_spec.to_instrument_config(leverage=account_leverage)
+    else:
+        inst = InstrumentConfig(
+            symbol=SYMBOL,
+            exchange="binance",
+            market_type="futures",
+            precision=MarketPrecision(
+                amount_step=Decimal("0.01"),
+                price_tick=Decimal("0.01"),
+                min_notional=Decimal("5"),
+                contract_size=Decimal("1"),
+                min_amount=Decimal("0.01"),
+            ),
+            is_inverse=False,
+            leverage=Decimal(str(account_leverage)),
+            margin_mode=MarginMode.CROSS,
+            maintenance_margin_rate=Decimal("0.025"),
+            funding_interval_hours=Decimal("8"),
+            base_currency="SOXL",
+            quote_currency="USDT",
+            settle_currency="USDT",
+        )
     cfg = BacktestConfig(
         initial_cash=Decimal(f"{initial_cash:.2f}"),
         quote_currency="USDT",
@@ -496,7 +508,11 @@ def _build_inst_and_cfg(
     return inst, cfg
 
 
-def _compute_sharpe_from_daily(daily_eq: Sequence[Tuple[date, float]]) -> float:
+def _compute_sharpe_from_daily(
+    daily_eq: Sequence[Tuple[date, float]],
+    *,
+    trading_days_per_year: int = 252,
+) -> float:
     if len(daily_eq) < 3:
         return 0.0
     rets: List[float] = []
@@ -512,7 +528,8 @@ def _compute_sharpe_from_daily(daily_eq: Sequence[Tuple[date, float]]) -> float:
     std_r = math.sqrt(max(var_r, 0.0))
     if std_r <= 1e-12:
         return 0.0
-    return (mean_r / std_r) * math.sqrt(252.0)
+    ann_days = max(1.0, float(trading_days_per_year))
+    return (mean_r / std_r) * math.sqrt(ann_days)
 
 
 class PortfolioRunner:
@@ -533,6 +550,9 @@ class PortfolioRunner:
         funding_profile: FundingProfile = FundingProfile.STANDARD,
         gap_slippage_bp: float = 10.0,
         market_bear_fn: Optional[Callable[[int], bool]] = None,
+        instrument_spec: Optional[InstrumentSpec] = None,
+        asset_profile: Optional[Any] = None,
+        trading_days_per_year: Optional[int] = None,
     ) -> None:
         self.snapshot = snapshot
         self.feed = feed
@@ -546,6 +566,26 @@ class PortfolioRunner:
         self.funding_profile = funding_profile
         self.gap_slippage_frac = float(gap_slippage_bp) * float(cost_multiplier) / 10_000.0
         self.market_bear_fn = market_bear_fn
+        self.asset_profile = asset_profile
+        if instrument_spec is not None:
+            self.instrument_spec: Optional[InstrumentSpec] = instrument_spec
+        elif asset_profile is not None:
+            self.instrument_spec = InstrumentSpec.from_asset_profile(asset_profile)
+        else:
+            self.instrument_spec = None
+        self.symbol: str = (
+            self.instrument_spec.symbol
+            if self.instrument_spec is not None
+            else SYMBOL
+        )
+        if trading_days_per_year is not None:
+            self.trading_days_per_year = int(trading_days_per_year)
+        elif asset_profile is not None:
+            self.trading_days_per_year = int(getattr(asset_profile, "trading_days_per_year", 252) or 252)
+        elif self.instrument_spec is not None:
+            self.trading_days_per_year = int(self.instrument_spec.trading_days_per_year)
+        else:
+            self.trading_days_per_year = 252
 
     def run(
         self,
@@ -574,6 +614,7 @@ class PortfolioRunner:
             continuous_perp=self.continuous_perp,
             cost_multiplier=self.cost_multiplier,
             account_leverage=self.account_leverage,
+            instrument_spec=self.instrument_spec,
         )
         sub_broker = _VirtualSubBroker(ledger, inst, cfg)
 
@@ -591,9 +632,11 @@ class PortfolioRunner:
             if sname == "Dual_Mode_Regime_Router":
                 # Gate G5: strictly forbid external_regime_override=True
                 extra_kwargs["external_regime_override"] = False
+            if self.asset_profile is not None:
+                extra_kwargs["asset_profile"] = self.asset_profile
             strat = info["factory"](
                 self.feed,
-                symbol=SYMBOL,
+                symbol=self.symbol,
                 eval_start_ts=self.window.eval_start_ts,
                 eval_end_decision_ts=self.window.eval_end_decision_ts,
                 pessimistic_sl_first=True,
@@ -802,14 +845,14 @@ class PortfolioRunner:
                             ctx.gap_exit_price_override = float(clamped_px)
                             ctx.gap_exit_apply_slip = False
                             ctx.current_mark = clamped_px
-                            sub_broker.last_prices[SYMBOL] = clamped_px
+                            sub_broker.last_prices[self.symbol] = clamped_px
                             try:
                                 strat.on_bar(ctx, clamped_bar)
                             finally:
                                 ctx.gap_exit_price_override = None
                                 ctx.gap_exit_apply_slip = True
                                 ctx.current_mark = s_bar.close
-                                sub_broker.last_prices[SYMBOL] = s_bar.close
+                                sub_broker.last_prices[self.symbol] = s_bar.close
                             gap_clamped_exits[sid] += 1
                             continue
                         else:
@@ -849,7 +892,7 @@ class PortfolioRunner:
                     yearly_liq_counts[yr] = yearly_liq_counts.get(yr, 0) + 1
                     for sid in strat_ids:
                         strategies[sid]._reset_position_state()
-                        contexts[sid].cancel_all(SYMBOL)
+                        contexts[sid].cancel_all(self.symbol)
 
                 # 6. Record portfolio equity & drawdown
                 eq = ledger.total_equity(mark_px)
@@ -894,7 +937,9 @@ class PortfolioRunner:
         )
 
         daily_eq_series = sorted(daily_eq_map.items(), key=lambda x: x[0])
-        sharpe = _compute_sharpe_from_daily(daily_eq_series)
+        sharpe = _compute_sharpe_from_daily(
+            daily_eq_series, trading_days_per_year=self.trading_days_per_year
+        )
 
         gross_profit = sum(rt.net_pnl for rt in ledger.round_trips if rt.net_pnl > 0.0)
         gross_loss = sum(-rt.net_pnl for rt in ledger.round_trips if rt.net_pnl < 0.0)

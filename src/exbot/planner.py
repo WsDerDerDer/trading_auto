@@ -39,15 +39,81 @@ ONE = Decimal("1")
 #: 默认 Stop-Limit 止损限价滑点保护（0.20%）。
 DEFAULT_STOP_LIMIT_SLIPPAGE_PCT = Decimal("0.002")
 
-#: 兜底精度配置表（供离线测试/无市场元数据时的回退查询）。
-_PRECISION_PROFILE_BY_PREFIX: Dict[str, MarketPrecision] = {
+from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY, StrategyRegistry
+from .asset_profile import parse_symbol_currencies
+
+#: 精确 base 币种兜底精度配置表（P1-4：杜绝 ETHFI->ETH、RESOLV->SOL 子串误判）。
+_PRECISION_PROFILE_BY_BASE: Dict[str, MarketPrecision] = {
     "SOXL": MarketPrecision(
         amount_step=Decimal("0.01"),
         price_tick=Decimal("0.01"),
         min_notional=Decimal("5"),
         min_amount=Decimal("0.01"),
     ),
+    "BTC": MarketPrecision(
+        amount_step=Decimal("0.001"),
+        price_tick=Decimal("0.1"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.001"),
+    ),
+    "ETH": MarketPrecision(
+        amount_step=Decimal("0.001"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.001"),
+    ),
+    "SOL": MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    ),
+    "BNB": MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.01"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    ),
+    "XRP": MarketPrecision(
+        amount_step=Decimal("0.1"),
+        price_tick=Decimal("0.0001"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.1"),
+    ),
+    "DOGE": MarketPrecision(
+        amount_step=Decimal("1"),
+        price_tick=Decimal("0.00001"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("1"),
+    ),
+    "ADA": MarketPrecision(
+        amount_step=Decimal("1"),
+        price_tick=Decimal("0.0001"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("1"),
+    ),
+    "AVAX": MarketPrecision(
+        amount_step=Decimal("0.1"),
+        price_tick=Decimal("0.001"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.1"),
+    ),
+    "LINK": MarketPrecision(
+        amount_step=Decimal("0.01"),
+        price_tick=Decimal("0.001"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.01"),
+    ),
+    "SUI": MarketPrecision(
+        amount_step=Decimal("0.1"),
+        price_tick=Decimal("0.0001"),
+        min_notional=Decimal("5"),
+        min_amount=Decimal("0.1"),
+    ),
 }
+
+# 向后兼容别名
+_PRECISION_PROFILE_BY_PREFIX: Dict[str, MarketPrecision] = _PRECISION_PROFILE_BY_BASE
 
 _FALLBACK_GENERIC_PRECISION = MarketPrecision(
     amount_step=Decimal("0.0001"),
@@ -126,18 +192,53 @@ class ExecutionPlan:
         }
 
 
+def infer_precision_from_price(reference_price: Optional[Decimal]) -> MarketPrecision:
+    """L4 价格量级动态推导兜底精度（防止低价币被 0.1 tick 量化归零）。"""
+    if reference_price is None or reference_price <= ZERO:
+        return _FALLBACK_GENERIC_PRECISION
+    px = Decimal(str(reference_price))
+    if px >= Decimal("1000"):
+        return MarketPrecision(Decimal("0.001"), Decimal("0.1"), Decimal("5"), Decimal("0.001"))
+    if px >= Decimal("10"):
+        return MarketPrecision(Decimal("0.01"), Decimal("0.01"), Decimal("5"), Decimal("0.01"))
+    if px >= Decimal("1"):
+        return MarketPrecision(Decimal("0.1"), Decimal("0.001"), Decimal("5"), Decimal("0.1"))
+    if px >= Decimal("0.05"):
+        return MarketPrecision(Decimal("1"), Decimal("0.0001"), Decimal("5"), Decimal("1"))
+    if px >= Decimal("0.001"):
+        return MarketPrecision(Decimal("10"), Decimal("0.00001"), Decimal("5"), Decimal("10"))
+    return MarketPrecision(Decimal("100"), Decimal("0.0000001"), Decimal("5"), Decimal("100"))
+
+
 def default_precision_for_symbol(
     symbol: str,
     *,
     overrides: Optional[Mapping[str, MarketPrecision]] = None,
+    asset_profile: Optional[Any] = None,
+    reference_price: Optional[Decimal] = None,
 ) -> MarketPrecision:
-    """按标的名称提供离线/启动对账兜底精度。"""
+    """按标的名称提供离线/启动对账兜底精度（四级查表，杜绝子串误判）。"""
     if overrides and symbol in overrides:
         return overrides[symbol]
-    sym_u = str(symbol or "").upper()
-    for prefix, prec in _PRECISION_PROFILE_BY_PREFIX.items():
-        if prefix in sym_u:
-            return prec
+    if asset_profile is not None:
+        pf = getattr(asset_profile, "precision_fallback", None)
+        if isinstance(pf, MarketPrecision):
+            return pf
+        if isinstance(pf, Mapping):
+            try:
+                return MarketPrecision(
+                    amount_step=Decimal(str(pf.get("amount_step", "0.01"))),
+                    price_tick=Decimal(str(pf.get("price_tick", "0.01"))),
+                    min_notional=Decimal(str(pf.get("min_notional", "5"))),
+                    min_amount=Decimal(str(pf.get("min_amount", pf.get("amount_step", "0.01")))),
+                )
+            except Exception:
+                pass
+    base, _, _ = parse_symbol_currencies(symbol)
+    if base and base in _PRECISION_PROFILE_BY_BASE:
+        return _PRECISION_PROFILE_BY_BASE[base]
+    if reference_price is not None and reference_price > ZERO:
+        return infer_precision_from_price(reference_price)
     return _FALLBACK_GENERIC_PRECISION
 
 
@@ -508,21 +609,19 @@ def make_strategy_client_id(
     role: str,
     intent_id: str,
     seq: int = 0,
+    *,
+    registry: Optional[StrategyRegistry] = None,
 ) -> str:
     """Build a deterministic strategy-scoped ASCII client_id (strictly <= 32 chars).
 
-    Format: ``<acc4>_<strat4>_<role2>_<hash8>_<seq>`` (max 25 chars <= 32).
+    Format: ``<acc4>_<strat<=8>_<role2>_<hash8>_<seq>`` (max 29 chars <= 32).
+    Resolves strategy tag via StrategyRegistry so custom strategies round-trip cleanly.
     """
+    reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
     acc = (_clean_ascii(account_prefix or "ex").lower() or "ex")[:4]
-    raw_sid = str(strategy_id or "def").strip().upper()
-    if "RBOT" in raw_sid or "REGIME_BREAKOUT" in raw_sid:
-        strat = "rbot"
-    elif "DMRR" in raw_sid or "DUAL_MODE" in raw_sid:
-        strat = "dmrr"
-    elif "BBSS" in raw_sid or "BEAR_BOUNCE" in raw_sid:
-        strat = "bbss"
-    else:
-        strat = (_clean_ascii(raw_sid).lower() or "def")[:4]
+    raw_sid = str(strategy_id or "def").strip()
+    strat = reg.client_tag_for(raw_sid) if raw_sid else "def"
+    strat = (_clean_ascii(strat).lower() or "def")[:8]
 
     rtag = _ROLE_TAG_MAP.get(str(role or "").strip().lower())
     if not rtag:
@@ -534,8 +633,12 @@ def make_strategy_client_id(
     return cid[:32]
 
 
-def parse_strategy_from_client_id(client_id: Optional[str]) -> Optional[str]:
-    """Extract canonical strategy ID (e.g. ``RBOT``/``DMRR``/``BBSS``) from a strategy client_id."""
+def parse_strategy_from_client_id(
+    client_id: Optional[str],
+    *,
+    registry: Optional[StrategyRegistry] = None,
+) -> Optional[str]:
+    """Extract canonical strategy ID via StrategyRegistry from a strategy client_id."""
     if not client_id:
         return None
     parts = str(client_id).strip().split("_")
@@ -544,4 +647,8 @@ def parse_strategy_from_client_id(client_id: Optional[str]) -> Optional[str]:
     strat_tag = parts[1].lower()
     if not strat_tag:
         return None
+    reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
+    resolved = reg.resolve_from_tag(strat_tag)
+    if resolved:
+        return resolved
     return _STRAT_TAG_TO_CANON.get(strat_tag, strat_tag.upper())

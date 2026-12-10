@@ -331,6 +331,8 @@ class MultiAccountSupervisor:
         override_name: str,
         *,
         reason: str = "manual",
+        account_id: Optional[str] = None,
+        symbol: Optional[str] = None,
     ) -> Dict[str, Any]:
         from .regime_bridge import ManualRoutingOverride
 
@@ -338,39 +340,96 @@ class MultiAccountSupervisor:
         lifecycles: Dict[str, Any] = {}
         seen_bridges: set[int] = set()
         bridges = []
-        if self.regime_bridge is not None:
-            bridges.append((self.regime_bridge, self.virtual_ledger))
-            seen_bridges.add(id(self.regime_bridge))
-        for ctx in self._contexts.values():
-            rb = getattr(ctx.runner, "regime_bridge", None)
+        target_acc = str(account_id).strip() if account_id else None
+        if target_acc and target_acc.lower() == "all":
+            target_acc = None
+        target_sym = str(symbol).strip() if symbol else None
+        if target_sym and target_sym.lower() == "all":
+            target_sym = None
+        if target_acc is None and self.regime_bridge is not None:
+            rb_sym = getattr(self.regime_bridge, "symbol", None)
+            if target_sym is None or rb_sym == target_sym:
+                bridges.append((self.regime_bridge, self.virtual_ledger))
+                seen_bridges.add(id(self.regime_bridge))
+        for acc_id, ctx in self._contexts.items():
+            if target_acc is not None and acc_id != target_acc:
+                continue
             vl = getattr(ctx.runner, "virtual_ledger", None) or self.virtual_ledger
+            rb_map = getattr(ctx.runner, "regime_bridges", None)
+            if isinstance(rb_map, dict) and rb_map:
+                for sym_k, rb_v in rb_map.items():
+                    if rb_v is None or id(rb_v) in seen_bridges:
+                        continue
+                    rb_sym = getattr(rb_v, "symbol", sym_k)
+                    if target_sym is not None and sym_k != target_sym and rb_sym != target_sym:
+                        continue
+                    bridges.append((rb_v, vl))
+                    seen_bridges.add(id(rb_v))
+            rb = getattr(ctx.runner, "regime_bridge", None)
             if rb is not None and id(rb) not in seen_bridges:
-                bridges.append((rb, vl))
-                seen_bridges.add(id(rb))
+                rb_sym = getattr(rb, "symbol", None)
+                if target_sym is None or rb_sym == target_sym:
+                    bridges.append((rb, vl))
+                    seen_bridges.add(id(rb))
         for rb, vl in bridges:
             rb.set_manual_override(ov, reason=reason)
             if vl is not None and hasattr(rb, "sync_lifecycles_to_ledger"):
-                lcs = rb.sync_lifecycles_to_ledger(vl)
+                lcs = rb.sync_lifecycles_to_ledger(vl, symbol=getattr(rb, "symbol", None))
                 lifecycles.update({k: v.value for k, v in lcs.items()})
         return {
             "action": override_name.lower(),
             "manual_override": ov.value,
             "reason": reason,
+            "account_id": target_acc,
+            "symbol": target_sym,
             "bridges_updated": len(bridges),
             "lifecycles": lifecycles,
         }
 
-    def force_draining_all(self, *, reason: str = "manual") -> Dict[str, Any]:
-        """平滑熔断：禁止全策略新开仓，已持仓策略进入 DRAINING（严守 Gate G5 不改写 TP/SL）。"""
-        return self._apply_routing_override_all("FORCE_DRAINING", reason=reason)
+    def force_draining_all(
+        self,
+        *,
+        reason: str = "manual",
+        account_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """平滑熔断：禁止新开仓，已持仓策略进入 DRAINING（支持可选 account_id / symbol 局部隔离，严守 Gate G5）。"""
+        return self._apply_routing_override_all(
+            "FORCE_DRAINING",
+            reason=reason,
+            account_id=account_id,
+            symbol=symbol,
+        )
 
-    def force_off_all(self, *, reason: str = "manual") -> Dict[str, Any]:
-        """强制关闭全策略路由（已持仓仍按 Gate G5 平滑退出，空仓策略置 OFF）。"""
-        return self._apply_routing_override_all("FORCE_OFF", reason=reason)
+    def force_off_all(
+        self,
+        *,
+        reason: str = "manual",
+        account_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """强制关闭策略路由（支持可选 account_id / symbol 局部隔离，已持仓仍按 Gate G5 平滑退出）。"""
+        return self._apply_routing_override_all(
+            "FORCE_OFF",
+            reason=reason,
+            account_id=account_id,
+            symbol=symbol,
+        )
 
-    def restore_auto_routing(self, *, reason: str = "manual") -> Dict[str, Any]:
-        """恢复 HMM 自动状态路由。"""
-        return self._apply_routing_override_all("AUTO", reason=reason)
+    def restore_auto_routing(
+        self,
+        *,
+        reason: str = "manual",
+        account_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """恢复 HMM 自动状态路由（支持可选 account_id / symbol 局部恢复）。"""
+        return self._apply_routing_override_all(
+            "AUTO",
+            reason=reason,
+            account_id=account_id,
+            symbol=symbol,
+        )
 
     # -- 按账号精准控制（pause / resume / panic）--------------------------- #
 
@@ -434,6 +493,7 @@ class MultiAccountSupervisor:
         account_id: str,
         *,
         operator_note: str = "manual_ack",
+        scope: Optional[str] = None,
         now_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Blocker-5: 在 ``ctx.op_lock`` 内原子双向清零 monitor 与 ctx 的 L2 保护状态。"""
@@ -460,14 +520,18 @@ class MultiAccountSupervisor:
                         "acknowledge_and_reset_protection",
                         ts_ms=ts,
                         operator_note=operator_note,
+                        scope=scope,
                     )
-                ctx.clear_audit_draining()
+                if not scope or (mon is not None and not getattr(mon, "draining_active", False)):
+                    ctx.clear_audit_draining()
                 self._sync_health_audit_state(ctx)
                 if ack_ev is not None:
                     await self._notify_audit_event(ctx, ack_ev)
                 results[acc_id] = {
                     "prev_reason": prev_reason,
-                    "draining_active": False,
+                    "draining_active": bool(ctx.audit_draining),
+                    "draining_scopes": list(getattr(mon, "draining_scopes", ())) if mon is not None else [],
+                    "scope": scope,
                     "paused": bool(ctx.paused or ctx.runner.paused),
                     "operator_note": operator_note,
                 }
@@ -651,8 +715,11 @@ class MultiAccountSupervisor:
         if self._last_audit_daily_date.get(ctx.account_id) == utc_date:
             return
 
-        rb = getattr(ctx.runner, "regime_bridge", None) or self.regime_bridge
-        lc = getattr(ctx.runner, "leverage_controller", None) or self.leverage_controller
+        # P0-1: Strictly read from current ctx.runner; NEVER fall back to self.regime_bridge/self.leverage_controller
+        rbs_map = dict(getattr(ctx.runner, "regime_bridges", None) or {})
+        lcs_map = dict(getattr(ctx.runner, "leverage_controllers", None) or {})
+        rb = getattr(ctx.runner, "regime_bridge", None)
+        lc = getattr(ctx.runner, "leverage_controller", None)
 
         if rb is not None:
             snap = getattr(rb, "snapshot", None)
@@ -717,15 +784,53 @@ class MultiAccountSupervisor:
             except Exception:  # noqa: BLE001
                 rv20_ann_pct = None
 
+        market_by_symbol: Optional[Dict[str, Any]] = None
+        if len(rbs_map) > 1 or len(lcs_map) > 1:
+            from .audit_monitor import SymbolDailyMarketSample
+
+            market_by_symbol = {}
+            all_syms = sorted(set(rbs_map.keys()) | set(lcs_map.keys()))
+            for sym_k in all_syms:
+                s_rb = rbs_map.get(sym_k)
+                s_lc = lcs_map.get(sym_k)
+                s_ret: Optional[float] = None
+                s_reg: Optional[str] = None
+                if s_rb is not None:
+                    s_snap = getattr(s_rb, "snapshot", None)
+                    if s_snap is not None and getattr(s_snap, "regime", None) is not None:
+                        s_reg = str(getattr(s_snap.regime, "value", s_snap.regime))
+                    s_hist = getattr(s_rb, "_history_bars", None) or ()
+                    if len(s_hist) >= 2:
+                        try:
+                            cp, cl = float(s_hist[-2].close), float(s_hist[-1].close)
+                            if cp > 0.0:
+                                s_ret = (cl / cp - 1.0) * 100.0
+                        except Exception:  # noqa: BLE001
+                            s_ret = None
+                s_rv20: Optional[float] = None
+                if s_lc is not None and callable(getattr(s_lc, "_causal_annualized_vol", None)):
+                    try:
+                        rv_s = s_lc._causal_annualized_vol(ts_ms)
+                        if rv_s is not None and float(rv_s) > 0.0:
+                            s_rv20 = float(rv_s) * 100.0
+                    except Exception:  # noqa: BLE001
+                        s_rv20 = None
+                market_by_symbol[sym_k] = SymbolDailyMarketSample(
+                    market_daily_ret_pct=s_ret,
+                    rv20_ann_pct=s_rv20,
+                    hmm_regime=s_reg,
+                )
+
         res = await safe_audit_invoke(
             mon,
             "record_daily_snapshot",
             ts_ms=ts_ms,
             equity=equity_val,
             has_active_exposure=has_active_exposure,
-            market_daily_ret_pct=market_daily_ret_pct,
-            rv20_ann_pct=rv20_ann_pct,
+            market_daily_ret_pct=None if market_by_symbol else market_daily_ret_pct,
+            rv20_ann_pct=None if market_by_symbol else rv20_ann_pct,
             hmm_regime=hmm_regime,
+            market_by_symbol=market_by_symbol,
         )
         self._last_audit_daily_date[ctx.account_id] = utc_date
         await self._apply_audit_result(ctx, res)
@@ -900,6 +1005,19 @@ class MultiAccountSupervisor:
                 except Exception:  # noqa: BLE001
                     pass
 
+            # P1-1: Synchronize shared account peak equity across all leverage controllers on this account
+            lcs_map_step = getattr(ctx.runner, "leverage_controllers", None) or {}
+            if len(lcs_map_step) > 1:
+                shared_peak = max(
+                    (float(getattr(c, "peak_equity", 0.0) or 0.0) for c in lcs_map_step.values()),
+                    default=0.0,
+                )
+                if shared_peak > 0.0:
+                    for c in lcs_map_step.values():
+                        sync_fn = getattr(c, "sync_peak_equity", None)
+                        if callable(sync_fn):
+                            sync_fn(shared_peak)
+
             for scanner in self._scanners_by_account.get(ctx.account_id, ()):
                 if mon is not None and getattr(mon, "draining_active", False) and not ctx.audit_draining:
                     ctx.enter_audit_draining(
@@ -908,6 +1026,21 @@ class MultiAccountSupervisor:
                     self._sync_health_audit_state(ctx)
                 if not scanner.enabled or ctx.paused or ctx.runner.paused or ctx.audit_draining:
                     continue
+                # P0-1: Scoped draining check per (symbol, strategy_id) — never block healthy sibling symbols
+                if mon is not None and callable(getattr(mon, "is_entry_blocked", None)):
+                    is_blk, blk_reason = mon.is_entry_blocked(
+                        symbol=scanner.config.symbol,
+                        strategy_id=scanner.config.strategy_id,
+                    )
+                    if is_blk:
+                        logger.info(
+                            "账号 %s 标的 %s 策略 %s 处于局部 DRAINING 隔离，跳过新开仓: %s",
+                            ctx.account_id,
+                            scanner.config.symbol,
+                            scanner.config.strategy_id,
+                            blk_reason,
+                        )
+                        continue
                 try:
                     await scanner.scan_and_submit(
                         ctx.runner,
@@ -922,6 +1055,17 @@ class MultiAccountSupervisor:
                         scanner.config.strategy_id,
                         exc,
                     )
+                # Re-sync shared peak equity after scan
+                if len(lcs_map_step) > 1:
+                    shared_peak = max(
+                        (float(getattr(c, "peak_equity", 0.0) or 0.0) for c in lcs_map_step.values()),
+                        default=0.0,
+                    )
+                    if shared_peak > 0.0:
+                        for c in lcs_map_step.values():
+                            sync_fn = getattr(c, "sync_peak_equity", None)
+                            if callable(sync_fn):
+                                sync_fn(shared_peak)
                 if mon is not None and getattr(mon, "draining_active", False):
                     if not ctx.audit_draining:
                         ctx.enter_audit_draining(

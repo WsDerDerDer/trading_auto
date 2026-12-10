@@ -35,11 +35,17 @@ class WeightAllocator:
         lookback_days: int = 60,
         vol_floor: float = 1e-4,
         max_single_strategy_weight: float = 0.50,
+        strategy_ids: Optional[Sequence[str]] = None,
     ) -> None:
         self.mode = mode
         self.lookback_days = int(lookback_days)
         self.vol_floor = float(vol_floor)
         self.max_single_strategy_weight = float(max_single_strategy_weight)
+        self.strategy_ids: Tuple[str, ...] = (
+            tuple(dict.fromkeys(str(s).strip().upper() for s in strategy_ids if str(s).strip()))
+            if strategy_ids
+            else ALL_STRATEGY_IDS
+        )
 
         self._shadow_dates: Dict[str, List[date]] = {}
         self._shadow_rets: Dict[str, List[float]] = {}
@@ -79,15 +85,23 @@ class WeightAllocator:
         self,
         active_strategies: Sequence[str],
         decision_ts: int,
+        *,
+        universe_strategy_ids: Optional[Sequence[str]] = None,
     ) -> Dict[str, float]:
-        """Return target weights across ALL_STRATEGY_IDS summing to 1.0 over active_strategies."""
+        """Return target weights across universe strategy IDs summing to 1.0 over active_strategies."""
         active = list(dict.fromkeys(active_strategies))
+        universe: List[str] = list(
+            dict.fromkeys(
+                list(universe_strategy_ids if universe_strategy_ids is not None else self.strategy_ids)
+                + active
+            )
+        )
         if not active:
-            return {sid: 0.0 for sid in ALL_STRATEGY_IDS}
+            return {sid: 0.0 for sid in universe}
 
         if self.mode == WeightMode.ACTIVE_EQUAL or len(active) == 1:
             eq = min(self.max_single_strategy_weight, 1.0 / len(active))
-            return {sid: (eq if sid in active else 0.0) for sid in ALL_STRATEGY_IDS}
+            return {sid: (eq if sid in active else 0.0) for sid in universe}
 
         # CAUSAL_INV_VOL
         as_of_date = _ts_to_utc_date(decision_ts)
@@ -97,18 +111,18 @@ class WeightAllocator:
             if v is None:
                 # Insufficient 60-day history -> fall back to equal weight
                 eq = 1.0 / len(active)
-                return {s: (eq if s in active else 0.0) for s in ALL_STRATEGY_IDS}
+                return {s: (eq if s in active else 0.0) for s in universe}
             vols[sid] = v
 
         inv_vols = {sid: 1.0 / vols[sid] for sid in active}
         total_inv = sum(inv_vols.values())
         if total_inv <= 0.0:
             eq = 1.0 / len(active)
-            return {s: (eq if s in active else 0.0) for s in ALL_STRATEGY_IDS}
+            return {s: (eq if s in active else 0.0) for s in universe}
 
         return {
             sid: (inv_vols[sid] / total_inv if sid in inv_vols else 0.0)
-            for sid in ALL_STRATEGY_IDS
+            for sid in universe
         }
 
 

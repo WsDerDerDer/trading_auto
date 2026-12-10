@@ -101,6 +101,8 @@ class MacroEvent:
 
     name: str
     ts_ms: int
+    scope: str = "us_macro"  # "us_macro" | "symbol"
+    symbols: Tuple[str, ...] = ()
 
 
 # 2026 年已排期高影响美国宏观事件与 NVDA 财报（UTC 毫秒时间戳）
@@ -147,8 +149,8 @@ DEFAULT_MACRO_EVENTS_2026: Tuple[MacroEvent, ...] = (
     MacroEvent("ISM", et_to_utc_ms(2026, 11, 2, 10, 0)),
     MacroEvent("ISM", et_to_utc_ms(2026, 12, 1, 10, 0)),
     # NVDA Earnings (16:20 ET after-close)
-    MacroEvent("NVDA", et_to_utc_ms(2026, 8, 26, 16, 20)),
-    MacroEvent("NVDA", et_to_utc_ms(2026, 11, 17, 16, 20)),
+    MacroEvent("NVDA", et_to_utc_ms(2026, 8, 26, 16, 20), scope="symbol", symbols=("SOXL/USDT:USDT", "NVDA/USDT:USDT")),
+    MacroEvent("NVDA", et_to_utc_ms(2026, 11, 17, 16, 20), scope="symbol", symbols=("SOXL/USDT:USDT", "NVDA/USDT:USDT")),
 )
 
 
@@ -329,10 +331,21 @@ def fetch_macro_events_from_calendar(
         if ts_ms is None:
             continue
         lowered = title.lower()
+        matched = False
         for name, patterns in _CALENDAR_TITLE_PATTERNS:
             if any(p in lowered for p in patterns):
-                out.append(MacroEvent(name=name, ts_ms=ts_ms))
+                out.append(MacroEvent(name=name, ts_ms=ts_ms, scope="us_macro"))
+                matched = True
                 break
+        if not matched and ("nvda" in lowered or "nvidia" in lowered):
+            out.append(
+                MacroEvent(
+                    name="NVDA",
+                    ts_ms=ts_ms,
+                    scope="symbol",
+                    symbols=("SOXL/USDT:USDT", "NVDA/USDT:USDT"),
+                )
+            )
     return out
 
 
@@ -484,13 +497,53 @@ class ExecutionGuard:
         self.set_dynamic_events(fetched, fetched_ts_ms=now_ms)
         return True, None
 
-    def find_active_macro_event(self, ts_ms: int) -> Optional[MacroEvent]:
-        """若 ``ts_ms`` 落在任一宏观事件 ``[-before, +after]`` 窗口内，返回该事件。"""
+    @staticmethod
+    def _event_applies_to_symbol(
+        ev: MacroEvent,
+        *,
+        symbol: Optional[str] = None,
+        asset_profile: Optional[Any] = None,
+    ) -> bool:
+        scope = str(getattr(ev, "scope", "us_macro") or "us_macro").strip().lower()
+        if asset_profile is not None:
+            if scope == "us_macro":
+                return bool(getattr(asset_profile, "macro_blackout_enabled", True))
+            if scope == "symbol":
+                sym = symbol or getattr(asset_profile, "symbol", None)
+                ev_syms = tuple(getattr(ev, "symbols", ()) or ())
+                blackouts = {
+                    str(x).strip().upper()
+                    for x in (getattr(asset_profile, "event_blackouts", ()) or ())
+                }
+                ev_name_u = str(ev.name or "").strip().upper()
+                if ev_name_u in blackouts or f"{ev_name_u}_EARNINGS" in blackouts:
+                    return True
+                if sym and ev_syms and sym in ev_syms:
+                    return True
+                return False
+            return True
+
+        if scope == "symbol" and symbol is not None:
+            ev_syms = tuple(getattr(ev, "symbols", ()) or ())
+            if ev_syms:
+                return symbol in ev_syms
+        return True
+
+    def find_active_macro_event(
+        self,
+        ts_ms: int,
+        *,
+        symbol: Optional[str] = None,
+        asset_profile: Optional[Any] = None,
+    ) -> Optional[MacroEvent]:
+        """若 ``ts_ms`` 落在任一适用宏观/标的事件 ``[-before, +after]`` 窗口内，返回该事件。"""
         if not self.config.macro_blackout_enabled:
             return None
         b_ms = int(self.config.macro_before_hours * 3_600_000)
         a_ms = int(self.config.macro_after_hours * 3_600_000)
         for ev in self.events:
+            if not self._event_applies_to_symbol(ev, symbol=symbol, asset_profile=asset_profile):
+                continue
             if (ev.ts_ms - b_ms) <= ts_ms <= (ev.ts_ms + a_ms):
                 return ev
         return None
@@ -508,9 +561,12 @@ class ExecutionGuard:
         self,
         ts_ms: int,
         requested_leverage: Optional[Decimal] = None,
+        *,
+        symbol: Optional[str] = None,
+        asset_profile: Optional[Any] = None,
     ) -> GuardEvaluation:
-        """评估当前时间点是否允许新开仓，以及是否需要美股开盘降杠杆。"""
-        ev = self.find_active_macro_event(ts_ms)
+        """评估当前时间点是否允许新开仓，以及是否需要美股开盘降杠杆（标的感知）。"""
+        ev = self.find_active_macro_event(ts_ms, symbol=symbol, asset_profile=asset_profile)
         if ev is not None:
             return GuardEvaluation(
                 allow_entry=False,
@@ -523,13 +579,23 @@ class ExecutionGuard:
 
         us_open = False
         lev_cap: Optional[Decimal] = None
-        if self.config.us_open_cap_enabled and is_us_open_window(
+        us_open_enabled = (
+            bool(getattr(asset_profile, "us_open_cap_enabled", self.config.us_open_cap_enabled))
+            if asset_profile is not None
+            else bool(self.config.us_open_cap_enabled)
+        )
+        us_open_max_lev = (
+            getattr(asset_profile, "us_open_max_leverage", self.config.us_open_max_leverage)
+            if asset_profile is not None
+            else self.config.us_open_max_leverage
+        )
+        if us_open_enabled and is_us_open_window(
             ts_ms,
             self.config.us_open_start_hhmm,
             self.config.us_open_end_hhmm,
         ):
             us_open = True
-            lev_cap = self.config.us_open_max_leverage
+            lev_cap = us_open_max_lev
             if requested_leverage is not None and requested_leverage < lev_cap:
                 lev_cap = requested_leverage
 
@@ -542,9 +608,21 @@ class ExecutionGuard:
             require_exchange_stop_loss=self.config.require_exchange_stop_loss,
         )
 
-    def effective_leverage(self, ts_ms: int, requested_leverage: Decimal) -> Decimal:
+    def effective_leverage(
+        self,
+        ts_ms: int,
+        requested_leverage: Decimal,
+        *,
+        symbol: Optional[str] = None,
+        asset_profile: Optional[Any] = None,
+    ) -> Decimal:
         """返回经美股开盘护栏封顶后的有效杠杆。"""
-        res = self.evaluate(ts_ms, requested_leverage=requested_leverage)
+        res = self.evaluate(
+            ts_ms,
+            requested_leverage=requested_leverage,
+            symbol=symbol,
+            asset_profile=asset_profile,
+        )
         if res.leverage_cap is not None:
             return min(requested_leverage, res.leverage_cap)
         return requested_leverage

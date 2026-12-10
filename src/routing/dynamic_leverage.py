@@ -53,6 +53,7 @@ class DynamicLeverageConfig:
 
     enable_vol_targeting: bool = False
     vol_lookback_days: int = 20
+    trading_days_per_year: int = 252
     target_annual_vol: float = 0.90
     vol_mult_min: float = 0.50
     vol_mult_max: float = 1.00
@@ -85,6 +86,8 @@ class DynamicLeverageConfig:
     def __post_init__(self) -> None:
         if self.vol_lookback_days < 2:
             raise ValueError("vol_lookback_days must be >= 2")
+        if int(self.trading_days_per_year) <= 0:
+            raise ValueError("trading_days_per_year must be > 0")
         if self.target_annual_vol <= 0.0:
             raise ValueError("target_annual_vol must be > 0")
         if not (0.0 < self.vol_mult_min <= self.vol_mult_max):
@@ -295,6 +298,13 @@ class DynamicLeverageController:
     def peak_equity(self) -> float:
         return self._peak_equity
 
+    def sync_peak_equity(self, peak_equity: float) -> float:
+        """Synchronize peak equity with an account-wide shared peak equity (P1-1)."""
+        val = float(peak_equity)
+        if val > self._peak_equity:
+            self._peak_equity = val
+        return self._peak_equity
+
     def _causal_annualized_vol(self, as_of_ts: int) -> Optional[float]:
         """Compute strictly causal 20-day annualized realized volatility using observable_ts <= as_of_ts."""
         end_idx = bisect_right(self._obs_ts, int(as_of_ts))
@@ -311,7 +321,7 @@ class DynamicLeverageController:
             return None
         mean_r = sum(rets) / len(rets)
         var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
-        return math.sqrt(max(var_r, 0.0)) * math.sqrt(252.0)
+        return math.sqrt(max(var_r, 0.0)) * math.sqrt(float(self.config.trading_days_per_year))
 
     def _update_dd_tier(self, dd_pct: float) -> DrawdownBrakeTier:
         cfg = self.config
