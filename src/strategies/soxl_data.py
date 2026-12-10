@@ -32,6 +32,9 @@ MARKET_TYPE = "futures"
 
 TIMEFRAMES: Tuple[str, ...] = ("30m", "1h", "4h")
 TF_MS: Dict[str, int] = {
+    # 15m 只在 TwelveData 多年 bundle 里存在（2020-02-10 起），不进入默认 TIMEFRAMES，
+    # 需要时显式按 "15m" 取用；加入映射仅为让 CausalMarketFeed / EvalWindow 能索引它。
+    "15m": 900_000,
     "30m": 1_800_000,
     "1h": 3_600_000,
     "4h": 14_400_000,

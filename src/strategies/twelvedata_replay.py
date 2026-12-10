@@ -135,6 +135,16 @@ def load_twelvedata_multiyear(
         "1h": _to_bars(klines["1h"], "1h"),
         "30m": _to_bars(klines["30m"], "30m"),
     }
+    # 15m 为可选序列（2020-02-10 起，44457 根）；旧 bundle 不含时自动跳过，
+    # 因此本函数对历史数据包保持向后兼容。
+    klines_raw: Dict[str, Any] = {
+        "4h": klines["4h"],
+        "1h": klines["1h"],
+        "30m": klines["30m"],
+    }
+    if klines.get("15m"):
+        bars_by_tf["15m"] = _to_bars(klines["15m"], "15m")
+        klines_raw["15m"] = klines["15m"]
 
     inst_spec = {
         "exchange": "binance",
@@ -156,7 +166,7 @@ def load_twelvedata_multiyear(
         instrument_spec=inst_spec,
         leverage_tiers={"tiers": [{"max_leverage": 5, "mmr": 0.01}]},
         funding_info={"funding_interval_hours": 8},
-        klines_raw={"4h": klines["4h"], "1h": klines["1h"], "30m": klines["30m"]},
+        klines_raw=klines_raw,
         bars_by_tf=bars_by_tf,
         funding_raw=[],
         funding_events=[],
