@@ -200,7 +200,52 @@ class StrategyRegistry:
         return self.resolve_canonical_id(raw_id) in self._by_id
 
 
+BTC_BUILTIN_STRATEGY_SPECS: Tuple[StrategySpec, ...] = (
+    StrategySpec(
+        canonical_id="BTC_TREND_A",
+        strategy_name="BTC_Asym_Macro_Breakout",
+        timeframe="1d",
+        client_id_tag="btctrend",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=2.6,
+        aliases=("TREND_A_ASYM_BREAKOUT", "BTC_ASYM_MACRO_BREAKOUT"),
+    ),
+    StrategySpec(
+        canonical_id="BTC_CRISIS_C",
+        strategy_name="BTC_Crisis_VolExpansion_Short",
+        timeframe="4h",
+        client_id_tag="btccris",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=2.6,
+        aliases=("C_CRISIS_VOL_SHORT", "BTC_CRISIS_VOLEXPANSION_SHORT"),
+    ),
+    StrategySpec(
+        canonical_id="BTC_FLOW_D",
+        strategy_name="Perp_Flow_Carry_Adaptive",
+        timeframe="4h",
+        client_id_tag="btcflow",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=3.5,
+        aliases=("D_PERP_FLOW_CARRY", "PERP_FLOW_CARRY_ADAPTIVE"),
+    ),
+)
+
+
+def register_btc_builtin_specs(
+    registry: Optional[StrategyRegistry] = None,
+) -> StrategyRegistry:
+    """Register the 3 orthogonal BTC perpetual champion strategies into ``registry``."""
+    reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
+    for spec in BTC_BUILTIN_STRATEGY_SPECS:
+        reg.register(spec, overwrite=True)
+    return reg
+
+
 DEFAULT_STRATEGY_REGISTRY: StrategyRegistry = StrategyRegistry.default()
+register_btc_builtin_specs(DEFAULT_STRATEGY_REGISTRY)
 
 
 def resolve_canonical_strategy_id(
@@ -215,6 +260,8 @@ __all__ = [
     "StrategySpec",
     "StrategyRegistry",
     "BUILTIN_STRATEGY_SPECS",
+    "BTC_BUILTIN_STRATEGY_SPECS",
     "DEFAULT_STRATEGY_REGISTRY",
+    "register_btc_builtin_specs",
     "resolve_canonical_strategy_id",
 ]

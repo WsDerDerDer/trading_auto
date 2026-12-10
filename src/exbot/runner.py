@@ -586,6 +586,23 @@ class AdapterBackend:
             return list(await ex_fetch(symbol, timeframe=timeframe, limit=limit))
         raise GridNotSupported(getattr(self._adapter, "id", "adapter"), "fetch_ohlcv")
 
+    async def fetch_ohlcv_extended(
+        self,
+        symbol: str,
+        *,
+        timeframe: str = "4h",
+        limit: int = 200,
+    ) -> List[List[Any]]:
+        ext_fn = getattr(self._adapter, "fetch_ohlcv_extended", None)
+        if callable(ext_fn):
+            try:
+                return list(await ext_fn(symbol, timeframe=timeframe, limit=limit))
+            except TypeError:
+                return list(await ext_fn(symbol, timeframe, limit))
+            except Exception:  # noqa: BLE001 - 非合约/不支持时优雅回退
+                pass
+        return await self.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+
     # -- WebSocket 增量状态 ------------------------------------------------ #
 
     def supports_ws(self) -> bool:
@@ -3703,6 +3720,149 @@ class ExecutionRunner:
                 "new_stop_loss": str(q_trail),
                 "stop_order_id": new_sl.id,
                 "filled_qty": str(rem_qty),
+            },
+        )
+        return rec
+
+    async def update_stop_loss_price(
+        self,
+        intent_id: str,
+        *,
+        new_stop_price: Decimal,
+        reason: str = "strategy_update_sl",
+        precision: Optional[MarketPrecision] = None,
+        ts_ms: Optional[int] = None,
+    ) -> IntentRecord:
+        """由策略显式指定的目标止损价零空窗替换交易所原生止损单（仅允许向有利方向收紧）。"""
+        async with self._exclusive():
+            return await self._update_stop_loss_price_impl(
+                intent_id,
+                new_stop_price=new_stop_price,
+                reason=reason,
+                precision=precision,
+                ts_ms=ts_ms,
+            )
+
+    async def _update_stop_loss_price_impl(
+        self,
+        intent_id: str,
+        *,
+        new_stop_price: Decimal,
+        reason: str = "strategy_update_sl",
+        precision: Optional[MarketPrecision] = None,
+        ts_ms: Optional[int] = None,
+    ) -> IntentRecord:
+        rec = self.store.get_intent(intent_id)
+        if rec is None:
+            raise KeyError(f"未找到意图: {intent_id}")
+        if rec.status != IntentStatus.ACTIVE or not rec.stop_order_id:
+            return rec
+        if new_stop_price <= ZERO:
+            return rec
+
+        prec = precision or default_precision_for_symbol(rec.intent.symbol)
+        now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
+
+        sl_ord = await self.backend.fetch_order(rec.stop_order_id, rec.intent.symbol)
+        if sl_ord.status != OrderStatus.OPEN:
+            return rec
+
+        cur_sl = sl_ord.stop_price if sl_ord.stop_price is not None else sl_ord.price
+        if cur_sl is None or cur_sl <= ZERO:
+            return rec
+
+        q_new = quantize_to_step(new_stop_price, prec.price_tick)
+        if rec.intent.direction == TradeDirection.LONG and q_new <= cur_sl:
+            return rec
+        if rec.intent.direction == TradeDirection.SHORT and q_new >= cur_sl:
+            return rec
+
+        rem_qty = floor_to_step(sl_ord.amount, prec.amount_step)
+        if rem_qty <= ZERO:
+            return rec
+
+        old_sl_id = rec.stop_order_id
+        exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
+        trail_seq = (
+            sum(
+                1
+                for ev in self.store.list_events(intent_id)
+                if ev.get("event_type") in ("stop_trailed", "stop_loss_updated")
+            )
+            + 1
+        )
+        trail_client_id = make_client_id(
+            _scoped_prefix("extr", self.client_id_prefix),
+            rec.intent.symbol,
+            trail_seq,
+            extra=intent_id[:6],
+        )
+        q_new_lim = _stop_limit_price(
+            rec.intent.direction,
+            q_new,
+            prec.price_tick,
+            self.config.stop_limit_slippage_pct,
+        )
+        new_sl = await self.backend.place_order(
+            PlannedOrder(
+                role="stop_loss",
+                symbol=rec.intent.symbol,
+                side=exit_side,
+                order_type="stop_limit",
+                qty=rem_qty,
+                price=q_new_lim,
+                stop_price=q_new,
+                reduce_only=True,
+                margin=rec.intent.market_type.is_margin,
+                client_id=trail_client_id,
+            )
+        )
+        rec.stop_order_id = new_sl.id
+        rec.updated_ts_ms = now_ms
+        self.store.upsert_intent(rec)
+
+        cancel_error: Optional[str] = None
+        try:
+            await self.backend.cancel_order(old_sl_id, rec.intent.symbol)
+        except Exception as exc:  # noqa: BLE001
+            cancel_error = str(exc)
+            self.store.record_event(
+                intent_id,
+                "old_stop_cancel_failed",
+                {
+                    "old_stop_order_id": old_sl_id,
+                    "new_stop_order_id": new_sl.id,
+                    "error": cancel_error,
+                },
+                ts_ms=now_ms,
+            )
+
+        self.store.record_event(
+            intent_id,
+            "stop_loss_updated",
+            {
+                "old_stop_order_id": old_sl_id,
+                "new_stop_order_id": new_sl.id,
+                "old_stop_price": str(cur_sl),
+                "new_stop_price": str(q_new),
+                "remaining_qty": str(rem_qty),
+                "reason": reason,
+                "old_stop_canceled": cancel_error is None,
+            },
+            ts_ms=now_ms,
+        )
+        await self._notify(
+            "stop_loss_updated",
+            f"策略主动收紧止损 ({reason})",
+            {
+                "intent_id": intent_id,
+                "symbol": rec.intent.symbol,
+                "direction": str(rec.intent.direction),
+                "stop_loss": str(cur_sl),
+                "new_stop_loss": str(q_new),
+                "stop_order_id": new_sl.id,
+                "filled_qty": str(rem_qty),
+                "reason": reason,
             },
         )
         return rec

@@ -35,6 +35,7 @@ TF_MS: Dict[str, int] = {
     "30m": 1_800_000,
     "1h": 3_600_000,
     "4h": 14_400_000,
+    "1d": 86_400_000,
 }
 DAY_MS = 86_400_000
 
@@ -117,7 +118,7 @@ class InstrumentSpec:
             min_notional=Decimal(str(pf.get("min_notional", "5"))),
             min_amount=Decimal(str(pf.get("min_amount", pf.get("amount_step", "0.01")))),
             contract_size=Decimal(str(pf.get("contract_size", "1"))),
-            maintenance_margin_rate=Decimal("0.025"),
+            maintenance_margin_rate=Decimal(str(getattr(profile, "mmr", None) or "0.025")),
             funding_interval_hours=Decimal("8"),
             trading_days_per_year=int(getattr(profile, "trading_days_per_year", 252) or 252),
             is_24x7=bool(getattr(profile, "is_24x7", False)),

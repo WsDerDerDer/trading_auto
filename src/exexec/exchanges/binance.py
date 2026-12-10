@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..models import (
     ZERO,
@@ -1739,6 +1739,68 @@ class BinanceAdapter(ExchangeAdapter):
                 )
             )
         return out or [await self.fetch_funding_rate(symbol)]
+
+    async def fetch_ohlcv_extended(
+        self,
+        symbol: str,
+        timeframe: str = "4h",
+        limit: int = 200,
+    ) -> List[List[Any]]:
+        """拉取含第 7 列 taker_buy_base_asset_volume 的扩展 K 线（USDT-M 合约原生 1 weight）。
+
+        若底层不支持 ``fapiPublicGetKlines`` 或处于非合约市场，安全回退至标准 ``fetch_ohlcv``。
+        """
+        self._require_markets("fetch_ohlcv_extended")
+        lim = max(1, int(limit))
+        fapi_fn = getattr(self._ex, "fapiPublicGetKlines", None)
+        if callable(fapi_fn):
+            try:
+                market_id = (
+                    self._ex.market_id(symbol)
+                    if callable(getattr(self._ex, "market_id", None))
+                    else symbol.replace("/", "").split(":")[0]
+                )
+                tf_map = getattr(self._ex, "timeframes", None) or {}
+                interval = tf_map.get(timeframe, timeframe)
+                await self._acquire_limit()
+                try:
+                    raw_rows = await fapi_fn(
+                        {"symbol": market_id, "interval": interval, "limit": lim}
+                    )
+                finally:
+                    self._report_rate_headers()
+                if isinstance(raw_rows, Sequence) and raw_rows:
+                    out: List[List[Any]] = []
+                    for r in raw_rows:
+                        if not isinstance(r, Sequence) or len(r) < 10:
+                            continue
+                        out.append(
+                            [
+                                int(r[0]),
+                                float(r[1]),
+                                float(r[2]),
+                                float(r[3]),
+                                float(r[4]),
+                                float(r[5]),
+                                float(r[9]),
+                            ]
+                        )
+                    if out:
+                        return out
+            except Exception:  # noqa: BLE001 - 优雅回退标准 fetch_ohlcv
+                pass
+
+        ex_fetch = getattr(self._ex, "fetch_ohlcv", None)
+        if not callable(ex_fetch):
+            raise GridNotSupported(self.id, "fetch_ohlcv_extended", "底层 ccxt 实例不支持 fetch_ohlcv")
+        await self._acquire_limit()
+        try:
+            rows = await ex_fetch(symbol, timeframe=timeframe, limit=lim)
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail("fetch_ohlcv_extended", exc) from exc
+        finally:
+            self._report_rate_headers()
+        return [list(r) for r in (rows or ())]
 
     # -- WebSocket --------------------------------------------------------- #
 

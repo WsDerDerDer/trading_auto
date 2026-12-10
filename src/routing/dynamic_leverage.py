@@ -29,6 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 import math
+from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from exexec.exchanges.common import floor_to_step, quantize_to_step
@@ -53,10 +54,12 @@ class DynamicLeverageConfig:
 
     enable_vol_targeting: bool = False
     vol_lookback_days: int = 20
+    vol_slow_lookback_days: Optional[int] = None
     trading_days_per_year: int = 252
     target_annual_vol: float = 0.90
     vol_mult_min: float = 0.50
     vol_mult_max: float = 1.00
+    regime_vol_mult_max: Optional[Mapping[str, float]] = None
 
     dd_caution_enter_pct: float = 28.0
     dd_caution_exit_pct: float = 22.0
@@ -86,12 +89,33 @@ class DynamicLeverageConfig:
     def __post_init__(self) -> None:
         if self.vol_lookback_days < 2:
             raise ValueError("vol_lookback_days must be >= 2")
+        if self.vol_slow_lookback_days is not None:
+            slow_lb = int(self.vol_slow_lookback_days)
+            if slow_lb < self.vol_lookback_days:
+                raise ValueError("vol_slow_lookback_days must be >= vol_lookback_days")
+            object.__setattr__(self, "vol_slow_lookback_days", slow_lb)
         if int(self.trading_days_per_year) <= 0:
             raise ValueError("trading_days_per_year must be > 0")
         if self.target_annual_vol <= 0.0:
             raise ValueError("target_annual_vol must be > 0")
         if not (0.0 < self.vol_mult_min <= self.vol_mult_max):
             raise ValueError("vol_mult_min/max invalid")
+        if self.regime_vol_mult_max is not None:
+            if not isinstance(self.regime_vol_mult_max, Mapping):
+                raise ValueError("regime_vol_mult_max must be a mapping")
+            norm_caps: Dict[str, float] = {}
+            for rk, rv in self.regime_vol_mult_max.items():
+                key = str(rk).strip().upper()
+                if not key:
+                    raise ValueError("regime_vol_mult_max keys must be non-empty")
+                val = float(rv)
+                if not (self.vol_mult_min <= val <= self.vol_mult_max):
+                    raise ValueError(
+                        f"regime_vol_mult_max[{key!r}]={val} must be in "
+                        f"[{self.vol_mult_min}, {self.vol_mult_max}]"
+                    )
+                norm_caps[key] = val
+            object.__setattr__(self, "regime_vol_mult_max", MappingProxyType(norm_caps))
         if not (self.dd_caution_exit_pct < self.dd_caution_enter_pct):
             raise ValueError("dd_caution_exit_pct must be < dd_caution_enter_pct")
         if not (self.dd_defensive_exit_pct < self.dd_defensive_enter_pct):
@@ -305,10 +329,9 @@ class DynamicLeverageController:
             self._peak_equity = val
         return self._peak_equity
 
-    def _causal_annualized_vol(self, as_of_ts: int) -> Optional[float]:
-        """Compute strictly causal 20-day annualized realized volatility using observable_ts <= as_of_ts."""
+    def _causal_annualized_vol_window(self, as_of_ts: int, lookback: int) -> Optional[float]:
+        """Compute strictly causal realized annualized volatility over ``lookback`` closed daily bars."""
         end_idx = bisect_right(self._obs_ts, int(as_of_ts))
-        lookback = self.config.vol_lookback_days
         if end_idx < lookback + 1:
             return None
 
@@ -322,6 +345,19 @@ class DynamicLeverageController:
         mean_r = sum(rets) / len(rets)
         var_r = sum((r - mean_r) ** 2 for r in rets) / max(1, len(rets) - 1)
         return math.sqrt(max(var_r, 0.0)) * math.sqrt(float(self.config.trading_days_per_year))
+
+    def _causal_annualized_vol(self, as_of_ts: int) -> Optional[float]:
+        """Compute strictly causal annualized volatility (conservative dual-window max when slow window configured)."""
+        rv_fast = self._causal_annualized_vol_window(as_of_ts, self.config.vol_lookback_days)
+        if rv_fast is None:
+            return None
+        if self.config.vol_slow_lookback_days is not None:
+            rv_slow = self._causal_annualized_vol_window(
+                as_of_ts, int(self.config.vol_slow_lookback_days)
+            )
+            if rv_slow is not None:
+                return max(rv_fast, rv_slow)
+        return rv_fast
 
     def _update_dd_tier(self, dd_pct: float) -> DrawdownBrakeTier:
         cfg = self.config
@@ -364,6 +400,7 @@ class DynamicLeverageController:
         *,
         total_equity: float,
         gross_notional_open: float = 0.0,
+        regime: Optional[str] = None,
     ) -> DynamicLeverageDecision:
         """Evaluate causal volatility target, drawdown hysteresis brake, and gross headroom."""
         cfg = self.config
@@ -382,9 +419,16 @@ class DynamicLeverageController:
         dd_mult = self._dd_mult_for_tier(tier)
 
         realized_vol = self._causal_annualized_vol(int(as_of_ts))
+        reg_cap_tag: Optional[str] = None
         if cfg.enable_vol_targeting and realized_vol is not None and realized_vol > 1e-9:
             raw_vol_mult = cfg.target_annual_vol / realized_vol
             vol_mult = max(cfg.vol_mult_min, min(cfg.vol_mult_max, raw_vol_mult))
+            if regime is not None and cfg.regime_vol_mult_max:
+                reg_key = str(regime).strip().upper()
+                reg_cap = cfg.regime_vol_mult_max.get(reg_key)
+                if reg_cap is not None and float(reg_cap) < vol_mult:
+                    vol_mult = float(reg_cap)
+                    reg_cap_tag = f"reg_cap={reg_key}:{vol_mult:.2f}"
         else:
             vol_mult = 1.0
 
@@ -401,6 +445,8 @@ class DynamicLeverageController:
             reason_parts.append(f"rv20={realized_vol:.2f}")
         else:
             reason_parts.append("rv20=warmup")
+        if reg_cap_tag is not None:
+            reason_parts.append(reg_cap_tag)
         reason_parts.append(f"mult={lev_mult:.3f}")
 
         dec = DynamicLeverageDecision(
@@ -507,6 +553,8 @@ class DynamicLeverageController:
         eff_lev = req_lev * decision.leverage_multiplier
         if decision.leverage_multiplier < 0.999999:
             cap_reasons.append(f"dyn_mult:{decision.leverage_multiplier:.3f}")
+        elif decision.leverage_multiplier > 1.000001:
+            cap_reasons.append(f"dyn_boost:{decision.leverage_multiplier:.3f}")
 
         if eff_lev > decision.max_strategy_leverage:
             eff_lev = decision.max_strategy_leverage

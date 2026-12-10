@@ -426,9 +426,16 @@ def _resolve_atr_params(
         if strategy_name:
             try:
                 from strategies.soxl_paradigms import STRATEGY_REGISTRY
+                from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
 
-                entry = STRATEGY_REGISTRY.get(strategy_name)
-                eff_tf = str(entry["exec_timeframe"]) if entry else "4h"
+                entry = STRATEGY_REGISTRY.get(strategy_name) or BTC_STRATEGY_REGISTRY.get(strategy_name)
+                if entry is not None:
+                    eff_tf = str(entry["exec_timeframe"])
+                else:
+                    from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY
+
+                    spec = DEFAULT_STRATEGY_REGISTRY.get(strategy_name)
+                    eff_tf = str(spec.timeframe) if spec is not None else "4h"
             except Exception:  # noqa: BLE001
                 eff_tf = "4h"
         else:
@@ -468,11 +475,15 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
     extra = merged
     out: Dict[str, Any] = {}
     decimal_fields = ("trailing_atr_mult", "trailing_activation_atr_mult", "atr_sl_mult", "equity_fallback")
+    float_fields = ("max_leverage", "max_risk_per_trade")
     int_fields = ("entry_ttl_ms", "max_hold_ms", "cooldown_bars", "kline_limit")
     bool_fields = ("enable_derivatives", "enable_enhanced_factors", "smooth_leverage", "enable_funding")
     for k in decimal_fields:
         if k in extra and extra[k] is not None:
             out[k] = Decimal(str(extra[k]))
+    for k in float_fields:
+        if k in extra and extra[k] is not None:
+            out[k] = float(extra[k])
     for k in int_fields:
         if k in extra and extra[k] is not None:
             out[k] = int(extra[k])
@@ -614,6 +625,10 @@ async def run_live_daemon(
                 notifier=notifier,
                 shadow_mode=bool(shadow_mode),
             )
+        if leverage_controller is not None and regime_bridge is not None:
+            _hist_bars = getattr(regime_bridge, "_history_bars", ())
+            if _hist_bars and callable(getattr(leverage_controller, "update_daily_bars", None)):
+                leverage_controller.update_daily_bars(_hist_bars)
 
         runner = ExecutionRunner(
             policy=policy,
@@ -964,6 +979,19 @@ def build_routing_v32_components(
         raw_min_bars = routing_cfg.get("min_history_bars")
     min_history_bars = int(raw_min_bars) if raw_min_bars is not None else int(asset_prof.min_history_bars)
 
+    from routing.strategy_registry import register_btc_builtin_specs
+
+    register_btc_builtin_specs()
+    router_type = str(
+        sym_routing_cfg.get("router_type")
+        or routing_cfg.get("router_type")
+        or "hmm_2state"
+    ).strip().lower()
+    raw_dwell = sym_routing_cfg.get("min_dwell_days")
+    if raw_dwell is None:
+        raw_dwell = routing_cfg.get("min_dwell_days")
+    min_dwell_days = int(raw_dwell) if raw_dwell is not None else 7
+
     regime_bridge = LiveRegimeRouterBridge(
         daily_bars=daily_bars,
         daily_bars_provider=daily_bars_provider,
@@ -974,6 +1002,8 @@ def build_routing_v32_components(
         symbol=symbol,
         asset_profile=asset_prof,
         routing_policy=routing_policy,
+        router_type=router_type,
+        min_dwell_days=min_dwell_days,
     )
     virtual_ledger = PersistentVirtualLedger(
         state_path=vl_path,
@@ -997,12 +1027,19 @@ def build_routing_v32_components(
                 continue
             if k == "enable_vol_targeting":
                 dyn_kwargs[k] = _parse_bool_extra(v)
-            elif k in ("vol_lookback_days", "trading_days_per_year"):
+            elif k in ("vol_lookback_days", "vol_slow_lookback_days", "trading_days_per_year"):
                 dyn_kwargs[k] = int(v)
+            elif k == "regime_vol_mult_max" and isinstance(v, Mapping):
+                dyn_kwargs[k] = {
+                    str(rk).strip().upper(): float(rv)
+                    for rk, rv in v.items()
+                    if rv is not None
+                }
             else:
                 dyn_kwargs[k] = float(v)
     lev_cfg = DynamicLeverageConfig(**dyn_kwargs)
-    leverage_controller = DynamicLeverageController(daily_bars or (), config=lev_cfg)
+    init_bars = daily_bars or getattr(regime_bridge, "_history_bars", ())
+    leverage_controller = DynamicLeverageController(init_bars, config=lev_cfg)
     return regime_bridge, virtual_ledger, leverage_controller
 
 
@@ -1322,9 +1359,24 @@ async def run_multi_account_daemon(
                     acc_regime_bridges[sym] = sym_rb
                     if acc_rb is None:
                         acc_rb = sym_rb
-                if sym_vl is not None and acc_vl is None:
-                    acc_vl = sym_vl
+                if sym_vl is not None:
+                    if acc_vl is None:
+                        acc_vl = sym_vl
+                    else:
+                        sym_sids = (
+                            sym_rb.routing_policy.strategy_ids
+                            if (sym_rb is not None and getattr(sym_rb, "routing_policy", None) is not None)
+                            else ()
+                        )
+                        for _sid in sym_sids:
+                            acc_vl.get_position(_sid, symbol=sym)
+                        if sym_sids:
+                            acc_vl.save()
                 if sym_lc is not None:
+                    if sym_rb is not None:
+                        _hist_bars = getattr(sym_rb, "_history_bars", ())
+                        if _hist_bars and callable(getattr(sym_lc, "update_daily_bars", None)):
+                            sym_lc.update_daily_bars(_hist_bars)
                     acc_leverage_controllers[sym] = sym_lc
                     if acc_lc is None:
                         acc_lc = sym_lc
@@ -1337,6 +1389,29 @@ async def run_multi_account_daemon(
             )
             acc_audit_monitor.load_state()
             audit_monitors[acc_id] = acc_audit_monitor
+
+            if not profile.hedge_mode:
+                from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
+
+                btc_counts_by_sym: Dict[str, int] = {}
+                for _sc in resolved_strategies.get("strategies", []) or []:
+                    if (
+                        isinstance(_sc, Mapping)
+                        and str(_sc.get("account_id") or "") == acc_id
+                        and bool(_sc.get("enabled", True))
+                        and str(_sc.get("strategy_name") or "") in BTC_STRATEGY_REGISTRY
+                    ):
+                        _s = str(_sc.get("symbol") or "")
+                        btc_counts_by_sym[_s] = btc_counts_by_sym.get(_s, 0) + 1
+                for _s, _cnt in btc_counts_by_sym.items():
+                    if _cnt >= 2:
+                        logger.warning(
+                            "账号 %s 标的 %s 绑定了 %d 个 BTC 双向/多空策略但 hedge_mode=False，"
+                            "反向开仓将被单向持仓拦截，建议开启 hedge_mode: true",
+                            acc_id,
+                            _s,
+                            _cnt,
+                        )
 
             runner = ExecutionRunner(
                 policy=acc_policy,

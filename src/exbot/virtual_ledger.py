@@ -82,6 +82,7 @@ class VirtualStrategyPosition:
     stop_order_id: Optional[str] = None
     tp_order_ids: List[str] = field(default_factory=list)
     updated_ts_ms: int = 0
+    opened_ts_ms: int = 0
 
     @property
     def is_open(self) -> bool:
@@ -115,6 +116,7 @@ class VirtualStrategyPosition:
             "stop_order_id": self.stop_order_id,
             "tp_order_ids": list(self.tp_order_ids),
             "updated_ts_ms": int(self.updated_ts_ms),
+            "opened_ts_ms": int(self.opened_ts_ms),
         }
 
     @classmethod
@@ -124,10 +126,18 @@ class VirtualStrategyPosition:
             lc = StrategyLifecycle(raw_lc)
         except ValueError:
             lc = StrategyLifecycle.ACTIVE
+        qty_val = _dec(raw.get("qty"), ZERO)
+        updated_ts = int(raw.get("updated_ts_ms") or 0)
+        raw_opened = raw.get("opened_ts_ms")
+        opened_ts = (
+            int(raw_opened)
+            if raw_opened is not None
+            else (updated_ts if qty_val != ZERO else 0)
+        )
         return cls(
             strategy_id=str(raw["strategy_id"]),
             symbol=str(raw.get("symbol") or "SOXL/USDT:USDT"),
-            qty=_dec(raw.get("qty"), ZERO),
+            qty=qty_val,
             entry_price=_dec(raw.get("entry_price"), ZERO),
             leverage=_dec(raw.get("leverage"), Decimal("2.0")),
             hard_sl=_opt_dec(raw.get("hard_sl")),
@@ -138,7 +148,8 @@ class VirtualStrategyPosition:
             entry_order_ids=[str(x) for x in (raw.get("entry_order_ids") or ())],
             stop_order_id=str(raw["stop_order_id"]) if raw.get("stop_order_id") else None,
             tp_order_ids=[str(x) for x in (raw.get("tp_order_ids") or ())],
-            updated_ts_ms=int(raw.get("updated_ts_ms") or 0),
+            updated_ts_ms=updated_ts,
+            opened_ts_ms=opened_ts,
         )
 
 
@@ -338,11 +349,14 @@ class PersistentVirtualLedger:
         if old_q == ZERO:
             pos.qty = new_q
             pos.entry_price = px
+            pos.opened_ts_ms = now if new_q != ZERO else 0
         elif (old_q > ZERO and dq > ZERO) or (old_q < ZERO and dq < ZERO):
             tot_abs = abs(old_q) + abs(dq)
             if tot_abs > ZERO:
                 pos.entry_price = (abs(old_q) * pos.entry_price + abs(dq) * px) / tot_abs
             pos.qty = new_q
+            if pos.opened_ts_ms <= 0:
+                pos.opened_ts_ms = now
         else:
             if new_q == ZERO:
                 pos.qty = ZERO
@@ -354,9 +368,11 @@ class PersistentVirtualLedger:
                 pos.entry_order_ids = []
                 pos.stop_order_id = None
                 pos.tp_order_ids = []
+                pos.opened_ts_ms = 0
             elif (old_q > ZERO and new_q < ZERO) or (old_q < ZERO and new_q > ZERO):
                 pos.qty = new_q
                 pos.entry_price = px
+                pos.opened_ts_ms = now
             else:
                 pos.qty = new_q
 
@@ -401,6 +417,7 @@ class PersistentVirtualLedger:
         pos.entry_order_ids = []
         pos.stop_order_id = None
         pos.tp_order_ids = []
+        pos.opened_ts_ms = 0
         pos.updated_ts_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
         if persist:
             self.save()

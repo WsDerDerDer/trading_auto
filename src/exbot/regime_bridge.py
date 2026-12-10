@@ -27,6 +27,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from routing.btc_causal_router import BTCCausalRegimeRouter
 from routing.m2_causal_hmm import CausalExpandingHMMRouter
 from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY, StrategyRegistry
 from routing.types import (
@@ -395,6 +396,8 @@ class LiveRegimeRouterBridge:
         cold_start_policy: Optional[ColdStartPolicy] = None,
         fallback_weights: Optional[Mapping[str, float]] = None,
         registry: Optional[StrategyRegistry] = None,
+        router_type: str = "hmm_2state",
+        min_dwell_days: int = 7,
     ) -> None:
         self.account_id: str = str(account_id or "default")
         self.symbol: str = str(
@@ -438,18 +441,13 @@ class LiveRegimeRouterBridge:
         self.min_history_bars: int = max(1, int(min_history_bars))
         self._oos_start_ts = oos_start_ts
         self._daily_bars_provider = daily_bars_provider
+        self.router_type: str = str(router_type or "hmm_2state").strip().lower()
+        self.min_dwell_days: int = max(1, int(min_dwell_days))
+        self._degraded_strategies: set[str] = set()
         self._history_bars: List[DailyBar] = list(daily_bars) if daily_bars else []
-        self._router: Optional[CausalExpandingHMMRouter] = router
+        self._router: Optional[Any] = router
         if self._router is None and daily_bars:
-            self._router = CausalExpandingHMMRouter(
-                timeframe="1d",
-                daily_bars=daily_bars,
-                n_states=2,
-                use_hysteresis=True,
-                oos_start_ts=oos_start_ts,
-                trading_days_per_year=self.trading_days_per_year,
-                routing_policy=self.routing_policy,
-            )
+            self._router = self._build_router(daily_bars)
         self._manual_override: ManualRoutingOverride = ManualRoutingOverride.AUTO
         self._snapshot: Optional[RegimeSnapshot] = None
         self.last_error: Optional[str] = None
@@ -466,6 +464,55 @@ class LiveRegimeRouterBridge:
     @property
     def snapshot(self) -> Optional[RegimeSnapshot]:
         return self._snapshot
+
+    @property
+    def degraded_strategies(self) -> frozenset[str]:
+        return frozenset(self._degraded_strategies)
+
+    def is_strategy_degraded(self, strategy_id: str) -> bool:
+        canon = canonical_strategy_id(strategy_id, registry=self.registry)
+        return canon in self._degraded_strategies
+
+    def _build_router(self, bars: Sequence[DailyBar]) -> Any:
+        if self.router_type == "btc_causal_3state":
+            return BTCCausalRegimeRouter(
+                daily_bars=bars,
+                min_dwell_days=self.min_dwell_days,
+                trading_days_per_year=self.trading_days_per_year,
+                routing_policy=self.routing_policy,
+                min_warmup_bars=min(35, self.min_history_bars) if self.min_history_bars < 35 else 35,
+            )
+        return CausalExpandingHMMRouter(
+            timeframe="1d",
+            daily_bars=bars,
+            n_states=2,
+            use_hysteresis=True,
+            oos_start_ts=self._oos_start_ts,
+            trading_days_per_year=self.trading_days_per_year,
+            routing_policy=self.routing_policy,
+        )
+
+    def _apply_degraded_overlay(
+        self,
+        active: Tuple[str, ...],
+        weights: Dict[str, float],
+    ) -> Tuple[Tuple[str, ...], Dict[str, float]]:
+        if not self._degraded_strategies or self._manual_override != ManualRoutingOverride.AUTO:
+            return active, weights
+        adj_weights = dict(weights)
+        for sid in self._degraded_strategies:
+            if sid in adj_weights:
+                adj_weights[sid] = 0.0
+        adj_active = tuple(sid for sid in active if sid not in self._degraded_strategies)
+        rem_sum = sum(max(0.0, float(adj_weights.get(sid, 0.0))) for sid in adj_active)
+        if rem_sum > 1e-12:
+            for sid in adj_active:
+                adj_weights[sid] = round(min(1.0, max(0.0, float(adj_weights.get(sid, 0.0))) / rem_sum), 6)
+            # Ensure exact sum == 1.0 on last active strategy
+            if adj_active:
+                other_sum = sum(adj_weights[sid] for sid in adj_active[:-1])
+                adj_weights[adj_active[-1]] = round(max(0.0, min(1.0, 1.0 - other_sum)), 6)
+        return adj_active, adj_weights
 
     def bootstrap_from_seed_and_exchange(
         self,
@@ -490,15 +537,7 @@ class LiveRegimeRouterBridge:
         self._history_bars = stitched
 
         if len(stitched) >= self.min_history_bars:
-            self._router = CausalExpandingHMMRouter(
-                timeframe="1d",
-                daily_bars=stitched,
-                n_states=2,
-                use_hysteresis=True,
-                oos_start_ts=self._oos_start_ts,
-                trading_days_per_year=self.trading_days_per_year,
-                routing_policy=self.routing_policy,
-            )
+            self._router = self._build_router(stitched)
             self.last_error = None
         else:
             self._router = None
@@ -562,15 +601,7 @@ class LiveRegimeRouterBridge:
                     f"min_history_bars={self.min_history_bars}"
                 )
             elif stitched:
-                self._router = CausalExpandingHMMRouter(
-                    timeframe="1d",
-                    daily_bars=stitched,
-                    n_states=2,
-                    use_hysteresis=True,
-                    oos_start_ts=self._oos_start_ts,
-                    trading_days_per_year=self.trading_days_per_year,
-                    routing_policy=self.routing_policy,
-                )
+                self._router = self._build_router(stitched)
                 self.last_error = None
 
         sids = self.routing_policy.strategy_ids if self.routing_policy is not None else ALL_STRATEGY_IDS
@@ -632,6 +663,10 @@ class LiveRegimeRouterBridge:
                     self._manual_override,
                     routing_policy=self.routing_policy,
                 )
+        if self._degraded_strategies and self._manual_override == ManualRoutingOverride.AUTO:
+            active, weights = self._apply_degraded_overlay(active, weights)
+            deg_str = ",".join(sorted(self._degraded_strategies))
+            reason = f"{reason}|degraded:{deg_str}"
         if self._manual_override != ManualRoutingOverride.AUTO:
             reason = f"override:{self._manual_override.value}|{reason}"
 
@@ -703,6 +738,84 @@ class LiveRegimeRouterBridge:
         self._snapshot = snap
         self.save_snapshot()
         return snap
+
+    def set_degraded_strategies(
+        self,
+        degraded: Sequence[str] | set[str],
+        *,
+        ledger: Optional[PersistentVirtualLedger] = None,
+        symbol: Optional[str] = None,
+        as_of_ts: Optional[int] = None,
+    ) -> Optional[RegimeSnapshot]:
+        """Mark degraded strategies (e.g. missing taker_buy_volume -> BTC_FLOW_D Fail-Closed).
+
+        Sets degraded strategy weights to 0.0, renormalizes remaining active strategy
+        weights to sum to 1.0, and optionally syncs Gate G5 DRAINING/OFF lifecycles
+        to ``ledger``. Passing an empty set restores normal regime weights.
+        """
+        new_set = {
+            canonical_strategy_id(str(s), registry=self.registry)
+            for s in (degraded or ())
+            if str(s).strip()
+        }
+        self._degraded_strategies = new_set
+        if self._snapshot is not None:
+            ts = int(as_of_ts) if as_of_ts is not None else int(self._snapshot.as_of_ts)
+            base_active, base_weights = _active_and_weights_for_regime(
+                self._snapshot.regime,
+                self._manual_override,
+                routing_policy=self.routing_policy,
+            )
+            adj_active, adj_weights = self._apply_degraded_overlay(base_active, base_weights)
+            base_reason = str(self._snapshot.reason).split("|degraded:")[0]
+            if new_set:
+                base_reason = f"{base_reason}|degraded:{','.join(sorted(new_set))}"
+            snap = RegimeSnapshot(
+                utc_date=self._snapshot.utc_date,
+                as_of_ts=ts,
+                regime=self._snapshot.regime,
+                alpha_probs=dict(self._snapshot.alpha_probs),
+                active_strategies=adj_active,
+                weights=adj_weights,
+                manual_override=self._manual_override,
+                reason=base_reason,
+                min_diag_A=self._snapshot.min_diag_A,
+                regime_switched=False,
+                prev_regime=self._snapshot.prev_regime,
+                account_id=self.account_id,
+                symbol=self.symbol,
+            )
+            self._snapshot = snap
+            self.save_snapshot()
+        if ledger is not None:
+            self.sync_lifecycles_to_ledger(ledger, symbol=symbol or self.symbol)
+        return self._snapshot
+
+    def mark_strategy_degraded(
+        self,
+        strategy_id: str,
+        degraded: bool,
+        *,
+        ledger: Optional[PersistentVirtualLedger] = None,
+        symbol: Optional[str] = None,
+        as_of_ts: Optional[int] = None,
+    ) -> Optional[RegimeSnapshot]:
+        canon = canonical_strategy_id(strategy_id, registry=self.registry)
+        updated = set(self._degraded_strategies)
+        if degraded:
+            if canon in updated:
+                return self._snapshot
+            updated.add(canon)
+        else:
+            if canon not in updated:
+                return self._snapshot
+            updated.discard(canon)
+        return self.set_degraded_strategies(
+            updated,
+            ledger=ledger,
+            symbol=symbol,
+            as_of_ts=as_of_ts,
+        )
 
     def _resolve_cold_start_fallback_weights(self, strategy_ids: Sequence[str]) -> Dict[str, float]:
         weights: Dict[str, float] = {sid: 0.0 for sid in strategy_ids}
@@ -815,6 +928,8 @@ class LiveRegimeRouterBridge:
             "min_diag_A": snap.min_diag_A if snap else None,
             "history_bars": len(self._history_bars),
             "min_history_bars": self.min_history_bars,
+            "router_type": self.router_type,
+            "degraded_strategies": sorted(self._degraded_strategies),
             "last_error": self.last_error,
             "reason": snap.reason if snap else "uninitialized",
         }

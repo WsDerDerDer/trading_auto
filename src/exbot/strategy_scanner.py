@@ -34,8 +34,11 @@ from strategies.soxl_data import CausalMarketFeed, TF_MS
 
 def _strategy_registry() -> Dict[str, Dict[str, Any]]:
     from strategies.soxl_paradigms import STRATEGY_REGISTRY
+    from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
 
-    return STRATEGY_REGISTRY
+    merged = dict(STRATEGY_REGISTRY)
+    merged.update(BTC_STRATEGY_REGISTRY)
+    return merged
 
 from .intent import ExecutionMode, IntentStatus, TakeProfitTarget, TradeDirection, TradeIntent
 
@@ -93,6 +96,11 @@ def bars_from_ohlcv_rows(
         v = Decimal(str(row[5]))
         if o <= ZERO or h <= ZERO or l <= ZERO or c <= ZERO:
             continue
+        tbv: Optional[Decimal] = None
+        if len(row) >= 7 and row[6] is not None:
+            raw_tbv = Decimal(str(row[6]))
+            if raw_tbv >= ZERO:
+                tbv = raw_tbv
         by_ts[ts] = Bar(
             ts=ts,
             open=o,
@@ -104,6 +112,7 @@ def bars_from_ohlcv_rows(
             timeframe=timeframe,
             closed=True,
             quote_volume=max(ZERO, v) * c,
+            taker_buy_volume=tbv,
         )
     return [by_ts[k] for k in sorted(by_ts.keys())]
 
@@ -135,6 +144,8 @@ class StrategyScannerConfig:
     atr_sl_mult: Optional[Decimal] = None
     enable_enhanced_factors: Optional[bool] = None
     smooth_leverage: Optional[bool] = None
+    max_leverage: Optional[float] = None
+    max_risk_per_trade: Optional[float] = None
     # P2-05 多策略并发调度归属字段
     strategy_id: str = "default"
     account_id: str = "default"
@@ -170,6 +181,16 @@ class StrategyScannerConfig:
             and self.trailing_activation_atr_mult <= ZERO
         ):
             raise ValueError("trailing_activation_atr_mult 必须 > 0")
+        if self.max_leverage is not None:
+            ml = float(self.max_leverage)
+            if ml <= 0.0:
+                raise ValueError("max_leverage 必须 > 0")
+            object.__setattr__(self, "max_leverage", ml)
+        if self.max_risk_per_trade is not None:
+            mr = float(self.max_risk_per_trade)
+            if not (0.0 < mr <= 1.0):
+                raise ValueError("max_risk_per_trade 必须在 (0, 1] 范围内")
+            object.__setattr__(self, "max_risk_per_trade", mr)
         sid = str(self.strategy_id or "default").strip() or "default"
         acc = str(self.account_id or "default").strip() or "default"
         env = str(self.environment or "sandbox").strip().lower()
@@ -247,9 +268,21 @@ class StrategyScanner:
         entry = _strategy_registry()[config.strategy_name]
         self.exec_timeframe: str = str(entry["exec_timeframe"])
         self._factory = entry["factory"]
-        self._timeframes: Tuple[str, ...] = _STRATEGY_TIMEFRAMES.get(
-            config.strategy_name, (self.exec_timeframe,)
+        self._registry_entry: Dict[str, Any] = dict(entry)
+        reg_tfs = entry.get("timeframes")
+        if reg_tfs:
+            self._timeframes: Tuple[str, ...] = tuple(reg_tfs)
+        else:
+            self._timeframes = _STRATEGY_TIMEFRAMES.get(
+                config.strategy_name, (self.exec_timeframe,)
+            )
+        self._requires_tbv: bool = bool(entry.get("requires_taker_buy_volume", False))
+        self._fail_closed_no_tbv: bool = bool(
+            entry.get("fail_closed_without_taker_buy_volume", False)
         )
+        self._supports_open_pos_eval: bool = hasattr(self._factory, "evaluate_open_position")
+        self._funding_cache_rows: List[Dict[str, Any]] = []
+        self._funding_cache_ts_ms: Optional[int] = None
 
     def _is_v32_enabled(self) -> bool:
         return (
@@ -401,7 +434,9 @@ class StrategyScanner:
         }
 
     @staticmethod
-    def _session_status(ts_ms: int) -> Tuple[bool, str]:
+    def _session_status(ts_ms: int, *, is_24x7: bool = False) -> Tuple[bool, str]:
+        if is_24x7:
+            return False, "24/7 连续交易"
         from strategies.soxl_paradigms import _is_blocked_session, _is_weekend_utc
         from exbot.guards import to_et_datetime
 
@@ -423,7 +458,8 @@ class StrategyScanner:
         ts_ms = int(latest_bar.ts)
         dt_utc = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
         dt_bj = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone(timedelta(hours=8)))
-        blocked, session_label = self._session_status(ts_ms)
+        is_24x7 = bool(getattr(self.asset_profile, "is_24x7", False))
+        blocked, session_label = self._session_status(ts_ms, is_24x7=is_24x7)
         close_px = float(latest_bar.close)
         open_px = float(latest_bar.open)
 
@@ -1019,14 +1055,18 @@ class StrategyScanner:
         self._last_signal_snapshot = await asyncio.to_thread(_compute_sync)
         return self._last_signal_snapshot
 
-    def _make_intent_id(self, bar_ts: int) -> str:
+    def _make_intent_id(self, bar_ts: int, *, suffix: str = "") -> str:
         acc_slug = re.sub(r"[^a-z0-9_-]+", "", self.config.account_id.lower()) or "default"
         if self.config.strategy_id and self.config.strategy_id != "default":
             strat_slug = re.sub(r"[^a-z0-9_-]+", "", self.config.strategy_id.lower()) or "strat"
         else:
-            strat_slug = _STRATEGY_SLUGS.get(self.config.strategy_name, "strat")
+            strat_slug = str(
+                self._registry_entry.get("slug")
+                or _STRATEGY_SLUGS.get(self.config.strategy_name, "strat")
+            )
         sym_slug = re.sub(r"[^a-z0-9]+", "", self.config.symbol.lower()) or "sym"
-        return f"auto-{acc_slug}-{strat_slug}-{sym_slug}-{self.exec_timeframe}-{bar_ts}"
+        base = f"auto-{acc_slug}-{strat_slug}-{sym_slug}-{self.exec_timeframe}-{bar_ts}"
+        return f"{base}-{suffix}" if suffix else base
 
     async def _fetch_ohlcv(self, runner: Any, tf: str) -> List[List[Any]]:
         if self._ohlcv_fn is not None:
@@ -1034,6 +1074,24 @@ class StrategyScanner:
             if inspect.isawaitable(res):
                 res = await res
             return list(res or [])
+        if self._requires_tbv:
+            ext_fn = getattr(runner.backend, "fetch_ohlcv_extended", None)
+            if callable(ext_fn):
+                try:
+                    return list(
+                        await ext_fn(
+                            self.config.symbol,
+                            timeframe=tf,
+                            limit=self.config.kline_limit,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 - 回退标准 fetch_ohlcv
+                    logger.warning(
+                        "fetch_ohlcv_extended(%s, %s) 失败，回退标准 fetch_ohlcv: %s",
+                        self.config.symbol,
+                        tf,
+                        exc,
+                    )
         fetch_fn = getattr(runner.backend, "fetch_ohlcv", None)
         if not callable(fetch_fn):
             raise RuntimeError("当前执行后端不支持 fetch_ohlcv，无法运行自动策略扫盘")
@@ -1163,7 +1221,7 @@ class StrategyScanner:
 
         plan_lev = getattr(plan.sizing, "target_leverage", Decimal("1")) or Decimal("1")
         if leverage_override is not None and leverage_override > ZERO:
-            plan_lev = min(plan_lev, leverage_override)
+            plan_lev = leverage_override
         notional_lev = min(plan_lev, runner.policy.max_leverage)
         eff_lev = min(max(plan_lev, Decimal("1")), runner.policy.max_leverage)
         max_notional = quantize_to_step(equity * notional_lev, Decimal("0.01"))
@@ -1254,16 +1312,26 @@ class StrategyScanner:
         thesis = f"[{self.config.strategy_name}] bar={entry_bar.ts} score={score:.2f} {reasons}".strip()
 
         plan_meta = getattr(plan, "meta", None)
-        trail_act_mult = self.config.trailing_activation_atr_mult
-        if trail_act_mult is None:
-            if isinstance(plan_meta, Mapping) and plan_meta.get("trail_act_atr_mult") is not None:
-                trail_act_mult = Decimal(str(plan_meta["trail_act_atr_mult"]))
+        if isinstance(plan_meta, Mapping) and plan_meta.get("disable_trailing_stop"):
+            trail_dist_mult = None
+            trail_act_mult = None
+        else:
+            if isinstance(plan_meta, Mapping) and plan_meta.get("disable_trail_activation"):
+                trail_act_mult = None
             else:
-                trail_act_mult = _STRATEGY_TRAIL_ACTIVATION_ATR_MULT.get(self.config.strategy_name)
+                trail_act_mult = self.config.trailing_activation_atr_mult
+                if trail_act_mult is None:
+                    if isinstance(plan_meta, Mapping) and plan_meta.get("trail_act_atr_mult") is not None:
+                        trail_act_mult = Decimal(str(plan_meta["trail_act_atr_mult"]))
+                    elif "trailing_activation_atr_mult" in self._registry_entry:
+                        trail_act_mult = self._registry_entry.get("trailing_activation_atr_mult")
+                    else:
+                        trail_act_mult = _STRATEGY_TRAIL_ACTIVATION_ATR_MULT.get(self.config.strategy_name)
 
-        trail_dist_mult = self.config.trailing_atr_mult
-        if isinstance(plan_meta, Mapping) and plan_meta.get("trail_dist_atr_mult") is not None:
-            trail_dist_mult = Decimal(str(plan_meta["trail_dist_atr_mult"]))
+            trail_dist_mult = self.config.trailing_atr_mult
+            if isinstance(plan_meta, Mapping) and "trail_dist_atr_mult" in plan_meta:
+                raw_td = plan_meta["trail_dist_atr_mult"]
+                trail_dist_mult = Decimal(str(raw_td)) if raw_td is not None else None
 
         return TradeIntent(
             intent_id=intent_id,
@@ -1288,6 +1356,112 @@ class StrategyScanner:
             account_id=self.config.account_id,
             strategy_id=self.config.strategy_id,
         )
+
+    def _resolve_open_strategy_position(
+        self,
+        runner: Any,
+        strat_key: str,
+    ) -> Tuple[Optional[Any], Optional[str]]:
+        """Resolve current open position and active intent_id for ``(symbol, strategy_id)`` (P0-1)."""
+        from .regime_bridge import canonical_strategy_id
+
+        canon_sid = canonical_strategy_id(strat_key)
+        active_intent_id: Optional[str] = None
+        active_rec: Optional[Any] = None
+
+        store = getattr(runner, "store", None)
+        list_non_term = getattr(store, "list_non_terminal_intents", None)
+        if callable(list_non_term):
+            try:
+                recs = list_non_term()
+            except Exception:  # noqa: BLE001
+                recs = []
+            for rec in recs or ():
+                intent = getattr(rec, "intent", None)
+                if intent is None:
+                    continue
+                if getattr(intent, "symbol", None) != self.config.symbol:
+                    continue
+                if getattr(intent, "account_id", "default") != self.config.account_id:
+                    continue
+                rec_sid = canonical_strategy_id(getattr(intent, "strategy_id", "default"))
+                if rec_sid == canon_sid or getattr(intent, "strategy_id", "") == strat_key:
+                    active_rec = rec
+                    active_intent_id = getattr(rec, "intent_id", None)
+                    break
+
+        if self.virtual_ledger is not None:
+            pos = self.virtual_ledger.get_position(canon_sid, symbol=self.config.symbol)
+            if pos is not None and pos.is_open:
+                iid = pos.intent_id or active_intent_id
+                return pos, iid
+            # P0-AUD-2: Even when virtual_ledger shows flat, never ignore a non-terminal
+            # intent (e.g. CLOSING / ACTIVE / SUBMITTED) still in flight in runner.store.
+            if active_rec is None:
+                return None, None
+
+        if active_rec is not None:
+            intent = active_rec.intent
+            rec_status = getattr(active_rec, "status", None)
+            filled = Decimal(str(getattr(active_rec, "filled_qty", "0") or "0"))
+            if (
+                filled > ZERO
+                or rec_status in (
+                    IntentStatus.ACTIVE,
+                    IntentStatus.CLOSING,
+                    IntentStatus.ENTERING,
+                    IntentStatus.PAUSED,
+                    IntentStatus.PENDING,
+                    IntentStatus.VALIDATED,
+                )
+            ):
+                is_long = getattr(intent, "direction", None) == TradeDirection.LONG
+                signed_qty = filled if is_long else -filled
+                if signed_qty == ZERO:
+                    signed_qty = ONE if is_long else -ONE
+                entry_px = Decimal(
+                    str(
+                        getattr(active_rec, "avg_entry_price", None)
+                        or getattr(intent, "entry_price", ZERO)
+                        or ZERO
+                    )
+                )
+                sl_px = getattr(intent, "stop_loss", None)
+                rec_updated_ts = int(getattr(active_rec, "updated_ts_ms", 0) or 0)
+                rec_opened_ts = int(
+                    getattr(active_rec, "created_ts_ms", 0)
+                    or rec_updated_ts
+                    or 0
+                )
+                pos_ns = SimpleNamespace(
+                    strategy_id=canon_sid,
+                    symbol=self.config.symbol,
+                    qty=signed_qty,
+                    side="long" if is_long else "short",
+                    is_open=True,
+                    entry_price=entry_px,
+                    hard_sl=sl_px,
+                    intent_id=active_intent_id,
+                    intent_status=rec_status,
+                    updated_ts_ms=rec_updated_ts,
+                    opened_ts_ms=rec_opened_ts,
+                )
+                return pos_ns, active_intent_id
+        return None, None
+
+    def _is_bridge_data_degraded(self, strat_key: str) -> bool:
+        """Return True iff this TBV-mandatory strategy is currently marked data-degraded."""
+        if not self._fail_closed_no_tbv or self.regime_bridge is None:
+            return False
+        fn = getattr(self.regime_bridge, "is_strategy_degraded", None)
+        if callable(fn):
+            return bool(fn(strat_key))
+        from .regime_bridge import canonical_strategy_id
+
+        deg = getattr(self.regime_bridge, "degraded_strategies", None)
+        if deg is None:
+            deg = getattr(self.regime_bridge, "_degraded_strategies", ())
+        return canonical_strategy_id(strat_key) in set(deg or ())
 
     def _resolve_last_exit_ts(self, runner: Any) -> Optional[int]:
         """按 ``(account_id, strategy_id, symbol)`` 解析最近平仓时间戳用于冷却期过滤（P2-05）。"""
@@ -1406,6 +1580,14 @@ class StrategyScanner:
             snap_new = self.regime_bridge.refresh_if_due(now_ms, daily_bars=fresh_daily_bars)
             if (
                 getattr(self.regime_bridge, "last_refresh_triggered", False)
+                and self.leverage_controller is not None
+                and callable(getattr(self.leverage_controller, "update_daily_bars", None))
+            ):
+                _hist_bars = getattr(self.regime_bridge, "_history_bars", ())
+                if _hist_bars:
+                    self.leverage_controller.update_daily_bars(_hist_bars)
+            if (
+                getattr(self.regime_bridge, "last_refresh_triggered", False)
                 and getattr(self.regime_bridge, "_router", None) is not None
             ):
                 dedup_key = (
@@ -1465,7 +1647,44 @@ class StrategyScanner:
                             "leverage_multiplier": lev_mult,
                         },
                     )
-            if not self.regime_bridge.is_strategy_allowed_new_entry(strat_key):
+        open_pos: Optional[Any] = None
+        active_intent_id: Optional[str] = None
+        is_allowed_new_entry: bool = True
+        allow_tbv_recovery_probe: bool = False
+        if self._supports_open_pos_eval:
+            open_pos, active_intent_id = self._resolve_open_strategy_position(runner, strat_key)
+            # P0-AUD-2: Block new entries / duplicate exits while a CLOSING intent is still in flight
+            _in_flight_status = getattr(open_pos, "intent_status", None) if open_pos is not None else None
+            if _in_flight_status is None and active_intent_id is not None:
+                _store_rec = runner.store.get_intent(active_intent_id)
+                _in_flight_status = getattr(_store_rec, "status", None) if _store_rec is not None else None
+            if _in_flight_status == IntentStatus.CLOSING:
+                await self._emit_audit_scanner_heartbeat(
+                    runner,
+                    now_ms=now_ms,
+                    bar_ts_ms=None,
+                    is_strategy_active=False,
+                    signal_generated=False,
+                    feed_ok=True,
+                )
+                return _finish(
+                    ScanResult(
+                        status="exit_pending",
+                        intent_id=active_intent_id,
+                        detail="intent_closing_in_flight",
+                        **base_kw,
+                    )
+                )
+        if self.regime_bridge is not None:
+            is_allowed_new_entry = bool(self.regime_bridge.is_strategy_allowed_new_entry(strat_key))
+            # P0-AUD-1: If blocked while flat ONLY because of TBV data degradation, allow
+            # lightweight OHLCV fetch so TBV recovery can clear degradation automatically.
+            allow_tbv_recovery_probe = bool(
+                not is_allowed_new_entry
+                and open_pos is None
+                and self._is_bridge_data_degraded(strat_key)
+            )
+            if not is_allowed_new_entry and open_pos is None and not allow_tbv_recovery_probe:
                 await self._emit_audit_scanner_heartbeat(
                     runner,
                     now_ms=now_ms,
@@ -1510,7 +1729,7 @@ class StrategyScanner:
                 for r in runner.store.list_non_terminal_intents()
                 if bool(getattr(r, "dry_run", True)) == target_dry_run
             )
-        if cur_open >= runner.policy.max_open_positions:
+        if cur_open >= runner.policy.max_open_positions and open_pos is None:
             self._last_scan_ts_ms = now_ms
             return _finish(ScanResult(status="max_positions", **base_kw))
 
@@ -1590,8 +1809,86 @@ class StrategyScanner:
             )
             return _finish(ScanResult(status="already_evaluated", bar_ts=latest_bar.ts, **base_kw))
 
+        # P1-3 + P0-AUD-1: Fail-Closed taker_buy_volume degradation & automatic recovery probe
+        if self._fail_closed_no_tbv and len(exec_bars) >= 3:
+            from .regime_bridge import canonical_strategy_id as _canon_sid_fn
+
+            _canon_s = _canon_sid_fn(strat_key)
+            _tbv_missing_3 = all(
+                getattr(b, "taker_buy_volume", None) is None
+                or Decimal(str(getattr(b, "taker_buy_volume", ZERO) or ZERO)) <= ZERO
+                for b in exec_bars[-3:]
+            )
+            _latest_tbv = getattr(latest_bar, "taker_buy_volume", None)
+            _latest_tbv_valid = (
+                _latest_tbv is not None
+                and Decimal(str(_latest_tbv)) > ZERO
+            )
+            if _tbv_missing_3 or (allow_tbv_recovery_probe and not _latest_tbv_valid):
+                if self.regime_bridge is not None and callable(
+                    getattr(self.regime_bridge, "mark_strategy_degraded", None)
+                ):
+                    self.regime_bridge.mark_strategy_degraded(
+                        _canon_s,
+                        True,
+                        ledger=self.virtual_ledger,
+                        symbol=self.config.symbol,
+                        as_of_ts=now_ms,
+                    )
+                await self._emit_v32_notify(
+                    runner,
+                    "data_degraded_skip",
+                    f"{self._mode_badge(runner)} {strat_key} 缺失 taker_buy_volume，触发 Fail-Closed 降级",
+                    {
+                        "strategy_id": strat_key,
+                        "symbol": self.config.symbol,
+                        "bar_ts": latest_bar.ts,
+                        "reason": "missing_taker_buy_volume",
+                    },
+                )
+                self._last_eval_bar_ts = latest_bar.ts
+                return _finish(
+                    ScanResult(
+                        status="data_degraded_skip",
+                        bar_ts=latest_bar.ts,
+                        detail="missing_taker_buy_volume",
+                        **base_kw,
+                    )
+                )
+            elif _latest_tbv_valid and self.regime_bridge is not None and callable(
+                getattr(self.regime_bridge, "mark_strategy_degraded", None)
+            ):
+                self.regime_bridge.mark_strategy_degraded(
+                    _canon_s,
+                    False,
+                    ledger=self.virtual_ledger,
+                    symbol=self.config.symbol,
+                    as_of_ts=now_ms,
+                )
+
+        # Re-verify regime/override permission after TBV recovery probe (never override OFF/DRAINING)
+        if self.regime_bridge is not None:
+            is_allowed_new_entry = bool(self.regime_bridge.is_strategy_allowed_new_entry(strat_key))
+            if not is_allowed_new_entry and open_pos is None:
+                await self._emit_audit_scanner_heartbeat(
+                    runner,
+                    now_ms=now_ms,
+                    bar_ts_ms=latest_bar.ts,
+                    is_strategy_active=False,
+                    signal_generated=False,
+                    feed_ok=True,
+                )
+                return _finish(
+                    ScanResult(
+                        status="regime_blocked",
+                        bar_ts=latest_bar.ts,
+                        detail="strategy_draining_or_off",
+                        **base_kw,
+                    )
+                )
+
         intent_id = self._make_intent_id(latest_bar.ts)
-        if runner.store.get_intent(intent_id) is not None:
+        if open_pos is None and runner.store.get_intent(intent_id) is not None:
             self._last_eval_bar_ts = latest_bar.ts
             return _finish(
                 ScanResult(
@@ -1647,7 +1944,7 @@ class StrategyScanner:
             if self.regime_bridge is not None:
                 w = Decimal(str(self.regime_bridge.weight_for_strategy(strat_key)))
             alloc_equity = avail_eq * sym_cap_w * w
-            if alloc_equity <= ZERO:
+            if alloc_equity <= ZERO and open_pos is None:
                 return _finish(
                     ScanResult(
                         status="zero_allocated_equity",
@@ -1664,31 +1961,44 @@ class StrategyScanner:
         )
         funding_rows: List[Dict[str, Any]] = []
         if eff_enable_funding:
-            backend_ref = getattr(runner, "backend", None)
-            fr_hist_fn = getattr(backend_ref, "fetch_funding_rate_history", None)
-            if callable(fr_hist_fn):
-                try:
-                    raw_frs = await fr_hist_fn(self.config.symbol, limit=30)
-                    for fr_item in raw_frs or ():
-                        if isinstance(fr_item, Mapping):
-                            fr_ts = fr_item.get("ts")
-                            if fr_ts is None:
-                                fr_ts = fr_item.get("funding_timestamp")
-                            fr_val = fr_item.get("funding_rate")
-                        else:
-                            fr_ts = getattr(fr_item, "funding_timestamp", None)
-                            if fr_ts is None:
-                                fr_ts = getattr(fr_item, "ts", None)
-                            fr_val = getattr(fr_item, "funding_rate", None)
-                        if fr_ts is not None and fr_val is not None:
-                            funding_rows.append({"ts": int(fr_ts), "funding_rate": float(fr_val)})
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("拉取 %s 资金费率历史失败，优雅降级: %s", self.config.symbol, exc)
+            _cache_valid = (
+                self._funding_cache_ts_ms is not None
+                and len(self._funding_cache_rows) >= 21
+                and (now_ms - self._funding_cache_ts_ms) < 600_000
+            )
+            if _cache_valid:
+                funding_rows = list(self._funding_cache_rows)
+            else:
+                backend_ref = getattr(runner, "backend", None)
+                fr_hist_fn = getattr(backend_ref, "fetch_funding_rate_history", None)
+                if callable(fr_hist_fn):
+                    try:
+                        raw_frs = await fr_hist_fn(self.config.symbol, limit=90)
+                        for fr_item in raw_frs or ():
+                            if isinstance(fr_item, Mapping):
+                                fr_ts = fr_item.get("ts")
+                                if fr_ts is None:
+                                    fr_ts = fr_item.get("funding_timestamp")
+                                fr_val = fr_item.get("funding_rate")
+                            else:
+                                fr_ts = getattr(fr_item, "funding_timestamp", None)
+                                if fr_ts is None:
+                                    fr_ts = getattr(fr_item, "ts", None)
+                                fr_val = getattr(fr_item, "funding_rate", None)
+                            if fr_ts is not None and fr_val is not None:
+                                funding_rows.append({"ts": int(fr_ts), "funding_rate": float(fr_val)})
+                        if funding_rows:
+                            self._funding_cache_rows = list(funding_rows)
+                            self._funding_cache_ts_ms = now_ms
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("拉取 %s 资金费率历史失败，优雅降级: %s", self.config.symbol, exc)
+                        if self._funding_cache_rows:
+                            funding_rows = list(self._funding_cache_rows)
 
         last_exit_ts = self._resolve_last_exit_ts(runner)
         exec_guard = getattr(runner, "execution_guard", None)
 
-        def _evaluate_strategy_sync() -> Tuple[Dict[str, Any], Any]:
+        def _evaluate_strategy_sync() -> Tuple[Dict[str, Any], Any, Any]:
             feed_kwargs: Dict[str, Any] = {
                 "bars_by_tf": bars_by_tf,
                 "enable_derivatives": self.config.enable_derivatives,
@@ -1727,6 +2037,10 @@ class StrategyScanner:
                     factory_kwargs["atr_sl_mult"] = self.config.atr_sl_mult
                 if self.config.enable_enhanced_factors is not None and "enable_enhanced_factors" in sig_params:
                     factory_kwargs["enable_enhanced_factors"] = bool(self.config.enable_enhanced_factors)
+                if self.config.max_leverage is not None and "max_leverage" in sig_params:
+                    factory_kwargs["max_leverage"] = float(self.config.max_leverage)
+                if self.config.max_risk_per_trade is not None and "max_risk_per_trade" in sig_params:
+                    factory_kwargs["max_risk_per_trade"] = float(self.config.max_risk_per_trade)
                 if self.config.smooth_leverage is not None and "risk_budget" in sig_params:
                     from dataclasses import replace as _dc_replace
                     from strategies.soxl_common import RiskBudget
@@ -1743,14 +2057,208 @@ class StrategyScanner:
             if last_exit_ts is not None and hasattr(strategy, "_last_exit_bar_ts"):
                 strategy._last_exit_bar_ts = last_exit_ts
 
-            ctx = _LiveStrategyContext(self.config.symbol, alloc_equity, prec)
+            ctx = _LiveStrategyContext(self.config.symbol, max(alloc_equity, ZERO), prec)
             snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
             sig_snapshot = self._compute_signal_snapshot(latest_bar, snap)
+            if open_pos is not None and self._supports_open_pos_eval:
+                pos_action_out = strategy.evaluate_open_position(ctx, latest_bar, snap, open_pos)
+                return sig_snapshot, None, pos_action_out
             plan_out = strategy.generate_entry(ctx, latest_bar, snap)
-            return sig_snapshot, plan_out
+            return sig_snapshot, plan_out, None
 
-        self._last_signal_snapshot, plan = await asyncio.to_thread(_evaluate_strategy_sync)
+        self._last_signal_snapshot, plan, pos_action = await asyncio.to_thread(_evaluate_strategy_sync)
         self._last_eval_bar_ts = latest_bar.ts
+
+        if open_pos is not None and self._supports_open_pos_eval:
+            from .regime_bridge import canonical_strategy_id as _canon_sid_pos
+
+            _canon_pos_sid = _canon_sid_pos(strat_key)
+            act_name = getattr(pos_action, "action", "HOLD") if pos_action is not None else "HOLD"
+            act_reason = str(getattr(pos_action, "reason", "") or "") if pos_action is not None else ""
+
+            if act_name == "HOLD":
+                await self._emit_audit_scanner_heartbeat(
+                    runner,
+                    now_ms=now_ms,
+                    bar_ts_ms=latest_bar.ts,
+                    is_strategy_active=is_allowed_new_entry,
+                    signal_generated=False,
+                    feed_ok=True,
+                )
+                return _finish(
+                    ScanResult(
+                        status="already_in_position",
+                        bar_ts=latest_bar.ts,
+                        intent_id=active_intent_id,
+                        detail=act_reason or "hold_open_position",
+                        **base_kw,
+                    )
+                )
+
+            if act_name == "UPDATE_SL":
+                new_sl = getattr(pos_action, "new_stop_loss", None)
+                sl_replaced = False
+                new_sl_order_id: Optional[str] = None
+                if active_intent_id and new_sl is not None and callable(getattr(runner, "update_stop_loss_price", None)):
+                    _before_rec = runner.store.get_intent(active_intent_id)
+                    _old_sl_id = getattr(_before_rec, "stop_order_id", None) if _before_rec is not None else None
+                    try:
+                        _updated_rec = await runner.update_stop_loss_price(
+                            active_intent_id,
+                            new_stop_price=new_sl,
+                            reason=act_reason or "strategy_update_sl",
+                            precision=prec,
+                            ts_ms=now_ms,
+                        )
+                        new_sl_order_id = (
+                            getattr(_updated_rec, "stop_order_id", None)
+                            if _updated_rec is not None
+                            else None
+                        )
+                        sl_replaced = bool(
+                            _updated_rec is not None
+                            and new_sl_order_id is not None
+                            and new_sl_order_id != _old_sl_id
+                        )
+                    except Exception as _sl_exc:  # noqa: BLE001
+                        logger.warning(
+                            "update_stop_loss_price failed for %s: %s",
+                            active_intent_id,
+                            _sl_exc,
+                        )
+                        sl_replaced = False
+                if sl_replaced and self.virtual_ledger is not None and new_sl is not None:
+                    vpos = self.virtual_ledger.get_position(_canon_pos_sid, symbol=self.config.symbol)
+                    if vpos.opened_ts_ms <= 0 and vpos.updated_ts_ms > 0:
+                        vpos.opened_ts_ms = vpos.updated_ts_ms
+                    vpos.hard_sl = new_sl
+                    if new_sl_order_id is not None:
+                        vpos.stop_order_id = new_sl_order_id
+                    vpos.updated_ts_ms = now_ms
+                    self.virtual_ledger.save()
+                return _finish(
+                    ScanResult(
+                        status="sl_updated" if sl_replaced else "sl_update_skipped",
+                        bar_ts=latest_bar.ts,
+                        intent_id=active_intent_id,
+                        detail=(act_reason or "sl_updated") if sl_replaced else (act_reason or "sl_not_replaced"),
+                        **base_kw,
+                    )
+                )
+
+            if act_name == "EXIT" or (act_name == "REVERSE" and not is_allowed_new_entry):
+                exit_confirmed_closed = False
+                if active_intent_id and callable(getattr(runner, "force_exit_intent", None)):
+                    try:
+                        _exit_rec = await runner.force_exit_intent(
+                            active_intent_id,
+                            reason=act_reason or "strategy_signal_exit",
+                            precision=prec,
+                            ts_ms=now_ms,
+                            emergency=False,
+                            reference_price=latest_bar.close,
+                        )
+                        exit_confirmed_closed = (
+                            _exit_rec is not None
+                            and getattr(_exit_rec, "status", None) == IntentStatus.CLOSED
+                        )
+                    except Exception as _exit_exc:  # noqa: BLE001
+                        logger.warning("force_exit_intent failed for %s: %s", active_intent_id, _exit_exc)
+                        exit_confirmed_closed = False
+                elif not active_intent_id:
+                    exit_confirmed_closed = True
+
+                if not exit_confirmed_closed:
+                    return _finish(
+                        ScanResult(
+                            status="exit_pending",
+                            bar_ts=latest_bar.ts,
+                            intent_id=active_intent_id,
+                            detail=act_reason or "exit_pending_closing",
+                            **base_kw,
+                        )
+                    )
+
+                if self.virtual_ledger is not None:
+                    self.virtual_ledger.close_position(
+                        _canon_pos_sid,
+                        symbol=self.config.symbol,
+                        ts_ms=now_ms,
+                        persist=True,
+                    )
+                    if self.regime_bridge is not None:
+                        self.regime_bridge.sync_lifecycles_to_ledger(
+                            self.virtual_ledger, symbol=self.config.symbol
+                        )
+                self._last_exit_bar_ts = latest_bar.ts
+                return _finish(
+                    ScanResult(
+                        status="position_exited",
+                        bar_ts=latest_bar.ts,
+                        intent_id=active_intent_id,
+                        detail=act_reason or ("draining_exit_only" if act_name == "REVERSE" else "signal_exit"),
+                        **base_kw,
+                    )
+                )
+
+            if act_name == "REVERSE" and is_allowed_new_entry:
+                # Strict Flat-before-Reverse: close existing position and verify CLOSED before opening opposite side
+                exit_confirmed_closed = False
+                if active_intent_id and callable(getattr(runner, "force_exit_intent", None)):
+                    try:
+                        _exit_rec = await runner.force_exit_intent(
+                            active_intent_id,
+                            reason=act_reason or "strategy_flat_before_reverse",
+                            precision=prec,
+                            ts_ms=now_ms,
+                            emergency=False,
+                            reference_price=latest_bar.close,
+                        )
+                        exit_confirmed_closed = (
+                            _exit_rec is not None
+                            and getattr(_exit_rec, "status", None) == IntentStatus.CLOSED
+                        )
+                    except Exception as _rev_exc:  # noqa: BLE001
+                        logger.warning(
+                            "force_exit_intent failed during REVERSE for %s: %s",
+                            active_intent_id,
+                            _rev_exc,
+                        )
+                        exit_confirmed_closed = False
+                elif not active_intent_id:
+                    exit_confirmed_closed = True
+
+                if not exit_confirmed_closed:
+                    return _finish(
+                        ScanResult(
+                            status="reverse_waiting_flat",
+                            bar_ts=latest_bar.ts,
+                            intent_id=active_intent_id,
+                            detail=act_reason or "reverse_waiting_flat_closing",
+                            **base_kw,
+                        )
+                    )
+
+                if self.virtual_ledger is not None:
+                    self.virtual_ledger.close_position(
+                        _canon_pos_sid,
+                        symbol=self.config.symbol,
+                        ts_ms=now_ms,
+                        persist=True,
+                    )
+                self._last_exit_bar_ts = latest_bar.ts
+                plan = getattr(pos_action, "reverse_plan", None)
+                intent_id = self._make_intent_id(latest_bar.ts, suffix="rev")
+                if plan is None:
+                    return _finish(
+                        ScanResult(
+                            status="position_exited",
+                            bar_ts=latest_bar.ts,
+                            intent_id=active_intent_id,
+                            detail=act_reason or "reverse_without_plan_exited",
+                            **base_kw,
+                        )
+                    )
 
         if plan is None:
             await self._emit_audit_scanner_heartbeat(
@@ -1818,10 +2326,16 @@ class StrategyScanner:
                 else ZERO
             )
             gross_open = float(gn_val if gn_val is not None else ZERO)
+            cur_regime_str = (
+                self.regime_bridge.snapshot.regime.value
+                if (self.regime_bridge is not None and self.regime_bridge.snapshot is not None)
+                else None
+            )
             lev_dec = self.leverage_controller.evaluate(
                 now_ms,
                 total_equity=float(equity),
                 gross_notional_open=gross_open,
+                regime=cur_regime_str,
             )
             if self.regime_bridge is not None and self.virtual_ledger is not None:
                 self.regime_bridge.sync_lifecycles_to_ledger(
