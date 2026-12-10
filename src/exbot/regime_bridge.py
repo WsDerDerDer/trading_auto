@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from routing.btc_causal_router import BTCCausalRegimeRouter
 from routing.m2_causal_hmm import CausalExpandingHMMRouter
+from routing.soxl_directional_router import SOXLDirectionalRegimeRouter
 from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY, StrategyRegistry
 from routing.types import (
     ALL_STRATEGY_IDS,
@@ -481,6 +482,13 @@ class LiveRegimeRouterBridge:
                 trading_days_per_year=self.trading_days_per_year,
                 routing_policy=self.routing_policy,
                 min_warmup_bars=min(35, self.min_history_bars) if self.min_history_bars < 35 else 35,
+            )
+        if self.router_type in ("soxl_dir_v1", "dir_v1", "dir_v1_closegtema50"):
+            return SOXLDirectionalRegimeRouter(
+                daily_bars=bars,
+                oos_start_ts=self._oos_start_ts,
+                trading_days_per_year=self.trading_days_per_year,
+                routing_policy=self.routing_policy,
             )
         return CausalExpandingHMMRouter(
             timeframe="1d",

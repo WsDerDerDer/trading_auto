@@ -244,8 +244,43 @@ def register_btc_builtin_specs(
     return reg
 
 
+SOXL_V43_STRATEGY_SPECS: Tuple[StrategySpec, ...] = (
+    StrategySpec(
+        canonical_id="BMOM_B2",
+        strategy_name="BMOM_B2_Session_ORB_1h",
+        timeframe="1h",
+        client_id_tag="bmomb2",
+        atr_floor_timeframe=None,
+        atr_floor_ratio=None,
+        trailing_atr_mult=1.3,
+        aliases=("BMOM_B2_FAST", "BMOM_B2_SESSION_ORB_1H", "BULL_SESSION_ORB_1H"),
+    ),
+    StrategySpec(
+        canonical_id="BBSS_C1",
+        strategy_name="BBSS_C1_4hEMA50_Gate",
+        timeframe="30m",
+        client_id_tag="bbssc1",
+        atr_floor_timeframe="1h",
+        atr_floor_ratio=0.65,
+        trailing_atr_mult=2.6,
+        aliases=("BBSS_C1_4HEMA50_GATE", "BEAR_BOUNCESHORT_30M_C1"),
+    ),
+)
+
+
+def register_soxl_v43_specs(
+    registry: Optional[StrategyRegistry] = None,
+) -> StrategyRegistry:
+    """Register the v4.3 SOXL Dir_V1 champion strategies (BMOM_B2, BBSS_C1) into ``registry``."""
+    reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
+    for spec in SOXL_V43_STRATEGY_SPECS:
+        reg.register(spec, overwrite=True)
+    return reg
+
+
 DEFAULT_STRATEGY_REGISTRY: StrategyRegistry = StrategyRegistry.default()
 register_btc_builtin_specs(DEFAULT_STRATEGY_REGISTRY)
+register_soxl_v43_specs(DEFAULT_STRATEGY_REGISTRY)
 
 
 def resolve_canonical_strategy_id(
@@ -261,7 +296,9 @@ __all__ = [
     "StrategyRegistry",
     "BUILTIN_STRATEGY_SPECS",
     "BTC_BUILTIN_STRATEGY_SPECS",
+    "SOXL_V43_STRATEGY_SPECS",
     "DEFAULT_STRATEGY_REGISTRY",
     "register_btc_builtin_specs",
+    "register_soxl_v43_specs",
     "resolve_canonical_strategy_id",
 ]

@@ -75,6 +75,7 @@ class DynamicLeverageConfig:
 
     max_strategy_leverage: float = 3.00
     max_gross_leverage: float = 3.00
+    max_same_dir_net_leverage: Optional[float] = None
     min_effective_leverage: float = 0.0
 
     single_day_shock_pct: float = 0.25
@@ -130,6 +131,11 @@ class DynamicLeverageConfig:
             raise ValueError("DD enter thresholds must be strictly increasing")
         if self.max_strategy_leverage <= 0.0 or self.max_gross_leverage <= 0.0:
             raise ValueError("leverage caps must be > 0")
+        if self.max_same_dir_net_leverage is not None:
+            sd_cap = float(self.max_same_dir_net_leverage)
+            if sd_cap <= 0.0:
+                raise ValueError("max_same_dir_net_leverage must be > 0")
+            object.__setattr__(self, "max_same_dir_net_leverage", sd_cap)
         if float(self.min_effective_leverage) < 0.0:
             raise ValueError("min_effective_leverage must be >= 0")
         if not (0.0 < self.single_day_shock_pct < 1.0):
@@ -484,6 +490,7 @@ class DynamicLeverageController:
         tp2_price: Optional[Decimal] = None,
         tp1_frac: Decimal = Decimal("0.5"),
         fee_buffer: Decimal = Decimal("0.995"),
+        same_dir_notional_open: Optional[float] = None,
     ) -> AdjustedSizingPlan:
         """Apply dynamic leverage scaling, stop-risk cap, gross exposure cap, and small-cap TP collapse."""
         cfg = self.config
@@ -571,10 +578,20 @@ class DynamicLeverageController:
             target_notional = decision.remaining_gross_notional
             cap_reasons.append("gross_leverage_cap")
 
+        same_dir_exhausted = False
+        if cfg.max_same_dir_net_leverage is not None and same_dir_notional_open is not None:
+            same_dir_cap_notional = max(0.0, float(decision.current_equity) * float(cfg.max_same_dir_net_leverage))
+            remaining_same_dir = max(0.0, same_dir_cap_notional - max(0.0, float(same_dir_notional_open)))
+            if target_notional > remaining_same_dir:
+                target_notional = remaining_same_dir
+                cap_reasons.append(f"same_dir_net_lev_cap:{cfg.max_same_dir_net_leverage:.2f}")
+                if remaining_same_dir <= 0.0:
+                    same_dir_exhausted = True
+
         if target_notional <= 0.0:
             return AdjustedSizingPlan(
                 accepted=False,
-                reject_reason="gross_headroom_exhausted",
+                reject_reason="same_dir_headroom_exhausted" if same_dir_exhausted else "gross_headroom_exhausted",
                 requested_leverage=req_lev,
                 effective_leverage=0.0,
                 qty=ZERO,

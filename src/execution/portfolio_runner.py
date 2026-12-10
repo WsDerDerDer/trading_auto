@@ -47,6 +47,7 @@ from routing.dynamic_leverage import (
     DynamicLeverageController,
     DynamicLeverageDecision,
 )
+from routing.strategy_registry import DEFAULT_STRATEGY_REGISTRY
 from routing.weight_allocator import WeightAllocator
 from strategies.soxl_data import (
     SYMBOL,
@@ -144,6 +145,7 @@ class _VirtualStrategyContext:
         self.current_lev_decision: Optional[DynamicLeverageDecision] = None
         self._strategy_ref: Optional[Any] = None
         self._on_entry_notional_cb: Optional[Callable[[float], None]] = None
+        self._same_dir_notional_fn: Optional[Callable[[Side], float]] = None
 
         # Override fill price for gap-past-SL exits (clamped in CONTINUOUS_PERP, bar.open in STRICT_EQUITY_GAP)
         self.gap_exit_price_override: Optional[float] = None
@@ -278,6 +280,16 @@ class _VirtualStrategyContext:
         ):
             plan = getattr(self._strategy_ref, "_pending_entry_plan", None)
             if plan is not None:
+                same_dir_open = (
+                    self._same_dir_notional_fn(side)
+                    if self._same_dir_notional_fn is not None
+                    else sum(
+                        abs(p.qty) * float(self.current_mark)
+                        for p in self.ledger.positions.values()
+                        if p.is_open
+                        and ((side is Side.BUY and p.qty > 0.0) or (side is Side.SELL and p.qty < 0.0))
+                    )
+                )
                 adj = self.leverage_controller.cap_entry_sizing(
                     decision=self.current_lev_decision,
                     side=side,
@@ -289,6 +301,7 @@ class _VirtualStrategyContext:
                     tp1_price=plan.tp1_price,
                     tp2_price=plan.tp2_price,
                     tp1_frac=plan.tp1_frac,
+                    same_dir_notional_open=same_dir_open,
                 )
                 if not adj.accepted:
                     self.blocked_new_entries += 1
@@ -625,7 +638,7 @@ class PortfolioRunner:
         gap_clamped_exits: Dict[str, int] = {sid: 0 for sid in strat_ids}
 
         for sid in strat_ids:
-            sname = STRATEGY_ID_TO_NAME[sid]
+            sname = STRATEGY_ID_TO_NAME.get(sid) or DEFAULT_STRATEGY_REGISTRY.name_for(sid)
             info = STRATEGY_REGISTRY[sname]
             exec_tf = str(info["exec_timeframe"])
             extra_kwargs: Dict[str, Any] = {"exchange_stop_loss": False}
@@ -773,9 +786,27 @@ class PortfolioRunner:
                     for _c in contexts.values():
                         _c.current_lev_decision = lev_dec
 
+                def _same_dir_open_notional(entry_side: Side, _mpx: float = mark_px) -> float:
+                    total = sum(
+                        abs(p.qty) * _mpx
+                        for p in ledger.positions.values()
+                        if p.is_open
+                        and (
+                            (entry_side is Side.BUY and p.qty > 0.0)
+                            or (entry_side is Side.SELL and p.qty < 0.0)
+                        )
+                    )
+                    if not self.continuous_perp:
+                        for _qc in contexts.values():
+                            for _qo in _qc._queued_orders:
+                                if not _qo.reduce_only and _qo.side is entry_side:
+                                    total += float(_qo.qty) * _mpx
+                    return total
+
                 for _c in contexts.values():
                     _c.current_lev_decision = lev_dec
                     _c._on_entry_notional_cb = _consume_gross_headroom
+                    _c._same_dir_notional_fn = _same_dir_open_notional
 
             # Update strategy lifecycles (strictly non-intrusive DRAINING)
             for sid in strat_ids:

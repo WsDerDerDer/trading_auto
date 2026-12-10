@@ -2317,6 +2317,8 @@ class Dual30mV3_BO(Dual30mV3):
 
 
 from .soxl_bear_short import BEAR_SHORT_RISK_BUDGET, Bear_BounceShort_30m
+from .soxl_bear_short_c1 import BBSS_C1_4hEMA50_Gate
+from .soxl_bull_orb import BMOM_B2_BUDGET, BMOM_B2_Session_ORB_1h
 
 STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
     "Regime_Breakout_OI_Trend": {
@@ -2334,6 +2336,18 @@ STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "exec_timeframe": "30m",
         "description": "30m bear-market / crash short-only specialist (sweep-low dead-cat trap + US-session 4h supply rejection, V2 audited)",
     },
+    "BMOM_B2_Session_ORB_1h": {
+        "factory": BMOM_B2_Session_ORB_1h,
+        "exec_timeframe": "1h",
+        "timeframes": ("30m", "1h", "4h"),
+        "description": "1h US Cash Session ORB long (09:30-10:30 ET 30m-aligned on 24x7 perps, FastFund v4.3)",
+    },
+    "BBSS_C1_4hEMA50_Gate": {
+        "factory": BBSS_C1_4hEMA50_Gate,
+        "exec_timeframe": "30m",
+        "timeframes": ("30m", "1h", "4h"),
+        "description": "30m bear-market short with time-scale-invariant 4h EMA50 bear-to-bull structural gate (v4.3)",
+    },
 }
 
 __all__ = [
@@ -2341,5 +2355,8 @@ __all__ = [
     "Dual_Mode_Regime_Router",
     "Bear_BounceShort_30m",
     "BEAR_SHORT_RISK_BUDGET",
+    "BBSS_C1_4hEMA50_Gate",
+    "BMOM_B2_BUDGET",
+    "BMOM_B2_Session_ORB_1h",
     "STRATEGY_REGISTRY",
 ]

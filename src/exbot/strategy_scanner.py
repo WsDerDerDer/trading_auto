@@ -57,18 +57,24 @@ _STRATEGY_SLUGS: Dict[str, str] = {
     "Dual_Mode_Regime_Router": "dmrr",
     "Regime_Breakout_OI_Trend": "rbot",
     "Bear_BounceShort_30m": "bbss",
+    "BMOM_B2_Session_ORB_1h": "bmomb2",
+    "BBSS_C1_4hEMA50_Gate": "bbssc1",
 }
 
 _STRATEGY_TIMEFRAMES: Dict[str, Tuple[str, ...]] = {
     "Dual_Mode_Regime_Router": ("30m", "1h", "4h"),
     "Regime_Breakout_OI_Trend": ("1h", "4h"),
     "Bear_BounceShort_30m": ("30m", "1h", "4h"),
+    "BMOM_B2_Session_ORB_1h": ("30m", "1h", "4h"),
+    "BBSS_C1_4hEMA50_Gate": ("30m", "1h", "4h"),
 }
 
 _STRATEGY_TRAIL_ACTIVATION_ATR_MULT: Dict[str, Decimal] = {
     "Dual_Mode_Regime_Router": Decimal("1.5"),
     "Regime_Breakout_OI_Trend": Decimal("1.2"),
     "Bear_BounceShort_30m": Decimal("2.6"),
+    "BMOM_B2_Session_ORB_1h": Decimal("1.4"),
+    "BBSS_C1_4hEMA50_Gate": Decimal("2.6"),
 }
 
 
@@ -262,6 +268,7 @@ class StrategyScanner:
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
         self._last_exit_bar_ts: Optional[int] = None
+        self._last_orb_date: Optional[Any] = None
         self._last_result: Optional[ScanResult] = None
         self._last_signal_snapshot: Optional[Dict[str, Any]] = None
 
@@ -1500,6 +1507,73 @@ class StrategyScanner:
             self._last_exit_bar_ts = last_ts
         return last_ts
 
+    def _resolve_last_orb_date(self, runner: Any) -> Optional[Any]:
+        """按 ``(account_id, strategy_id, symbol)`` 解析最近一次已提交/成交/平仓 ORB 意向的美东交易日（P0-1 防同日重复入场）。"""
+        from .guards import to_et_datetime
+        from .regime_bridge import canonical_strategy_id
+
+        last_dt = self._last_orb_date
+        store = getattr(runner, "store", None)
+        list_fn = getattr(store, "list_intents", None)
+        if callable(list_fn):
+            try:
+                recs = list_fn(account_id=self.config.account_id)
+            except TypeError:
+                try:
+                    recs = list_fn()
+                except Exception:  # noqa: BLE001
+                    recs = []
+            except Exception:  # noqa: BLE001
+                recs = []
+
+            canon_cfg = canonical_strategy_id(self.config.strategy_id or self.config.strategy_name)
+            counted_statuses = {
+                IntentStatus.PENDING,
+                IntentStatus.VALIDATED,
+                IntentStatus.ENTERING,
+                IntentStatus.ACTIVE,
+                IntentStatus.PAUSED,
+                IntentStatus.CLOSING,
+                IntentStatus.CLOSED,
+            }
+            for rec in recs or ():
+                rec_acc = getattr(rec, "account_id", "default") or "default"
+                if rec_acc != self.config.account_id:
+                    continue
+                intent = getattr(rec, "intent", None)
+                if getattr(intent, "symbol", None) != self.config.symbol:
+                    continue
+                rec_strat = getattr(rec, "strategy_id", None) or getattr(intent, "strategy_id", None)
+                if self.config.strategy_id != "default":
+                    if rec_strat != self.config.strategy_id and canonical_strategy_id(rec_strat or "") != canon_cfg:
+                        continue
+                elif rec_strat not in (None, "default"):
+                    continue
+
+                rec_status = getattr(rec, "status", None)
+                filled_qty = Decimal(str(getattr(rec, "filled_qty", "0") or "0"))
+                if rec_status not in counted_statuses and filled_qty <= ZERO:
+                    continue
+
+                # Prefer the bar timestamp embedded in auto intent_id (exact entry bar US ET date);
+                # fallback to created_ts_ms (never updated_ts_ms, so a next-day close won't block today's ORB).
+                bar_ts_ms: Optional[int] = None
+                iid = str(getattr(rec, "intent_id", "") or "")
+                if "-" in iid:
+                    tail = iid.rsplit("-", 1)[-1]
+                    if tail.isdigit():
+                        val = int(tail)
+                        if val >= 1_000_000_000_000:
+                            bar_ts_ms = val
+                ts_ms = bar_ts_ms or getattr(rec, "created_ts_ms", None)
+                if isinstance(ts_ms, int) and ts_ms > 0:
+                    et_day = to_et_datetime(ts_ms).date()
+                    if last_dt is None or et_day > last_dt:
+                        last_dt = et_day
+        if last_dt is not None:
+            self._last_orb_date = last_dt
+        return last_dt
+
     async def scan_and_submit(
         self,
         runner: Any,
@@ -1996,6 +2070,11 @@ class StrategyScanner:
                             funding_rows = list(self._funding_cache_rows)
 
         last_exit_ts = self._resolve_last_exit_ts(runner)
+        last_orb_date = (
+            self._resolve_last_orb_date(runner)
+            if hasattr(self._factory, "_last_orb_date")
+            else None
+        )
         exec_guard = getattr(runner, "execution_guard", None)
 
         def _evaluate_strategy_sync() -> Tuple[Dict[str, Any], Any, Any]:
@@ -2056,6 +2135,8 @@ class StrategyScanner:
             self._warm_prev_rsi(strategy, feed, prev_bar, self.exec_timeframe)
             if last_exit_ts is not None and hasattr(strategy, "_last_exit_bar_ts"):
                 strategy._last_exit_bar_ts = last_exit_ts
+            if last_orb_date is not None and hasattr(strategy, "_last_orb_date"):
+                strategy._last_orb_date = last_orb_date
 
             ctx = _LiveStrategyContext(self.config.symbol, max(alloc_equity, ZERO), prec)
             snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
@@ -2382,6 +2463,15 @@ class StrategyScanner:
                 )
             setattr(self.leverage_controller, "_soft_halt_notified", False)
             ref_entry_px = maker_entry if maker_entry is not None else latest_bar.close
+            same_dir_open: Optional[float] = None
+            if (
+                self.virtual_ledger is not None
+                and hasattr(self.virtual_ledger, "same_direction_notional")
+            ):
+                sd_val = self.virtual_ledger.same_direction_notional(
+                    mark_prices_map, direction, symbol=self.config.symbol
+                )
+                same_dir_open = float(sd_val if sd_val is not None else ZERO)
             adj = self.leverage_controller.cap_entry_sizing(
                 decision=lev_dec,
                 side=plan.side,
@@ -2393,6 +2483,7 @@ class StrategyScanner:
                 tp1_price=getattr(plan, "tp1_price", None),
                 tp2_price=getattr(plan, "tp2_price", None),
                 tp1_frac=getattr(plan, "tp1_frac", ZERO) or ZERO,
+                same_dir_notional_open=same_dir_open,
             )
             if not adj.accepted:
                 mode_tag = self._mode_badge(runner)
@@ -2455,6 +2546,9 @@ class StrategyScanner:
             equity_quote=alloc_equity,
         )
         status = "rejected" if str(rec.status) == "rejected" else "submitted"
+        if status == "submitted" and hasattr(self._factory, "_last_orb_date"):
+            from .guards import to_et_datetime as _to_et_dt_sub
+            self._last_orb_date = _to_et_dt_sub(latest_bar.ts).date()
         if self._is_v32_enabled():
             mode_tag = self._mode_badge(runner)
             cur_reg = (

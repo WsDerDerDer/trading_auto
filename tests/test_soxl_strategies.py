@@ -1099,11 +1099,14 @@ def _assert_strategy_invariants(
         else:
             assert rec.hard_sl > rec.entry_price
         if is_dynamic_paradigm:
-            min_lev_bound = (
-                Decimal("0.49")
-                if type(strat).__name__ == "Bear_BounceShort_30m"
-                else Decimal("1.00")
-            )
+            cls_name = type(strat).__name__
+            if cls_name in ("Bear_BounceShort_30m", "BBSS_C1_4hEMA50_Gate"):
+                min_lev_bound = Decimal("0.49")
+            elif cls_name == "BMOM_B2_Session_ORB_1h":
+                # BMOM_B2 自带 _calc_target_leverage 硬地板 0.50x（FastFund v4.3 冻结参数）
+                min_lev_bound = Decimal("0.49")
+            else:
+                min_lev_bound = Decimal("1.00")
             assert min_lev_bound <= rec.actual_entry_leverage <= Decimal("3.00"), (
                 f"Leverage out of [{min_lev_bound}, 3.0]: {rec.actual_entry_leverage}"
             )

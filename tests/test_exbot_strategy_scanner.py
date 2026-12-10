@@ -92,6 +92,8 @@ def test_scanner_config_rejects_unknown_strategy() -> None:
         "Regime_Breakout_OI_Trend",
         "Dual_Mode_Regime_Router",
         "Bear_BounceShort_30m",
+        "BMOM_B2_Session_ORB_1h",
+        "BBSS_C1_4hEMA50_Gate",
     }
     for bad in (
         "NonExistentStrategy",
@@ -851,6 +853,8 @@ async def test_plan_a_strategy_registration_floor_atr_and_macro_plumbing(
         "Regime_Breakout_OI_Trend",
         "Dual_Mode_Regime_Router",
         "Bear_BounceShort_30m",
+        "BMOM_B2_Session_ORB_1h",
+        "BBSS_C1_4hEMA50_Gate",
     }
     assert STRATEGY_REGISTRY["Regime_Breakout_OI_Trend"]["factory"] is Regime_Breakout_OI_Trend
     assert STRATEGY_REGISTRY["Dual_Mode_Regime_Router"]["factory"] is Dual_Mode_Regime_Router

@@ -501,6 +501,38 @@ class PersistentVirtualLedger:
             total += abs(pos.qty) * p
         return total
 
+    def same_direction_notional(
+        self,
+        mark_price: Union[Decimal, float, str, Mapping[str, Union[Decimal, float, str]]],
+        direction: Union[TradeDirection, str],
+        *,
+        symbol: Optional[str] = None,
+        strict: bool = False,
+    ) -> Optional[Decimal]:
+        """Sum of |q_j| * P_j across open positions matching ``direction`` (LONG/BUY or SHORT/SELL)."""
+        raw_dir = (direction.value if isinstance(direction, TradeDirection) else str(direction or "")).strip().upper()
+        want_long = raw_dir in ("LONG", "BUY")
+        want_short = raw_dir in ("SHORT", "SELL")
+        if not (want_long or want_short):
+            return ZERO
+        total = ZERO
+        for pos in self.positions.values():
+            if not pos.is_open:
+                continue
+            if symbol is not None and pos.symbol != symbol:
+                continue
+            if want_long and pos.qty <= ZERO:
+                continue
+            if want_short and pos.qty >= ZERO:
+                continue
+            p = _resolve_mark_price(mark_price, pos.symbol)
+            if p is None:
+                if strict:
+                    return None
+                continue
+            total += abs(pos.qty) * p
+        return total
+
     def gross_notional_by_symbol(
         self,
         mark_prices: Mapping[str, Union[Decimal, float, str]],
