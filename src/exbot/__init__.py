@@ -57,6 +57,11 @@ from .logging_setup import (
     configure_logging,
     mask_secrets,
 )
+from .maker_executor import (
+    MakerEntryExecutor,
+    MakerPlaceOutcome,
+    MakerPlaceStatus,
+)
 from .planner import (
     DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
     ExecutionPlan,
@@ -171,6 +176,9 @@ __all__ = [
     "taker_chase_target_price",
     "clamp_chase_price",
     "compute_chase_qty",
+    "MakerPlaceStatus",
+    "MakerPlaceOutcome",
+    "MakerEntryExecutor",
     "compute_trailing_stop_price",
     "compute_breakeven_stop_price",
     "ExecutionBackend",

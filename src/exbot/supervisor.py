@@ -1009,6 +1009,18 @@ class MultiAccountSupervisor:
                 if precision_by_symbol is not None
                 else ctx.precision_by_symbol
             )
+            # P0-1：对齐 ExecutionRunner.run_loop()，对账前先清理超时 ENTERING 意图
+            try:
+                expire_fn = getattr(ctx.runner, "_expire_stale_entering_intents", None)
+                if callable(expire_fn):
+                    await expire_fn(ts)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "账号 %s 过期 ENTERING 意图清理异常: %s",
+                    acc_id_safe(account_id),
+                    exc,
+                )
+
             try:
                 summary = await ctx.runner.reconcile_all(
                     precision_by_symbol=eff_precision,
@@ -1030,6 +1042,44 @@ class MultiAccountSupervisor:
                     closed_intents=0,
                     errors=({"account_id": account_id, "stage": "reconcile_all", "error": str(exc)},),
                 )
+
+            # P0-1：对账后驱动统一 Maker 追单循环（仅将真正的 FATAL_ERROR 合入 errors / 熔断器）
+            if not ctx.paused and not ctx.runner.paused:
+                chase_fn = getattr(ctx.runner, "_chase_entering_intents", None)
+                if callable(chase_fn):
+                    try:
+                        chase_errors = await chase_fn(
+                            ts,
+                            precision_by_symbol=eff_precision,
+                            default_precision=default_precision,
+                        )
+                        if chase_errors:
+                            first_err = str(chase_errors[0].get("error", "chase_entering_error"))
+                            if ctx.api_error_breaker.record_error("chase_entering", first_err):
+                                ctx.pause(reason=f"api_error_breaker:{first_err}")
+                            summary = replace(
+                                summary,
+                                errors=summary.errors + tuple(chase_errors),
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        if ctx.api_error_breaker.record_error("chase_entering", str(exc)):
+                            ctx.pause(reason=f"api_error_breaker:{exc}")
+                        logger.warning(
+                            "账号 %s ENTERING 追单异常: %s",
+                            acc_id_safe(account_id),
+                            exc,
+                        )
+                        summary = replace(
+                            summary,
+                            errors=summary.errors
+                            + (
+                                {
+                                    "account_id": account_id,
+                                    "stage": "chase_entering",
+                                    "error": str(exc),
+                                },
+                            ),
+                        )
 
             if ctx.atr_fn is not None and not ctx.paused and not ctx.runner.paused:
                 try:
