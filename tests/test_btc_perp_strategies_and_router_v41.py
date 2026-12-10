@@ -784,7 +784,7 @@ class TestDataPipelineRegistryAndTemplates(unittest.TestCase):
             audit_cfg = build_audit_config(btc_prof)
             self.assertEqual(audit_cfg.dd_warn_pct, 20.0)
             self.assertEqual(audit_cfg.dd_recovery_pct, 15.0)
-            self.assertEqual(audit_cfg.dd_protect_pct, 40.0)
+            self.assertEqual(audit_cfg.dd_protect_pct, 42.0)
             self.assertEqual(audit_cfg.rv20_extreme_protect_pct, 150.0)
             self.assertEqual(audit_cfg.cusum_protect_sigma, 12.5)
             self.assertAlmostEqual(audit_cfg.strategy_baseline_win_rates["BTC_TREND_A"], 0.4769)
@@ -1733,12 +1733,14 @@ class TestStageOpt3DynamicLeverageOpt(unittest.TestCase):
             self.assertAlmostEqual(float(btc_ap["target_annual_vol"]), 0.85)
             audit_raw = btc_ap["audit_profile"]
             self.assertEqual(set(audit_raw.keys()) - valid_audit_fields, set())
-            self.assertAlmostEqual(float(audit_raw["baseline_daily_std"]), 0.0220)
-            self.assertEqual(int(audit_raw["max_underwater_days_warn"]), 350)
+            self.assertAlmostEqual(float(audit_raw["baseline_daily_std"]), 0.0245)
+            self.assertEqual(int(audit_raw["max_underwater_days_warn"]), 500)
+            self.assertAlmostEqual(float(audit_raw["dd_protect_pct"]), 42.0)
 
-            # Dynamic leverage check (zero unknown fields + exact TIER_3.0X_OPT values)
+            # Dynamic leverage check (zero unknown fields + exact TIER_3.0X values, no RANGE_CHOP cap)
             dyn_raw = cfg["routing_v32"]["by_symbol"]["BTC/USDT:USDT"]["dynamic_leverage"]
             self.assertEqual(set(dyn_raw.keys()) - valid_dyn_fields, set())
+            self.assertNotIn("regime_vol_mult_max", dyn_raw)
             with tempfile.TemporaryDirectory() as td:
                 cfg_copy = json.loads(json.dumps(cfg))
                 cfg_copy["routing_v32"]["snapshot_path"] = str(Path(td) / "snap.json")
@@ -1756,10 +1758,15 @@ class TestStageOpt3DynamicLeverageOpt(unittest.TestCase):
                 self.assertAlmostEqual(lc.config.target_annual_vol, 0.85)
                 self.assertAlmostEqual(lc.config.vol_mult_min, 0.55)
                 self.assertAlmostEqual(lc.config.vol_mult_max, 1.90)
-                self.assertEqual(dict(lc.config.regime_vol_mult_max), {"RANGE_CHOP": 1.15})
+                self.assertIsNone(lc.config.regime_vol_mult_max)
                 self.assertAlmostEqual(lc.config.max_strategy_leverage, 3.00)
                 self.assertAlmostEqual(lc.config.max_gross_leverage, 3.00)
                 self.assertAlmostEqual(lc.config.max_alloc_stop_risk_pct, 0.15)
+                # 5-level monotonic drawdown ladder: dd_warn < caution < defensive < soft_halt < dd_protect
+                self.assertLess(float(audit_raw["dd_warn_pct"]), lc.config.dd_caution_enter_pct)
+                self.assertLess(lc.config.dd_caution_enter_pct, lc.config.dd_defensive_enter_pct)
+                self.assertLess(lc.config.dd_defensive_enter_pct, lc.config.dd_soft_halt_enter_pct)
+                self.assertLess(lc.config.dd_soft_halt_enter_pct, float(audit_raw["dd_protect_pct"]))
 
                 # Verify SOXL segment untouched in multi-asset YAML
                 if "SOXL/USDT:USDT" in cfg_copy["asset_profiles"]:

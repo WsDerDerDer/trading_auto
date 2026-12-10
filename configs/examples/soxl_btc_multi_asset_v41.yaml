@@ -76,14 +76,14 @@ asset_profiles:
       hmm_switches_30d_warn: 7
       neg_funding_rate_bp: -5.0
       neg_funding_streak_warn: 4
-      baseline_daily_std: 0.0220
+      baseline_daily_std: 0.0245
       cusum_warn_sigma: 8.0
       cusum_protect_sigma: 12.5
       cusum_recovery_sigma: 4.0
-      max_underwater_days_warn: 350
+      max_underwater_days_warn: 500
       dd_warn_pct: 20.0
       dd_recovery_pct: 15.0
-      dd_protect_pct: 40.0
+      dd_protect_pct: 42.0
       baseline_win_rate: 0.450
       strategy_baseline_win_rates:
         PORTFOLIO: 0.450
@@ -145,8 +145,6 @@ routing_v32:
         target_annual_vol: 0.85
         vol_mult_min: 0.55
         vol_mult_max: 1.90
-        regime_vol_mult_max:
-          RANGE_CHOP: 1.15
         single_day_shock_pct: 0.20
         mmr: 0.005
         liq_fee_rate: 0.005
