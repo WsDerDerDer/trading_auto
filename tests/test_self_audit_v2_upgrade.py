@@ -651,14 +651,18 @@ class TestEndToEndWiringAndGovernance(unittest.TestCase):
         self.assertEqual(acc_yaml["accounts"]["bn_sub_trackc"]["policy"]["max_single_risk_quote"], "50000.00")
 
         strat_yaml = yaml.safe_load((REPO_ROOT / "configs/local/strategies.yaml").read_text(encoding="utf-8"))
-        dl = strat_yaml["routing_v32"]["dynamic_leverage"]
+        # v4.3: dynamic_leverage 下沉到 by_symbol["SOXL/USDT:USDT"]
+        sym_cfg = strat_yaml["routing_v32"]["by_symbol"]["SOXL/USDT:USDT"]
+        dl = sym_cfg["dynamic_leverage"]
         self.assertEqual(dl["dd_defensive_enter_pct"], 35.0)
         self.assertEqual(dl["dd_defensive_exit_pct"], 29.0)
         self.assertEqual(dl["dd_soft_halt_enter_pct"], 42.0)
         self.assertEqual(dl["dd_soft_halt_exit_pct"], 36.0)
+        self.assertEqual(dl["max_same_dir_net_leverage"], 1.80)
+        self.assertEqual(str(sym_cfg["router_type"]).lower(), "soxl_dir_v1")
         self.assertEqual(strat_yaml["portfolio_risk"]["max_total_daily_loss_quote"], "50000.00")
-        dmrr = [s for s in strat_yaml["strategies"] if s["strategy_id"] == "v32_dmrr_soxl"][0]
-        self.assertFalse(dmrr["enabled"])
+        sids = {s["strategy_id"] for s in strat_yaml["strategies"] if s.get("enabled")}
+        self.assertEqual(sids, {"RBOT", "BMOM_B2", "BBSS_C1"})
 
         svc_txt = (REPO_ROOT / "deploy/exbot.service").read_text(encoding="utf-8")
         self.assertIn("exbot multi-watch", svc_txt)

@@ -440,6 +440,8 @@ _FIELD_LABEL_CN: Dict[str, str] = {
 
 _REGIME_CN: Dict[str, str] = {
     "NORMAL": "常规行情 (NORMAL)",
+    "RANGE_CHOP": "区间震荡 (RANGE_CHOP)",
+    "TREND_BULL": "趋势牛市 (TREND_BULL)",
     "BEAR_CRASH": "熊市急跌 (BEAR_CRASH)",
 }
 
@@ -476,17 +478,40 @@ _SCAN_STATUS_CN: Dict[str, str] = {
     "signal_submitted": "已触发下单",
     "waiting_bar": "等待收线",
     "regime_blocked": "路由未激活",
+    "zero_allocated_equity": "路由未激活",
     "soft_halt": "软熔断待机",
     "disabled": "已关闭",
     "cooldown": "冷却中",
     "error": "扫描异常",
     "ok": "正常",
+    # —— 执行/离场类 ——
+    "position_exited": "信号离场完成",
+    "exit_pending": "平仓执行中",
+    "sl_updated": "止损已上调",
+    "reverse_waiting_flat": "反向信号待清仓",
+    "already_in_position": "已持仓中",
+    "already_submitted": "意向已在途",
+    "already_evaluated": "该bar已评估",
+    # —— 风控拦截类 ——
+    "max_positions": "持仓数已满",
+    "leverage_capped_reject": "杠杆受限拒单",
+    "daily_loss_limit": "日亏熔断锁定",
+    "kill_switch": "全局熔断",
+    "oneway_opposite_conflict": "单向模式冲突",
+    "throttled": "扫描节流",
+    # —— 数据/信号质量类 ——
+    "insufficient_bars": "K线数据不足",
+    "data_degraded_skip": "数据降级跳过",
+    "invalid_geometry": "信号几何无效",
+    "balance_error": "余额查询异常",
 }
 
 _STRATEGY_FRIENDLY_CN: Dict[str, str] = {
     "RBOT": "RBOT 趋势突破",
     "DMRR": "DMRR 双模震荡",
     "BBSS": "BBSS 熊市反弹空",
+    "BMOM_B2": "BMOM_B2 牛市ORB",
+    "BBSS_C1": "BBSS_C1 熊市反弹空C1",
 }
 
 # 底层订单号等技术字段在常规推送中折叠隐藏，减少手机屏干扰
@@ -523,6 +548,36 @@ def _cn_scan_status(val: Any) -> str:
     if not raw:
         return "待机"
     return _SCAN_STATUS_CN.get(raw.lower(), raw)
+
+
+def _cn_regime_short(val: Any) -> str:
+    """取 _REGIME_CN 中文段（如 '熊市急跌'），未映射时回退原始英文 token。"""
+    key = str(val or "").strip().upper()
+    cn = _REGIME_CN.get(key)
+    if cn and " (" in cn:
+        return cn.split(" (", 1)[0]
+    return key or "-"
+
+
+def _scanner_regime_ctx(scanner: Any, s_info: Mapping[str, Any]) -> str:
+    """v3.2/v4.x 路由上下文片段：'｜熊市急跌·权重0%'。无路由组件时返回空串。"""
+    rb = getattr(scanner, "regime_bridge", None)
+    if rb is None or not hasattr(rb, "status_summary"):
+        return ""
+    try:
+        rs = rb.status_summary() or {}
+        reg = str(rs.get("regime") or "").strip()
+        if not reg:
+            return ""
+        cfg = getattr(scanner, "config", None)
+        sid = str(getattr(cfg, "strategy_id", "") or s_info.get("strategy_name") or "")
+        try:
+            w = float(rb.weight_for_strategy(sid))
+        except Exception:  # noqa: BLE001
+            w = 0.0
+        return f"｜{_cn_regime_short(reg)}·权重{w * 100:.0f}%"
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _cn_direction(val: Any) -> str:
@@ -2382,12 +2437,14 @@ class TelegramBotController:
                 for scanner, _ in scanners[:6]:
                     s_info = scanner.status_summary()
                     s_badge = "🟢" if s_info.get("enabled") else "⏸️"
-                    sid = str(getattr(getattr(scanner, "config", None), "strategy_id", "") or s_info.get("strategy_name"))
-                    acc_id = str(getattr(getattr(scanner, "config", None), "account_id", "") or "")
+                    cfg_sc = getattr(scanner, "config", None)
+                    sid_raw = str(getattr(cfg_sc, "strategy_id", "") or s_info.get("strategy_name") or "")
+                    sid = _STRATEGY_FRIENDLY_CN.get(sid_raw.upper(), sid_raw)
+                    acc_id = str(getattr(cfg_sc, "account_id", "") or "")
                     acc_txt = f"[{acc_id}] " if acc_id else ""
                     sym_short = str(s_info.get("symbol") or "").replace("/USDT:USDT", "")
                     lines.append(
-                        f"  {s_badge} {acc_txt}{sid} ({sym_short} {s_info.get('exec_timeframe')}) · {_cn_scan_status(s_info.get('last_status'))}"
+                        f"  {s_badge} {acc_txt}{sid} ({sym_short} {s_info.get('exec_timeframe')}) · {_cn_scan_status(s_info.get('last_status'))}{_scanner_regime_ctx(scanner, s_info)}"
                     )
                 if len(scanners) > 6:
                     lines.append(f"  … 其余 {len(scanners) - 6} 条策略请点击「🤖 策略管理」")
@@ -2525,30 +2582,33 @@ class TelegramBotController:
             enabled = bool(s_info.get("enabled"))
             s_badge = "🟢 ON" if enabled else "⏸️ OFF"
             cfg = getattr(sc, "config", None)
-            sid = str(getattr(cfg, "strategy_id", "") or s_info.get("strategy_name") or f"s{idx}")
+            sid_raw = str(getattr(cfg, "strategy_id", "") or s_info.get("strategy_name") or f"s{idx}")
+            sid_disp = _STRATEGY_FRIENDLY_CN.get(sid_raw.upper(), sid_raw)
             acc_id = str(getattr(cfg, "account_id", "") or "")
             env_val = str(getattr(cfg, "environment", "") or "")
             env_tag = "[LIVE]" if env_val == "live" else ("[SANDBOX]" if env_val else "")
             head_prefix = f"{acc_id} {env_tag}".strip()
             lines.append(
-                f"\n{idx}. {sid} | {s_badge}"
+                f"\n{idx}. {sid_disp} | {s_badge}"
                 + (f" | {head_prefix}" if head_prefix else "")
             )
             lines.append(
-                f"  • {s_info.get('strategy_name')} | {s_info.get('symbol')} @ {s_info.get('exec_timeframe')} | 最近={s_info.get('last_status') or '-'}"
+                f"  • {s_info.get('strategy_name')} | {s_info.get('symbol')} @ {s_info.get('exec_timeframe')} | 最近={_cn_scan_status(s_info.get('last_status'))}{_scanner_regime_ctx(sc, s_info)}"
             )
+            if s_info.get("last_scan_iso"):
+                lines.append(f"  • 最近扫描：{s_info.get('last_scan_iso')}")
             if s_info.get("signal_summary"):
                 lines.append(f"  • {s_info.get('signal_summary')}")
-            short_lbl = sid[:14]
+            short_lbl = sid_raw[:14]
             rows.append(
                 [
                     {
                         "text": f"{'⏸️ 停用' if enabled else '▶️ 启用'} {short_lbl}",
-                        "callback_data": self._encode_strategy_cb("st", sid),
+                        "callback_data": self._encode_strategy_cb("st", sid_raw),
                     },
                     {
                         "text": f"📡 信号 {short_lbl}",
-                        "callback_data": self._encode_strategy_cb("ss", sid),
+                        "callback_data": self._encode_strategy_cb("ss", sid_raw),
                     },
                 ]
             )
