@@ -1394,7 +1394,7 @@ async def run_multi_account_daemon(
                 from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
 
                 btc_counts_by_sym: Dict[str, int] = {}
-                for _sc in resolved_strategies.get("strategies", []) or []:
+                for _sc in raw_strategies_dict.get("strategies", []) or []:
                     if (
                         isinstance(_sc, Mapping)
                         and str(_sc.get("account_id") or "") == acc_id
