@@ -169,6 +169,13 @@ class StrategyScannerConfig:
     bar_close_delay_sec: float = 2.0
     bar_close_retry_sec: float = 2.0
     bar_close_max_retries: int = 5
+    #: 影子/纸面模式的固定本金（计价币）。在 ``shadow=True``（runner.shadow_mode）或
+    #: ``live=False``（sandbox/dry-run）时生效，直接作为扫盘权益，不再读取交易所余额——
+    #: 用于「无实盘资金 / 指定本金模拟」。实盘（live=True 且 shadow=False）下被忽略，
+    #: 权益仍以交易所真实净值为准（fail-closed）。
+    shadow_equity: Optional[Decimal] = None
+    #: 是否处于 runner 影子模式（shadow_mode=true）。仅影响权益与执行语义，不改变数据源。
+    shadow: bool = False
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -192,6 +199,11 @@ class StrategyScannerConfig:
             raise ValueError("kline_limit 必须 >= 60")
         if self.equity_fallback <= ZERO:
             raise ValueError("equity_fallback 必须 > 0")
+        if self.shadow_equity is not None:
+            se = Decimal(str(self.shadow_equity))
+            if se <= ZERO:
+                raise ValueError("shadow_equity 必须 > 0")
+            object.__setattr__(self, "shadow_equity", se)
         if self.max_capital_quote is not None:
             cap = Decimal(str(self.max_capital_quote))
             if cap <= ZERO:
@@ -1603,6 +1615,15 @@ class StrategyScanner:
 
     async def _resolve_equity(self, runner: Any) -> Decimal:
         """解析扫盘可用权益，并按 ``max_capital_quote`` 做资金隔离封顶（审计 P2-1）。"""
+        if self.config.shadow_equity is not None and (
+            self.config.shadow or not self.config.live
+        ):
+            # 影子/纸面模式：使用配置的固定本金，不读取交易所余额（本金与实盘账户解耦）。
+            cap_shadow = self.config.max_capital_quote
+            eff_shadow = self.config.shadow_equity
+            if cap_shadow is not None and eff_shadow > cap_shadow:
+                eff_shadow = cap_shadow
+            return eff_shadow
         _, quote_ccy = split_symbol(self.config.symbol)
         ccy = quote_ccy or "USDT"
         equity: Optional[Decimal] = None

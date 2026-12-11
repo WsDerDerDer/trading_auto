@@ -484,7 +484,7 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
             merged[k] = v
     extra = merged
     out: Dict[str, Any] = {}
-    decimal_fields = ("trailing_atr_mult", "trailing_activation_atr_mult", "atr_sl_mult", "equity_fallback")
+    decimal_fields = ("trailing_atr_mult", "trailing_activation_atr_mult", "atr_sl_mult", "equity_fallback", "shadow_equity")
     float_fields = ("max_leverage", "max_risk_per_trade", "bar_close_delay_sec", "bar_close_retry_sec")
     int_fields = ("entry_ttl_ms", "max_hold_ms", "cooldown_bars", "kline_limit", "bar_close_max_retries")
     bool_fields = (
@@ -493,6 +493,7 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
         "smooth_leverage",
         "enable_funding",
         "bar_close_align_enabled",
+        "shadow",
     )
     for k in decimal_fields:
         if k in extra and extra[k] is not None:
@@ -1395,7 +1396,14 @@ async def run_multi_account_daemon(
         for acc_id in target_account_ids:
             profile = registry.get(acc_id)
             acc_policy = _policy_from_profile(profile)
-            if not profile.sandbox and (not live or not confirm_live or not acc_policy.allow_live):
+            # 影子/纸面账号（runner.shadow_mode=true）允许使用 mainnet 行情但不实盘下单，
+            # 因此不受 live/confirm_live/allow_live 三重门控限制；下单仍被 shadow 门绝对拦截。
+            shadow_only = bool((profile.runner or {}).get("shadow_mode", True))
+            if (
+                not profile.sandbox
+                and not shadow_only
+                and (not live or not confirm_live or not acc_policy.allow_live)
+            ):
                 raise PermissionError(
                     f"账号 {acc_id!r} 配置为 live，必须同时满足 live=True、confirm_live=True 且 policy.allow_live=True"
                 )
@@ -1713,6 +1721,7 @@ async def run_multi_account_daemon(
                 exchange=profile.exchange,
                 market_type=profile.margin_mode,
                 live=not profile.sandbox,
+                shadow=bool(getattr(getattr(b_runner, "config", None), "shadow_mode", True)),
                 enabled=b.enabled,
                 scan_interval_sec=b.scan_interval_sec,
                 max_capital_quote=b.max_capital_quote,
