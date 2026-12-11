@@ -59,7 +59,13 @@ from .runner import (
 )
 from .store import IntentStore
 from .strategy_scanner import StrategyScanner, StrategyScannerConfig
-from .telegram import TelegramBotController, TelegramNotifier, load_telegram_config
+from .telegram import (
+    ExecutionNotifier,
+    PaperTaggedNotifier,
+    TelegramBotController,
+    TelegramNotifier,
+    load_telegram_config,
+)
 
 __version__ = "0.1.0"
 
@@ -212,13 +218,25 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _build_telegram_wiring(no_telegram: bool) -> tuple[Optional[TelegramNotifier], Optional[TelegramBotController]]:
+def _build_telegram_wiring(
+    no_telegram: bool,
+    *,
+    notify_only: bool = False,
+    tag: Optional[str] = None,
+) -> tuple[Optional[ExecutionNotifier], Optional[TelegramBotController]]:
+    """构建 Telegram 接线。
+
+    ``notify_only=True`` 时只返回带前缀的通知器、不构造 controller——用于纸面/影子
+    实例与实盘共用同一 bot token 的场景：只发不收，避免 ``getUpdates`` 409 冲突。
+    """
     if no_telegram:
         return None, None
     cfg = load_telegram_config()
     if cfg is None:
         return None, None
     notifier = TelegramNotifier(cfg)
+    if notify_only:
+        return PaperTaggedNotifier(notifier, tag or "[PAPER]"), None
     controller = TelegramBotController(cfg, notifier=notifier)
     return notifier, controller
 
@@ -1005,10 +1023,14 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
     if run_daemon_fn is None:
         raise RuntimeError("多账号守护入口 run_multi_account_daemon 不可用")
 
+    notify_only = bool(getattr(args, "tg_notify_only", False))
     no_tg = bool(getattr(args, "no_telegram", False)) and not bool(
         getattr(args, "tg_enable", False)
     )
-    notifier, tg_ctrl = _build_telegram_wiring(no_tg)
+    if notify_only:
+        # 显式要求「仅通知」时不能被 --no-telegram 一并关掉
+        no_tg = False
+    notifier, tg_ctrl = _build_telegram_wiring(no_tg, notify_only=notify_only)
 
     raw_tdb = getattr(args, "telemetry_db", None)
     if bool(getattr(args, "no_telemetry", False)) or raw_tdb is None or not str(raw_tdb).strip():
@@ -1646,6 +1668,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="关闭全部遥测落盘（优先级高于 --telemetry-db）",
     )
     sp_multi_watch.add_argument("--tg-enable", action="store_true", help="显式启用 Telegram 通知与指令控制")
+    sp_multi_watch.add_argument(
+        "--tg-notify-only",
+        action="store_true",
+        help=(
+            "仅推送通知、不启动 Telegram 指令轮询（消息加 [PAPER] 前缀）。"
+            "供纸面/影子实例与实盘共用同一 bot token 时使用，避免 getUpdates 409 冲突"
+        ),
+    )
     sp_multi_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令控制")
     sp_multi_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_multi_watch.set_defaults(func=_cmd_multi_watch)
