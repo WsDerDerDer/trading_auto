@@ -1,3 +1,40 @@
+## 实盘唯一推荐方案：BTC TIER_3.0X + ETH_2.5X 联合策略（v4.5）
+
+> **生产部署必读（人工 & 本地 Agent）：**
+> - **唯一获批生产配置**：[`configs/examples/btc_eth_joint_single_account_v45.yaml`](configs/examples/btc_eth_joint_single_account_v45.yaml)（所有其他独立/旧版/多资产模板均已清除以防误选）。
+> - **完整部署与运维手册**：[`LIVE_DEPLOYMENT_V45_BTC_ETH_JOINT.md`](LIVE_DEPLOYMENT_V45_BTC_ETH_JOINT.md)
+> - **核心架构**：单 Binance 全仓 + 双向持仓子账号（`btc_eth_joint_prod`）+ 6 策略虚拟子账本（3 BTC `TIER_3.0X` + 3 ETH `ETH_2.5X`）+ 周度 90d InvVol `PortfolioRiskAllocator` + P1-1 校准账号级 `SelfAuditMonitor`（`dd_protect=30.0%`, `std=0.01759`, `cusum_protect=10.63σ`）。
+> - **5.92 年生产代码 Hedge-Mode 实测**：累计 `+2,104.22%` / CAGR `+68.69%` / Sharpe `1.780` / MaxDD `23.76%` / OOS `+109.81%`（Sharpe `1.077`）/ `6/6` 正收益年 / `0` 强平 / `0` L2 误报。
+
+### 快速启动（Shadow → Canary → Live）
+
+```bash
+# 1. 配置子账号密钥（强制 0600 权限）
+mkdir -p .secrets && chmod 600 .secrets/btc_eth_joint_prod.env
+
+# 2. 复制唯一官方模板为本地配置并核验账号（切勿直接改模板）
+cp configs/examples/btc_eth_joint_single_account_v45.yaml configs/live_btc_eth_joint_v45.yaml
+python -m exbot accounts --accounts-config configs/live_btc_eth_joint_v45.yaml
+
+# 3. 阶段 1：Shadow Mode 影子运行 >= 72h（默认 allow_live=false, shadow_mode=true）
+python -m exbot multi-watch \
+  --accounts-config configs/live_btc_eth_joint_v45.yaml \
+  --strategies-config configs/live_btc_eth_joint_v45.yaml \
+  --state-db state/btc_eth_joint_shadow.sqlite
+
+# 4. 日常复盘
+python -m exbot review --state-db state/btc_eth_joint_live.sqlite
+```
+
+### 四条硬红线（DO NOT MODIFY）
+
+1. **严禁**在 `policy` 中设置 `max_account_gross_leverage` / `max_symbol_gross_leverage` / `correlated_group_max_leverage`。
+2. **必须保留** ETH `max_alloc_stop_risk_pct: 0.30` 与 `policy.max_single_risk_pct: "0.30"`。
+3. **必须保留** `hedge_mode: true`、`allow_virtual_subledger_concurrency: true`、`forbid_spot_ohlcv_fallback: true`、`chase_fallback_to_taker: false`。
+4. **延迟 SLA 与硬熔断**：4h 收线到下单 ACK `<5m` 目标 / `>15m` 告警 / `<1h` 硬停（`+1h` 会砍掉 `33.3%` OOS Sharpe）；账号回撤 `28–30%`、单日亏损 `-10%`、`Eq/MM < 10x` 或连续 `>3` 根 4h TBV 降级立即熔断。
+
+---
+
 # 交易所数据工具（MCP: `exchange-data`）
 
 只读的 Binance / OKX 行情与衍生数据工具集，供 agent 在交易类任务中直接取数。

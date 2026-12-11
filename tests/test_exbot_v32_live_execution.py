@@ -600,22 +600,19 @@ async def test_supervisor_and_telegram_v32_commands(tmp_path: Path) -> None:
 
 def test_smallcap_v32_yaml_templates_enforce_safety_redlines() -> None:
     root = Path(__file__).resolve().parents[1]
-    acc_cfg = yaml.safe_load((root / "configs/accounts.smallcap_v32.example.yaml").read_text(encoding="utf-8"))
-    acc = acc_cfg["accounts"]["bn_soxl_smallcap_v32"]
+    cfg = yaml.safe_load(
+        (root / "configs/examples/btc_eth_joint_single_account_v45.yaml").read_text(encoding="utf-8")
+    )
+    acc = cfg["accounts"]["btc_eth_joint_prod"]
     assert acc["policy"]["allow_live"] is False
     assert acc["runner"]["confirm_live"] is False
     assert acc["runner"]["shadow_mode"] is True
     assert acc["margin_mode"] == "cross"
     assert acc["hedge_mode"] is True
-    assert acc["runner"]["chase_max_slippage_pct"] == "0.0025"
-    assert acc["runner"]["stop_limit_slippage_pct"] == "0.004"
-    assert acc["runner"]["stop_limit_failsafe_pct"] == "0.008"
-
-    strat_cfg = yaml.safe_load((root / "configs/strategies.smallcap_v32.example.yaml").read_text(encoding="utf-8"))
-    assert strat_cfg["routing_v32"]["model"] == "M2_1d_2State_Eq"
-    s_by_id = {s["strategy_id"]: s for s in strat_cfg["strategies"]}
-    assert set(s_by_id.keys()) == {"RBOT", "DMRR", "BBSS"}
-    assert s_by_id["DMRR"]["external_regime_override"] is False
+    assert acc["runner"]["chase_max_slippage_pct"] == "0.0020"
+    assert acc["runner"]["stop_limit_slippage_pct"] == "0.0035"
+    assert acc["runner"]["stop_limit_failsafe_pct"] == "0.0080"
+    assert acc["runner"]["chase_fallback_to_taker"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -662,20 +659,39 @@ async def test_p0_2_runner_config_confirm_live_still_shadow_mode_and_yaml_loader
     assert "shadow_mode=True" in (rec.reject_reason or "")
     assert backend.placed == 0
 
-    # Verify accounts.smallcap_v32.example.yaml & strategies.smallcap_v32.example.yaml parsing
+    # Verify canonical production YAML & inline v3.2 SOXL routing YAML parsing
     root = Path(__file__).resolve().parents[1]
-    reg = AccountRegistry.from_yaml(root / "configs/accounts.smallcap_v32.example.yaml")
-    prof = reg.get("bn_soxl_smallcap_v32")
+    reg = AccountRegistry.from_yaml(root / "configs/examples/btc_eth_joint_single_account_v45.yaml")
+    prof = reg.get("btc_eth_joint_prod")
     assert prof.hedge_mode is True
     assert prof.allow_virtual_subledger_concurrency is True
     rcfg = runner_config_from_profile(prof, live=True, confirm_live=True)
     assert rcfg.shadow_mode is True
     assert rcfg.confirm_live is False
-    assert rcfg.shadow_audit_path == "logs/shadow_audit_v32.jsonl"
-    assert rcfg.stop_limit_failsafe_pct == Decimal("0.008")
+    assert rcfg.shadow_audit_path == "logs/shadow_audit_btc_eth_joint_v45.jsonl"
+    assert rcfg.stop_limit_failsafe_pct == Decimal("0.0080")
 
+    inline_v32_strat = tmp_path / "strategies_v32_inline.yaml"
+    inline_v32_strat.write_text(
+        yaml.safe_dump(
+            {
+                "routing_v32": {
+                    "enabled": True,
+                    "enabled_accounts": ["bn_soxl_smallcap_v32"],
+                    "snapshot_path": str(tmp_path / "snap.json"),
+                    "virtual_ledger_path": str(tmp_path / "vl.json"),
+                    "dynamic_leverage": {
+                        "enable_vol_targeting": False,
+                        "min_effective_leverage": 0.0,
+                    },
+                },
+                "strategies": [],
+            }
+        ),
+        encoding="utf-8",
+    )
     rb, vl, lc = build_routing_v32_components(
-        root / "configs/strategies.smallcap_v32.example.yaml",
+        inline_v32_strat,
         account_id="bn_soxl_smallcap_v32",
         symbol="SOXL/USDT:USDT",
     )

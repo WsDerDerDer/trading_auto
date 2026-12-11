@@ -723,13 +723,14 @@ async def test_p0_10_graceful_shutdown_sigterm(tmp_path: Path) -> None:
 
 
 def test_p0_14_and_pyproject_baseline() -> None:
-    policy_raw = yaml.safe_load(
-        (REPO_ROOT / "configs/weekly/2026-w50/policy_live.yaml").read_text(encoding="utf-8")
+    cfg_raw = yaml.safe_load(
+        (REPO_ROOT / "configs/examples/btc_eth_joint_single_account_v45.yaml").read_text(encoding="utf-8")
     )
+    policy_raw = cfg_raw["accounts"]["btc_eth_joint_prod"]["policy"]
     assert policy_raw["allow_live"] is False
-    assert str(policy_raw["max_leverage"]) == "1.5"
-    assert str(policy_raw["max_single_risk_quote"]) == "1.00"
-    assert str(policy_raw["max_daily_loss_quote"]) == "2.00"
+    assert float(policy_raw["max_leverage"]) == 3.0
+    assert str(policy_raw["max_single_risk_pct"]) == "0.30"
+    assert float(policy_raw["max_daily_loss_quote"]) == 25000.0
 
     gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "configs/local/" in gitignore_text

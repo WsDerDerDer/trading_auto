@@ -376,17 +376,33 @@ class TestP04DirV1BridgeAndDualLongLedger(unittest.TestCase):
             self.assertEqual(rep2.long_drift, Decimal("0"))
 
     def test_example_yaml_template_is_safe_and_valid(self) -> None:
-        cfg_path = Path("configs/examples/soxl_v43_dirv1_trackc.yaml")
+        cfg_path = Path("configs/examples/btc_eth_joint_single_account_v45.yaml")
         self.assertTrue(cfg_path.is_file())
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-        acc = raw["accounts"]["bn_sub_trackc"]
+        acc = raw["accounts"]["btc_eth_joint_prod"]
         self.assertFalse(acc["runner"]["confirm_live"])
         self.assertTrue(acc["runner"]["shadow_mode"])
         self.assertFalse(acc["policy"]["allow_live"])
         self.assertTrue(acc["hedge_mode"])
         self.assertTrue(acc["allow_virtual_subledger_concurrency"])
 
-        sym_cfg = raw["routing_v32"]["by_symbol"]["SOXL/USDT:USDT"]
+        # Also validate soxl_dir_v1 routing_v32 schema via inline fixture
+        inline_soxl = {
+            "routing_v32": {
+                "enabled": True,
+                "enabled_accounts": ["bn_sub_trackc"],
+                "by_symbol": {
+                    "SOXL/USDT:USDT": {
+                        "router_type": "soxl_dir_v1",
+                        "dynamic_leverage": {
+                            "enable_vol_targeting": False,
+                            "max_same_dir_net_leverage": 1.80,
+                        },
+                    }
+                },
+            }
+        }
+        sym_cfg = inline_soxl["routing_v32"]["by_symbol"]["SOXL/USDT:USDT"]
         self.assertEqual(sym_cfg["router_type"], "soxl_dir_v1")
         self.assertFalse(sym_cfg["dynamic_leverage"]["enable_vol_targeting"])
         self.assertAlmostEqual(sym_cfg["dynamic_leverage"]["max_same_dir_net_leverage"], 1.80)

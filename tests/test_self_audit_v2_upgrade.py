@@ -641,28 +641,42 @@ class TestEndToEndWiringAndGovernance(unittest.TestCase):
         self.assertEqual(pol.effective_daily_loss_quote(Decimal("1000")), Decimal("180.00"))
         self.assertEqual(pol.effective_daily_loss_quote(None), Decimal("50000"))
 
-        # Validate configs/local/*.yaml & deploy/exbot.service
-        pol_loaded = _load_policy(str(REPO_ROOT / "configs/local/policy_live.yaml"))
-        self.assertEqual(pol_loaded.max_daily_loss_pct, Decimal("0.18"))
-        self.assertEqual(pol_loaded.max_daily_loss_quote, Decimal("50000.00"))
+        # Validate inline policy YAML loader + canonical production YAML & deploy/exbot.service
+        with tempfile.TemporaryDirectory() as td_pol:
+            pol_file = Path(td_pol) / "policy_live.yaml"
+            pol_file.write_text(
+                "max_single_risk_quote: 50000.00\n"
+                "max_single_risk_pct: 0.15\n"
+                "max_daily_loss_quote: 50000.00\n"
+                "max_daily_loss_pct: 0.18\n"
+                "max_open_positions: 1\n"
+                "max_leverage: 2.3\n"
+                "allow_live: false\n"
+                "kill_switch: false\n",
+                encoding="utf-8",
+            )
+            pol_loaded = _load_policy(str(pol_file))
+            self.assertEqual(pol_loaded.max_daily_loss_pct, Decimal("0.18"))
+            self.assertEqual(pol_loaded.max_daily_loss_quote, Decimal("50000.00"))
 
-        acc_yaml = yaml.safe_load((REPO_ROOT / "configs/local/accounts.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(acc_yaml["accounts"]["bn_sub_trackc"]["policy"]["max_daily_loss_pct"], "0.18")
-        self.assertEqual(acc_yaml["accounts"]["bn_sub_trackc"]["policy"]["max_single_risk_quote"], "50000.00")
-
-        strat_yaml = yaml.safe_load((REPO_ROOT / "configs/local/strategies.yaml").read_text(encoding="utf-8"))
-        # v4.3: dynamic_leverage 下沉到 by_symbol["SOXL/USDT:USDT"]
-        sym_cfg = strat_yaml["routing_v32"]["by_symbol"]["SOXL/USDT:USDT"]
-        dl = sym_cfg["dynamic_leverage"]
-        self.assertEqual(dl["dd_defensive_enter_pct"], 35.0)
-        self.assertEqual(dl["dd_defensive_exit_pct"], 29.0)
-        self.assertEqual(dl["dd_soft_halt_enter_pct"], 42.0)
-        self.assertEqual(dl["dd_soft_halt_exit_pct"], 36.0)
-        self.assertEqual(dl["max_same_dir_net_leverage"], 1.80)
-        self.assertEqual(str(sym_cfg["router_type"]).lower(), "soxl_dir_v1")
-        self.assertEqual(strat_yaml["portfolio_risk"]["max_total_daily_loss_quote"], "50000.00")
-        sids = {s["strategy_id"] for s in strat_yaml["strategies"] if s.get("enabled")}
-        self.assertEqual(sids, {"RBOT", "BMOM_B2", "BBSS_C1"})
+        joint_yaml = yaml.safe_load(
+            (REPO_ROOT / "configs/examples/btc_eth_joint_single_account_v45.yaml").read_text(encoding="utf-8")
+        )
+        joint_acc = joint_yaml["accounts"]["btc_eth_joint_prod"]
+        self.assertFalse(joint_acc["policy"]["allow_live"])
+        self.assertEqual(joint_acc["audit_profile"]["dd_protect_pct"], 30.0)
+        sids = {s["strategy_id"] for s in joint_yaml["strategies"] if s.get("enabled")}
+        self.assertEqual(
+            sids,
+            {
+                "BTC_TREND_A",
+                "BTC_CRISIS_C",
+                "BTC_FLOW_D",
+                "ETH_A1_KELT_ASYM",
+                "ETH_TRACK_C_CRASH_SHORT",
+                "TRACK_D_ETH_OFI_FUND",
+            },
+        )
 
         svc_txt = (REPO_ROOT / "deploy/exbot.service").read_text(encoding="utf-8")
         self.assertIn("exbot multi-watch", svc_txt)

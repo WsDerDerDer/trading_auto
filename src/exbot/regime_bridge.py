@@ -497,13 +497,13 @@ class LiveRegimeRouterBridge:
                 routing_policy=self.routing_policy,
                 min_warmup_bars=min(35, self.min_history_bars) if self.min_history_bars < 35 else 35,
             )
-        if self.router_type == "eth_causal_4state":
+        if self.router_type in ("eth_causal_4state", "eth_causal"):
             return ETHCausalRegimeRouter(
                 daily_bars=bars,
                 min_dwell_days=self.min_dwell_days,
                 trading_days_per_year=self.trading_days_per_year,
                 routing_policy=self.routing_policy,
-                min_warmup_bars=min(35, self.min_history_bars) if self.min_history_bars < 35 else 35,
+                min_warmup_bars=min(61, self.min_history_bars) if self.min_history_bars < 61 else 61,
             )
         if self.router_type in ("soxl_dir_v1", "dir_v1", "dir_v1_closegtema50"):
             return SOXLDirectionalRegimeRouter(
@@ -692,7 +692,7 @@ class LiveRegimeRouterBridge:
                         routing_policy=self.routing_policy,
                     )
             elif (
-                self.router_type == "eth_causal_4state"
+                self.router_type in ("eth_causal_4state", "eth_causal")
                 and self._manual_override == ManualRoutingOverride.AUTO
                 and getattr(dec, "weights", None)
             ):

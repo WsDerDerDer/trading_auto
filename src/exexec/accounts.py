@@ -61,6 +61,7 @@ class AccountProfile:
     leverage: int = 1
     policy: Dict[str, Any] = field(default_factory=dict)
     runner: Dict[str, Any] = field(default_factory=dict)
+    audit_profile: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         acc_id = str(self.account_id or "").strip()
@@ -323,6 +324,8 @@ class AccountRegistry:
             policy = dict(policy_raw) if isinstance(policy_raw, Mapping) else {}
             runner_raw = raw.get("runner")
             runner_cfg = dict(runner_raw) if isinstance(runner_raw, Mapping) else {}
+            audit_profile_raw = raw.get("audit_profile")
+            audit_profile_cfg = dict(audit_profile_raw) if isinstance(audit_profile_raw, Mapping) else {}
             profiles[acc_id_str] = AccountProfile(
                 account_id=acc_id_str,
                 exchange=str(raw.get("exchange") or ""),
@@ -346,6 +349,7 @@ class AccountRegistry:
                 leverage=int(raw.get("leverage", 1)),
                 policy=policy,
                 runner=runner_cfg,
+                audit_profile=audit_profile_cfg,
             )
         return cls(profiles)
 

@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Stage P2 Pure-unittest Suite: Single-Account BTC v4.1 + ETH v4.2 Joint Portfolio.
+"""Stage P2 Pure-unittest Suite: Single-Account BTC v4.1 + ETH v4.5 (ETH_2.5X) Joint Portfolio.
 
 Covers all Stage P1-Review mandatory verification items (strictly stdlib unittest):
-  1. 10-strategy single-account YAML assembly & real config loader compatibility
+  1. 6-strategy single-account YAML assembly & real config loader compatibility
   2. Strict causality (prefix consistency max_abs_diff == 0.0 & no same-day/future leak)
   3. Weekly 7d rebalance, 90d constrained InvVol, 20d VolTgt (0.05 step), 60d Corr cap (0.85x),
      and atomic JSON persistence + deterministic restart recovery
   4. P0-2 cold-start fallback (50/50, 1.0x), seed loading, and sleeve PnL return formula
   5. P0-3 DynamicLeverageController false-DD guard & cross-symbol notional isolation
   6. P0-4 StrategyScanner fault isolation & open-position exit protection
-  7. Strict opt-in zero-regression guarantee for standalone BTC v4.1 / ETH v4.2 & supervisor daily refresh
+  7. Strict opt-in zero-regression guarantee for standalone BTC v4.1 / ETH v4.5 (ETH_2.5X) & supervisor daily refresh
 """
 
 from __future__ import annotations
@@ -52,13 +52,11 @@ def _utc_ms(d: date, hour: int = 0) -> int:
 
 
 class TestJointYamlAssembly(unittest.TestCase):
-    """1. Full 10-strategy single-account YAML template loader & locked-param verification."""
+    """1. Full 6-strategy single-account YAML template loader & locked-param verification."""
 
-    YAML_PATH = REPO_ROOT / "configs" / "examples" / "btc_eth_joint_single_account_v42.yaml"
-    BTC_YAML_PATH = REPO_ROOT / "configs" / "examples" / "btc_standalone_v41.yaml"
-    ETH_YAML_PATH = REPO_ROOT / "configs" / "examples" / "eth_standalone_v42.yaml"
+    YAML_PATH = REPO_ROOT / "configs" / "examples" / "btc_eth_joint_single_account_v45.yaml"
 
-    def test_joint_yaml_loads_all_real_loaders_and_10_strategies(self) -> None:
+    def test_joint_yaml_loads_all_real_loaders_and_6_strategies(self) -> None:
         self.assertTrue(self.YAML_PATH.is_file(), f"Missing YAML: {self.YAML_PATH}")
 
         # AccountRegistry
@@ -75,10 +73,15 @@ class TestJointYamlAssembly(unittest.TestCase):
         self.assertFalse(bool(prof.runner.get("confirm_live", False)))
         self.assertTrue(bool(prof.runner.get("shadow_mode", True)))
 
+        self.assertIsNone(prof.policy.get("max_account_gross_leverage"))
+        self.assertIsNone(prof.policy.get("max_symbol_gross_leverage"))
+        self.assertIsNone(prof.policy.get("correlated_group_max_leverage"))
+        self.assertEqual(str(prof.policy.get("max_single_risk_pct")), "0.30")
+
         # Strategies & PortfolioRiskPolicy
         port_policy, bindings = load_strategies_config(self.YAML_PATH)
-        self.assertEqual(port_policy.max_total_open_positions, 14)
-        self.assertEqual(len(bindings), 10)
+        self.assertEqual(port_policy.max_total_open_positions, 8)
+        self.assertEqual(len(bindings), 6)
         sids = [b.strategy_id for b in bindings]
         self.assertEqual(
             sids,
@@ -86,13 +89,9 @@ class TestJointYamlAssembly(unittest.TestCase):
                 "BTC_TREND_A",
                 "BTC_CRISIS_C",
                 "BTC_FLOW_D",
-                "ETH_TREND_A1",
-                "ETH_CRISIS_C1",
-                "ETH_BEAR_C2",
-                "ETH_FLOW_D1",
-                "ETH_FUND_D2",
-                "ETH_XASSET_E1",
-                "ETH_SQUEEZE_F1",
+                "ETH_A1_KELT_ASYM",
+                "ETH_TRACK_C_CRASH_SHORT",
+                "TRACK_D_ETH_OFI_FUND",
             ],
         )
         for b in bindings:
@@ -123,14 +122,14 @@ class TestJointYamlAssembly(unittest.TestCase):
         self.assertAlmostEqual(btc_prof.capital_weight, 0.50, places=6)
         self.assertAlmostEqual(eth_prof.capital_weight, 0.50, places=6)
         self.assertAlmostEqual(btc_prof.target_annual_vol, 0.85, places=6)
-        self.assertAlmostEqual(eth_prof.target_annual_vol, 1.00, places=6)
+        self.assertAlmostEqual(eth_prof.target_annual_vol, 0.90, places=6)
         self.assertEqual(btc_prof.cold_start_policy, "fallback_fixed_weights")
-        self.assertEqual(eth_prof.cold_start_policy, "fail_closed")
+        self.assertEqual(eth_prof.cold_start_policy, "fallback_fixed_weights")
 
         btc_audit = build_audit_config(btc_prof)
         eth_audit = build_audit_config(eth_prof)
         self.assertAlmostEqual(btc_audit.dd_protect_pct, 42.0, places=4)
-        self.assertAlmostEqual(eth_audit.dd_protect_pct, 52.0, places=4)
+        self.assertAlmostEqual(eth_audit.dd_protect_pct, 46.0, places=4)
 
         # Routing v32 components for both BTC and ETH
         btc_rb, btc_vl, btc_lc = build_routing_v32_components(
@@ -151,6 +150,7 @@ class TestJointYamlAssembly(unittest.TestCase):
         self.assertEqual(eth_rb.router_type, "eth_causal_4state")
         self.assertAlmostEqual(btc_lc.config.max_gross_leverage, 3.00, places=6)
         self.assertAlmostEqual(eth_lc.config.max_gross_leverage, 2.50, places=6)
+        self.assertAlmostEqual(eth_lc.config.max_alloc_stop_risk_pct, 0.30, places=6)
 
         # PortfolioRiskAllocator opt-in enabled on joint YAML
         palloc = build_portfolio_allocator(self.YAML_PATH, account_id="btc_eth_joint_prod")
@@ -164,8 +164,140 @@ class TestJointYamlAssembly(unittest.TestCase):
         self.assertAlmostEqual(palloc.config.corr_high_mult, 0.85, places=6)
 
     def test_standalone_yamls_strictly_opt_out_of_portfolio_allocator(self) -> None:
-        self.assertIsNone(build_portfolio_allocator(self.BTC_YAML_PATH, account_id="btc_perp_prod"))
-        self.assertIsNone(build_portfolio_allocator(self.ETH_YAML_PATH, account_id="eth_perp_prod"))
+        btc_standalone_inline = {"accounts": {"btc_perp_prod": {"exchange": "binance"}}, "strategies": []}
+        eth_standalone_inline = {
+            "accounts": {"eth_perp_prod": {"exchange": "binance"}},
+            "portfolio_allocator": {"enabled": False},
+            "strategies": [],
+        }
+        self.assertIsNone(build_portfolio_allocator(btc_standalone_inline, account_id="btc_perp_prod"))
+        self.assertIsNone(build_portfolio_allocator(eth_standalone_inline, account_id="eth_perp_prod"))
+
+    def test_p1_1_account_level_self_audit_monitor_wiring_and_l2_thresholds(self) -> None:
+        """P1-1: Joint YAML wires Stage A account-level SelfAuditConfig (30.0% DD / 0.01759 std / 10.63 sigma)."""
+        import yaml
+        from exbot.audit_monitor import AuditLevel, SelfAuditConfig, SelfAuditJournal, SelfAuditMonitor
+        from exbot.live import resolve_account_audit_config
+
+        acc_reg = AccountRegistry.from_yaml(self.YAML_PATH)
+        prof = acc_reg.get("btc_eth_joint_prod")
+        raw = yaml.safe_load(self.YAML_PATH.read_text(encoding="utf-8"))
+        ap_reg = AssetProfileRegistry.from_config(
+            raw.get("asset_profiles"),
+            routing_global=raw.get("routing_v32"),
+            routing_by_symbol=(raw.get("routing_v32") or {}).get("by_symbol"),
+        )
+        sym_cfgs = {
+            sym: build_audit_config(ap_reg.resolve(sym))
+            for sym in ("BTC/USDT:USDT", "ETH/USDT:USDT")
+        }
+
+        acc_audit_cfg = resolve_account_audit_config(
+            account_id="btc_eth_joint_prod",
+            account_profile=prof,
+            raw_strategies_dict=raw,
+            symbol_audit_configs=sym_cfgs,
+            base_audit_cfg=SelfAuditConfig(),
+        )
+        # Must NOT fall back to SOXL v2 defaults (dd_protect_pct=46.0, baseline_daily_std=0.03595)
+        self.assertAlmostEqual(acc_audit_cfg.baseline_daily_std, 0.01759, places=6)
+        self.assertAlmostEqual(acc_audit_cfg.dd_warn_pct, 18.0, places=4)
+        self.assertAlmostEqual(acc_audit_cfg.dd_recovery_pct, 13.0, places=4)
+        self.assertAlmostEqual(acc_audit_cfg.dd_protect_pct, 30.0, places=4)
+        self.assertAlmostEqual(acc_audit_cfg.cusum_allowance_sigma, 0.10, places=4)
+        self.assertAlmostEqual(acc_audit_cfg.cusum_warn_sigma, 7.44, places=4)
+        self.assertAlmostEqual(acc_audit_cfg.cusum_protect_sigma, 10.63, places=4)
+        self.assertAlmostEqual(acc_audit_cfg.cusum_recovery_sigma, 3.36, places=4)
+        self.assertEqual(acc_audit_cfg.max_underwater_days_warn, 350)
+
+        with tempfile.TemporaryDirectory() as td:
+            journal = SelfAuditJournal(
+                sqlite_path=Path(td) / "self_audit.db",
+                jsonl_path=Path(td) / "self_audit.jsonl",
+            )
+            mon = SelfAuditMonitor(
+                account_id="btc_eth_joint_prod",
+                config=acc_audit_cfg,
+                journal=journal,
+                symbol_configs=sym_cfgs,
+            )
+            self.assertAlmostEqual(mon.config.baseline_daily_std, 0.01759, places=6)
+            self.assertAlmostEqual(mon.config.dd_protect_pct, 30.0, places=4)
+            self.assertAlmostEqual(mon.config.cusum_protect_sigma, 10.63, places=4)
+
+            # Gradual daily drift (-0.15%/day < cusum_allowance_sigma * std) isolates DD threshold from CUSUM
+            import math
+            d0 = date(2026, 1, 1)
+            r0 = mon.record_daily_snapshot(ts_ms=_utc_ms(d0), equity=10000.0, has_active_exposure=True)
+            self.assertNotEqual(r0.highest_level, AuditLevel.L2_PROTECT)
+            self.assertFalse(r0.should_enter_draining)
+
+            # Step down gradually to 23.8% DD (7,620): must NOT fire L2 protection (< 30.0%)
+            eq = 10000.0
+            day_idx = 0
+            r_mid = r0
+            while (10000.0 - eq) / 10000.0 < 0.2375:
+                day_idx += 1
+                eq *= math.exp(-0.0015)
+                r_mid = mon.record_daily_snapshot(
+                    ts_ms=_utc_ms(d0 + timedelta(days=day_idx)),
+                    equity=eq,
+                    has_active_exposure=True,
+                )
+            r1 = mon.record_daily_snapshot(
+                ts_ms=_utc_ms(d0 + timedelta(days=day_idx + 1)),
+                equity=7620.0,
+                has_active_exposure=True,
+            )
+            self.assertNotEqual(r1.highest_level, AuditLevel.L2_PROTECT)
+            self.assertFalse(any(e.level == AuditLevel.L2_PROTECT for e in r1.emitted_events))
+            self.assertFalse(r1.should_enter_draining)
+
+            # Continue gradual drift to 30.5% DD (6,950): MUST fire L2 protection (>= 30.0%)
+            eq = 7620.0
+            day_idx += 1
+            while (10000.0 - eq) / 10000.0 < 0.304:
+                day_idx += 1
+                eq *= math.exp(-0.0015)
+                mon.record_daily_snapshot(
+                    ts_ms=_utc_ms(d0 + timedelta(days=day_idx)),
+                    equity=eq,
+                    has_active_exposure=True,
+                )
+            r2 = mon.record_daily_snapshot(
+                ts_ms=_utc_ms(d0 + timedelta(days=day_idx + 1)),
+                equity=6950.0,
+                has_active_exposure=True,
+            )
+            self.assertEqual(r2.highest_level, AuditLevel.L2_PROTECT)
+            self.assertTrue(any(e.level == AuditLevel.L2_PROTECT for e in r2.emitted_events))
+            self.assertTrue(r2.should_enter_draining)
+
+        # Verify single-symbol fallback (no explicit account.audit_profile -> uses symbol's SelfAuditConfig)
+        single_sym_cfg = resolve_account_audit_config(
+            account_id="eth_single_test",
+            account_profile=None,
+            raw_strategies_dict={},
+            symbol_audit_configs={"ETH/USDT:USDT": sym_cfgs["ETH/USDT:USDT"]},
+            base_audit_cfg=SelfAuditConfig(),
+        )
+        self.assertAlmostEqual(single_sym_cfg.baseline_daily_std, 0.02253, places=5)
+        self.assertAlmostEqual(single_sym_cfg.cusum_protect_sigma, 10.66, places=2)
+
+        # Verify top-level account_audit_profiles.<account_id> support
+        top_level_cfg = resolve_account_audit_config(
+            account_id="custom_acct",
+            account_profile=None,
+            raw_strategies_dict={
+                "account_audit_profiles": {
+                    "custom_acct": {"baseline_daily_std": 0.019, "dd_protect_pct": 28.0}
+                }
+            },
+            symbol_audit_configs=sym_cfgs,
+            base_audit_cfg=SelfAuditConfig(),
+        )
+        self.assertAlmostEqual(top_level_cfg.baseline_daily_std, 0.019, places=5)
+        self.assertAlmostEqual(top_level_cfg.dd_protect_pct, 28.0, places=2)
 
 
 class TestPortfolioRiskAllocatorCore(unittest.TestCase):
@@ -513,20 +645,20 @@ class TestScannerP04FaultIsolationAndOpenPos(unittest.TestCase):
                 for i in range(120)
             ]
 
-        vl = PersistentVirtualLedger(symbol="ETH/USDT:USDT", strategy_ids=("ETH_TREND_A1", "ETH_CRISIS_C1"))
+        vl = PersistentVirtualLedger(symbol="ETH/USDT:USDT", strategy_ids=("ETH_A1_KELT_ASYM", "ETH_TRACK_C_CRASH_SHORT"))
         # Drain all equity via another draining position so avail_eq == 0
         from routing.types import StrategyLifecycle
 
-        vl.record_fill("ETH_CRISIS_C1", signed_qty=Decimal("-5"), price=Decimal("3000"), leverage=Decimal("1"), persist=False)
-        vl.set_lifecycle("ETH_CRISIS_C1", StrategyLifecycle.DRAINING, persist=False)
+        vl.record_fill("ETH_TRACK_C_CRASH_SHORT", signed_qty=Decimal("-5"), price=Decimal("3000"), leverage=Decimal("1"), persist=False)
+        vl.set_lifecycle("ETH_TRACK_C_CRASH_SHORT", StrategyLifecycle.DRAINING, persist=False)
 
         # Case A: Flat strategy -> blocked with zero_allocated_equity
         sc_flat = StrategyScanner(
             StrategyScannerConfig(
-                strategy_id="ETH_TREND_A1",
+                strategy_id="ETH_A1_KELT_ASYM",
                 account_id="btc_eth_joint_prod",
                 environment="sandbox",
-                strategy_name="ETH_MTF_Keltner_Asym",
+                strategy_name="ETH_4h_Asym_Keltner_EthBtcTilt_TailCap",
                 symbol="ETH/USDT:USDT",
             ),
             ohlcv_fn=_ohlcv,
@@ -537,13 +669,13 @@ class TestScannerP04FaultIsolationAndOpenPos(unittest.TestCase):
         self.assertEqual(res_flat.status, "zero_allocated_equity")
 
         # Case B: Open position on ETH_TREND_A1 -> must NOT return zero_allocated_equity; reaches open_pos eval
-        vl.record_fill("ETH_TREND_A1", signed_qty=Decimal("1"), price=Decimal("3000"), leverage=Decimal("2"), persist=False)
+        vl.record_fill("ETH_A1_KELT_ASYM", signed_qty=Decimal("1"), price=Decimal("3000"), leverage=Decimal("2"), persist=False)
         sc_open = StrategyScanner(
             StrategyScannerConfig(
-                strategy_id="ETH_TREND_A1",
+                strategy_id="ETH_A1_KELT_ASYM",
                 account_id="btc_eth_joint_prod",
                 environment="sandbox",
-                strategy_name="ETH_MTF_Keltner_Asym",
+                strategy_name="ETH_4h_Asym_Keltner_EthBtcTilt_TailCap",
                 symbol="ETH/USDT:USDT",
             ),
             ohlcv_fn=_ohlcv,
@@ -554,6 +686,72 @@ class TestScannerP04FaultIsolationAndOpenPos(unittest.TestCase):
         self.assertNotEqual(res_open.status, "zero_allocated_equity")
         self.assertIn(res_open.status, ("already_in_position", "sl_updated", "sl_update_skipped", "position_exited", "exit_pending"))
 
+
+    def test_concurrent_entry_not_falsely_rejected_by_omitted_account_gross_cap(self) -> None:
+        """Verify Strategy #2 with small alloc_equity is NOT falsely rejected when Strategy #1 holds large open notional."""
+        from exbot.intent import ExecutionMode, TradeDirection, TradeIntent
+        from exexec.models import MarginMode
+        from exbot.risk import AccountRiskPolicy, RiskCheckContext, RiskGuard
+
+        acc_reg = AccountRegistry.from_yaml(TestJointYamlAssembly.YAML_PATH)
+        prof = acc_reg.get("btc_eth_joint_prod")
+        pol_d = prof.policy
+        policy = AccountRiskPolicy(
+            max_single_risk_quote=Decimal(str(pol_d["max_single_risk_quote"])),
+            max_daily_loss_quote=Decimal(str(pol_d["max_daily_loss_quote"])),
+            max_open_positions=int(pol_d["max_open_positions"]),
+            max_leverage=Decimal(str(pol_d["max_leverage"])),
+            allow_live=bool(pol_d.get("allow_live", False)),
+            kill_switch=bool(pol_d.get("kill_switch", False)),
+            max_single_risk_pct=Decimal(str(pol_d["max_single_risk_pct"])),
+            max_daily_loss_pct=Decimal(str(pol_d["max_daily_loss_pct"])),
+            max_account_gross_leverage=pol_d.get("max_account_gross_leverage"),
+            max_symbol_gross_leverage=pol_d.get("max_symbol_gross_leverage"),
+            correlated_group_max_leverage=pol_d.get("correlated_group_max_leverage"),
+        )
+        self.assertIsNone(policy.max_account_gross_leverage)
+        self.assertIsNone(policy.max_symbol_gross_leverage)
+        self.assertEqual(policy.max_single_risk_pct, Decimal("0.30"))
+
+        guard = RiskGuard(policy)
+        prec = MarketPrecision(
+            amount_step=Decimal("0.001"),
+            price_tick=Decimal("0.01"),
+            min_notional=Decimal("5"),
+            min_amount=Decimal("0.001"),
+        )
+        # Strategy #1 holds $20,000 open notional; Strategy #2 has alloc_equity=$750 (7.5% slice of $10,000)
+        # With max_account_gross_leverage omitted, Strategy #2's $1,000 notional order MUST pass.
+        intent = TradeIntent(
+            intent_id="test-jnt-concurrent-001",
+            exchange="binance",
+            symbol="ETH/USDT:USDT",
+            market_type=MarginMode.CROSS,
+            direction=TradeDirection.SHORT,
+            execution_mode=ExecutionMode.BRACKET,
+            entry_price=Decimal("2500"),
+            stop_loss=Decimal("2750"),
+            risk_budget_quote=Decimal("100"),
+            max_notional_quote=Decimal("1000"),
+            leverage=Decimal("1.33"),
+            account_id="btc_eth_joint_prod",
+            strategy_id="ETH_TRACK_C_CRASH_SHORT",
+            position_side="short",
+            dry_run=True,
+        )
+        ctx = RiskCheckContext(
+            daily_realized_pnl=Decimal("0"),
+            open_positions_count=1,
+            market_precision=prec,
+            reference_price=Decimal("2500"),
+            equity_quote=Decimal("750"),
+            hedge_mode=True,
+            allow_virtual_subledger_concurrency=True,
+            account_gross_notional_quote=Decimal("20000"),
+            symbol_gross_notional_quote=Decimal("10000"),
+        )
+        res = guard.validate(intent, ctx)
+        self.assertTrue(res.approved, f"Strategy #2 should not be falsely rejected: {res}")
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,13 +33,9 @@ from .soxl_data import (
 )
 from .eth_perp_strategies import (
     ETH_STRATEGY_REGISTRY,
-    ETHBearC2MainwaveShortStrategy,
-    ETHCrisisC1BreakdownShortStrategy,
-    ETHCrossAssetE1EMARSStrategy,
-    ETHFlowD1OFIFundingStrategy,
-    ETHFundingD2SqueezeStrategy,
-    ETHTrendA1KeltnerStrategy,
-    ETHVolSqueezeF1BBKCStrategy,
+    ETHA1KeltAsymStrategy,
+    ETHTrackCCrashShortStrategy,
+    TrackDEthOfiFundStrategy,
 )
 
 __all__ = [
@@ -72,11 +68,7 @@ __all__ = [
     "normalize_exdata_kline_rows",
     "save_soxl_snapshot",
     "ETH_STRATEGY_REGISTRY",
-    "ETHTrendA1KeltnerStrategy",
-    "ETHCrisisC1BreakdownShortStrategy",
-    "ETHBearC2MainwaveShortStrategy",
-    "ETHFlowD1OFIFundingStrategy",
-    "ETHFundingD2SqueezeStrategy",
-    "ETHCrossAssetE1EMARSStrategy",
-    "ETHVolSqueezeF1BBKCStrategy",
+    "ETHA1KeltAsymStrategy",
+    "ETHTrackCCrashShortStrategy",
+    "TrackDEthOfiFundStrategy",
 ]

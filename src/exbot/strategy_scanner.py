@@ -318,7 +318,12 @@ class StrategyScanner:
         )
         self._min_funding_history: int = int(entry.get("min_funding_history", 45) or 45)
         self._funding_stale_max_hours: int = int(entry.get("funding_stale_max_hours", 16) or 16)
-        self._reference_symbols: Tuple[str, ...] = tuple(entry.get("reference_symbols") or ())
+        self._reference_symbols: Tuple[str, ...] = tuple(
+            entry.get("reference_symbols") or entry.get("requires_reference_symbols") or ()
+        )
+        self._reference_timeframes: Tuple[str, ...] = tuple(
+            entry.get("reference_timeframes") or ("1d",)
+        )
         self._fail_closed_no_ref_bars: bool = bool(
             entry.get("fail_closed_without_reference_bars", False)
         )
@@ -2703,32 +2708,44 @@ class StrategyScanner:
                     as_of_ts=now_ms,
                 )
 
-        # Stage 4B P1-2 + P0-5: Cross-asset reference_bars fetch & Fail-Closed isolation
+        # Stage 4B P1-2 + P0-5 + v4.5 multi-TF: Cross-asset reference_bars fetch & Fail-Closed isolation
         reference_bars_by_symbol: Dict[str, Dict[str, List[Bar]]] = {}
         if self._reference_symbols:
             ref_ok = True
             for ref_sym in self._reference_symbols:
                 ref_tf_map: Dict[str, List[Bar]] = {}
-                try:
-                    raw_ref_1d = await self._fetch_ohlcv(runner, "1d", symbol=ref_sym)
-                    ref_1d_bars = bars_from_ohlcv_rows(
-                        raw_ref_1d,
-                        symbol=ref_sym,
-                        timeframe="1d",
-                        now_ms=now_ms,
-                    )
-                    ref_tf_map["1d"] = ref_1d_bars
-                    if not ref_1d_bars:
+                for ref_tf in self._reference_timeframes:
+                    try:
+                        _ref_limit = max(
+                            int(self.config.kline_limit),
+                            int(self._min_kline_limit),
+                            400 if ref_tf == "4h" else 200,
+                        )
+                        raw_ref = await self._fetch_ohlcv(
+                            runner,
+                            ref_tf,
+                            symbol=ref_sym,
+                            limit=_ref_limit,
+                            now_ms=now_ms,
+                        )
+                        ref_bars = bars_from_ohlcv_rows(
+                            raw_ref,
+                            symbol=ref_sym,
+                            timeframe=ref_tf,
+                            now_ms=now_ms,
+                        )
+                        ref_tf_map[ref_tf] = ref_bars
+                        if not ref_bars:
+                            ref_ok = False
+                        else:
+                            primary_tf_bars = bars_by_tf.get(ref_tf, [])
+                            if primary_tf_bars:
+                                lag_ms = int(primary_tf_bars[-1].ts) - int(ref_bars[-1].ts)
+                                if lag_ms > self._ref_bars_stale_max_hours * 3_600_000:
+                                    ref_ok = False
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("拉取参考标的 %s %s K线失败，隔离降级: %s", ref_sym, ref_tf, exc)
                         ref_ok = False
-                    else:
-                        eth_1d_bars = bars_by_tf.get("1d", [])
-                        if eth_1d_bars:
-                            lag_ms = int(eth_1d_bars[-1].ts) - int(ref_1d_bars[-1].ts)
-                            if lag_ms > self._ref_bars_stale_max_hours * 3_600_000:
-                                ref_ok = False
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("拉取参考标的 %s 1d K线失败，隔离降级: %s", ref_sym, exc)
-                    ref_ok = False
                 reference_bars_by_symbol[ref_sym] = ref_tf_map
 
             if self._fail_closed_no_ref_bars:

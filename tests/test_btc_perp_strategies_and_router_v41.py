@@ -761,8 +761,7 @@ class TestDataPipelineRegistryAndTemplates(unittest.TestCase):
         valid_audit_fields = {f.name for f in dc_fields(SelfAuditConfig)}
 
         for fname, expected_max_pos in (
-            ("configs/examples/btc_standalone_v41.yaml", 3),
-            ("configs/examples/soxl_btc_multi_asset_v41.yaml", 6),
+            ("configs/examples/btc_eth_joint_single_account_v45.yaml", 8),
         ):
             cfg = yaml.safe_load((repo_root / fname).read_text(encoding="utf-8"))
             # Safety redlines
@@ -1713,15 +1712,14 @@ class TestStageOpt3DynamicLeverageOpt(unittest.TestCase):
         valid_dyn_fields = {f.name for f in dc_fields(DynamicLeverageConfig)}
 
         for fname in (
-            "configs/examples/btc_standalone_v41.yaml",
-            "configs/examples/soxl_btc_multi_asset_v41.yaml",
+            "configs/examples/btc_eth_joint_single_account_v45.yaml",
         ):
             cfg = yaml.safe_load((repo_root / fname).read_text(encoding="utf-8"))
             # P0-2 & P1-4 policy checks
             for acc_cfg in cfg["accounts"].values():
                 pol = acc_cfg["policy"]
                 self.assertEqual(Decimal(str(pol["max_leverage"])), Decimal("3.00"))
-                self.assertEqual(Decimal(str(pol["max_single_risk_pct"])), Decimal("0.15"))
+                self.assertEqual(Decimal(str(pol["max_single_risk_pct"])), Decimal("0.30"))
                 self.assertNotIn("max_account_gross_leverage", pol)
                 self.assertNotIn("max_symbol_gross_leverage", pol)
                 self.assertFalse(pol["allow_live"])

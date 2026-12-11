@@ -563,6 +563,26 @@ class AssetProfileRegistry:
         return dict(self._profiles)
 
 
+def build_audit_config_from_mapping(
+    audit_profile: Optional[Mapping[str, Any]],
+    base_cfg: Optional["SelfAuditConfig"] = None,
+) -> "SelfAuditConfig":
+    """Construct a SelfAuditConfig by applying a raw audit_profile mapping onto base_cfg."""
+    from .audit_monitor import SelfAuditConfig
+
+    cfg = base_cfg if base_cfg is not None else SelfAuditConfig()
+    if not isinstance(audit_profile, Mapping) or not audit_profile:
+        return cfg
+    valid_fields = {f.name for f in fields(SelfAuditConfig)}
+    overrides: Dict[str, Any] = {}
+    for k, v in audit_profile.items():
+        if k in valid_fields and v is not None:
+            overrides[k] = v
+    if not overrides:
+        return cfg
+    return replace(cfg, **overrides)
+
+
 def build_audit_config(
     profile: AssetProfile,
     base_cfg: Optional["SelfAuditConfig"] = None,
@@ -570,19 +590,13 @@ def build_audit_config(
     """Construct a per-symbol SelfAuditConfig by applying AssetProfile.audit_profile overrides."""
     from .audit_monitor import SelfAuditConfig
 
-    cfg = base_cfg if base_cfg is not None else SelfAuditConfig()
-    valid_fields = {f.name for f in fields(SelfAuditConfig)}
-    overrides: Dict[str, Any] = {}
-    for k, v in (profile.audit_profile or {}).items():
-        if k in valid_fields and v is not None:
-            overrides[k] = v
-    if "daily_shock_protect_pct" not in overrides and profile.single_day_shock_pct > 0:
+    cfg = build_audit_config_from_mapping(profile.audit_profile, base_cfg)
+    raw_ap = profile.audit_profile or {}
+    if "daily_shock_protect_pct" not in raw_ap and profile.single_day_shock_pct > 0:
         shock_pct = round(float(profile.single_day_shock_pct) * 100.0, 4)
         if abs(shock_pct - cfg.daily_shock_protect_pct) > 1e-6 and not _is_soxl_symbol(profile.symbol):
-            overrides["daily_shock_protect_pct"] = shock_pct
-    if not overrides:
-        return cfg
-    return replace(cfg, **overrides)
+            return replace(cfg, daily_shock_protect_pct=shock_pct)
+    return cfg
 
 
 __all__ = [
@@ -597,4 +611,5 @@ __all__ = [
     "soxl_default_profile",
     "build_asset_profile",
     "build_audit_config",
+    "build_audit_config_from_mapping",
 ]

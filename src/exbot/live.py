@@ -1220,6 +1220,59 @@ async def _bootstrap_regime_bridge_on_startup(
     return snap
 
 
+
+def resolve_account_audit_config(
+    *,
+    account_id: str,
+    account_profile: Optional[Any] = None,
+    raw_strategies_dict: Optional[Mapping[str, Any]] = None,
+    symbol_audit_configs: Optional[Mapping[str, Any]] = None,
+    base_audit_cfg: Optional[Any] = None,
+) -> Any:
+    """Resolve account-level SelfAuditConfig for SelfAuditMonitor (P1-1 fix).
+
+    Precedence:
+    1. Explicit ``accounts.<account_id>.audit_profile`` (from AccountProfile.audit_profile
+       or raw YAML ``accounts.<account_id>.audit_profile``).
+    2. Top-level ``account_audit_profiles.<account_id>`` in strategies YAML.
+    3. Single-symbol fallback: when no explicit account-level audit_profile is configured and
+       the account trades exactly 1 symbol with an entry in ``symbol_audit_configs``, fall back
+       to that symbol's SelfAuditConfig instead of SOXL v2 defaults.
+    4. ``base_audit_cfg`` (or default ``SelfAuditConfig()``).
+    """
+    from .asset_profile import build_audit_config_from_mapping
+    from .audit_monitor import SelfAuditConfig
+
+    eff_base = base_audit_cfg if isinstance(base_audit_cfg, SelfAuditConfig) else SelfAuditConfig()
+    merged_raw: Dict[str, Any] = {}
+
+    if isinstance(raw_strategies_dict, Mapping):
+        top_map = raw_strategies_dict.get("account_audit_profiles")
+        if isinstance(top_map, Mapping):
+            top_acct = top_map.get(account_id)
+            if isinstance(top_acct, Mapping):
+                merged_raw.update(dict(top_acct))
+        raw_accts = raw_strategies_dict.get("accounts")
+        if isinstance(raw_accts, Mapping):
+            raw_acct = raw_accts.get(account_id)
+            if isinstance(raw_acct, Mapping) and isinstance(raw_acct.get("audit_profile"), Mapping):
+                merged_raw.update(dict(raw_acct["audit_profile"]))
+
+    if account_profile is not None:
+        prof_ap = getattr(account_profile, "audit_profile", None)
+        if isinstance(prof_ap, Mapping) and prof_ap:
+            merged_raw.update(dict(prof_ap))
+
+    if merged_raw:
+        return build_audit_config_from_mapping(merged_raw, eff_base)
+
+    if symbol_audit_configs and len(symbol_audit_configs) == 1:
+        only_cfg = next(iter(symbol_audit_configs.values()))
+        if isinstance(only_cfg, SelfAuditConfig):
+            return only_cfg
+
+    return eff_base
+
 async def run_multi_account_daemon(
     *,
     accounts_source: Optional[Union[str, Path, AccountRegistry]] = None,
@@ -1509,9 +1562,16 @@ async def run_multi_account_daemon(
                     if acc_lc is None:
                         acc_lc = sym_lc
 
+            acc_audit_cfg = resolve_account_audit_config(
+                account_id=acc_id,
+                account_profile=profile,
+                raw_strategies_dict=raw_strategies_dict,
+                symbol_audit_configs=acc_symbol_audit_configs,
+                base_audit_cfg=eff_audit_cfg,
+            )
             acc_audit_monitor = SelfAuditMonitor(
                 account_id=acc_id,
-                config=eff_audit_cfg,
+                config=acc_audit_cfg,
                 journal=audit_journal,
                 symbol_configs=acc_symbol_audit_configs or None,
             )

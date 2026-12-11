@@ -1,12 +1,30 @@
 # =============================================================================
-# 单账号内部记账 BTC v4.1 + ETH v4.2 联合组合生产配置模板（Stage P1-Review 审定）
-# 架构：单 Binance 全仓双向持仓账号 (btc_eth_joint_prod) + 10 策略虚拟子账本并发
-#       + PortfolioRiskAllocator (7d 90d-InvVol [30%~50% BTC / 50%~70% ETH]
-#                                 + 每日 20d VolTgt 50% + 60d Corr>0.55->0.85x)
-# 安全红线：
-#   1. Git 基线模板恒为 environment=sandbox, allow_live=false, confirm_live=false, shadow_mode=true
-#   2. 严禁真实划转：全部资金分配与周度再平衡通过虚拟子账本内部记账完成
-#   3. 必须保持 margin_mode=cross, hedge_mode=true, allow_virtual_subledger_concurrency=true
+# 【唯一官方推荐生产配置】BTC TIER_3.0X + ETH_2.5X + Mainline PortfolioRiskAllocator (v4.5)
+# 完整部署手册与告警阈值见仓库根目录：LIVE_DEPLOYMENT_V45_BTC_ETH_JOINT.md
+#
+# 注意：本文件是本仓库唯一获批的实盘/影子策略配置模板（其他独立/旧版/多资产模板已全部清除以防误选）。
+# 架构：单 Binance 全仓双向持仓子账号 (btc_eth_joint_prod) + 6 策略虚拟子账本并发 (3 BTC + 3 ETH)
+#       + PortfolioRiskAllocator (周度 90d InvVol [BTC 30%~50% / ETH 50%~70%]
+#                                 + 每日 20d VolTgt 50% [0.65~1.00] + 60d Corr>0.55 -> 0.85x)
+#
+# 【从 Shadow 切 Live 仅需修改以下 6 项（请复制为 configs/live_btc_eth_joint_v45.yaml 后修改，勿改本模板）】
+#   1. accounts.btc_eth_joint_prod.environment: sandbox -> live
+#   2. accounts.btc_eth_joint_prod.policy.allow_live: false -> true
+#   3. accounts.btc_eth_joint_prod.runner.confirm_live: false -> true
+#   4. accounts.btc_eth_joint_prod.runner.shadow_mode: true -> false
+#   5. strategies[*].environment (共 6 处): sandbox -> live
+#   6. 按实盘净值 E (USDT) 同步缩放绝对限额：
+#        - policy.max_single_risk_quote = 0.30 * E
+#        - policy.max_daily_loss_quote  = 0.10 * E
+#        - portfolio_risk.max_total_daily_loss_quote = 0.10 * E
+#
+# 【四条不可触碰硬红线（DO NOT MODIFY）】
+#   1. 严禁在 policy 中添加 max_account_gross_leverage / max_symbol_gross_leverage / correlated_group_max_leverage
+#   2. 必须保留 ETH max_alloc_stop_risk_pct: 0.30 与 policy.max_single_risk_pct: "0.30"
+#   3. 必须保留 hedge_mode: true / allow_virtual_subledger_concurrency: true /
+#      forbid_spot_ohlcv_fallback: true / chase_fallback_to_taker: false
+#   4. 4h 收线到下单 ACK 延迟 SLA：<5m 目标、>15m 告警、<1h 硬停（+1h 延迟会砍掉 33.3% OOS Sharpe）；
+#      硬熔断阈值：账号回撤 28-30%、单日亏损 -10%、Eq/MM < 10x、连续 >3 根 4h TBV 降级
 # =============================================================================
 
 accounts:
@@ -17,7 +35,7 @@ accounts:
     api_key_env: BN_JOINT_PERP_API_KEY
     secret_env: BN_JOINT_PERP_API_SECRET
     margin_mode: cross
-    hedge_mode: true                     # 必须为 true（10 策略多空并发）
+    hedge_mode: true                     # 必须为 true（6 策略多空并发）
     allow_position_mode_switch: false
     allow_virtual_subledger_concurrency: true
     recv_window_ms: 5000
@@ -28,26 +46,39 @@ accounts:
     policy:
       allow_live: false                  # Git 基线恒为 false，实盘切换为 true
       kill_switch: false
-      max_leverage: 3.0
-      max_account_gross_leverage: 2.75
-      max_open_positions: 14             # 3 BTC + 7 ETH + 4 缓冲
-      max_single_risk_pct: 0.35          # 相对 alloc_equity，不误截断 BTC 12% / ETH 35%
+      max_leverage: 3.00
+      # DO NOT set max_account_gross_leverage / max_symbol_gross_leverage / correlated_group_max_leverage:
+      # RiskGuard compares full-account notional against per-strategy alloc_equity.
+      # Gross exposure is enforced by DynamicLeverageController(gross_equity_base) + PortfolioRiskAllocator.
+      max_open_positions: 8              # 3 BTC + 3 ETH + 2 buffer
+      max_single_risk_pct: "0.30"        # Audit Condition #1: 相对 alloc_equity，覆盖 BTC 15% / ETH 30%
       max_single_risk_quote: 25000.0     # 按账户资金规模同步调整
       max_daily_loss_pct: 0.20
       max_daily_loss_quote: 25000.0
     runner:
       confirm_live: false                # Git 基线恒为 false，实盘切换为 true
       shadow_mode: true                  # 首阶段影子模式观测，实盘切换为 false
-      shadow_audit_path: "logs/shadow_audit_btc_eth_joint_v42.jsonl"
+      shadow_audit_path: "logs/shadow_audit_btc_eth_joint_v45.jsonl"
       chase_enabled: true
-      chase_max_slippage_pct: "0.0025"
-      chase_fallback_to_taker: true
+      chase_max_slippage_pct: "0.0020"   # Tight slippage guard protects TRACK_D OOS edge
+      chase_fallback_to_taker: false
       stop_limit_slippage_pct: "0.0035"
       stop_limit_failsafe_pct: "0.0080"
       missing_stop_loss_policy: "replace"
+    # Stage A calibrated Joint PRA account-level SelfAuditMonitor profile (P1-1 fix)
+    audit_profile:
+      baseline_daily_std: 0.01759
+      dd_warn_pct: 18.0
+      dd_recovery_pct: 13.0
+      dd_protect_pct: 30.0
+      cusum_allowance_sigma: 0.10
+      cusum_warn_sigma: 7.44
+      cusum_protect_sigma: 10.63
+      cusum_recovery_sigma: 3.36
+      max_underwater_days_warn: 350
 
 portfolio_risk:
-  max_total_open_positions: 14
+  max_total_open_positions: 8
   max_total_daily_loss_quote: "25000.00"
   global_kill_switch_enabled: true
   global_kill_switch: false
@@ -140,6 +171,7 @@ asset_profiles:
     preset: "crypto_major"
     asset_class: "crypto"
     capital_weight: 0.50                 # P1-2: 静态回退与冷启动 50/50 对齐
+    correlation_group: "crypto_major"
     trading_days_per_year: 365
     session_mode: "24x7"
     us_open_cap_enabled: false
@@ -148,55 +180,34 @@ asset_profiles:
     single_day_shock_pct: 0.25
     mmr: 0.005
     liq_fee_rate: 0.005
-    target_annual_vol: 1.00
-    correlation_group: "crypto_major"
-    daily_seed_path: "data/eth_1d_seed.json"
-    min_history_bars: 60
-    cold_start_policy: "fail_closed"
+    target_annual_vol: 0.90
+    min_history_bars: 61
+    cold_start_policy: "fallback_fixed_weights"
+    fallback_weights:
+      ETH_A1_KELT_ASYM: 0.33
+      ETH_TRACK_C_CRASH_SHORT: 0.33
+      TRACK_D_ETH_OFI_FUND: 0.34
     enable_funding_feed: true
-    enable_derivatives_feed: false
+    enable_derivatives_feed: true
     audit_profile:
-      daily_shock_warn_pct: 15.0
-      daily_shock_protect_pct: 25.0
-      rv20_low_warn_pct: 25.0
-      rv20_high_warn_pct: 145.0
+      daily_shock_warn_pct: 20.0
+      daily_shock_protect_pct: 30.0
+      rv20_low_warn_pct: 20.0
+      rv20_high_warn_pct: 130.0
       rv20_extreme_protect_pct: 220.0
       hmm_switches_14d_warn: 5
       hmm_switches_30d_warn: 7
       neg_funding_rate_bp: -5.0
-      neg_funding_streak_warn: 4
-      baseline_daily_std: 0.03251
+      neg_funding_streak_warn: 6
+      baseline_daily_std: 0.02253
       cusum_allowance_sigma: 0.10
-      cusum_warn_sigma: 8.0
-      cusum_protect_sigma: 12.5
-      cusum_recovery_sigma: 4.0
-      max_underwater_days_warn: 365
-      dd_warn_pct: 28.0
-      dd_recovery_pct: 22.0
-      dd_protect_pct: 52.0
-      shock_protect_adverse_eq_ret_pct: -12.0
-      shock_protect_dd_pct: 36.0
-      trade_window_size: 20
-      min_trades_for_stat: 20
-      baseline_win_rate: 0.42
-      portfolio_signal_drought_warn_days: 45.0
-      strategy_baseline_win_rates:
-        PORTFOLIO: 0.42
-        ETH_TREND_A1: 0.233
-        ETH_CRISIS_C1: 0.40
-        ETH_BEAR_C2: 0.46
-        ETH_FLOW_D1: 0.44
-        ETH_FUND_D2: 0.50
-        ETH_XASSET_E1: 0.42
-        ETH_SQUEEZE_F1: 0.44
-      strategy_signal_drought_warn_days:
-        ETH_TREND_A1: 90.0
-        ETH_CRISIS_C1: 240.0
-        ETH_BEAR_C2: 180.0
-        ETH_FLOW_D1: 45.0
-        ETH_FUND_D2: 60.0
-        ETH_XASSET_E1: 60.0
-        ETH_SQUEEZE_F1: 60.0
+      cusum_warn_sigma: 7.46
+      cusum_protect_sigma: 10.66
+      cusum_recovery_sigma: 3.36
+      max_underwater_days_warn: 350
+      dd_warn_pct: 22.9
+      dd_recovery_pct: 17.9
+      dd_protect_pct: 46.0
 
 routing_v32:
   enabled: true
@@ -261,85 +272,61 @@ routing_v32:
       router_type: "eth_causal_4state"
       refresh_utc_hhmm: "00:00"
       min_dwell_days: 7
-      min_history_bars: 60
-      daily_seed_path: "data/eth_1d_seed.json"
+      min_history_bars: 61
       routing_policy:
         strategy_ids:
-          - "ETH_TREND_A1"
-          - "ETH_CRISIS_C1"
-          - "ETH_BEAR_C2"
-          - "ETH_FLOW_D1"
-          - "ETH_FUND_D2"
-          - "ETH_XASSET_E1"
-          - "ETH_SQUEEZE_F1"
+          - "ETH_A1_KELT_ASYM"
+          - "ETH_TRACK_C_CRASH_SHORT"
+          - "TRACK_D_ETH_OFI_FUND"
         regime_active_strategies:
-          NORMAL: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
-          TREND_BULL: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
-          RANGE_CHOP: [ETH_TREND_A1, ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
-          BEAR_CRASH: [ETH_CRISIS_C1, ETH_BEAR_C2, ETH_FLOW_D1, ETH_FUND_D2, ETH_XASSET_E1, ETH_SQUEEZE_F1]
+          TREND_BULL: ["ETH_A1_KELT_ASYM", "ETH_TRACK_C_CRASH_SHORT", "TRACK_D_ETH_OFI_FUND"]
+          BEAR_CRASH: ["ETH_A1_KELT_ASYM", "ETH_TRACK_C_CRASH_SHORT", "TRACK_D_ETH_OFI_FUND"]
+          RANGE_CHOP: ["ETH_A1_KELT_ASYM", "ETH_TRACK_C_CRASH_SHORT", "TRACK_D_ETH_OFI_FUND"]
+          NORMAL: ["ETH_A1_KELT_ASYM", "ETH_TRACK_C_CRASH_SHORT", "TRACK_D_ETH_OFI_FUND"]
         regime_target_weights:
-          NORMAL:
-            ETH_TREND_A1: 0.1430
-            ETH_CRISIS_C1: 0.1430
-            ETH_BEAR_C2: 0.1430
-            ETH_FLOW_D1: 0.1430
-            ETH_FUND_D2: 0.1430
-            ETH_XASSET_E1: 0.1430
-            ETH_SQUEEZE_F1: 0.1420
           TREND_BULL:
-            ETH_TREND_A1: 0.1773
-            ETH_CRISIS_C1: 0.0851
-            ETH_BEAR_C2: 0.1135
-            ETH_FLOW_D1: 0.1560
-            ETH_FUND_D2: 0.1418
-            ETH_XASSET_E1: 0.1702
-            ETH_SQUEEZE_F1: 0.1561
-          RANGE_CHOP:
-            ETH_TREND_A1: 0.1232
-            ETH_CRISIS_C1: 0.1232
-            ETH_BEAR_C2: 0.1232
-            ETH_FLOW_D1: 0.1667
-            ETH_FUND_D2: 0.1812
-            ETH_XASSET_E1: 0.1667
-            ETH_SQUEEZE_F1: 0.1158
+            ETH_A1_KELT_ASYM: 0.45
+            ETH_TRACK_C_CRASH_SHORT: 0.15
+            TRACK_D_ETH_OFI_FUND: 0.40
           BEAR_CRASH:
-            ETH_TREND_A1: 0.0000
-            ETH_CRISIS_C1: 0.1691
-            ETH_BEAR_C2: 0.1691
-            ETH_FLOW_D1: 0.1985
-            ETH_FUND_D2: 0.1691
-            ETH_XASSET_E1: 0.1471
-            ETH_SQUEEZE_F1: 0.1471
+            ETH_A1_KELT_ASYM: 0.10
+            ETH_TRACK_C_CRASH_SHORT: 0.50
+            TRACK_D_ETH_OFI_FUND: 0.40
+          RANGE_CHOP:
+            ETH_A1_KELT_ASYM: 0.25
+            ETH_TRACK_C_CRASH_SHORT: 0.15
+            TRACK_D_ETH_OFI_FUND: 0.60
+          NORMAL:
+            ETH_A1_KELT_ASYM: 0.33
+            ETH_TRACK_C_CRASH_SHORT: 0.33
+            TRACK_D_ETH_OFI_FUND: 0.34
       dynamic_leverage:
         enable_vol_targeting: true
         vol_lookback_days: 20
         vol_slow_lookback_days: 60
         trading_days_per_year: 365
-        target_annual_vol: 1.00
-        vol_mult_min: 0.60
-        vol_mult_max: 1.25
-        dd_caution_enter_pct: 36.0
-        dd_caution_exit_pct: 28.0
-        dd_caution_mult: 0.80
-        dd_defensive_enter_pct: 42.0
-        dd_defensive_exit_pct: 34.0
-        dd_defensive_mult: 0.55
-        dd_soft_halt_enter_pct: 48.0
-        dd_soft_halt_exit_pct: 40.0
-        dd_soft_halt_mult: 0.30
-        max_strategy_leverage: 2.50
-        max_gross_leverage: 2.50
-        min_effective_leverage: 0.0
+        target_annual_vol: 0.90
+        vol_mult_min: 0.50
+        vol_mult_max: 1.80
+        regime_vol_mult_max: null
         single_day_shock_pct: 0.25
         mmr: 0.005
         liq_fee_rate: 0.005
-        survival_equity_buffer: 0.15
-        max_alloc_stop_risk_pct: 0.35
-        small_cap_min_notional: 10.0
-        tp_split_min_leg_buffer: 1.20
+        max_strategy_leverage: 2.50
+        max_gross_leverage: 2.50
+        max_alloc_stop_risk_pct: 0.30
+        dd_caution_enter_pct: 26.0
+        dd_caution_exit_pct: 20.0
+        dd_caution_mult: 0.75
+        dd_defensive_enter_pct: 35.0
+        dd_defensive_exit_pct: 28.0
+        dd_defensive_mult: 0.50
+        dd_soft_halt_enter_pct: 43.0
+        dd_soft_halt_exit_pct: 35.0
+        dd_soft_halt_mult: 0.25
 
 strategies:
-  # ---- BTC v4.1 (3 Strategies) ---------------------------------------------
+  # ---- BTC v4.1 (3 Strategies, unchanged) ----------------------------------
   - strategy_id: "BTC_TREND_A"
     enabled: true
     account_id: "btc_eth_joint_prod"
@@ -371,87 +358,36 @@ strategies:
     enable_funding: true
     max_leverage: 3.0
 
-  # ---- ETH v4.2 (7 Strategies) ---------------------------------------------
-  - strategy_id: "ETH_TREND_A1"
+  # ---- ETH v4.5 / ETH_2.5X (3 Orthogonal 4h Strategies) --------------------
+  - strategy_id: "ETH_A1_KELT_ASYM"
     enabled: true
     account_id: "btc_eth_joint_prod"
     environment: sandbox
-    strategy_name: "ETH_MTF_Keltner_Asym"
+    strategy_name: "ETH_4h_Asym_Keltner_EthBtcTilt_TailCap"
     symbol: "ETH/USDT:USDT"
-    scan_interval_sec: 60.0
-    max_leverage: 2.5
-    kline_limit: 500
-    enable_funding: true
-    enable_derivatives: false
-
-  - strategy_id: "ETH_CRISIS_C1"
-    enabled: true
-    account_id: "btc_eth_joint_prod"
-    environment: sandbox
-    strategy_name: "ETH_Crisis_Breakdown_Short"
-    symbol: "ETH/USDT:USDT"
-    scan_interval_sec: 60.0
-    max_leverage: 2.5
-    kline_limit: 500
-    enable_funding: true
-    enable_derivatives: false
-
-  - strategy_id: "ETH_BEAR_C2"
-    enabled: true
-    account_id: "btc_eth_joint_prod"
-    environment: sandbox
-    strategy_name: "ETH_Bear_Mainwave_Short"
-    symbol: "ETH/USDT:USDT"
-    scan_interval_sec: 60.0
-    max_leverage: 2.5
-    kline_limit: 500
-    enable_funding: true
-    enable_derivatives: false
-
-  - strategy_id: "ETH_FLOW_D1"
-    enabled: true
-    account_id: "btc_eth_joint_prod"
-    environment: sandbox
-    strategy_name: "ETH_OFI_Funding_Momentum"
-    symbol: "ETH/USDT:USDT"
-    scan_interval_sec: 60.0
-    max_leverage: 2.5
-    kline_limit: 1000
-    enable_funding: true
-    enable_derivatives: false
-
-  - strategy_id: "ETH_FUND_D2"
-    enabled: true
-    account_id: "btc_eth_joint_prod"
-    environment: sandbox
-    strategy_name: "ETH_Funding_Crowding_Squeeze"
-    symbol: "ETH/USDT:USDT"
-    scan_interval_sec: 60.0
-    max_leverage: 2.5
-    kline_limit: 1000
-    enable_funding: true
-    enable_derivatives: false
-
-  - strategy_id: "ETH_XASSET_E1"
-    enabled: true
-    account_id: "btc_eth_joint_prod"
-    environment: sandbox
-    strategy_name: "ETH_CrossAsset_EMA_RS"
-    symbol: "ETH/USDT:USDT"
-    scan_interval_sec: 300.0
-    max_leverage: 2.5
-    kline_limit: 500
+    scan_interval_sec: 60
+    kline_limit: 400
     enable_funding: false
-    enable_derivatives: false
+    max_leverage: 2.5
 
-  - strategy_id: "ETH_SQUEEZE_F1"
+  - strategy_id: "ETH_TRACK_C_CRASH_SHORT"
     enabled: true
     account_id: "btc_eth_joint_prod"
     environment: sandbox
-    strategy_name: "ETH_BBKC_Squeeze_MTF"
+    strategy_name: "ETH_Crash_Cascade_Short"
     symbol: "ETH/USDT:USDT"
-    scan_interval_sec: 120.0
-    max_leverage: 2.5
-    kline_limit: 500
+    scan_interval_sec: 60
+    kline_limit: 200
     enable_funding: false
-    enable_derivatives: false
+    max_leverage: 2.5
+
+  - strategy_id: "TRACK_D_ETH_OFI_FUND"
+    enabled: true
+    account_id: "btc_eth_joint_prod"
+    environment: sandbox
+    strategy_name: "ETH_Orderflow_Funding_Crowding"
+    symbol: "ETH/USDT:USDT"
+    scan_interval_sec: 60
+    kline_limit: 250
+    enable_funding: true
+    max_leverage: 2.5

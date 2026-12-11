@@ -647,17 +647,17 @@ def test_p2_05_scanner_intent_id_cooldown_and_example_configs() -> None:
     assert sc2._resolve_last_exit_ts(fake_runner) is None
     store.close()
 
-    # Validate example YAML templates strictly follow Blueprint 5.2 schema & allow_live: false
-    reg = AccountRegistry.from_yaml("configs/accounts.example.yaml")
-    assert set(reg.list_ids()) == {"bn_sub_trend", "okx_sub_mr"}
+    # Validate canonical production YAML template strictly follows Blueprint 5.2 schema & allow_live: false
+    reg = AccountRegistry.from_yaml("configs/examples/btc_eth_joint_single_account_v45.yaml")
+    assert set(reg.list_ids()) == {"btc_eth_joint_prod"}
     for acc_id in reg.list_ids():
         prof = reg.get(acc_id)
         assert prof.policy.get("allow_live") is False
 
-    port_pol, bindings = load_strategies_config("configs/strategies.example.yaml")
-    assert port_pol.max_total_open_positions == 6
-    assert port_pol.max_total_daily_loss_quote == Decimal("300.00")
-    assert len(bindings) == 2
+    port_pol, bindings = load_strategies_config("configs/examples/btc_eth_joint_single_account_v45.yaml")
+    assert port_pol.max_total_open_positions == 8
+    assert port_pol.max_total_daily_loss_quote == Decimal("25000.00")
+    assert len(bindings) == 6
     for b in bindings:
         prof = reg.get(b.account_id)
         assert b.environment == prof.environment
