@@ -492,10 +492,13 @@ class BinanceAdapter(ExchangeAdapter):
     ) -> None:
         if not is_contract:
             return
-        if position_side:
-            # Binance 双向持仓（Hedge Mode）必须传 positionSide 且禁止同时传 reduceOnly（否则报 -1106）
-            params["positionSide"] = str(position_side).strip().upper()
-        elif reduce_only and not self._hedge_mode:
+        if self._hedge_mode:
+            if position_side:
+                # Binance 双向持仓（Hedge Mode）必须传 positionSide 且禁止同时传 reduceOnly（否则报 -1106）
+                params["positionSide"] = str(position_side).strip().upper()
+            return
+        # D4: 单向持仓（One-Way Mode）严禁透传 LONG/SHORT positionSide（否则 Binance 返回 -4061）
+        if reduce_only:
             params["reduceOnly"] = True
 
     def _order_params(self, req: OrderRequest, *, post_only: bool) -> Dict[str, Any]:

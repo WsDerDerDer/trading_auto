@@ -71,6 +71,7 @@ from .planner import (
     _stop_limit_price,
     build_execution_plan,
     default_precision_for_symbol,
+    resolve_order_position_side,
 )
 from .reconciler import (
     ReconcileSummary,
@@ -678,7 +679,7 @@ class ExecutionRunner:
 
         return canonical_strategy_id(raw_sid)
 
-    def _sync_virtual_ledger_open(
+    async def _sync_virtual_ledger_open(
         self,
         rec: IntentRecord,
         *,
@@ -692,11 +693,46 @@ class ExecutionRunner:
         if not sid:
             return
         target_signed = open_qty if rec.intent.direction == TradeDirection.LONG else -open_qty
-        pos = self.virtual_ledger.get_position(sid)
-        if pos.intent_id not in (None, rec.intent_id):
+        pos = self.virtual_ledger.get_position(sid, symbol=rec.intent.symbol)
+        px = entry_price if (entry_price is not None and entry_price > ZERO) else (rec.intent.entry_price or ZERO)
+        if pos.is_open and pos.intent_id != rec.intent_id:
+            # D2: Fail-closed — never silently discard a conflicting fill against an existing open intent.
+            conflict_reason = f"ledger_intent_conflict:{sid}:{pos.intent_id}!={rec.intent_id}"
+            payload = {
+                "strategy_id": sid,
+                "symbol": rec.intent.symbol,
+                "existing_intent_id": pos.intent_id,
+                "existing_qty": str(pos.qty),
+                "existing_entry_price": str(pos.entry_price),
+                "incoming_intent_id": rec.intent_id,
+                "incoming_qty": str(target_signed),
+                "incoming_price": str(px),
+                "reason": conflict_reason,
+            }
+            logger.error(
+                "Virtual ledger intent conflict for %s/%s: existing=%s (qty=%s) vs incoming=%s (qty=%s); pausing runner",
+                sid,
+                rec.intent.symbol,
+                pos.intent_id,
+                pos.qty,
+                rec.intent_id,
+                target_signed,
+            )
+            self.store.record_event(
+                rec.intent_id,
+                "ledger_intent_conflict",
+                payload,
+                ts_ms=ts_ms,
+            )
+            self.pause(reason=conflict_reason)
+            await self._notify(
+                "ledger_intent_conflict",
+                f"虚拟账本意图冲突，已自动暂停执行 ({sid} · {rec.intent.symbol})",
+                payload,
+                now_ms=ts_ms,
+            )
             return
         delta = target_signed - pos.qty
-        px = entry_price if (entry_price is not None and entry_price > ZERO) else (rec.intent.entry_price or ZERO)
         tp1_px = rec.intent.take_profits[0].price if len(rec.intent.take_profits) >= 1 else None
         tp2_px = rec.intent.take_profits[1].price if len(rec.intent.take_profits) >= 2 else None
         if delta != ZERO:
@@ -704,6 +740,7 @@ class ExecutionRunner:
                 sid,
                 signed_qty=delta,
                 price=px,
+                symbol=rec.intent.symbol,
                 leverage=rec.intent.leverage,
                 hard_sl=rec.intent.stop_loss,
                 tp1_price=tp1_px,
@@ -733,9 +770,29 @@ class ExecutionRunner:
         sid = self._vl_strategy_key(rec)
         if not sid:
             return
-        pos = self.virtual_ledger.get_position(sid)
+        pos = self.virtual_ledger.get_position(sid, symbol=rec.intent.symbol)
         if pos.intent_id in (None, rec.intent_id) and pos.is_open:
-            self.virtual_ledger.close_position(sid, ts_ms=ts_ms, persist=True)
+            self.virtual_ledger.close_position(sid, symbol=rec.intent.symbol, ts_ms=ts_ms, persist=True)
+        elif pos.is_open:
+            logger.warning(
+                "Virtual ledger close skipped due to intent mismatch for %s/%s: ledger=%s vs closing=%s",
+                sid,
+                rec.intent.symbol,
+                pos.intent_id,
+                rec.intent_id,
+            )
+            self.store.record_event(
+                rec.intent_id,
+                "ledger_close_intent_mismatch",
+                {
+                    "strategy_id": sid,
+                    "symbol": rec.intent.symbol,
+                    "ledger_intent_id": pos.intent_id,
+                    "ledger_qty": str(pos.qty),
+                    "closing_intent_id": rec.intent_id,
+                },
+                ts_ms=ts_ms,
+            )
 
     async def _dispatch_audit_eval_result(self, result: Optional[Any]) -> None:
         if result is None or self.notifier is None:
@@ -1620,12 +1677,31 @@ class ExecutionRunner:
         return self._paused
 
     def _effective_position_side(self, intent: TradeIntent) -> Optional[str]:
-        raw_ps = getattr(intent, "position_side", None)
-        if raw_ps is not None and str(raw_ps).strip():
-            return str(raw_ps).strip().upper()
-        if self.hedge_mode:
-            return "LONG" if intent.direction == TradeDirection.LONG else "SHORT"
-        return None
+        return resolve_order_position_side(intent, hedge_mode=self.hedge_mode)
+
+    async def _call_close_position_market(
+        self,
+        close_fn: Any,
+        intent: TradeIntent,
+        exit_side: Side,
+        qty: Decimal,
+        *,
+        client_id: str,
+    ) -> OrderResult:
+        """统一调用 backend.close_position_market，按 hedge_mode 安全透传 position_side（D4）。"""
+        close_kw: Dict[str, Any] = {"client_id": client_id}
+        pos_side = self._effective_position_side(intent)
+        if pos_side is not None:
+            try:
+                c_sig = inspect.signature(close_fn)
+                if "position_side" in c_sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in c_sig.parameters.values()
+                ):
+                    close_kw["position_side"] = pos_side
+            except (TypeError, ValueError):
+                close_kw["position_side"] = pos_side
+        return await close_fn(intent.symbol, exit_side, qty, **close_kw)
 
     def _cleanup_terminal_intent_state(self, intent_id: str) -> None:
         """意图进入终态时清理内存字典，防止 7×24 运行无界泄漏（P1-01）。"""
@@ -1863,6 +1939,88 @@ class ExecutionRunner:
                     }
                 )
             return rec
+
+        # 2.2 策略级单仓互斥（D3）：同一 (account_id, symbol, canonical_strategy_id) 仅允许 1 条非终态意图
+        eff_account_id = intent.account_id or self.account_id
+        raw_sid = str(getattr(intent, "strategy_id", None) or "").strip()
+        if raw_sid:
+            from .regime_bridge import canonical_strategy_id
+
+            canon_sid = canonical_strategy_id(raw_sid)
+            conflict_iid: Optional[str] = None
+            conflict_detail: Optional[str] = None
+            list_non_term = getattr(self.store, "list_non_terminal_intents", None)
+            if callable(list_non_term):
+                for act_rec in list_non_term() or ():
+                    if getattr(act_rec, "intent_id", None) == intent.intent_id:
+                        continue
+                    if bool(getattr(act_rec, "dry_run", True)) != bool(intent.dry_run):
+                        continue
+                    act_intent = getattr(act_rec, "intent", None)
+                    if act_intent is None:
+                        continue
+                    act_acct = (
+                        getattr(act_intent, "account_id", None)
+                        or getattr(act_rec, "account_id", None)
+                        or "default"
+                    )
+                    if act_acct != eff_account_id:
+                        continue
+                    if getattr(act_intent, "symbol", None) != intent.symbol:
+                        continue
+                    act_raw_sid = str(
+                        getattr(act_intent, "strategy_id", None)
+                        or getattr(act_rec, "strategy_id", None)
+                        or ""
+                    ).strip()
+                    if act_raw_sid and canonical_strategy_id(act_raw_sid) == canon_sid:
+                        conflict_iid = getattr(act_rec, "intent_id", None)
+                        conflict_detail = f"strategy_active_intent_exists:{canon_sid}:{conflict_iid}"
+                        break
+            if conflict_detail is None and self.virtual_ledger is not None:
+                vpos = self.virtual_ledger.get_position(canon_sid, symbol=intent.symbol)
+                if vpos is not None and vpos.is_open and vpos.intent_id != intent.intent_id:
+                    conflict_iid = vpos.intent_id
+                    conflict_detail = f"strategy_open_position_exists:{canon_sid}:{conflict_iid or 'open'}"
+            if conflict_detail is not None:
+                rec = IntentRecord(
+                    intent_id=intent.intent_id,
+                    status=IntentStatus.REJECTED,
+                    intent=intent,
+                    dry_run=intent.dry_run,
+                    suggested_qty="0",
+                    effective_leverage=str(intent.leverage or Decimal("1")),
+                    reject_reason=conflict_detail,
+                    created_ts_ms=now_ms,
+                    updated_ts_ms=now_ms,
+                    account_id=eff_account_id,
+                    strategy_id=intent.strategy_id,
+                )
+                self.store.upsert_intent_with_event(
+                    rec,
+                    "rejected",
+                    {
+                        "reason": conflict_detail,
+                        "stage": "strategy_mutex",
+                        "strategy_id": canon_sid,
+                        "existing_intent_id": conflict_iid,
+                    },
+                    ts_ms=now_ms,
+                )
+                await self._notify(
+                    "signal_rejected",
+                    f"同策略已有在途意图/持仓，拒绝重复开仓 ({canon_sid})",
+                    {
+                        "intent_id": intent.intent_id,
+                        "existing_intent_id": conflict_iid,
+                        "strategy_id": canon_sid,
+                        "symbol": intent.symbol,
+                        "direction": str(intent.direction),
+                        "reason": conflict_detail,
+                    },
+                    now_ms=now_ms,
+                )
+                return rec
 
         # 2.5 实盘后端生命周期初始化与可用保证金/权益查询（P0-08: 实盘 fail-closed）
         avail_margin = available_margin_quote
@@ -2413,7 +2571,7 @@ class ExecutionRunner:
                         rec.updated_ts_ms = now_ms
                         self.store.upsert_intent(rec)
 
-                self._sync_virtual_ledger_open(
+                await self._sync_virtual_ledger_open(
                     rec,
                     open_qty=filled_qty,
                     entry_price=Decimal(rec.avg_entry_price) if rec.avg_entry_price else intent.entry_price,
@@ -2479,8 +2637,9 @@ class ExecutionRunner:
                     exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
                     try:
                         _t0_em = time.perf_counter()
-                        close_res = await close_fn(
-                            intent.symbol,
+                        close_res = await self._call_close_position_market(
+                            close_fn,
+                            intent,
                             exit_side,
                             filled_qty,
                             client_id=make_client_id("exem", intent.symbol, 0, extra=intent.intent_id[:8]),
@@ -2701,8 +2860,9 @@ class ExecutionRunner:
         exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
         try:
             _t0_em_u = time.perf_counter()
-            close_res = await close_fn(
-                rec.intent.symbol,
+            close_res = await self._call_close_position_market(
+                close_fn,
+                rec.intent,
                 exit_side,
                 qty,
                 client_id=make_client_id("exem", rec.intent.symbol, 0, extra=rec.intent_id[:8]),
@@ -3207,7 +3367,7 @@ class ExecutionRunner:
                         {"filled_qty": rec.filled_qty, "avg_entry_price": rec.avg_entry_price},
                         ts_ms=now_ms,
                     )
-                    self._sync_virtual_ledger_open(
+                    await self._sync_virtual_ledger_open(
                         rec,
                         open_qty=total_filled,
                         entry_price=Decimal(rec.avg_entry_price) if rec.avg_entry_price else rec.intent.entry_price,
@@ -3326,7 +3486,7 @@ class ExecutionRunner:
                             extra={"path": "partial_exit_synced"},
                         )
                 if rem_after_tp > ZERO and rec.status == IntentStatus.ACTIVE:
-                    self._sync_virtual_ledger_open(
+                    await self._sync_virtual_ledger_open(
                         rec,
                         open_qty=rem_after_tp,
                         entry_price=Decimal(rec.avg_entry_price)
@@ -3847,11 +4007,7 @@ class ExecutionRunner:
                         exit_side = (
                             Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
                         )
-                        pos_side: Optional[str] = (
-                            ("LONG" if rec.intent.direction == TradeDirection.LONG else "SHORT")
-                            if self.hedge_mode
-                            else None
-                        )
+                        pos_side: Optional[str] = self._effective_position_side(rec.intent)
                         close_fn = getattr(self.backend, "close_position_market", None)
                         if getattr(rec.intent, "strategy_id", None):
                             from .planner import make_strategy_client_id as _mk_scid
@@ -4303,7 +4459,7 @@ class ExecutionRunner:
                     )
                 )
                 if rem_qty > ZERO:
-                    self._sync_virtual_ledger_open(
+                    await self._sync_virtual_ledger_open(
                         rec,
                         open_qty=rem_qty,
                         entry_price=entry_px,
@@ -6607,8 +6763,9 @@ class ExecutionRunner:
                     close_fn = getattr(self.backend, "close_position_market", None)
                     _t0_fc = time.perf_counter()
                     if callable(close_fn):
-                        close_res = await close_fn(
-                            rec.intent.symbol,
+                        close_res = await self._call_close_position_market(
+                            close_fn,
+                            rec.intent,
                             exit_side,
                             rem_qty,
                             client_id=close_cid,

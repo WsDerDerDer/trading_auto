@@ -39,32 +39,13 @@ import numpy as np
 from exbacktest.models import Bar
 from exexec.models import ZERO, Side
 
-from .soxl_common import SizingDecision, _EntryPlan, validate_stop_geometry
+from .soxl_common import PositionAction, SizingDecision, _EntryPlan, validate_stop_geometry
 from .soxl_data import CausalMarketFeed, TF_MS
 
 ONE = Decimal("1")
 
 
-# ---------------------------------------------------------------------------
-# Open-Position Lifecycle Action Protocol (P0-1)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class PositionAction:
-    """Action returned by ``evaluate_open_position(ctx, bar, snap, pos)``."""
-
-    action: str  # "HOLD" | "EXIT" | "REVERSE" | "UPDATE_SL"
-    reason: str = ""
-    new_stop_loss: Optional[Decimal] = None
-    reverse_plan: Optional[_EntryPlan] = None
-    meta: Dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        act = str(self.action or "HOLD").strip().upper()
-        if act not in ("HOLD", "EXIT", "REVERSE", "UPDATE_SL"):
-            raise ValueError(f"Unsupported PositionAction.action: {self.action!r}")
-        object.__setattr__(self, "action", act)
+# PositionAction is defined in .soxl_common and re-exported here for compatibility.
 
 
 # ---------------------------------------------------------------------------

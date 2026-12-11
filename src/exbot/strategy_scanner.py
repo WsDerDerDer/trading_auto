@@ -2221,34 +2221,33 @@ class StrategyScanner:
                             "leverage_multiplier": lev_mult,
                         },
                     )
-        open_pos: Optional[Any] = None
-        active_intent_id: Optional[str] = None
+        # D1: Always discover open positions / non-terminal intents regardless of
+        # whether the strategy implements evaluate_open_position.
+        open_pos, active_intent_id = self._resolve_open_strategy_position(runner, strat_key)
         is_allowed_new_entry: bool = True
         allow_tbv_recovery_probe: bool = False
-        if self._supports_open_pos_eval:
-            open_pos, active_intent_id = self._resolve_open_strategy_position(runner, strat_key)
-            # P0-AUD-2: Block new entries / duplicate exits while a CLOSING intent is still in flight
-            _in_flight_status = getattr(open_pos, "intent_status", None) if open_pos is not None else None
-            if _in_flight_status is None and active_intent_id is not None:
-                _store_rec = runner.store.get_intent(active_intent_id)
-                _in_flight_status = getattr(_store_rec, "status", None) if _store_rec is not None else None
-            if _in_flight_status == IntentStatus.CLOSING:
-                await self._emit_audit_scanner_heartbeat(
-                    runner,
-                    now_ms=now_ms,
-                    bar_ts_ms=None,
-                    is_strategy_active=False,
-                    signal_generated=False,
-                    feed_ok=True,
+        # P0-AUD-2: Block new entries / duplicate exits while a CLOSING intent is still in flight
+        _in_flight_status = getattr(open_pos, "intent_status", None) if open_pos is not None else None
+        if _in_flight_status is None and active_intent_id is not None:
+            _store_rec = runner.store.get_intent(active_intent_id)
+            _in_flight_status = getattr(_store_rec, "status", None) if _store_rec is not None else None
+        if _in_flight_status == IntentStatus.CLOSING:
+            await self._emit_audit_scanner_heartbeat(
+                runner,
+                now_ms=now_ms,
+                bar_ts_ms=None,
+                is_strategy_active=False,
+                signal_generated=False,
+                feed_ok=True,
+            )
+            return _finish(
+                ScanResult(
+                    status="exit_pending",
+                    intent_id=active_intent_id,
+                    detail="intent_closing_in_flight",
+                    **base_kw,
                 )
-                return _finish(
-                    ScanResult(
-                        status="exit_pending",
-                        intent_id=active_intent_id,
-                        detail="intent_closing_in_flight",
-                        **base_kw,
-                    )
-                )
+            )
         if self.regime_bridge is not None:
             is_allowed_new_entry = bool(self.regime_bridge.is_strategy_allowed_new_entry(strat_key))
             # P0-AUD-1: If blocked while flat ONLY because of TBV data degradation, allow
@@ -2857,21 +2856,49 @@ class StrategyScanner:
             ctx = _LiveStrategyContext(self.config.symbol, max(alloc_equity, ZERO), prec)
             snap = feed.snapshot_for_bar(latest_bar, self.exec_timeframe)
             sig_snapshot = self._compute_signal_snapshot(latest_bar, snap)
-            if open_pos is not None and self._supports_open_pos_eval:
-                pos_action_out = strategy.evaluate_open_position(ctx, latest_bar, snap, open_pos)
-                return sig_snapshot, None, pos_action_out
+            if open_pos is not None:
+                eval_fn = getattr(strategy, "evaluate_open_position", None)
+                if callable(eval_fn):
+                    pos_action_out = eval_fn(ctx, latest_bar, snap, open_pos)
+                    return sig_snapshot, None, pos_action_out
+                return (
+                    sig_snapshot,
+                    None,
+                    SimpleNamespace(action="HOLD", reason="open_position_no_evaluator"),
+                )
             plan_out = strategy.generate_entry(ctx, latest_bar, snap)
             return sig_snapshot, plan_out, None
 
         self._last_signal_snapshot, plan, pos_action = await asyncio.to_thread(_evaluate_strategy_sync)
         self._last_eval_bar_ts = latest_bar.ts
 
-        if open_pos is not None and self._supports_open_pos_eval:
+        if open_pos is not None:
             from .regime_bridge import canonical_strategy_id as _canon_sid_pos
 
             _canon_pos_sid = _canon_sid_pos(strat_key)
             act_name = getattr(pos_action, "action", "HOLD") if pos_action is not None else "HOLD"
             act_reason = str(getattr(pos_action, "reason", "") or "") if pos_action is not None else ""
+            if act_reason == "open_position_no_evaluator":
+                logger.warning(
+                    "Strategy %s has open position (intent=%s) without evaluate_open_position; defaulting to HOLD",
+                    strat_key,
+                    active_intent_id,
+                )
+                if (
+                    active_intent_id
+                    and hasattr(runner, "store")
+                    and callable(getattr(runner.store, "record_event", None))
+                ):
+                    runner.store.record_event(
+                        active_intent_id,
+                        "open_position_no_evaluator_hold",
+                        {
+                            "strategy_id": strat_key,
+                            "symbol": self.config.symbol,
+                            "bar_ts": latest_bar.ts,
+                        },
+                        ts_ms=now_ms,
+                    )
 
             if act_name == "HOLD":
                 await self._emit_audit_scanner_heartbeat(

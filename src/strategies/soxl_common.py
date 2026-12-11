@@ -453,6 +453,28 @@ class _EntryPlan:
 
 
 # ---------------------------------------------------------------------------
+# Open-Position Lifecycle Action Protocol (P0-1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PositionAction:
+    """Action returned by ``evaluate_open_position(ctx, bar, snap, pos)``."""
+
+    action: str  # "HOLD" | "EXIT" | "REVERSE" | "UPDATE_SL"
+    reason: str = ""
+    new_stop_loss: Optional[Decimal] = None
+    reverse_plan: Optional["_EntryPlan"] = None
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        act = str(self.action or "HOLD").strip().upper()
+        if act not in ("HOLD", "EXIT", "REVERSE", "UPDATE_SL"):
+            raise ValueError(f"Unsupported PositionAction.action: {self.action!r}")
+        object.__setattr__(self, "action", act)
+
+
+# ---------------------------------------------------------------------------
 # Shared Strategy Lifecycle Base (Engine Quirks & Audit Enforcement)
 # ---------------------------------------------------------------------------
 
@@ -554,6 +576,21 @@ class SOXLBaseStrategy(BacktestStrategy):
             return bar.ts >= self.eval_end_decision_ts - 2 * tf_ms
         # Final bar under CURRENT_CLOSE
         return bar.ts >= self.eval_end_decision_ts - tf_ms
+
+    def evaluate_open_position(
+        self,
+        ctx: Any,
+        bar: Bar,
+        snap: CausalSnapshot,
+        pos: Any,
+    ) -> PositionAction:
+        """Default conservative open-position handler (D1 fail-closed contract).
+
+        Subclasses that manage live open positions (e.g., time stops, trailing
+        SL updates, signal exits) override this method. All other subclasses
+        inherit HOLD so live scanners never treat an open position as flat.
+        """
+        return PositionAction(action="HOLD", reason="default_hold_open_position")
 
     def _should_block_new_entry(self, ctx: BacktestContext, bar: Bar) -> bool:
         if bar.ts < self.eval_start_ts:
@@ -1634,6 +1671,7 @@ def run_window_backtest(
 
 
 __all__ = [
+    "PositionAction",
     "RiskBudget",
     "SizingDecision",
     "TradeAuditRecord",

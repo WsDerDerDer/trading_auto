@@ -304,17 +304,27 @@ def _resolve_order_client_id(
     return make_client_id(prefix, intent.symbol, seq, extra=extra)
 
 
-def _resolve_order_position_side(
+def resolve_order_position_side(
     intent: TradeIntent,
     *,
     hedge_mode: bool = False,
 ) -> Optional[str]:
+    """根据账户持仓模式解析订单的 position_side（单一真源，D4）。
+
+    单向持仓（hedge_mode=False）下严禁下发 LONG/SHORT positionSide（否则 Binance 返回 -4061），
+    始终返回 None；双向持仓（hedge_mode=True）下优先使用 intent.position_side，缺省按方向派生。
+    """
+    if not hedge_mode:
+        return None
     raw_ps = getattr(intent, "position_side", None)
     if raw_ps is not None and str(raw_ps).strip():
-        return str(raw_ps).strip().upper()
-    if hedge_mode:
-        return "LONG" if intent.direction == TradeDirection.LONG else "SHORT"
-    return None
+        ps = str(raw_ps).strip().upper()
+        if ps in ("LONG", "SHORT"):
+            return ps
+    return "LONG" if intent.direction == TradeDirection.LONG else "SHORT"
+
+
+_resolve_order_position_side = resolve_order_position_side
 
 
 def _build_sl_order(
