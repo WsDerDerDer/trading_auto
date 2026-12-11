@@ -752,12 +752,48 @@ class MultiAccountSupervisor:
                 )
             if hasattr(hs, "set_account_status"):
                 status_str, cb_state = self._compute_account_health_status(ctx)
-                hs.set_account_status(
-                    ctx.account_id,
-                    status_str,
-                    circuit_breaker=cb_state,
-                    exchange=ctx.exchange,
+                _rcfg = getattr(ctx.runner, "config", None)
+                _is_shadow = bool(getattr(_rcfg, "shadow_mode", False))
+                _shadow_exec = str(getattr(_rcfg, "shadow_execution", "intercept") or "intercept").strip().lower()
+                _backend = getattr(ctx.runner, "backend", None)
+                _is_paper = bool(getattr(_backend, "is_paper_backend", False))
+                _exec_mode = (
+                    "paper"
+                    if (_is_shadow and _shadow_exec == "paper")
+                    else ("shadow" if _is_shadow else "live")
                 )
+                _extra_hs: Dict[str, Any] = {"execution_mode": _exec_mode}
+                if _is_paper and callable(getattr(_backend, "status_summary", None)):
+                    try:
+                        _psum = _backend.status_summary()
+                        if isinstance(_psum, Mapping):
+                            if _psum.get("equity") is not None:
+                                _extra_hs["paper_equity"] = _psum.get("equity")
+                            if "open_positions_count" in _psum:
+                                _extra_hs["paper_open_positions"] = int(_psum["open_positions_count"])
+                            elif isinstance(_psum.get("open_positions"), (list, tuple, dict)):
+                                _extra_hs["paper_open_positions"] = len(_psum["open_positions"])
+                            if "open_orders_count" in _psum:
+                                _extra_hs["paper_open_orders"] = int(_psum["open_orders_count"])
+                            elif isinstance(_psum.get("open_orders"), (list, tuple, dict)):
+                                _extra_hs["paper_open_orders"] = len(_psum["open_orders"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    hs.set_account_status(
+                        ctx.account_id,
+                        status_str,
+                        circuit_breaker=cb_state,
+                        exchange=ctx.exchange,
+                        **_extra_hs,
+                    )
+                except TypeError:
+                    hs.set_account_status(
+                        ctx.account_id,
+                        status_str,
+                        circuit_breaker=cb_state,
+                        exchange=ctx.exchange,
+                    )
         except Exception:  # noqa: BLE001
             pass
 

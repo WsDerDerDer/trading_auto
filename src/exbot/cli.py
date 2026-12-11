@@ -23,7 +23,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import yaml
 
@@ -1073,6 +1073,203 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+
+def _resolve_paper_state_path(prof: Any, state_dir: Union[str, Path]) -> Path:
+    raw_runner = prof.runner or {}
+    raw_paper = raw_runner.get("paper") if isinstance(raw_runner, Mapping) else None
+    if isinstance(raw_paper, Mapping) and raw_paper.get("state_path"):
+        return Path(str(raw_paper["state_path"]))
+    if isinstance(raw_runner, Mapping) and raw_runner.get("paper_state_path"):
+        return Path(str(raw_runner["paper_state_path"]))
+    return Path(state_dir) / f"paper_exchange_{prof.account_id}.json"
+
+
+def _is_profile_paper_mode(prof: Any) -> Tuple[bool, bool, str]:
+    raw_runner = prof.runner or {}
+    raw_shadow = raw_runner.get("shadow_mode", True) if isinstance(raw_runner, Mapping) else True
+    if isinstance(raw_shadow, str):
+        shadow_mode = raw_shadow.strip().lower() not in ("false", "0", "no", "off", "")
+    else:
+        shadow_mode = bool(raw_shadow)
+    raw_exec = (
+        raw_runner.get("shadow_execution", "intercept")
+        if isinstance(raw_runner, Mapping)
+        else "intercept"
+    )
+    shadow_exec = str(raw_exec or "intercept").strip().lower()
+    return (shadow_mode and shadow_exec == "paper"), shadow_mode, shadow_exec
+
+
+def _cmd_paper_status(args: argparse.Namespace) -> int:
+    """查看 Shadow 模拟盘（PaperBackend）账户净值、盈亏、费用、持仓与挂单汇总。"""
+    from exexec.accounts import AccountRegistry
+    from .paper_backend import load_paper_state_summary
+
+    cfg_path = Path(args.accounts_config)
+    registry = AccountRegistry.from_yaml(cfg_path)
+    state_dir = Path(getattr(args, "state_dir", "state") or "state")
+    selected_account = getattr(args, "account", None)
+    if selected_account:
+        profiles = [registry.get(str(selected_account).strip())]
+    else:
+        all_profiles = [registry.get(aid) for aid in registry.list_ids()]
+        paper_profiles = [prof for prof in all_profiles if _is_profile_paper_mode(prof)[0]]
+        profiles = paper_profiles if paper_profiles else all_profiles
+
+    items: List[Dict[str, Any]] = []
+    for prof in profiles:
+        is_paper, shadow_mode, shadow_exec = _is_profile_paper_mode(prof)
+        st_path = _resolve_paper_state_path(prof, state_dir)
+        summary: Dict[str, Any]
+        if st_path.is_file():
+            loaded = load_paper_state_summary(st_path)
+            summary = dict(loaded) if isinstance(loaded, Mapping) else {"raw": loaded}
+            summary.setdefault("exists", True)
+        else:
+            summary = {
+                "exists": False,
+                "account_id": prof.account_id,
+                "state_path": str(st_path),
+            }
+        summary["account_id"] = prof.account_id
+        summary["exchange"] = prof.exchange
+        summary["shadow_mode"] = shadow_mode
+        summary["shadow_execution"] = shadow_exec
+        summary["is_paper_mode"] = is_paper
+        summary["state_path"] = str(st_path)
+        items.append(summary)
+
+    payload = {
+        "command": "paper-status",
+        "accounts_config": str(cfg_path),
+        "state_dir": str(state_dir),
+        "count": len(items),
+        "accounts": items,
+    }
+    if getattr(args, "json", False):
+        _emit(payload, True)
+        return EXIT_OK
+
+    sys.stdout.write(f"Paper 模拟盘状态汇总 ({len(items)} 个账号, 配置: {cfg_path}):\n")
+    for it in items:
+        aid = it["account_id"]
+        mode_str = "PAPER" if it["is_paper_mode"] else f"shadow={it['shadow_mode']}/{it['shadow_execution']}"
+        if not it.get("exists", False):
+            sys.stdout.write(
+                f"  - {aid} [{mode_str}] | 状态文件不存在: {it['state_path']}\n"
+            )
+            continue
+        init_eq = it.get("initial_equity", "?")
+        cur_eq = it.get("equity", it.get("current_equity", "?"))
+        realized = it.get("realized_pnl", "0")
+        unrealized = it.get("unrealized_pnl", "0")
+        fees = it.get("total_fees", "0")
+        funding = it.get("total_funding", "0")
+        ret_pct = it.get("return_pct", "0")
+        mdd_pct = it.get("max_drawdown_pct", "0")
+        open_pos = it.get("open_positions", [])
+        open_ord = it.get("open_orders", [])
+        n_pos = it.get("open_positions_count", len(open_pos) if isinstance(open_pos, (list, tuple, dict)) else 0)
+        n_ord = it.get("open_orders_count", len(open_ord) if isinstance(open_ord, (list, tuple, dict)) else 0)
+        sys.stdout.write(
+            f"  - {aid} [{mode_str}] | initial={init_eq} equity={cur_eq} "
+            f"| ret={ret_pct}% max_dd={mdd_pct}%\n"
+            f"    realized_pnl={realized} unrealized_pnl={unrealized} "
+            f"fees={fees} funding={funding} | open_positions={n_pos} open_orders={n_ord}\n"
+        )
+    return EXIT_OK
+
+
+def _cmd_paper_reset(args: argparse.Namespace) -> int:
+    """安全重置指定 Shadow Paper 模拟盘账号状态（拒绝实盘账号，重置前备份旧文件）。"""
+    from exexec.accounts import AccountRegistry
+    from .paper_backend import reset_paper_state_file
+
+    if not bool(getattr(args, "confirm", False)):
+        sys.stderr.write("校验/输入错误: paper-reset 必须显式传入 --confirm 才允许执行重置\n")
+        return EXIT_VALIDATION
+
+    cfg_path = Path(args.accounts_config)
+    registry = AccountRegistry.from_yaml(cfg_path)
+    account_id = str(args.account).strip()
+    prof = registry.get(account_id)
+
+    is_paper, shadow_mode, shadow_exec = _is_profile_paper_mode(prof)
+    if not is_paper:
+        sys.stderr.write(
+            f"校验/输入错误: 拒绝重置账号 {account_id!r}——仅允许对 shadow_mode=true 且 "
+            f"shadow_execution='paper' 的模拟盘账号执行（当前 shadow_mode={shadow_mode}, "
+            f"shadow_execution={shadow_exec!r}）\n"
+        )
+        return EXIT_VALIDATION
+
+    equity = Decimal(str(args.equity))
+    if equity <= Decimal("0"):
+        raise ValueError("--equity 必须 > 0")
+
+    state_dir = Path(getattr(args, "state_dir", "state") or "state")
+    st_path = _resolve_paper_state_path(prof, state_dir)
+
+    raw_runner = prof.runner or {}
+    raw_paper = raw_runner.get("paper") if isinstance(raw_runner, Mapping) else None
+    quote_currency = (
+        str(raw_paper.get("quote_currency") or "USDT").strip() or "USDT"
+        if isinstance(raw_paper, Mapping)
+        else "USDT"
+    )
+
+    # 兼容不同参数命名（initial_equity / equity）
+    sig_params: Dict[str, Any] = {}
+    try:
+        params = inspect.signature(reset_paper_state_file).parameters
+        if "initial_equity" in params:
+            sig_params["initial_equity"] = equity
+        elif "equity" in params:
+            sig_params["equity"] = equity
+        if "account_id" in params:
+            sig_params["account_id"] = prof.account_id
+        if "exchange" in params:
+            sig_params["exchange"] = prof.exchange
+        if "quote_currency" in params:
+            sig_params["quote_currency"] = quote_currency
+        if "hedge_mode" in params:
+            sig_params["hedge_mode"] = bool(prof.hedge_mode)
+        if "backup" in params:
+            sig_params["backup"] = True
+    except (TypeError, ValueError):
+        sig_params = {
+            "initial_equity": equity,
+            "account_id": prof.account_id,
+            "exchange": prof.exchange,
+            "quote_currency": quote_currency,
+            "hedge_mode": bool(prof.hedge_mode),
+        }
+
+    reset_res = reset_paper_state_file(st_path, **sig_params)
+    backup_path = None
+    if isinstance(reset_res, Mapping):
+        backup_path = reset_res.get("backup_path")
+    elif isinstance(reset_res, (str, Path)):
+        backup_path = str(reset_res)
+
+    payload: Dict[str, Any] = {
+        "command": "paper-reset",
+        "account_id": prof.account_id,
+        "state_path": str(st_path),
+        "initial_equity": str(equity),
+        "backup_path": str(backup_path) if backup_path else None,
+        "result": dict(reset_res) if isinstance(reset_res, Mapping) else None,
+    }
+    if getattr(args, "json", False):
+        _emit(payload, True)
+    else:
+        msg = f"已重置 Paper 模拟盘账号 {prof.account_id}: initial_equity={equity}, state_path={st_path}"
+        if backup_path:
+            msg += f", backup={backup_path}"
+        sys.stdout.write(msg + "\n")
+    return EXIT_OK
+
+
 def _cmd_review(args: argparse.Namespace) -> int:
     """自动化定期复盘命令（OBS-P2-3）：汇总三库数据，产出 Markdown/JSON 报告并可选推送 Telegram。"""
     from .review import ReviewConfig, generate_review_report
@@ -1504,6 +1701,60 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_review.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_review.set_defaults(func=_cmd_review)
+
+    sp_paper_status = sub.add_parser(
+        "paper-status",
+        help="查看 Shadow Paper 模拟盘账户净值、盈亏、费用、持仓与挂单汇总",
+    )
+    sp_paper_status.add_argument(
+        "--accounts-config",
+        required=True,
+        help="多账号注册表 YAML 路径（如 configs/local/btc_eth_joint_v45_shadow.yaml）",
+    )
+    sp_paper_status.add_argument(
+        "--account",
+        default=None,
+        help="可选：仅查看指定 account_id",
+    )
+    sp_paper_status.add_argument(
+        "--state-dir",
+        default="state",
+        help="Paper 状态文件默认目录（默认 state）",
+    )
+    sp_paper_status.add_argument("--json", action="store_true", help="输出单行 JSON")
+    sp_paper_status.set_defaults(func=_cmd_paper_status)
+
+    sp_paper_reset = sub.add_parser(
+        "paper-reset",
+        help="安全重置指定 Shadow Paper 模拟盘账号状态（拒绝实盘账号，重置前备份旧文件）",
+    )
+    sp_paper_reset.add_argument(
+        "--accounts-config",
+        required=True,
+        help="多账号注册表 YAML 路径",
+    )
+    sp_paper_reset.add_argument(
+        "--account",
+        required=True,
+        help="要重置的 Paper 模拟盘 account_id",
+    )
+    sp_paper_reset.add_argument(
+        "--equity",
+        required=True,
+        help="重置后的初始模拟本金（USDT，必须 > 0）",
+    )
+    sp_paper_reset.add_argument(
+        "--confirm",
+        action="store_true",
+        help="显式确认执行重置（必填）",
+    )
+    sp_paper_reset.add_argument(
+        "--state-dir",
+        default="state",
+        help="Paper 状态文件默认目录（默认 state）",
+    )
+    sp_paper_reset.add_argument("--json", action="store_true", help="输出单行 JSON")
+    sp_paper_reset.set_defaults(func=_cmd_paper_reset)
 
     return p
 

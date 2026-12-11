@@ -21,7 +21,7 @@ import inspect
 import json
 from pathlib import Path
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_CEILING
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
 
@@ -154,6 +154,10 @@ class RunnerConfig:
     confirm_live: bool = False
     #: v3.2 影子执行模式：严格显式布尔值，默认 True（必须显式传入 shadow_mode=False 才允许放行实盘）。
     shadow_mode: bool = True
+    #: 影子执行策略："intercept"（默认，仅拦截写审计）| "paper"（完整本地 PaperBackend 模拟撮合）。
+    shadow_execution: str = "intercept"
+    #: 可选：paper 模拟盘原始配置字典（仅 shadow_execution="paper" 时使用）。
+    paper_config: Optional[Mapping[str, Any]] = field(default=None, hash=False)
     #: 影子执行 JSONL 审计日志路径（可选）。
     shadow_audit_path: Optional[str] = None
     #: v3.2 原生 Stop-Limit 失灵兜底阈值（默认 80bp = 0.008）。
@@ -193,6 +197,16 @@ class RunnerConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow_mode", bool(self.shadow_mode))
+        norm_shadow_exec = (
+            str(self.shadow_execution or "intercept").strip().lower()
+            if self.shadow_execution is not None
+            else "intercept"
+        )
+        if norm_shadow_exec not in ("intercept", "paper"):
+            raise ValueError(
+                f"shadow_execution 必须是 'intercept' 或 'paper'，当前 {self.shadow_execution!r}"
+            )
+        object.__setattr__(self, "shadow_execution", norm_shadow_exec)
         if self.stop_limit_failsafe_pct < ZERO:
             raise ValueError("stop_limit_failsafe_pct 必须 >= 0")
         if self.twap_slices < 1:
@@ -927,6 +941,11 @@ class ExecutionRunner:
         self.risk_guard = RiskGuard(policy, execution_guard=self.execution_guard)
         self.config = config or RunnerConfig()
         self.backend: ExecutionBackend = backend or DryRunBackend()
+        _is_paper_backend = bool(getattr(self.backend, "is_paper_backend", False))
+        if self.config.shadow_mode and self.config.shadow_execution == "paper" and not _is_paper_backend:
+            raise RuntimeError("shadow_execution='paper' 必须配合 PaperBackend 使用，禁止挂载实盘后端")
+        if not self.config.shadow_mode and _is_paper_backend:
+            raise RuntimeError("shadow_mode=False（实盘模式）禁止使用 PaperBackend")
         self.notifier = notifier
         self._paused: bool = bool(paused)
         self.account_id: str = str(account_id or "default").strip() or "default"
@@ -1782,7 +1801,19 @@ class ExecutionRunner:
         except Exception as exc:  # noqa: BLE001
             logger.warning("写入 shadow JSONL 审计日志失败: %s", exc)
 
+    def _is_paper_mode(self) -> bool:
+        return bool(self.config.shadow_mode and self.config.shadow_execution == "paper")
+
+    def _mode_tag(self) -> str:
+        if self._is_paper_mode():
+            return "[PAPER]"
+        return "[SHADOW]" if self.config.shadow_mode else "[LIVE]"
+
     def _can_run_live(self, intent: TradeIntent) -> Tuple[bool, Optional[str]]:
+        if self._is_paper_mode():
+            if not bool(getattr(self.backend, "is_paper_backend", False)):
+                raise RuntimeError("shadow_execution='paper' 必须配合 PaperBackend 使用，禁止挂载实盘后端")
+            return True, None
         if intent.dry_run:
             return False, None
         if not self.policy.allow_live:
@@ -1905,7 +1936,66 @@ class ExecutionRunner:
             )
             return rec
 
-        # 2. 实盘四重门控检查（含 v3.2 shadow_mode 绝对拦截 + JSONL 审计）
+        # 1.5 封堵 dry_run=True 直接透传真实实盘 AdapterBackend 的高危陷阱
+        if intent.dry_run and isinstance(self.backend, AdapterBackend):
+            _inner_adapter = getattr(self.backend, "_adapter", None)
+            _is_sandbox_backend = bool(getattr(_inner_adapter, "sandbox", False)) or (
+                str(getattr(self.backend, "environment", "") or "").strip().lower() == "sandbox"
+            )
+            if not _is_sandbox_backend:
+                _block_reason = "dry_run=True 禁止直接透传真实实盘 AdapterBackend"
+                rec = IntentRecord(
+                    intent_id=intent.intent_id,
+                    status=IntentStatus.REJECTED,
+                    intent=intent,
+                    dry_run=intent.dry_run,
+                    suggested_qty="0",
+                    effective_leverage=str(intent.leverage or Decimal("1")),
+                    reject_reason=_block_reason,
+                    created_ts_ms=now_ms,
+                    updated_ts_ms=now_ms,
+                )
+                self.store.upsert_intent(rec)
+                self.store.record_event(
+                    intent.intent_id,
+                    "dry_run_on_live_backend_blocked",
+                    {"reason": _block_reason},
+                    ts_ms=now_ms,
+                )
+                if self.config.shadow_mode:
+                    self._write_shadow_audit(
+                        {
+                            "ts_ms": now_ms,
+                            "event": "dry_run_on_live_backend_blocked",
+                            "intent_id": intent.intent_id,
+                            "account_id": intent.account_id,
+                            "strategy_id": intent.strategy_id,
+                            "symbol": intent.symbol,
+                            "direction": str(intent.direction),
+                            "reason": _block_reason,
+                        }
+                    )
+                return rec
+
+        # 2. 实盘四重门控检查（含 v3.2 shadow_mode 绝对拦截 + Paper 模式放行 + JSONL 审计）
+        if self._is_paper_mode():
+            if not bool(getattr(self.backend, "is_paper_backend", False)):
+                raise RuntimeError("shadow_execution='paper' 必须配合 PaperBackend 使用，禁止挂载实盘后端")
+            self._write_shadow_audit(
+                {
+                    "ts_ms": now_ms,
+                    "event": "paper_intent_accepted",
+                    "intent_id": intent.intent_id,
+                    "account_id": intent.account_id,
+                    "strategy_id": intent.strategy_id,
+                    "symbol": intent.symbol,
+                    "direction": str(intent.direction),
+                    "entry_price": str(intent.entry_price) if intent.entry_price is not None else str(reference_price),
+                    "stop_loss": str(intent.stop_loss),
+                    "leverage": str(intent.leverage or Decimal("1")),
+                    "shadow_execution": self.config.shadow_execution,
+                }
+            )
         live_ok, live_err = self._can_run_live(intent)
         if not intent.dry_run and not live_ok:
             rec = IntentRecord(
@@ -2286,7 +2376,12 @@ class ExecutionRunner:
             group_gross_notional_quote=grp_gross_notional,
             asset_profile=resolved_profile,
         )
-        risk_res = self.risk_guard.validate(intent, ctx)
+        _risk_intent = (
+            replace(intent, dry_run=True)
+            if (self._is_paper_mode() and not intent.dry_run)
+            else intent
+        )
+        risk_res = self.risk_guard.validate(_risk_intent, ctx)
         if not risk_res.approved:
             reason_str = "; ".join(risk_res.reasons)
             rec = IntentRecord(
@@ -3792,8 +3887,34 @@ class ExecutionRunner:
                         precision.amount_step,
                     )
                     if rem_close_qty > ZERO:
-                        # P0-4(1): 影子模式 / dry_run 严格拦截，仅写审计日志，绝不发平仓单
-                        if self.config.shadow_mode or rec.dry_run:
+                        # P0-4(1): Paper 模式在 PaperBackend 上真实执行模拟兜底平仓；intercept / dry_run 严格拦截
+                        if self._is_paper_mode():
+                            if not bool(getattr(self.backend, "is_paper_backend", False)):
+                                raise RuntimeError("shadow_execution='paper' 必须配合 PaperBackend 使用，禁止挂载实盘后端")
+                            paper_fs_payload = {
+                                "ts_ms": now_ms,
+                                "event": "sl_failsafe_paper_executed",
+                                "intent_id": intent_id,
+                                "account_id": rec.intent.account_id,
+                                "strategy_id": rec.intent.strategy_id,
+                                "symbol": rec.intent.symbol,
+                                "direction": str(rec.intent.direction),
+                                "mark_price": str(cur_mark_px),
+                                "hard_sl": str(hard_sl_px),
+                                "failsafe_pct": str(fs_pct),
+                                "qty": str(rem_close_qty),
+                                "shadow_mode": bool(self.config.shadow_mode),
+                                "shadow_execution": self.config.shadow_execution,
+                                "dry_run": bool(rec.dry_run),
+                            }
+                            self.store.record_event(
+                                intent_id,
+                                "sl_failsafe_paper_executed",
+                                paper_fs_payload,
+                                ts_ms=now_ms,
+                            )
+                            self._write_shadow_audit(paper_fs_payload)
+                        elif self.config.shadow_mode or rec.dry_run:
                             audit_payload = {
                                 "ts_ms": now_ms,
                                 "event": "sl_failsafe_shadow_intercepted",
@@ -3973,7 +4094,7 @@ class ExecutionRunner:
                                 _sl_cancel_details["strategy_id"] = rec.intent.strategy_id
                             if _v32_on:
                                 _sl_cancel_details["mode"] = (
-                                    "[SHADOW]" if self.config.shadow_mode else "[LIVE]"
+                                    self._mode_tag()
                                 )
                             await self._notify(
                                 "runner_paused",
@@ -4147,7 +4268,7 @@ class ExecutionRunner:
                                 _sl_mkt_details["strategy_id"] = rec.intent.strategy_id
                             if _v32_on:
                                 _sl_mkt_details["mode"] = (
-                                    "[SHADOW]" if self.config.shadow_mode else "[LIVE]"
+                                    self._mode_tag()
                                 )
                             await self._notify(
                                 "intent_closed",
@@ -5206,7 +5327,7 @@ class ExecutionRunner:
                     )
                     _vl_notify_payload = dict(rep_dict)
                     _vl_notify_payload["mode"] = (
-                        "[SHADOW]" if self.config.shadow_mode else "[LIVE]"
+                        self._mode_tag()
                     )
                     _vl_notify_payload["reason"] = "virtual_ledger_drift:" + ";".join(
                         vl_report.reasons

@@ -176,6 +176,8 @@ class StrategyScannerConfig:
     shadow_equity: Optional[Decimal] = None
     #: 是否处于 runner 影子模式（shadow_mode=true）。仅影响权益与执行语义，不改变数据源。
     shadow: bool = False
+    #: 影子执行策略："intercept"（默认，静态 shadow_equity）| "paper"（从 PaperBackend 读取动态权益）。
+    shadow_execution: str = "intercept"
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -199,6 +201,16 @@ class StrategyScannerConfig:
             raise ValueError("kline_limit 必须 >= 60")
         if self.equity_fallback <= ZERO:
             raise ValueError("equity_fallback 必须 > 0")
+        norm_shadow_exec = (
+            str(self.shadow_execution or "intercept").strip().lower()
+            if self.shadow_execution is not None
+            else "intercept"
+        )
+        if norm_shadow_exec not in ("intercept", "paper"):
+            raise ValueError(
+                f"shadow_execution 必须是 'intercept' 或 'paper'，当前 {self.shadow_execution!r}"
+            )
+        object.__setattr__(self, "shadow_execution", norm_shadow_exec)
         if self.shadow_equity is not None:
             se = Decimal(str(self.shadow_equity))
             if se <= ZERO:
@@ -1615,6 +1627,41 @@ class StrategyScanner:
 
     async def _resolve_equity(self, runner: Any) -> Decimal:
         """解析扫盘可用权益，并按 ``max_capital_quote`` 做资金隔离封顶（审计 P2-1）。"""
+        _runner_cfg = getattr(runner, "config", None)
+        _runner_backend = getattr(runner, "backend", None)
+        _runner_shadow_exec = getattr(_runner_cfg, "shadow_execution", None) or self.config.shadow_execution
+        if (
+            str(_runner_shadow_exec).strip().lower() == "paper"
+            and bool(getattr(_runner_backend, "is_paper_backend", False))
+        ):
+            _, quote_ccy_p = split_symbol(self.config.symbol)
+            ccy_p = quote_ccy_p or "USDT"
+            paper_eq: Optional[Decimal] = None
+            try:
+                fetch_bal = getattr(_runner_backend, "fetch_balance", None)
+                if callable(fetch_bal):
+                    balances = await fetch_bal(ccy_p)
+                    if isinstance(balances, Mapping):
+                        bal = balances.get(ccy_p) or balances.get(ccy_p.upper()) or balances.get("USDT")
+                        if bal is not None:
+                            tot = getattr(bal, "total", None)
+                            free = getattr(bal, "free", None)
+                            chosen = tot if (tot is not None and tot > ZERO) else free
+                            if chosen is not None and chosen > ZERO:
+                                paper_eq = Decimal(str(chosen))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("PaperBackend 动态权益查询失败，回退 shadow_equity: %s", exc)
+            if paper_eq is None or paper_eq <= ZERO:
+                paper_eq = (
+                    self.config.shadow_equity
+                    if self.config.shadow_equity is not None
+                    else self.config.equity_fallback
+                )
+            cap_paper = self.config.max_capital_quote
+            if cap_paper is not None and paper_eq > cap_paper:
+                paper_eq = cap_paper
+            return paper_eq
+
         if self.config.shadow_equity is not None and (
             self.config.shadow or not self.config.live
         ):

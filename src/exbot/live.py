@@ -585,6 +585,9 @@ async def run_live_daemon(
     health_host: Optional[str] = None,
     install_signals: bool = True,
     shadow_mode: bool = True,
+    shadow_execution: str = "intercept",
+    paper_config: Optional[Mapping[str, Any]] = None,
+    paper_state_path: Optional[str] = None,
     shadow_audit_path: Optional[str] = None,
     stop_limit_failsafe_pct: Decimal = Decimal("0.008"),
     hedge_mode: bool = False,
@@ -597,13 +600,23 @@ async def run_live_daemon(
     telemetry_db: Optional[Union[str, Path]] = None,
 ) -> list[ReconcileSummary]:
     """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram/健康服务 -> 执行 run_loop。"""
-    if not confirm_live or not policy.allow_live:
+    eff_shadow_exec = (
+        str(shadow_execution or "intercept").strip().lower()
+        if shadow_execution is not None
+        else "intercept"
+    )
+    if eff_shadow_exec not in ("intercept", "paper"):
+        raise ValueError(
+            f"shadow_execution 必须是 'intercept' 或 'paper'，当前 {shadow_execution!r}"
+        )
+    is_paper_mode = bool(shadow_mode and eff_shadow_exec == "paper")
+    if not is_paper_mode and (not confirm_live or not policy.allow_live):
         raise PermissionError(
             "拒绝启动实盘守护: 必须同时满足 confirm_live=True 且 policy.allow_live=True"
         )
 
     eff_lev = int(leverage) if leverage is not None else max(1, math.ceil(policy.max_leverage))
-    backend = backend_override or build_live_backend(
+    raw_backend = backend_override or build_live_backend(
         exchange,
         symbol,
         margin_mode=margin_mode,
@@ -612,6 +625,29 @@ async def run_live_daemon(
         env_path=env_path,
         hedge_mode=bool(hedge_mode),
     )
+    if is_paper_mode and not bool(getattr(raw_backend, "is_paper_backend", False)):
+        from .paper_backend import PaperBackend, PaperConfig, ReadOnlyMarketDataProxy
+
+        _default_paper_path = paper_state_path or (
+            str(Path(state_db).parent / "paper_exchange_default.json")
+            if str(state_db).strip() and str(state_db).strip() != ":memory:"
+            else "state/paper_exchange_default.json"
+        )
+        _p_cfg = PaperConfig.from_mapping(
+            paper_config,
+            default_state_path=_default_paper_path,
+            default_audit_path=shadow_audit_path,
+            default_leverage=eff_lev,
+        )
+        backend: Any = PaperBackend(
+            ReadOnlyMarketDataProxy(raw_backend),
+            account_id="default",
+            exchange=exchange,
+            hedge_mode=bool(hedge_mode),
+            config=_p_cfg,
+        )
+    else:
+        backend = raw_backend
     store = IntentStore(state_db)
     telemetry_store = _open_optional_telemetry_store(telemetry_db)
     tg_ctrl: Optional[TelegramBotController] = None
@@ -707,8 +743,10 @@ async def run_live_daemon(
                 ExecutionGuardConfig(dynamic_refresh_enabled=bool(macro_events_dynamic))
             ),
             config=RunnerConfig(
-                confirm_live=True,
+                confirm_live=bool(confirm_live) if is_paper_mode else True,
                 shadow_mode=bool(shadow_mode),
+                shadow_execution=eff_shadow_exec,
+                paper_config=dict(paper_config) if isinstance(paper_config, Mapping) else None,
                 shadow_audit_path=shadow_audit_path,
                 stop_limit_failsafe_pct=Decimal(str(stop_limit_failsafe_pct)),
                 ws_enabled=bool(ws_enabled),
@@ -835,6 +873,17 @@ def runner_config_from_profile(
     raw_shadow = raw.get("shadow_mode", True)
     eff_shadow = _parse_bool_extra(raw_shadow) if raw_shadow is not None else True
 
+    raw_shadow_exec = raw.get("shadow_execution", "intercept")
+    eff_shadow_exec = (
+        str(raw_shadow_exec).strip().lower()
+        if raw_shadow_exec is not None and str(raw_shadow_exec).strip()
+        else "intercept"
+    )
+    if eff_shadow_exec not in ("intercept", "paper"):
+        raise ValueError(
+            f"runner.shadow_execution 必须是 'intercept' 或 'paper'，当前 {raw_shadow_exec!r}"
+        )
+
     raw_confirm = raw.get("confirm_live")
     if raw_confirm is not None:
         eff_confirm = bool(live and confirm_live and not profile.sandbox and _parse_bool_extra(raw_confirm))
@@ -844,6 +893,8 @@ def runner_config_from_profile(
     kw: Dict[str, Any] = {
         "confirm_live": eff_confirm,
         "shadow_mode": eff_shadow,
+        "shadow_execution": eff_shadow_exec,
+        "paper_config": dict(raw["paper"]) if isinstance(raw.get("paper"), Mapping) else None,
         "shadow_audit_path": (
             str(raw["shadow_audit_path"]) if raw.get("shadow_audit_path") is not None else None
         ),
@@ -1377,6 +1428,7 @@ async def run_multi_account_daemon(
     health_server: Optional[HealthMetricsServer] = None
     tg_task: Optional[asyncio.Task[Any]] = None
     tg_stop_event = asyncio.Event()
+    contexts: Dict[str, AccountContext] = {}
     try:
         if resolved_health_port is not None:
             health_server = HealthMetricsServer(
@@ -1386,8 +1438,6 @@ async def run_multi_account_daemon(
             )
             await health_server.start()
             health_server.record_heartbeat()
-
-        contexts: Dict[str, AccountContext] = {}
         symbols_by_acc: Dict[str, List[str]] = {acc_id: [] for acc_id in target_account_ids}
         for b in bindings:
             if b.account_id in symbols_by_acc and b.symbol not in symbols_by_acc[b.account_id]:
@@ -1396,9 +1446,17 @@ async def run_multi_account_daemon(
         for acc_id in target_account_ids:
             profile = registry.get(acc_id)
             acc_policy = _policy_from_profile(profile)
+            acc_runner_cfg = runner_config_from_profile(
+                profile,
+                live=live,
+                confirm_live=confirm_live,
+                ws_enabled=ws_enabled,
+                missing_stop_loss_policy=missing_stop_loss_policy,
+                api_error_pause_threshold=api_error_pause_threshold,
+            )
             # 影子/纸面账号（runner.shadow_mode=true）允许使用 mainnet 行情但不实盘下单，
             # 因此不受 live/confirm_live/allow_live 三重门控限制；下单仍被 shadow 门绝对拦截。
-            shadow_only = bool((profile.runner or {}).get("shadow_mode", True))
+            shadow_only = bool(acc_runner_cfg.shadow_mode)
             if (
                 not profile.sandbox
                 and not shadow_only
@@ -1407,7 +1465,36 @@ async def run_multi_account_daemon(
                 raise PermissionError(
                     f"账号 {acc_id!r} 配置为 live，必须同时满足 live=True、confirm_live=True 且 policy.allow_live=True"
                 )
-            backend = router.get_backend(acc_id, expect_sandbox=profile.sandbox)
+            acc_bindings = [b for b in bindings if b.account_id == acc_id]
+            acc_is_paper = bool(
+                acc_runner_cfg.shadow_mode and acc_runner_cfg.shadow_execution == "paper"
+            )
+            raw_backend = router.get_backend(acc_id, expect_sandbox=profile.sandbox)
+            if acc_is_paper and not bool(getattr(raw_backend, "is_paper_backend", False)):
+                from .paper_backend import PaperBackend, PaperConfig, ReadOnlyMarketDataProxy
+
+                fallback_shadow_eq: Optional[Any] = None
+                for _b in acc_bindings:
+                    _se = (_b.extra or {}).get("shadow_equity")
+                    if _se is not None:
+                        fallback_shadow_eq = _se
+                        break
+                paper_cfg = PaperConfig.from_mapping(
+                    (profile.runner or {}).get("paper"),
+                    fallback_equity=fallback_shadow_eq,
+                    default_state_path=str(state_dir / f"paper_exchange_{acc_id}.json"),
+                    default_audit_path=acc_runner_cfg.shadow_audit_path,
+                    default_leverage=profile.leverage,
+                )
+                backend = PaperBackend(
+                    ReadOnlyMarketDataProxy(raw_backend),
+                    account_id=acc_id,
+                    exchange=profile.exchange,
+                    hedge_mode=bool(profile.hedge_mode),
+                    config=paper_cfg,
+                )
+            else:
+                backend = raw_backend
             if hasattr(backend, "load_markets") and callable(backend.load_markets):
                 await backend.load_markets()
 
@@ -1419,7 +1506,6 @@ async def run_multi_account_daemon(
                         acc_precision_by_symbol[sym] = await backend.market_precision(sym)
                     except Exception:  # noqa: BLE001
                         pass
-            acc_bindings = [b for b in bindings if b.account_id == acc_id]
             atr_fn_by_strategy: Dict[str, Callable[[str], Any]] = {}
             atr_fn_by_symbol: Dict[str, Callable[[str], Any]] = {}
             # P1-5: active bindings first so atr_fn_by_symbol prefers active strategy,
@@ -1474,23 +1560,18 @@ async def run_multi_account_daemon(
             acc_price_fn = make_live_price_fn(backend)
             acc_atr_fn = _dispatch_atr_fn
             private_ws = (
-                PrivateAccountWsBridge(acc_id, backend, acc_symbols)
-                if ws_enabled and acc_symbols
-                else None
+                None
+                if acc_is_paper
+                else (
+                    PrivateAccountWsBridge(acc_id, backend, acc_symbols)
+                    if ws_enabled and acc_symbols
+                    else None
+                )
             )
             if public_ws_pool is not None:
                 public_ws_pool.register_backend(profile.exchange, backend)
                 for sym in acc_symbols:
                     public_ws_pool.subscribe(profile.exchange, sym, backend=backend)
-
-            acc_runner_cfg = runner_config_from_profile(
-                profile,
-                live=live,
-                confirm_live=confirm_live,
-                ws_enabled=ws_enabled,
-                missing_stop_loss_policy=missing_stop_loss_policy,
-                api_error_pause_threshold=api_error_pause_threshold,
-            )
             acc_target_symbols = (
                 list(acc_symbols)
                 if acc_symbols
@@ -1673,7 +1754,34 @@ async def run_multi_account_daemon(
                 precision_by_symbol=acc_precision_by_symbol or None,
             )
             if health_server is not None:
-                health_server.set_account_status(acc_id, "ok", exchange=profile.exchange)
+                _exec_mode = (
+                    "paper"
+                    if acc_is_paper
+                    else ("shadow" if acc_runner_cfg.shadow_mode else "live")
+                )
+                _hs_kwargs: Dict[str, Any] = {
+                    "exchange": profile.exchange,
+                    "execution_mode": _exec_mode,
+                }
+                if bool(getattr(backend, "is_paper_backend", False)) and callable(
+                    getattr(backend, "status_summary", None)
+                ):
+                    try:
+                        _p_sum = backend.status_summary()
+                        if isinstance(_p_sum, Mapping):
+                            if _p_sum.get("equity") is not None:
+                                _hs_kwargs["paper_equity"] = _p_sum.get("equity")
+                            if "open_positions_count" in _p_sum:
+                                _hs_kwargs["paper_open_positions"] = int(_p_sum["open_positions_count"])
+                            elif isinstance(_p_sum.get("open_positions"), (list, tuple, dict)):
+                                _hs_kwargs["paper_open_positions"] = len(_p_sum["open_positions"])
+                            if "open_orders_count" in _p_sum:
+                                _hs_kwargs["paper_open_orders"] = int(_p_sum["open_orders_count"])
+                            elif isinstance(_p_sum.get("open_orders"), (list, tuple, dict)):
+                                _hs_kwargs["paper_open_orders"] = len(_p_sum["open_orders"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                health_server.set_account_status(acc_id, "ok", **_hs_kwargs)
 
         scanners: List[StrategyScanner] = []
         sup_rb: Optional[Any] = None
@@ -1722,6 +1830,10 @@ async def run_multi_account_daemon(
                 market_type=profile.margin_mode,
                 live=not profile.sandbox,
                 shadow=bool(getattr(getattr(b_runner, "config", None), "shadow_mode", True)),
+                shadow_execution=str(
+                    getattr(getattr(b_runner, "config", None), "shadow_execution", "intercept")
+                    or "intercept"
+                ),
                 enabled=b.enabled,
                 scan_interval_sec=b.scan_interval_sec,
                 max_capital_quote=b.max_capital_quote,
@@ -1823,6 +1935,19 @@ async def run_multi_account_daemon(
             await health_server.stop()
         if cleanup_signals is not None:
             cleanup_signals()
+        for _ctx in contexts.values():
+            _backend = getattr(getattr(_ctx, "runner", None), "backend", None)
+            if bool(getattr(_backend, "is_paper_backend", False)):
+                _save_fn = getattr(_backend, "save_state", None)
+                if callable(_save_fn):
+                    try:
+                        _save_fn()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "PaperBackend 优雅停机状态刷盘失败 (%s): %s",
+                            getattr(_ctx, "account_id", "?"),
+                            exc,
+                        )
         await router.close_all()
         if telemetry_store is not None:
             telemetry_store.close()

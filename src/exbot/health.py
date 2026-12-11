@@ -291,6 +291,10 @@ class HealthMetricsServer:
         circuit_breaker: str = "closed",
         exchange: Optional[str] = None,
         detail: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        paper_equity: Optional[Any] = None,
+        paper_open_positions: Optional[int] = None,
+        paper_open_orders: Optional[int] = None,
     ) -> None:
         entry: Dict[str, Any] = {
             "status": status,
@@ -300,6 +304,14 @@ class HealthMetricsServer:
             entry["exchange"] = exchange
         if detail is not None:
             entry["detail"] = detail
+        if execution_mode is not None:
+            entry["execution_mode"] = str(execution_mode)
+        if paper_equity is not None:
+            entry["paper_equity"] = str(paper_equity)
+        if paper_open_positions is not None:
+            entry["paper_open_positions"] = int(paper_open_positions)
+        if paper_open_orders is not None:
+            entry["paper_open_orders"] = int(paper_open_orders)
         with self._state_lock:
             self._accounts[account_id] = entry
 
