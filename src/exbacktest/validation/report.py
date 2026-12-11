@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import yaml
 
 from exbacktest.validation.plateau import PlateauCandidate
+from exbacktest.validation.robustness import DSRResult, PBOResult
 from exbacktest.validation.runner import (
     AblationComparison,
     EvalSummary,
@@ -27,7 +28,11 @@ from exbacktest.validation.spec import (
     ValidationConfig,
     serialize_param_value,
 )
-from exbacktest.validation.walkforward import SliceEvalResult, WalkForwardResult
+from exbacktest.validation.walkforward import (
+    MonteCarloSummary,
+    SliceEvalResult,
+    WalkForwardResult,
+)
 
 __all__ = [
     "ValidationReport",
@@ -84,6 +89,9 @@ class ValidationReport:
     snapshot_sha256: Optional[str] = None
     git_commit: Optional[str] = None
     generated_at_utc: str = ""
+    dsr: Optional[DSRResult] = None
+    cscv_pbo: Optional[PBOResult] = None
+    block_bootstrap: Optional[MonteCarloSummary] = None
 
     def __post_init__(self) -> None:
         if not self.generated_at_utc:
@@ -92,6 +100,23 @@ class ValidationReport:
                 "generated_at_utc",
                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             )
+
+    def robustness_warnings(self) -> Tuple[str, ...]:
+        """返回稳健性统计告警（PBO > 0.50 高过拟合风险及可选 DSR/PBO 门禁越界）。"""
+        warnings: List[str] = []
+        if self.cscv_pbo is not None and self.cscv_pbo.pbo > 0.50:
+            warnings.append(
+                f"高过拟合风险告警: CSCV PBO={self.cscv_pbo.pbo:.4f}>0.50"
+            )
+        gate = self.config.gate
+        if gate.min_dsr is not None or gate.max_pbo is not None:
+            ok_rob, rob_reasons = gate.check_robustness(
+                dsr_prob=self.dsr.dsr_prob if self.dsr is not None else None,
+                pbo=self.cscv_pbo.pbo if self.cscv_pbo is not None else None,
+            )
+            if not ok_rob:
+                warnings.extend(rob_reasons)
+        return tuple(warnings)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -106,6 +131,7 @@ class ValidationReport:
             },
             "overall_verdict": self.overall_verdict,
             "verdict_reasons": list(self.verdict_reasons),
+            "robustness_warnings": list(self.robustness_warnings()),
             "full_window": self.full_window.to_dict(),
             "config": self.config.to_dict(),
             "recommended_candidate": (
@@ -118,6 +144,13 @@ class ValidationReport:
             "ablation": self.ablation.to_dict() if self.ablation is not None else None,
             "walk_forward": (
                 self.walk_forward.to_dict() if self.walk_forward is not None else None
+            ),
+            "dsr": self.dsr.to_dict() if self.dsr is not None else None,
+            "cscv_pbo": self.cscv_pbo.to_dict() if self.cscv_pbo is not None else None,
+            "block_bootstrap": (
+                self.block_bootstrap.to_dict()
+                if self.block_bootstrap is not None
+                else None
             ),
             "rolling_slices": [s.to_dict() for s in self.rolling_slices],
             "grid_evals": [e.to_dict() for e in self.grid_evals],
@@ -263,6 +296,9 @@ def render_candidate_yaml(report: ValidationReport) -> str:
                 report.walk_forward.positive_oos_fold_ratio, 4
             ),
         }
+    rob_warnings = report.robustness_warnings()
+    if rob_warnings:
+        payload["robustness_warnings"] = list(rob_warnings)
 
     header = (
         "# 自动生成的候选参数冻结草案（仅供人工审核，严禁直接热加载到 exbot 实盘）\n"
@@ -388,9 +424,20 @@ def render_markdown_report(report: ValidationReport) -> str:
             lines.extend(
                 [
                     "",
-                    f"**OOS Monte Carlo 回撤审计**（`mode={mode_lbl}`, `iterations={mc.iterations}`, `seed={mc.seed}`, `trades={mc.trade_count}`）："
+                    f"**OOS Monte Carlo 回撤审计**（`mode={mode_lbl}`, `block_size={mc.block_size}`, `iterations={mc.iterations}`, `seed={mc.seed}`, `trades={mc.trade_count}`）："
                     f"P50 最大回撤 `{mc.p50_max_dd_pct:.2f}%`，P95 最大回撤 **`{mc.p95_max_dd_pct:.2f}%`**，"
                     f"P99 最大回撤 `{mc.p99_max_dd_pct:.2f}%`，期末亏损概率 `{mc.prob_net_loss:.1%}`。",
+                ]
+            )
+        if wf.block_bootstrap is not None:
+            bb = wf.block_bootstrap
+            bb_mode = "复利几何" if bb.compounding else "固定本金"
+            lines.extend(
+                [
+                    "",
+                    f"**OOS Circular Block Bootstrap 回撤审计**（`mode={bb_mode}`, `block_size={bb.block_size}`, `iterations={bb.iterations}`, `seed={bb.seed}`, `trades={bb.trade_count}`）："
+                    f"P50 最大回撤 `{bb.p50_max_dd_pct:.2f}%`，P95 最大回撤 **`{bb.p95_max_dd_pct:.2f}%`**，"
+                    f"P99 最大回撤 `{bb.p99_max_dd_pct:.2f}%`，期末亏损概率 `{bb.prob_net_loss:.1%}`。",
                 ]
             )
 
@@ -412,6 +459,42 @@ def render_markdown_report(report: ValidationReport) -> str:
                 f"{_fmt_pct(sl.standard.total_return_pct)} | {sl.standard.max_drawdown_pct:.2f}% | "
                 f"{_fmt_pct(sl.stress.total_return_pct)} | {sl.stress.max_drawdown_pct:.2f}% | "
                 f"{sl.standard.total_round_trips} |"
+            )
+
+    if (
+        report.dsr is not None
+        or report.cscv_pbo is not None
+        or report.block_bootstrap is not None
+    ):
+        lines.extend(["", f"## {sec}. 统计稳健性审计（DSR / CSCV PBO / Block Bootstrap）", ""])
+        sec += 1
+        if report.dsr is not None:
+            d = report.dsr
+            lines.append(
+                f"- **非年化 Deflated Sharpe Ratio (DSR)**：`dsr_prob={d.dsr_prob:.4f}` | "
+                f"`z={d.z_score:.3f}` | `raw_sharpe={d.raw_sharpe:.4f}` | "
+                f"`SR*={d.expected_max_sharpe:.4f}` | `n_trials={d.n_trials}` | `T={d.sample_count}` | "
+                f"`skew={d.skewness:.3f}` | `excess_kurt={d.excess_kurtosis:.3f}`"
+            )
+        if report.cscv_pbo is not None:
+            p = report.cscv_pbo
+            lines.append(
+                f"- **CSCV PBO（回测过拟合概率）**：`PBO={p.pbo:.2%}` | "
+                f"`median_logit={p.median_logit:.4f}` | `prob_oos_loss={p.prob_oos_loss:.2%}` | "
+                f"`candidates={p.n_candidates}` | `slices={p.n_slices}` | "
+                f"`combos={p.combinations_evaluated}/{p.total_combinations}`"
+            )
+            if p.pbo > 0.50:
+                lines.append(
+                    f"- **高过拟合风险告警**：CSCV PBO = `{p.pbo:.2%}` > `50.00%`，样本内最优参数在样本外大概率跑输中位数，建议缩减参数自由度或拒绝上线。"
+                )
+        if report.block_bootstrap is not None:
+            bb = report.block_bootstrap
+            bb_mode = "复利几何" if bb.compounding else "固定本金"
+            lines.append(
+                f"- **Circular Block Bootstrap 回撤审计**（`mode={bb_mode}`, `block_size={bb.block_size}`, `iterations={bb.iterations}`, `trades={bb.trade_count}`）："
+                f"P50 `{bb.p50_max_dd_pct:.2f}%` / P95 **`{bb.p95_max_dd_pct:.2f}%`** / "
+                f"P99 `{bb.p99_max_dd_pct:.2f}%` / 亏损概率 `{bb.prob_net_loss:.1%}`"
             )
 
     lines.extend(

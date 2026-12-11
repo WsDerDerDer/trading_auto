@@ -84,6 +84,7 @@ EXPECTED_TABLES = {
     "signal_evaluations",
     "system_health_samples",
     "review_runs",
+    "exchange_order_pnl",
 }
 
 EXPECTED_INDEXES = {
@@ -98,6 +99,7 @@ EXPECTED_INDEXES = {
     "idx_sig_eval_acc_strat_bar",
     "idx_sig_eval_status",
     "idx_sys_health_acc_ts",
+    "idx_ex_order_pnl_acc_ts",
 }
 
 EXPECTED_PROMETHEUS_METRICS = (

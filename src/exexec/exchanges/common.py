@@ -12,7 +12,7 @@ import hashlib
 import logging
 import re
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..models import (
     ZERO,
@@ -659,6 +659,35 @@ def _is_ccxt_instance(exc: BaseException, ccxt_mod: Any, *names: str) -> bool:
     return any(name in mro_names for name in names)
 
 
+_ORDER_WRITE_OPERATIONS: FrozenSet[str] = frozenset({
+    "create_order",
+    "create_limit_order",
+    "create_market_order",
+    "create_stop_order",
+    "create_stop_market_order",
+    "create_stop_limit_order",
+    "create_stop_loss_order",
+    "create_take_profit_order",
+    "close_position_market",
+    "place_order",
+})
+
+_PRE_SEND_CONNECT_MARKERS: Tuple[str, ...] = (
+    "cannot connect to host",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname provided",
+    "connection refused",
+    "network is unreachable",
+    "getaddrinfo failed",
+)
+
+
+def _is_order_write_operation(operation: str) -> bool:
+    op = str(operation or "").strip().lower()
+    return op in _ORDER_WRITE_OPERATIONS or op.startswith(("create_", "close_position"))
+
+
 def translate_error(exc: BaseException, exchange: str, operation: str,
                     *, secrets: Optional["Secrets"] = None,
                     post_only: bool = False) -> "GridExchangeError":
@@ -704,11 +733,36 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
         exc, ccxt_mod, "RequestTimeout"
     ):
         payload["reason"] = "timeout"
+        if _is_order_write_operation(operation):
+            payload["outcome_unknown"] = True
         return GridNetworkTimeoutError(exchange, operation, str(message), payload=payload)
 
-    # 4. 临时网络错误 / 交易所短暂不可用
-    if _is_ccxt_instance(exc, ccxt_mod, "NetworkError", "ExchangeNotAvailable", "OnMaintenance"):
+    # 4. 临时网络错误 / 交易所短暂不可用（写操作发送后断连结果未知，升级为 GridNetworkTimeoutError）
+    if (
+        isinstance(exc, ConnectionError)
+        or _is_ccxt_instance(
+            exc,
+            ccxt_mod,
+            "NetworkError",
+            "ExchangeNotAvailable",
+            "OnMaintenance",
+            "RemoteDisconnected",
+            "ConnectionResetError",
+            "ConnectionRefusedError",
+            "BrokenPipeError",
+        )
+    ):
+        err_text_lower = str(message).lower()
+        is_maintenance = _is_ccxt_instance(exc, ccxt_mod, "OnMaintenance")
+        is_pre_send_connect = isinstance(exc, ConnectionRefusedError) or any(
+            marker in err_text_lower for marker in _PRE_SEND_CONNECT_MARKERS
+        )
+        if _is_order_write_operation(operation) and not is_maintenance and not is_pre_send_connect:
+            payload["reason"] = "network_outcome_unknown"
+            payload["outcome_unknown"] = True
+            return GridNetworkTimeoutError(exchange, operation, str(message), payload=payload)
         payload["reason"] = "network"
+        payload["outcome_unknown"] = False
         return GridTemporaryNetworkError(exchange, operation, str(message), payload=payload)
 
     # 5. 订单不存在（必须在 InvalidOrder 之前判定，因为 ccxt 中 OrderNotFound 是 InvalidOrder 子类）

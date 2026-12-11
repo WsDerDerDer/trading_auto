@@ -88,6 +88,7 @@ class MonteCarloSummary:
     p95_max_dd_pct: float
     p99_max_dd_pct: float
     prob_net_loss: float
+    block_size: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -95,6 +96,7 @@ class MonteCarloSummary:
             "seed": self.seed,
             "trade_count": self.trade_count,
             "compounding": self.compounding,
+            "block_size": self.block_size,
             "p50_max_dd_pct": round(self.p50_max_dd_pct, 4),
             "p95_max_dd_pct": round(self.p95_max_dd_pct, 4),
             "p99_max_dd_pct": round(self.p99_max_dd_pct, 4),
@@ -134,6 +136,7 @@ class WalkForwardResult:
     monte_carlo: Optional[MonteCarloSummary]
     verdict: str  # "PASS" | "WARN" | "FAIL"
     verdict_reasons: Tuple[str, ...]
+    block_bootstrap: Optional[MonteCarloSummary] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -156,6 +159,11 @@ class WalkForwardResult:
             "parameter_stability": self.parameter_stability,
             "monte_carlo": (
                 self.monte_carlo.to_dict() if self.monte_carlo is not None else None
+            ),
+            "block_bootstrap": (
+                self.block_bootstrap.to_dict()
+                if self.block_bootstrap is not None
+                else None
             ),
             "verdict": self.verdict,
             "verdict_reasons": list(self.verdict_reasons),
@@ -183,16 +191,26 @@ def compute_monte_carlo_drawdown(
     iterations: int = 1000,
     seed: int = 42,
     compounding: bool = True,
+    block_size: int = 1,
 ) -> Optional[MonteCarloSummary]:
     """对单笔交易收益率（按交易前权益归一化 ``pnl_i / pre_eq_i``）做有放回 Bootstrap。
 
-    默认采用几何复利路径 ``eq *= max(0.0, 1.0 + r)``，消除复利仓位策略在净值翻倍后
-    用绝对盈亏除以初始权益再做加法累加导致的系统性回撤高估。
+    支持 i.i.d. 单笔抽样（``block_size=1``）与 Circular Block Bootstrap（``block_size>1`` 或
+    ``block_size=0`` 自动取 ``max(1, round(n ** (1/3)))``），保留收益自相关与连亏聚集效应。
+    默认采用几何复利路径 ``eq = max(0.0, eq * max(0.0, 1.0 + r))``。
     """
+    if block_size < 0:
+        raise ValueError(f"block_size 不能为负: {block_size}")
+
     returns = [float(r) for r in trade_returns if math.isfinite(float(r))]
     n = len(returns)
     if n == 0 or iterations <= 0:
         return None
+
+    if block_size == 0:
+        eff_block = max(1, int(round(n ** (1.0 / 3.0))))
+    else:
+        eff_block = min(n, int(block_size))
 
     rng = random.Random(seed)
     max_dds: List[float] = []
@@ -202,18 +220,37 @@ def compute_monte_carlo_drawdown(
         eq = 1.0
         peak = 1.0
         worst_dd = 0.0
-        for _ in range(n):
-            r = returns[rng.randrange(n)]
-            if compounding:
-                eq = max(0.0, eq * max(0.0, 1.0 + r))
-            else:
-                eq = max(0.0, eq + r)
-            if eq > peak:
-                peak = eq
-            elif peak > 0.0:
-                dd = (peak - eq) / peak * 100.0
-                if dd > worst_dd:
-                    worst_dd = dd
+        if eff_block == 1:
+            for _ in range(n):
+                r = returns[rng.randrange(n)]
+                if compounding:
+                    eq = max(0.0, eq * max(0.0, 1.0 + r))
+                else:
+                    eq = max(0.0, eq + r)
+                if eq > peak:
+                    peak = eq
+                elif peak > 0.0:
+                    dd = (peak - eq) / peak * 100.0
+                    if dd > worst_dd:
+                        worst_dd = dd
+        else:
+            sampled = 0
+            while sampled < n:
+                start = rng.randrange(n)
+                take = min(eff_block, n - sampled)
+                for offset in range(take):
+                    r = returns[(start + offset) % n]
+                    if compounding:
+                        eq = max(0.0, eq * max(0.0, 1.0 + r))
+                    else:
+                        eq = max(0.0, eq + r)
+                    if eq > peak:
+                        peak = eq
+                    elif peak > 0.0:
+                        dd = (peak - eq) / peak * 100.0
+                        if dd > worst_dd:
+                            worst_dd = dd
+                sampled += take
         max_dds.append(worst_dd)
         if eq < 1.0:
             loss_count += 1
@@ -228,6 +265,7 @@ def compute_monte_carlo_drawdown(
         p95_max_dd_pct=_percentile(max_dds, 0.95),
         p99_max_dd_pct=_percentile(max_dds, 0.99),
         prob_net_loss=loss_count / iterations,
+        block_size=eff_block,
     )
 
 
@@ -265,6 +303,7 @@ def run_walk_forward(
     oos_min_round_trips: Optional[int] = None,
     mc_iterations: int = 1000,
     mc_seed: int = 42,
+    mc_block_size: int = 0,
     executor: Optional[ProcessPoolExecutor] = None,
 ) -> WalkForwardResult:
     """执行严格因果的 Walk-Forward 滚动样本外验证。"""
@@ -440,6 +479,13 @@ def run_walk_forward(
         seed=mc_seed,
         compounding=True,
     )
+    block_bs = compute_monte_carlo_drawdown(
+        oos_trade_returns,
+        iterations=mc_iterations,
+        seed=mc_seed,
+        compounding=True,
+        block_size=mc_block_size,
+    )
 
     # 综合判定（Fail-Closed）
     reasons: List[str] = []
@@ -492,6 +538,7 @@ def run_walk_forward(
         monte_carlo=mc,
         verdict=verdict,
         verdict_reasons=tuple(reasons),
+        block_bootstrap=block_bs,
     )
 
 

@@ -1397,15 +1397,40 @@ def _cmd_review(args: argparse.Namespace) -> int:
         report_path=primary_report_path,
     )
 
+    ai_result = None
+    full_markdown = report.markdown
+    report_dict = report.to_dict()
+    if bool(getattr(args, "ai", False)):
+        try:
+            from .ai_review import run_ai_review
+
+            ai_result = run_ai_review(
+                report,
+                config_path=getattr(args, "config", None),
+                state_db=cfg.state_db,
+                telemetry_db=cfg.telemetry_db,
+                audit_db=cfg.audit_db,
+            )
+        except Exception as ai_exc:  # noqa: BLE001
+            from .ai_review import AIReviewResult, render_ai_review_markdown, render_ai_review_telegram
+
+            ai_result = AIReviewResult(status="unavailable", error=f"cli_ai_error:{ai_exc}")
+            ai_result.markdown = render_ai_review_markdown(ai_result)
+            ai_result.telegram_summary = render_ai_review_telegram(ai_result)
+
+        if ai_result.markdown:
+            full_markdown = full_markdown.rstrip() + "\n" + ai_result.markdown
+        report_dict["ai_review"] = ai_result.to_dict()
+
     written_files: List[str] = []
     if md_out_path is not None:
         md_out_path.parent.mkdir(parents=True, exist_ok=True)
-        md_out_path.write_text(report.markdown, encoding="utf-8")
+        md_out_path.write_text(full_markdown, encoding="utf-8")
         written_files.append(str(md_out_path))
     if json_out_path is not None:
         json_out_path.parent.mkdir(parents=True, exist_ok=True)
         json_out_path.write_text(
-            json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            json.dumps(report_dict, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         written_files.append(str(json_out_path))
@@ -1415,10 +1440,13 @@ def _cmd_review(args: argparse.Namespace) -> int:
         tg_cfg = load_telegram_config()
         if tg_cfg is not None:
             notifier = TelegramNotifier(tg_cfg)
+            tg_text = report.format_telegram_summary()
+            if ai_result is not None and ai_result.telegram_summary:
+                tg_text = tg_text.rstrip() + "\n\n" + ai_result.telegram_summary
 
             async def _send_review_tg() -> bool:
                 try:
-                    return bool(await notifier.send_text(report.format_telegram_summary()))
+                    return bool(await notifier.send_text(tg_text))
                 finally:
                     if hasattr(notifier, "close"):
                         notifier.close()
@@ -1428,22 +1456,21 @@ def _cmd_review(args: argparse.Namespace) -> int:
             except Exception as exc:  # noqa: BLE001
                 sys.stderr.write(f"Telegram 复盘摘要发送失败（已忽略）: {mask_secrets(str(exc))}\n")
 
-    report_dict = report.to_dict()
     if getattr(args, "json", False):
-        _emit(
-            {
-                "command": "review",
-                "window": cfg.window,
-                "account_scope": report.account_scope,
-                "dry_run": report.dry_run,
-                "written_files": written_files,
-                "warnings_count": report_dict["warnings_count"],
-                "criticals_count": report_dict["criticals_count"],
-                "tg_notified": tg_notified,
-                "report": report_dict,
-            },
-            True,
-        )
+        emit_payload = {
+            "command": "review",
+            "window": cfg.window,
+            "account_scope": report.account_scope,
+            "dry_run": report.dry_run,
+            "written_files": written_files,
+            "warnings_count": report_dict["warnings_count"],
+            "criticals_count": report_dict["criticals_count"],
+            "tg_notified": tg_notified,
+            "report": report_dict,
+        }
+        if ai_result is not None:
+            emit_payload["ai_review"] = ai_result.to_dict()
+        _emit(emit_payload, True)
     elif written_files:
         sys.stdout.write(
             f"复盘报告已生成 (window={cfg.window}, account={report.account_scope}, "
@@ -1455,8 +1482,8 @@ def _cmd_review(args: argparse.Namespace) -> int:
     elif fmt == "json":
         sys.stdout.write(json.dumps(report_dict, ensure_ascii=False, indent=2) + "\n")
     else:
-        sys.stdout.write(report.markdown)
-        if not report.markdown.endswith("\n"):
+        sys.stdout.write(full_markdown)
+        if not full_markdown.endswith("\n"):
             sys.stdout.write("\n")
     return EXIT_OK
 
@@ -1771,6 +1798,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-record",
         action="store_true",
         help="仅生成报告，不写入 telemetry.db 的 review_runs 台账",
+    )
+    sp_review.add_argument(
+        "--ai",
+        action="store_true",
+        default=False,
+        help="启用离线只读盘后 AI 复盘分析（默认关闭；LLM 不可用时优雅降级）",
+    )
+    sp_review.add_argument(
+        "--config",
+        default=None,
+        help="可选：只读策略 YAML 配置路径（供 --ai 脱敏快照与参数白名单校验）",
     )
     sp_review.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_review.set_defaults(func=_cmd_review)

@@ -23,9 +23,18 @@ from pathlib import Path
 import time
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_CEILING
+from enum import Enum
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
 
-from exexec.exchanges.base import GridNotSupported
+from exexec.exchanges.base import (
+    GridAuthError,
+    GridExchangeError,
+    GridNetworkTimeoutError,
+    GridNotSupported,
+    GridOrderRejected,
+    GridRateLimitError,
+    GridTemporaryNetworkError,
+)
 from exexec.exchanges.common import (
     check_min_amount,
     check_min_notional,
@@ -71,6 +80,7 @@ from .planner import (
     _stop_limit_price,
     build_execution_plan,
     default_precision_for_symbol,
+    make_strategy_client_id,
     resolve_order_position_side,
 )
 from .reconciler import (
@@ -85,12 +95,16 @@ from .risk import (
     RiskGuard,
 )
 from .state_machine import assert_transition
-from .store import IntentRecord, IntentStore
+from .store import IntentRecord, IntentStore, StrategyCircuitSnapshot
 from .trailing import compute_breakeven_stop_price, compute_trailing_stop_price
+from .virtual_ledger import compute_safe_close_qty
 from .ws_state import PrivateAccountWsBridge, PublicMarketWsPool, WsStateBridge
 
 __all__ = [
+    "_COOLDOWN_EXEMPT_ROLES",
+    "OrderErrorAction",
     "RunnerConfig",
+    "compute_safe_close_qty",
     "PlannedOrder",
     "ExecutionPlan",
     "ReconcileSummary",
@@ -107,6 +121,48 @@ __all__ = [
 ONE = Decimal("1")
 
 logger = logging.getLogger(__name__)
+
+
+class OrderErrorAction(str, Enum):
+    """交易所异常精确分诊动作（Module 1 §3.1.2）。"""
+
+    ACCOUNT_PAUSE = "account_pause"            # GridAuthError -> 立即账号级停机告警
+    RATE_LIMIT_BACKOFF = "rate_limit_backoff"  # GridRateLimitError -> 429 指数退避，绝不累加 _consecutive_api_errors
+    RECONCILE_CLIENT_ID = "reconcile_cid"      # GridNetworkTimeoutError -> 严禁裸重试，写入 pending_reconcile_cids
+    STRATEGY_REJECT = "strategy_reject"        # GridOrderRejected -> 策略级拒单，不累加账号 API 错误
+    TEMP_NETWORK_BACKOFF = "temp_net_backoff"  # GridTemporaryNetworkError -> 受控退避，不打停全账号
+    UNKNOWN_API_ERROR = "unknown_api_error"    # 其余未知异常 -> 走原有 _consecutive_api_errors
+
+
+_CLOSE_RECONCILE_ROLES: Set[str] = {"emergency_close", "force_exit", "sl_failsafe"}
+_COOLDOWN_EXEMPT_ROLES = frozenset({"SL", "STOP_LOSS", "TRAIL_SL", "SL_FAILSAFE", "EMERGENCY_CLOSE"})
+
+
+def _extract_leg_position_qty(
+    positions: Optional[Sequence[Position]],
+    symbol: str,
+    expected_side: str,
+) -> Decimal:
+    """提取指定标的与方向（兼容双向 long/short 与单向 net）的交易所持仓数量（§3.1.4）。"""
+    side_norm = str(expected_side or "").strip().lower()
+    leg_qty = ZERO
+    for pos in positions or []:
+        if getattr(pos, "symbol", None) != symbol:
+            continue
+        contracts = getattr(pos, "contracts", ZERO)
+        if contracts is None or abs(contracts) <= ZERO:
+            continue
+        pos_side = str(getattr(pos, "side", "") or "").strip().lower()
+        if pos_side == side_norm:
+            leg_qty += abs(contracts)
+        elif pos_side == "net":
+            if side_norm == "long" and contracts > ZERO:
+                leg_qty += contracts
+            elif side_norm == "short" and contracts < ZERO:
+                leg_qty += abs(contracts)
+        elif not pos_side:
+            leg_qty += abs(contracts)
+    return leg_qty
 
 
 def _build_risk_check_context(**kwargs: Any) -> RiskCheckContext:
@@ -207,6 +263,14 @@ class RunnerConfig:
     #: AUD-RN-P1-07: 紧急市价平仓前是否先撤保护性止损并核验终态，防止 SL + 市价平仓双成交竞态；
     #: None 时实盘（shadow_mode=False）默认 True，影子/模拟模式默认 False（保留 AUD-RN-P0-05 兼容）。
     cancel_sl_before_emergency_close: Optional[bool] = None
+    #: Module 2 (§3.2.1): 单策略连续业务拒单触发持久化熔断阈值（默认 5，0 表示关闭）。
+    strategy_reject_circuit_threshold: int = 5
+    #: Module 2 (§3.2.1): 常规非保护退出零成交明确拒单后的退出冷却时长（毫秒，默认 60_000）。
+    exit_cooldown_ms: int = 60_000
+    #: Module 3 (§3.3.1): 虚拟账本缺口漂移时是否回退至全账号暂停语义（默认 False 仅阻断受影响单腿）。
+    strict_account_pause_on_drift: bool = False
+    #: Module 3 (§3.3.3): get_positions_snapshot 共享内存缓存有效期（毫秒，默认 15_000）。
+    position_snapshot_ttl_ms: int = 15_000
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow_mode", bool(self.shadow_mode))
@@ -261,6 +325,12 @@ class RunnerConfig:
             )
         if self.ws_poll_interval_sec <= 0:
             raise ValueError("ws_poll_interval_sec 必须 > 0")
+        if self.strategy_reject_circuit_threshold < 0:
+            raise ValueError("strategy_reject_circuit_threshold 必须 >= 0")
+        if self.exit_cooldown_ms < 0:
+            raise ValueError("exit_cooldown_ms 必须 >= 0")
+        if self.position_snapshot_ttl_ms < 0:
+            raise ValueError("position_snapshot_ttl_ms 必须 >= 0")
         if self.ws_stale_ms < 1:
             raise ValueError("ws_stale_ms 必须 >= 1")
         if self.ws_warmup_ms < 0:
@@ -851,6 +921,7 @@ class ExecutionRunner:
         pos = self.virtual_ledger.get_position(sid, symbol=rec.intent.symbol)
         if pos.intent_id in (None, rec.intent_id) and pos.is_open:
             self.virtual_ledger.close_position(sid, symbol=rec.intent.symbol, ts_ms=ts_ms, persist=True)
+            self.invalidate_position_snapshot_cache()
         elif pos.is_open:
             logger.warning(
                 "Virtual ledger close skipped due to intent mismatch for %s/%s: ledger=%s vs closing=%s",
@@ -1082,6 +1153,10 @@ class ExecutionRunner:
         self.health_server: Optional[Any] = health_server
         self._api_errors_total: int = 0
         self._rate_limit_429_total: int = 0
+        self._rate_limit_429_streak: int = 0
+        self._last_rate_limit_backoff_s: float = 0.0
+        self._transient_network_errors_total: int = 0
+        self._strategy_order_rejects_total: int = 0
         self._last_mark_prices: Dict[str, Decimal] = {}
         self._audited_closed_intents: Set[str] = set()
         self._audited_entry_intents: Set[str] = set()
@@ -1134,8 +1209,16 @@ class ExecutionRunner:
         self._cached_symbols: List[str] = []
         #: 对账持仓漂移去重状态（跨重启从 audit_events 恢复），避免每 15s 重复刷写 orphan_position_detected。
         self._last_orphan_drift_fingerprints: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        self._last_surplus_warning_fingerprints: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self._flat_sl_mismatch_intent_ids: set[str] = set()
         self._orphan_drift_hydrated: bool = False
+        #: Module 2 (§3.2.2): 持久化策略熔断作用域集合（与 normalize_audit_scope 对齐）。
+        self._paused_strategy_scopes: Set[str] = set()
+        #: Module 3 (§3.3.1): 缺口漂移阻断的单腿集合 (symbol, side)。
+        self._shortfall_blocked_legs: Set[Tuple[str, str]] = set()
+        #: Module 3 (§3.3.3): 15s TTL 纯内存仓位快照缓存（严禁绑定 event loop 对象）。
+        self._position_snapshot_cache: Optional[Tuple[int, List[Position]]] = None
+        self._hydrate_strategy_circuit_scopes()
 
     # -- WebSocket 增量状态 ------------------------------------------------ #
 
@@ -1437,6 +1520,7 @@ class ExecutionRunner:
 
     def _record_api_ok(self) -> None:
         self._consecutive_api_errors = 0
+        self._rate_limit_429_streak = 0
 
     def _resolve_exchange_name(self, rec: Optional[IntentRecord] = None) -> str:
         if rec is not None:
@@ -1765,6 +1849,60 @@ class ExecutionRunner:
                         store_exc,
                     )
 
+                if is_exit and isinstance(order.raw, Mapping):
+                    try:
+                        raw_info = order.raw.get("info")
+                        info_map = raw_info if isinstance(raw_info, Mapping) else {}
+                        raw_rpnl = None
+                        for _key in ("realizedPnl", "pnl", "realized_pnl", "fillPnl"):
+                            if _key in info_map and info_map[_key] not in (None, ""):
+                                raw_rpnl = info_map[_key]
+                                break
+                            if _key in order.raw and order.raw[_key] not in (None, ""):
+                                raw_rpnl = order.raw[_key]
+                                break
+                        if raw_rpnl is not None:
+                            rpnl_dec = to_decimal(raw_rpnl)
+                            if rpnl_dec is not None:
+                                raw_funding = None
+                                for _fkey in ("funding", "fundingFee", "funding_quote"):
+                                    if _fkey in info_map and info_map[_fkey] not in (None, ""):
+                                        raw_funding = info_map[_fkey]
+                                        break
+                                    if _fkey in order.raw and order.raw[_fkey] not in (None, ""):
+                                        raw_funding = order.raw[_fkey]
+                                        break
+                                funding_dec = to_decimal(raw_funding) if raw_funding is not None else ZERO
+                                if funding_dec is None:
+                                    funding_dec = ZERO
+                                raw_src = str(order.raw.get("source") or "").strip().lower()
+                                pnl_source = "ws_fill" if raw_src in ("ws", "ws_fill") else "my_trades"
+                                self.telemetry_store.record_exchange_order_pnl(
+                                    account_id=account_id,
+                                    dry_run=dry_run,
+                                    exchange=exchange,
+                                    symbol=symbol,
+                                    exchange_order_id=order_id,
+                                    client_order_id=order.client_id,
+                                    strategy_id=strategy_id,
+                                    cached_filled_qty=qty,
+                                    reported_realized_pnl=rpnl_dec,
+                                    reported_fee_quote=fee_quote,
+                                    reported_funding_quote=funding_dec,
+                                    slippage_bps=slippage_bps,
+                                    local_net_pnl=realized_pnl_net,
+                                    source=pnl_source,
+                                    fetched_ts_ms=int(ts_ms),
+                                    raw=order.raw,
+                                )
+                    except Exception as ex_pnl_exc:  # noqa: BLE001
+                        logger.debug(
+                            "telemetry record_exchange_order_pnl failed (isolated, intent=%s role=%s): %s",
+                            rec.intent_id,
+                            role_norm,
+                            ex_pnl_exc,
+                        )
+
             if is_exit and self.audit_monitor is not None and ref_price is not None and ref_price > ZERO:
                 try:
                     from .audit_monitor import normalize_audit_strategy_id, safe_audit_invoke
@@ -1802,8 +1940,143 @@ class ExecutionRunner:
                 exc,
             )
 
-    def _record_api_error(self, stage: str, error: str) -> None:
-        """记录一次 API 异常；超过阈值时自动暂停并推送告警。"""
+    @staticmethod
+    def _classify_exchange_error(
+        exc: Optional[BaseException],
+        error: str = "",
+    ) -> OrderErrorAction:
+        """将交易所异常精确分诊为 6 类动作（Module 1 §3.1.2）。"""
+        if exc is not None:
+            if isinstance(exc, GridAuthError):
+                return OrderErrorAction.ACCOUNT_PAUSE
+            if isinstance(exc, GridRateLimitError):
+                return OrderErrorAction.RATE_LIMIT_BACKOFF
+            payload = getattr(exc, "payload", None)
+            outcome_unknown = isinstance(payload, Mapping) and bool(payload.get("outcome_unknown"))
+            if isinstance(exc, GridNetworkTimeoutError) or outcome_unknown:
+                return OrderErrorAction.RECONCILE_CLIENT_ID
+            if isinstance(exc, GridOrderRejected):
+                return OrderErrorAction.STRATEGY_REJECT
+            if isinstance(exc, GridTemporaryNetworkError):
+                return OrderErrorAction.TEMP_NETWORK_BACKOFF
+        return OrderErrorAction.UNKNOWN_API_ERROR
+
+    def _next_close_client_id(
+        self,
+        rec: IntentRecord,
+        role: str,
+        *,
+        event_types: Sequence[str] = ("auto_exit_executed", "auto_exit_close_failed"),
+    ) -> str:
+        """为应急平仓 / 强平 / SL Failsafe 生成策略归属且递增 seq 的 OKX 合规 client_id（§3.1.4）。"""
+        intent_id = rec.intent_id
+        prev_seq = self._close_cid_seq.get(intent_id, 0)
+        if prev_seq == 0:
+            if event_types:
+                try:
+                    ev_set = set(event_types)
+                    prev_seq = sum(
+                        1
+                        for ev in self.store.list_events(intent_id)
+                        if ev.get("event_type") in ev_set
+                    )
+                except Exception:  # noqa: BLE001
+                    prev_seq = 0
+            if isinstance(rec.client_order_ids, Mapping) and rec.client_order_ids.get("close_cid"):
+                prev_seq = max(prev_seq, 1)
+        close_seq = prev_seq + 1
+        self._close_cid_seq[intent_id] = close_seq
+
+        strategy_id = getattr(rec.intent, "strategy_id", None)
+        if strategy_id:
+            return make_strategy_client_id(
+                self.client_id_prefix,
+                str(strategy_id),
+                role,
+                intent_id,
+                seq=close_seq,
+            )
+        fallback_prefix_map = {
+            "emergency_close": "exem",
+            "sl_failsafe": "exfs",
+            "force_exit": "exex",
+        }
+        base_prefix = fallback_prefix_map.get(role, "exex")
+        return make_client_id(
+            _scoped_prefix(base_prefix, self.client_id_prefix),
+            rec.intent.symbol,
+            close_seq,
+            extra=intent_id[:8],
+        )
+
+    def _record_api_error(
+        self,
+        stage: str,
+        error: str,
+        *,
+        exc: Optional[BaseException] = None,
+    ) -> OrderErrorAction:
+        """按精确异常子类分诊 API 异常；仅未知异常累加 _consecutive_api_errors。"""
+        action = self._classify_exchange_error(exc, error)
+
+        # Post-Only 拒单属于正常 Maker 追价，不计入任何错误或熔断
+        if action == OrderErrorAction.STRATEGY_REJECT and exc is not None and is_post_only_rejection(exc):
+            return action
+
+        if action == OrderErrorAction.ACCOUNT_PAUSE:
+            self._api_errors_total += 1
+            self._api_error_paused = True
+            self.pause(reason=f"auth_error:{stage}")
+            self.store.record_event(
+                "__runner__",
+                "auth_error_account_paused",
+                {"stage": stage, "error": str(error)},
+            )
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(
+                    self._notify(
+                        "error",
+                        "认证异常触发账号级停机",
+                        {"stage": stage, "error": str(error), "account_id": self.account_id},
+                    )
+                )
+            except RuntimeError:
+                pass
+            return action
+
+        if action == OrderErrorAction.RATE_LIMIT_BACKOFF:
+            self._api_errors_total += 1
+            self._rate_limit_429_total += 1
+            self._rate_limit_429_streak += 1
+            self._last_rate_limit_backoff_s = min(
+                30.0, 1.0 * (2 ** min(self._rate_limit_429_streak, 4))
+            )
+            if self.health_server is not None:
+                try:
+                    registry = getattr(self.health_server, "registry", None)
+                    if registry is not None:
+                        registry.inc_api_errors(
+                            self.account_id, self._resolve_exchange_name()
+                        )
+                except Exception as metric_exc:  # noqa: BLE001
+                    logger.warning("health_server inc_api_errors isolated: %s", metric_exc)
+            return action
+
+        if action == OrderErrorAction.RECONCILE_CLIENT_ID:
+            self._api_errors_total += 1
+            return action
+
+        if action == OrderErrorAction.STRATEGY_REJECT:
+            self._strategy_order_rejects_total += 1
+            return action
+
+        if action == OrderErrorAction.TEMP_NETWORK_BACKOFF:
+            self._api_errors_total += 1
+            self._transient_network_errors_total += 1
+            return action
+
+        # OrderErrorAction.UNKNOWN_API_ERROR: 走原有连续 API 异常计数与账号熔断逻辑
         self._consecutive_api_errors += 1
         self._api_errors_total += 1
         err_lower = str(error or "").lower()
@@ -1820,13 +2093,13 @@ class ExecutionRunner:
                     registry.inc_api_errors(
                         self.account_id, self._resolve_exchange_name()
                     )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("health_server inc_api_errors isolated: %s", exc)
+            except Exception as metric_exc:  # noqa: BLE001
+                logger.warning("health_server inc_api_errors isolated: %s", metric_exc)
         threshold = self.config.api_error_pause_threshold
         if threshold <= 0 or self._consecutive_api_errors < threshold:
-            return
+            return action
         if self._api_error_paused:
-            return
+            return action
         self._api_error_paused = True
         self.pause(reason=f"api_error_circuit_breaker:{stage}")
         self.store.record_event(
@@ -1839,6 +2112,7 @@ class ExecutionRunner:
                 "threshold": threshold,
             },
         )
+        return action
 
     @property
     def consecutive_api_errors(self) -> int:
@@ -2111,6 +2385,278 @@ class ExecutionRunner:
             return False, "当前后端为 DryRunBackend，无法执行实盘意图"
         return True, None
 
+    # -- Module 2: 统一 L0/L1/L2 门控与持久化策略熔断同步（§3.2.2）--------- #
+
+    def _hydrate_strategy_circuit_scopes(self) -> None:
+        """启动水合：从 IntentStore 加载已持久化熔断的 L2 策略作用域并同步至 SelfAuditMonitor。"""
+        list_fn = getattr(self.store, "list_paused_strategy_scopes", None)
+        if not callable(list_fn):
+            return
+        try:
+            scopes = set(list_fn(self.account_id) or ())
+        except Exception:  # noqa: BLE001
+            scopes = set()
+        self._paused_strategy_scopes = scopes
+        self._sync_audit_monitor_circuit_scopes()
+
+    def _sync_audit_monitor_circuit_scopes(self) -> None:
+        """将当前持久化策略熔断集合同步刷新到关联的 SelfAuditMonitor 可观测快照。"""
+        if self.audit_monitor is None:
+            return
+        sync_fn = getattr(self.audit_monitor, "sync_strategy_circuit_scopes", None)
+        if not callable(sync_fn):
+            return
+        try:
+            sync_fn(sorted(self._paused_strategy_scopes))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _record_strategy_rejection(
+        self,
+        symbol: str,
+        strategy_id: Optional[str],
+        action: str,
+        *,
+        exc: Optional[BaseException] = None,
+        reject_code: str = "",
+        reject_detail: str = "",
+        now_ms: Optional[int] = None,
+    ) -> Optional[StrategyCircuitSnapshot]:
+        """记录策略级业务拒单（剔除 Post-Only 拒单）；达阈值时触发持久化熔断并刷新监控快照。"""
+        if exc is not None and is_post_only_rejection(exc):
+            return None
+        sid = str(strategy_id or "").strip()
+        sym = str(symbol or "").strip()
+        if not sid or not sym:
+            return None
+        rec_fn = getattr(self.store, "record_strategy_rejection", None)
+        if not callable(rec_fn):
+            return None
+        ts = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        code = str(reject_code or (type(exc).__name__ if exc is not None else "rejected"))
+        detail = str(reject_detail or (str(exc) if exc is not None else ""))
+        snap = rec_fn(
+            self.account_id,
+            sym,
+            sid,
+            action,
+            reject_code=code,
+            reject_detail=detail,
+            threshold=self.config.strategy_reject_circuit_threshold,
+            now_ts_ms=ts,
+        )
+        if snap is not None and snap.paused:
+            from .audit_monitor import normalize_audit_scope
+
+            scope = normalize_audit_scope(sid, sym)
+            was_paused = scope in self._paused_strategy_scopes
+            self._paused_strategy_scopes.add(scope)
+            self._sync_audit_monitor_circuit_scopes()
+            if not was_paused:
+                self.store.record_event(
+                    "__runner__",
+                    "strategy_circuit_paused",
+                    snap.to_dict(),
+                    ts_ms=ts,
+                    account_id=self.account_id,
+                    strategy_id=sid,
+                )
+        return snap
+
+    def _reset_strategy_rejection_on_fill(
+        self,
+        symbol: str,
+        strategy_id: Optional[str],
+        action: str,
+        *,
+        filled_qty: Decimal,
+        now_ms: Optional[int] = None,
+    ) -> None:
+        """清零铁律：仅在 ``filled_qty > 0`` 时清零策略连续拒单计数。"""
+        if filled_qty <= ZERO:
+            return
+        sid = str(strategy_id or "").strip()
+        sym = str(symbol or "").strip()
+        if not sid or not sym:
+            return
+        reset_fn = getattr(self.store, "reset_strategy_rejection_on_fill", None)
+        if not callable(reset_fn):
+            return
+        ts = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        try:
+            reset_fn(
+                self.account_id,
+                sym,
+                sid,
+                action,
+                filled_qty=filled_qty,
+                now_ts_ms=ts,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def resume_strategy_circuit(
+        self,
+        symbol: str,
+        strategy_id: str,
+        *,
+        action: Optional[str] = None,
+        now_ms: Optional[int] = None,
+    ) -> int:
+        """人工恢复策略级熔断并同步刷新 SelfAuditMonitor 快照。"""
+        resume_fn = getattr(self.store, "resume_strategy_circuit", None)
+        if not callable(resume_fn):
+            return 0
+        ts = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        updated = int(
+            resume_fn(
+                self.account_id,
+                symbol,
+                strategy_id,
+                action=action,
+                now_ts_ms=ts,
+            )
+        )
+        self._hydrate_strategy_circuit_scopes()
+        if updated > 0:
+            self.store.record_event(
+                "__runner__",
+                "strategy_circuit_resumed",
+                {
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "strategy_id": strategy_id,
+                    "action": action,
+                    "updated_rows": updated,
+                },
+                ts_ms=ts,
+                account_id=self.account_id,
+                strategy_id=strategy_id,
+            )
+        return updated
+
+    def check_entry_gate(
+        self,
+        symbol: str,
+        strategy_id: Optional[str],
+        *,
+        target_side: Optional[str] = None,
+        fill_role: str = "ENTRY",
+        now_ms: Optional[int] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """统一三点 L0/L1/L2 入场门控（Module 2 §3.2.2）。
+
+        - 前置硬豁免 ``_COOLDOWN_EXEMPT_ROLES``（SL/STOP_LOSS/TRAIL_SL/SL_FAILSAFE/EMERGENCY_CLOSE）无条件放行；
+        - 严格按 L0（账号暂停/PORTFOLIO）-> L1（标的排空/_shortfall_blocked_legs）-> L2（策略排空/持久化策略熔断）校验。
+        """
+        del now_ms
+        role_norm = str(fill_role or "ENTRY").strip().upper()
+        if role_norm in _COOLDOWN_EXEMPT_ROLES:
+            return (False, None)
+
+        sym = str(symbol or "").strip()
+
+        # L0: 账号暂停或 PORTFOLIO 级审计排空
+        if self._paused:
+            return (
+                True,
+                f"runner_paused:{self._pause_reason}" if self._pause_reason else "runner_paused",
+            )
+        if self.audit_monitor is not None and bool(getattr(self.audit_monitor, "draining_active", False)):
+            return (
+                True,
+                str(getattr(self.audit_monitor, "draining_reason", None) or "audit_l0_draining"),
+            )
+
+        # L1: 标的级审计排空 或 虚拟账本缺口单腿阻断
+        if self.audit_monitor is not None and sym and callable(getattr(self.audit_monitor, "is_entry_blocked", None)):
+            sym_blk, sym_reason = self.audit_monitor.is_entry_blocked(symbol=sym, strategy_id=None)
+            if sym_blk:
+                return (True, str(sym_reason or f"audit_l1_draining:{sym}"))
+
+        if sym and self._shortfall_blocked_legs:
+            side_norm = str(target_side or "").strip().lower()
+            if side_norm in ("buy", "long"):
+                side_norm = "long"
+            elif side_norm in ("sell", "short"):
+                side_norm = "short"
+            if (sym, "net") in self._shortfall_blocked_legs:
+                return (True, f"shortfall_leg_blocked:{sym}:net")
+            if side_norm in ("long", "short"):
+                if (sym, side_norm) in self._shortfall_blocked_legs:
+                    return (True, f"shortfall_leg_blocked:{sym}:{side_norm}")
+            else:
+                if (sym, "long") in self._shortfall_blocked_legs and (sym, "short") in self._shortfall_blocked_legs:
+                    return (True, f"shortfall_leg_blocked:{sym}:both")
+
+        # L2: 策略级审计排空 或 持久化策略熔断
+        if self.audit_monitor is not None and strategy_id and callable(getattr(self.audit_monitor, "is_entry_blocked", None)):
+            strat_blk, strat_reason = self.audit_monitor.is_entry_blocked(
+                symbol=sym or None,
+                strategy_id=strategy_id,
+            )
+            if strat_blk:
+                return (True, str(strat_reason or f"audit_l2_draining:{strategy_id}"))
+
+        if strategy_id:
+            from .audit_monitor import normalize_audit_scope
+
+            scope = normalize_audit_scope(strategy_id, sym or None)
+            if scope in self._paused_strategy_scopes:
+                return (True, f"strategy_circuit_paused:{scope}")
+
+        return (False, None)
+
+    # -- Module 3: 15s TTL 仓位快照共享缓存（§3.3.3）----------------------- #
+
+    def invalidate_position_snapshot_cache(self) -> None:
+        """立即清空纯内存仓位快照缓存。"""
+        self._position_snapshot_cache = None
+
+    async def get_positions_snapshot(
+        self,
+        *,
+        symbol: Optional[str] = None,
+        max_age_ms: Optional[int] = None,
+        force_refresh: bool = False,
+        now_ms: Optional[int] = None,
+    ) -> Optional[List[Position]]:
+        """获取 15s TTL 共享仓位快照；任何异常（含 GridNotSupported）按 Fail-Closed 返回 None。"""
+        now = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        ttl = (
+            self.config.position_snapshot_ttl_ms
+            if max_age_ms is None
+            else max(0, int(max_age_ms))
+        )
+
+        if not force_refresh:
+            ws_hint = self._private_ws_position_hint(symbol, now_ms=now)
+            if ws_hint is not None:
+                return list(ws_hint)
+            cache = self._position_snapshot_cache
+            if cache is not None:
+                cached_ts, cached_positions = cache
+                if (now - cached_ts) <= ttl:
+                    if symbol is not None:
+                        return [p for p in cached_positions if getattr(p, "symbol", None) == symbol]
+                    return list(cached_positions)
+
+        fetch_positions_fn = getattr(self.backend, "fetch_positions", None)
+        if not callable(fetch_positions_fn):
+            return None
+        try:
+            raw_positions = await fetch_positions_fn()
+        except GridNotSupported:
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+        pos_list = list(raw_positions or ())
+        self._position_snapshot_cache = (now, pos_list)
+        if symbol is not None:
+            return [p for p in pos_list if getattr(p, "symbol", None) == symbol]
+        return list(pos_list)
+
     async def submit_intent(
         self,
         intent: TradeIntent,
@@ -2201,6 +2747,37 @@ class ExecutionRunner:
                     "direction": str(intent.direction),
                     "reason": "runner_paused",
                 },
+            )
+            return rec
+
+        # 0.6 Module 2 (§3.2.2): 统一 L0/L1/L2 入场门控（绝不递增 consecutive_rejects，防自激递归）
+        _target_leg_side = "long" if intent.direction == TradeDirection.LONG else "short"
+        _gate_blocked, _gate_reason = self.check_entry_gate(
+            intent.symbol,
+            intent.strategy_id,
+            target_side=_target_leg_side,
+            fill_role="ENTRY",
+            now_ms=now_ms,
+        )
+        if _gate_blocked:
+            _eff_gate_reason = str(_gate_reason or "audit_blocked")
+            rec = IntentRecord(
+                intent_id=intent.intent_id,
+                status=IntentStatus.REJECTED,
+                intent=intent,
+                dry_run=intent.dry_run,
+                suggested_qty="0",
+                effective_leverage=str(intent.leverage or Decimal("1")),
+                reject_reason=_eff_gate_reason,
+                created_ts_ms=now_ms,
+                updated_ts_ms=now_ms,
+            )
+            self.store.upsert_intent(rec)
+            self.store.record_event(
+                intent.intent_id,
+                "rejected",
+                {"reason": _eff_gate_reason, "gate": "unified_entry_gate"},
+                ts_ms=now_ms,
             )
             return rec
 
@@ -2412,6 +2989,7 @@ class ExecutionRunner:
             if avail_margin is None or resolved_equity is None:
                 fetch_balance_fn = getattr(self.backend, "fetch_balance", None)
                 bal_err: Optional[str] = None
+                bal_exc: Optional[BaseException] = None
                 if not callable(fetch_balance_fn):
                     bal_err = "实盘后端未实现 fetch_balance，拒绝开仓 (fail-closed)"
                 else:
@@ -2431,10 +3009,11 @@ class ExecutionRunner:
                                 tot = getattr(bal, "total", None)
                                 resolved_equity = tot if (tot is not None and tot > ZERO) else bal.free
                     except Exception as exc:  # noqa: BLE001
+                        bal_exc = exc
                         bal_err = f"实盘余额查询失败: {exc}"
                 if bal_err is not None or resolved_equity is None or resolved_equity <= ZERO:
                     reason_msg = bal_err or f"实盘账户权益无效 ({resolved_equity})，拒绝开仓 (fail-closed)"
-                    self._record_api_error("submit_fetch_balance", reason_msg)
+                    self._record_api_error("submit_fetch_balance", reason_msg, exc=bal_exc)
                     rec = IntentRecord(
                         intent_id=intent.intent_id,
                         status=IntentStatus.REJECTED,
@@ -2462,7 +3041,7 @@ class ExecutionRunner:
                     return rec
             elif resolved_equity <= ZERO:
                 reason_msg = f"实盘账户权益无效 ({resolved_equity})，拒绝开仓 (fail-closed)"
-                self._record_api_error("submit_fetch_balance", reason_msg)
+                self._record_api_error("submit_fetch_balance", reason_msg, exc=None)
                 rec = IntentRecord(
                     intent_id=intent.intent_id,
                     status=IntentStatus.REJECTED,
@@ -2619,7 +3198,9 @@ class ExecutionRunner:
                         grp_gross_notional = grp_total
             elif hasattr(self.backend, "fetch_positions"):
                 try:
-                    ex_positions = await self.backend.fetch_positions()
+                    ex_positions = await self.get_positions_snapshot(now_ms=now_ms)
+                    if ex_positions is None:
+                        raise RuntimeError("position_snapshot_unavailable")
                     by_sym_ex: Dict[str, Decimal] = {}
                     for ep in ex_positions or ():
                         ct = abs(Decimal(str(getattr(ep, "contracts", 0) or 0)))
@@ -2901,7 +3482,7 @@ class ExecutionRunner:
                 if rec.status == IntentStatus.ACTIVE:
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
-            if entry_reconcile_required:
+            if entry_reconcile_required and filled_qty <= ZERO:
                 return rec
             if deferred_reasons and not entry_ids and filled_qty <= ZERO:
                 rec.sync_entry_order_ids([])
@@ -2958,6 +3539,13 @@ class ExecutionRunner:
             # 仅在已有实际成交持仓 (filled_qty > 0) 时挂载 reduce_only 止损/止盈单，
             # 避免 0 持仓下发 reduceOnly=True 被 Binance -2022 拒绝。
             if filled_qty > ZERO:
+                self._reset_strategy_rejection_on_fill(
+                    intent.symbol,
+                    intent.strategy_id,
+                    "ENTRY",
+                    filled_qty=filled_qty,
+                    now_ms=now_ms,
+                )
                 sl_req = _build_sl_order(
                     intent,
                     filled_qty,
@@ -2967,9 +3555,13 @@ class ExecutionRunner:
                     client_id_prefix=self.client_id_prefix,
                     hedge_mode=self.hedge_mode,
                 )
-                tp_reqs = _build_tp_orders(
-                    intent, filled_qty, precision, client_id_prefix=self.client_id_prefix,
-                    hedge_mode=self.hedge_mode,
+                tp_reqs = (
+                    []
+                    if entry_reconcile_required
+                    else _build_tp_orders(
+                        intent, filled_qty, precision, client_id_prefix=self.client_id_prefix,
+                        hedge_mode=self.hedge_mode,
+                    )
                 )
                 # AUD-RN-P0-02: 下发 SL/TP 前持久化 client_id，确保中途崩溃后可凭 cid 反查认领
                 if isinstance(rec.client_order_ids, dict):
@@ -3014,6 +3606,25 @@ class ExecutionRunner:
                         ts_ms=now_ms,
                     )
         except Exception as exc:
+            if isinstance(
+                exc,
+                (
+                    GridAuthError,
+                    GridRateLimitError,
+                    GridNetworkTimeoutError,
+                    GridOrderRejected,
+                    GridTemporaryNetworkError,
+                ),
+            ):
+                self._record_api_error("submit_intent", str(exc), exc=exc)
+            if isinstance(exc, GridOrderRejected) and not is_post_only_rejection(exc):
+                self._record_strategy_rejection(
+                    intent.symbol,
+                    intent.strategy_id,
+                    "ENTRY",
+                    exc=exc,
+                    now_ms=now_ms,
+                )
             self.store.record_event(
                 intent.intent_id,
                 "submit_interrupted",
@@ -3050,10 +3661,18 @@ class ExecutionRunner:
                         {"order_id": tp_id, "role": "take_profit", "error": str(cancel_exc)},
                         ts_ms=now_ms,
                     )
-            is_timeout_err = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or (
-                "timeout" in type(exc).__name__.lower()
-                or "timed out" in str(exc).lower()
-                or "timeout" in str(exc).lower()
+            _exc_payload = getattr(exc, "payload", None)
+            _exc_outcome_unknown = isinstance(_exc_payload, Mapping) and bool(
+                _exc_payload.get("outcome_unknown")
+            )
+            is_timeout_err = (
+                isinstance(exc, (GridNetworkTimeoutError, TimeoutError, asyncio.TimeoutError))
+                or _exc_outcome_unknown
+                or (
+                    "timeout" in type(exc).__name__.lower()
+                    or "timed out" in str(exc).lower()
+                    or "timeout" in str(exc).lower()
+                )
             )
             if filled_qty <= ZERO and not rollback_cancel_failed and not is_timeout_err:
                 self._set_status(rec, IntentStatus.REJECTED)
@@ -3066,20 +3685,38 @@ class ExecutionRunner:
                     ts_ms=now_ms,
                 )
                 self._cleanup_terminal_intent_state(intent.intent_id)
-            # 若已有成交持仓但未挂载止损，尝试紧急 reduce-only 市价平仓或记录严重告警
+            # 若已有成交持仓但未挂载止损，尝试紧急 reduce-only 市价平仓（支持 place_order 回退）或记录严重告警
             if filled_qty > ZERO and rec.stop_order_id is None:
                 close_fn = getattr(self.backend, "close_position_market", None)
-                if callable(close_fn):
+                place_fn = None if rec.dry_run else getattr(self.backend, "place_order", None)
+                if callable(close_fn) or callable(place_fn):
                     exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
+                    em_close_cid = self._next_close_client_id(rec, "emergency_close")
                     try:
                         _t0_em = time.perf_counter()
-                        close_res = await self._call_close_position_market(
-                            close_fn,
-                            intent,
-                            exit_side,
-                            filled_qty,
-                            client_id=make_client_id("exem", intent.symbol, 0, extra=intent.intent_id[:8]),
-                        )
+                        if callable(close_fn):
+                            close_res = await self._call_close_position_market(
+                                close_fn,
+                                intent,
+                                exit_side,
+                                filled_qty,
+                                client_id=em_close_cid,
+                            )
+                        else:
+                            close_res = await self.backend.place_order(
+                                PlannedOrder(
+                                    role="emergency_close",
+                                    symbol=intent.symbol,
+                                    side=exit_side,
+                                    order_type="market",
+                                    qty=filled_qty,
+                                    price=None,
+                                    reduce_only=True,
+                                    margin=intent.market_type.is_margin,
+                                    client_id=em_close_cid,
+                                    position_side=self._effective_position_side(intent),
+                                )
+                            )
                         _em_latency_ms = (time.perf_counter() - _t0_em) * 1000.0
                         self._observe_order_latency(_em_latency_ms)
                         close_res = await self._resolve_exit_fill(close_res, intent.symbol)
@@ -3312,6 +3949,7 @@ class ExecutionRunner:
             return None
 
         exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
+        em_close_cid = self._next_close_client_id(rec, "emergency_close")
         try:
             _t0_em_u = time.perf_counter()
             close_res = await self._call_close_position_market(
@@ -3319,13 +3957,13 @@ class ExecutionRunner:
                 rec.intent,
                 exit_side,
                 qty,
-                client_id=make_client_id("exem", rec.intent.symbol, 0, extra=rec.intent_id[:8]),
+                client_id=em_close_cid,
             )
             _em_u_latency_ms = (time.perf_counter() - _t0_em_u) * 1000.0
             self._observe_order_latency(_em_u_latency_ms)
             close_res = await self._resolve_exit_fill(close_res, rec.intent.symbol)
         except Exception as close_exc:
-            self._record_api_error("emergency_close_market", str(close_exc))
+            self._record_api_error("emergency_close_market", str(close_exc), exc=close_exc)
             self.store.record_event(
                 rec.intent_id,
                 "critical_unprotected_position",
@@ -3676,7 +4314,7 @@ class ExecutionRunner:
                 return await self._handle_order_not_found_async(
                     order_id, symbol, intent_id=intent_id, role=role, now_ms=now_ms, rec=rec
                 )
-            self._record_api_error(f"reconcile_fetch_{role}", str(exc))
+            self._record_api_error(f"reconcile_fetch_{role}", str(exc), exc=exc)
             self.store.record_event(
                 intent_id,
                 "reconcile_fetch_failed",
@@ -3853,15 +4491,11 @@ class ExecutionRunner:
             fetch_positions_fn = getattr(self.backend, "fetch_positions", None)
             if rec is not None and callable(fetch_positions_fn):
                 try:
-                    positions = await fetch_positions_fn(symbol)
+                    positions = await self.get_positions_snapshot(symbol=symbol, now_ms=now_ms)
+                    if positions is None:
+                        positions = []
                     expected_side = "long" if rec.intent.direction == TradeDirection.LONG else "short"
-                    live_pos_qty = ZERO
-                    for pos in positions or []:
-                        if pos.symbol != symbol or abs(pos.contracts) <= ZERO:
-                            continue
-                        p_side = str(pos.side or "").lower().strip()
-                        if not p_side or p_side == expected_side:
-                            live_pos_qty += abs(pos.contracts)
+                    live_pos_qty = _extract_leg_position_qty(positions, symbol, expected_side)
                     if live_pos_qty > Decimal(rec.filled_qty):
                         self.store.record_event(
                             intent_id,
@@ -3941,26 +4575,120 @@ class ExecutionRunner:
             if pending_cids_raw:
                 existing_eids = list(rec.get_entry_order_ids())
                 newly_claimed_eids: List[str] = []
+                newly_claimed_close_ids: List[str] = []
                 remaining_pending: List[str] = []
                 resolved_dead_cids: Set[str] = set()
+                resolved_close_cids: Set[str] = set()
+                close_settled_fully = False
+                has_in_flight_close = False
+                pending_meta_raw = (
+                    rec.client_order_ids.get("pending_reconcile_meta")
+                    if isinstance(rec.client_order_ids, dict)
+                    else None
+                )
+                pending_meta: Dict[str, Any] = (
+                    dict(pending_meta_raw) if isinstance(pending_meta_raw, Mapping) else {}
+                )
+
                 for cid in pending_cids_raw:
                     if not cid:
                         continue
                     cid_str = str(cid)
+                    cid_meta = pending_meta.get(cid_str)
+                    cid_role = (
+                        str(cid_meta.get("role", "entry")).strip().lower()
+                        if isinstance(cid_meta, Mapping)
+                        else "entry"
+                    ) or "entry"
                     try:
                         found = await fetch_by_cid_fn(cid_str, rec.intent.symbol)
                     except Exception:  # noqa: BLE001
                         remaining_pending.append(cid_str)
                         continue
-                    if found is not None and found.id and (not found.is_terminal or found.filled > ZERO):
-                        if found.id not in existing_eids:
-                            existing_eids.append(found.id)
-                            newly_claimed_eids.append(found.id)
+
+                    if cid_role in _CLOSE_RECONCILE_ROLES:
+                        resolved_close_cids.add(cid_str)
+                        if found is not None and found.id:
+                            if not found.is_terminal:
+                                rec.close_order_id = found.id
+                                has_in_flight_close = True
+                                self._set_status(rec, IntentStatus.CLOSING)
+                                newly_claimed_close_ids.append(found.id)
+                            elif found.filled > ZERO:
+                                newly_claimed_close_ids.append(found.id)
+                                prev_closed_q = Decimal(rec.closed_qty or "0")
+                                eff_filled_q = Decimal(rec.filled_qty or "0")
+                                new_closed_q = prev_closed_q + found.filled
+                                if eff_filled_q > ZERO:
+                                    new_closed_q = min(eff_filled_q, new_closed_q)
+                                rec.closed_qty = str(new_closed_q)
+                                _cs_rc = precision.contract_size or ONE
+                                if rec.avg_entry_price:
+                                    prev_rpnl = Decimal(rec.realized_pnl or "0")
+                                    leg_rpnl = self._calc_realized_pnl(
+                                        rec.intent.direction,
+                                        rec.avg_entry_price,
+                                        [found],
+                                        _cs_rc,
+                                    )
+                                    rec.realized_pnl = str(prev_rpnl + leg_rpnl)
+                                if eff_filled_q > ZERO and new_closed_q >= eff_filled_q - precision.amount_step:
+                                    rec.close_order_id = found.id
+                                    self._set_status(rec, IntentStatus.CLOSED)
+                                    close_settled_fully = True
+                                else:
+                                    # 终态部分成交：绝不将已终态 found.id 写入 rec.close_order_id，防止穿透 L5357 误结单
+                                    if not has_in_flight_close:
+                                        rec.close_order_id = None
+                                    rem_after_rc = max(ZERO, eff_filled_q - new_closed_q)
+                                    if rem_after_rc > ZERO:
+                                        await self._sync_virtual_ledger_open(
+                                            rec,
+                                            open_qty=rem_after_rc,
+                                            entry_price=(
+                                                Decimal(rec.avg_entry_price)
+                                                if rec.avg_entry_price
+                                                else rec.intent.entry_price
+                                            ),
+                                            ts_ms=now_ms,
+                                        )
+                            else:
+                                # 终态零成交：清空 close_order_id 并从队列移除
+                                if not has_in_flight_close:
+                                    rec.close_order_id = None
+                        else:
+                            # 不存在：清空 close_order_id 并从队列移除
+                            if not has_in_flight_close:
+                                rec.close_order_id = None
                     else:
-                        resolved_dead_cids.add(cid_str)
+                        if found is not None and found.id and (not found.is_terminal or found.filled > ZERO):
+                            if found.id not in existing_eids:
+                                existing_eids.append(found.id)
+                                newly_claimed_eids.append(found.id)
+                        else:
+                            resolved_dead_cids.add(cid_str)
+
+                if resolved_close_cids and not close_settled_fully and not has_in_flight_close:
+                    has_remaining_pending_close = any(
+                        (
+                            str(pending_meta.get(str(rem_cid), {}).get("role", "entry")).strip().lower()
+                            in _CLOSE_RECONCILE_ROLES
+                            if isinstance(pending_meta.get(str(rem_cid)), Mapping)
+                            else False
+                        )
+                        for rem_cid in remaining_pending
+                    )
+                    if not has_remaining_pending_close:
+                        rec.close_order_id = None
+                        rem_open_qty = max(
+                            ZERO,
+                            Decimal(rec.filled_qty or "0") - Decimal(rec.closed_qty or "0"),
+                        )
+                        if rem_open_qty > ZERO and rec.status == IntentStatus.CLOSING:
+                            self._set_status(rec, IntentStatus.ACTIVE)
 
                 pending_changed = remaining_pending != pending_cids_raw
-                if pending_changed or newly_claimed_eids:
+                if pending_changed or newly_claimed_eids or newly_claimed_close_ids:
                     if newly_claimed_eids:
                         rec.sync_entry_order_ids(existing_eids)
                     if isinstance(rec.client_order_ids, dict):
@@ -3968,6 +4696,13 @@ class ExecutionRunner:
                             rec.client_order_ids["pending_reconcile_cids"] = remaining_pending
                         else:
                             rec.client_order_ids.pop("pending_reconcile_cids", None)
+                        if pending_meta:
+                            for consumed_cid in (set(pending_cids_raw) - set(remaining_pending)):
+                                pending_meta.pop(str(consumed_cid), None)
+                            if pending_meta:
+                                rec.client_order_ids["pending_reconcile_meta"] = pending_meta
+                            else:
+                                rec.client_order_ids.pop("pending_reconcile_meta", None)
                         if resolved_dead_cids:
                             cur_ecids = list(rec.client_order_ids.get("entry_cids") or [])
                             rec.client_order_ids["entry_cids"] = [
@@ -3983,8 +4718,24 @@ class ExecutionRunner:
                             {"role": "entry", "entry_order_ids": newly_claimed_eids},
                             ts_ms=now_ms,
                         )
-                    else:
+                    if newly_claimed_close_ids:
+                        self.store.upsert_intent_with_event(
+                            rec,
+                            "order_claimed_by_client_id",
+                            {
+                                "role": "close",
+                                "close_order_ids": newly_claimed_close_ids,
+                                "closed_qty": rec.closed_qty,
+                                "status": str(rec.status),
+                            },
+                            ts_ms=now_ms,
+                        )
+                    if not newly_claimed_eids and not newly_claimed_close_ids:
                         self.store.upsert_intent(rec)
+                    if close_settled_fully:
+                        self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
+                        self._cleanup_terminal_intent_state(intent_id)
+                        return rec
 
             if not rec.get_entry_order_ids() and rec.client_order_ids.get("entry_cids"):
                 claimed_eids: List[str] = []
@@ -4182,6 +4933,14 @@ class ExecutionRunner:
         just_activated = prev_status == IntentStatus.ENTERING and rec.status == IntentStatus.ACTIVE
         if just_activated:
             await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
+        if total_filled > ZERO:
+            self._reset_strategy_rejection_on_fill(
+                rec.intent.symbol,
+                rec.intent.strategy_id,
+                "ENTRY",
+                filled_qty=total_filled,
+                now_ms=now_ms,
+            )
         effective_filled = total_filled if total_filled > ZERO else Decimal(rec.filled_qty)
 
         # 1.6 同步已部分成交的止盈量至 rec.closed_qty，避免 TP1 部分平仓后对账误报 position_qty_drift
@@ -4200,6 +4959,15 @@ class ExecutionRunner:
                 rec.closed_qty = str(synced_closed)
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
+                self.invalidate_position_snapshot_cache()
+                if synced_closed > prev_closed_dec:
+                    self._reset_strategy_rejection_on_fill(
+                        rec.intent.symbol,
+                        rec.intent.strategy_id,
+                        "EXIT",
+                        filled_qty=synced_closed - prev_closed_dec,
+                        now_ms=now_ms,
+                    )
                 rem_after_tp = max(ZERO, effective_filled - synced_closed)
                 self.store.record_event(
                     intent_id,
@@ -4271,7 +5039,7 @@ class ExecutionRunner:
                         # 审计 P0-3：异步限价/TWAP 路径挂止损失败时数据库已是 ACTIVE，
                         # 下一轮 just_activated=False 不再补挂，reconcile_all 也只告警不平仓，
                         # 会留下实盘裸仓。这里立即紧急市价平仓。
-                        self._record_api_error("reconcile_place_stop_loss", str(sl_exc))
+                        self._record_api_error("reconcile_place_stop_loss", str(sl_exc), exc=sl_exc)
                         closed = await self._emergency_close_unprotected(
                             rec,
                             qty=sl_req.qty,
@@ -4874,23 +5642,7 @@ class ExecutionRunner:
                         )
                         pos_side: Optional[str] = self._effective_position_side(rec.intent)
                         close_fn = getattr(self.backend, "close_position_market", None)
-                        if getattr(rec.intent, "strategy_id", None):
-                            from .planner import make_strategy_client_id as _mk_scid
-
-                            fs_cid = _mk_scid(
-                                self.client_id_prefix,
-                                str(rec.intent.strategy_id),
-                                "emergency_close",
-                                intent_id,
-                                seq=0,
-                            )
-                        else:
-                            fs_cid = make_client_id(
-                                _scoped_prefix("exfs", self.client_id_prefix),
-                                rec.intent.symbol,
-                                0,
-                                extra=intent_id[:8],
-                            )
+                        fs_cid = self._next_close_client_id(rec, "sl_failsafe")
                         _t0_fs = time.perf_counter()
                         if callable(close_fn):
                             close_kw: Dict[str, Any] = {"client_id": fs_cid}
@@ -5430,7 +6182,7 @@ class ExecutionRunner:
                                 },
                             )
                         except Exception as be_exc:  # noqa: BLE001
-                            self._record_api_error("reconcile_breakeven_stop", str(be_exc))
+                            self._record_api_error("reconcile_breakeven_stop", str(be_exc), exc=be_exc)
                             self.store.record_event(
                                 intent_id,
                                 "stop_breakeven_failed",
@@ -6055,15 +6807,26 @@ class ExecutionRunner:
         ]
         check_symbols = sorted({r.intent.symbol for r in active_records} | set(symbols or ()))
 
+        reconcile_now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
         fetch_positions_fn = getattr(self.backend, "fetch_positions", None)
         if callable(fetch_positions_fn):
             positions_fetch_ok = True
             try:
                 positions = await fetch_positions_fn()
-            except GridNotSupported:
+                self._position_snapshot_cache = (reconcile_now_ms, list(positions or ()))
+            except GridNotSupported as exc:
+                positions_fetch_ok = False
+                self.invalidate_position_snapshot_cache()
+                errors.append(
+                    {
+                        "stage": "fetch_positions",
+                        "error": f"not_supported:{exc}",
+                    }
+                )
                 positions = []
             except Exception as exc:
                 positions_fetch_ok = False
+                self.invalidate_position_snapshot_cache()
                 errors.append(
                     {
                         "stage": "fetch_positions",
@@ -6092,7 +6855,10 @@ class ExecutionRunner:
                 self._hydrate_orphan_drift_fingerprints()
             current_drift_keys: Set[Tuple[str, str]] = set()
             for item in detected_drifts:
-                orphan_positions.append(item)
+                is_surplus_item = str(item.get("drift_direction") or "").lower() == "surplus"
+                # Module 3 (§3.3.1): 与 virtual_ledger 双轨对齐，避免对同一盈余仓位产生双轨告警风暴
+                if not (is_surplus_item and self.virtual_ledger is not None):
+                    orphan_positions.append(item)
                 d_key = (str(item["symbol"]), str(item["side"]))
                 d_fp = (
                     str(item["contracts"]),
@@ -6102,19 +6868,22 @@ class ExecutionRunner:
                 current_drift_keys.add(d_key)
                 if self._last_orphan_drift_fingerprints.get(d_key) != d_fp:
                     self._last_orphan_drift_fingerprints[d_key] = d_fp
-                    self.store.record_event(
-                        "__reconcile__",
-                        "orphan_position_detected",
-                        {
-                            "symbol": item["symbol"],
-                            "side": item["side"],
-                            "contracts": item["contracts"],
-                            "expected_contracts": item["expected_contracts"],
-                            "drift": item["drift"],
-                            "reason": item["reason"],
-                        },
-                        account_id=self.account_id,
-                    )
+                    if not (is_surplus_item and self.virtual_ledger is not None):
+                        self.store.record_event(
+                            "__reconcile__",
+                            "orphan_position_detected",
+                            {
+                                "symbol": item["symbol"],
+                                "side": item["side"],
+                                "contracts": item["contracts"],
+                                "expected_contracts": item["expected_contracts"],
+                                "drift": item["drift"],
+                                "drift_direction": item.get("drift_direction"),
+                                "severity": item.get("severity"),
+                                "reason": item["reason"],
+                            },
+                            account_id=self.account_id,
+                        )
             if positions_fetch_ok:
                 for r_key in [
                     k for k in list(self._last_orphan_drift_fingerprints)
@@ -6154,43 +6923,107 @@ class ExecutionRunner:
                 )
                 vl_symbols = sorted(vl_sym_candidates) if vl_sym_candidates else [vl_default_sym]
                 first_failed_vl_report = None
+                next_blocked_legs: Set[Tuple[str, str]] = {
+                    leg for leg in self._shortfall_blocked_legs if leg[0] not in vl_symbols
+                }
                 for vl_sym in vl_symbols:
                     vl_prec = (
                         (precision_by_symbol or {}).get(vl_sym)
                         or default_precision
                         or default_precision_for_symbol(vl_sym or "")
                     )
+                    _eff_strict_pause = bool(
+                        self.config.strict_account_pause_on_drift
+                        or not self.allow_virtual_subledger_concurrency
+                    )
                     vl_report = self.virtual_ledger.reconcile_with_exchange(
                         positions,
                         symbol=vl_sym,
                         amount_step=vl_prec.amount_step,
                         hedge_mode=self.hedge_mode,
+                        mark_price=self._last_mark_prices.get(vl_sym),
+                        strict_account_pause_on_drift=_eff_strict_pause,
                     )
-                    if not vl_report.ok or vl_report.auto_paused:
+                    rep_dict = vl_report.to_dict()
+
+                    # 1) SURPLUS_WARNING: 去重告警，不暂停整账户
+                    surplus_legs = getattr(vl_report, "surplus_legs", ()) or ()
+                    for s_sym, s_side in surplus_legs:
+                        s_key = (str(s_sym), str(s_side))
+                        s_fp = (
+                            str(vl_report.exchange_long_qty if s_side == "long" else (vl_report.exchange_short_qty if s_side == "short" else vl_report.exchange_net_qty)),
+                            str(vl_report.virtual_long_qty if s_side == "long" else (vl_report.virtual_short_qty if s_side == "short" else vl_report.virtual_net_qty)),
+                        )
+                        if self._last_surplus_warning_fingerprints.get(s_key) != s_fp:
+                            self._last_surplus_warning_fingerprints[s_key] = s_fp
+                            self.store.record_event(
+                                "__reconcile__",
+                                "virtual_ledger_surplus_warning",
+                                {
+                                    **rep_dict,
+                                    "surplus_symbol": s_sym,
+                                    "surplus_side": s_side,
+                                    "drift_direction": "surplus",
+                                    "severity": "warning",
+                                },
+                                ts_ms=reconcile_now_ms,
+                                account_id=self.account_id,
+                            )
+                            await self._notify(
+                                "warning",
+                                f"{self._mode_tag()} 虚拟子账本盈余告警 ({s_sym} {s_side})，账号继续运行",
+                                {
+                                    "symbol": s_sym,
+                                    "side": s_side,
+                                    "drift_direction": "surplus",
+                                    "reasons": list(vl_report.reasons),
+                                },
+                            )
+                    if not surplus_legs:
+                        for stale_k in [k for k in list(self._last_surplus_warning_fingerprints) if k[0] == vl_sym]:
+                            self._last_surplus_warning_fingerprints.pop(stale_k, None)
+
+                    # 2) SHORTFALL_BLOCKED: 单腿 L1 阻断 + 失效快照缓存；仅 auto_paused=True 时暂停整账户
+                    blocked_legs = tuple(getattr(vl_report, "blocked_legs", ()) or ())
+                    if blocked_legs:
                         if first_failed_vl_report is None:
                             first_failed_vl_report = vl_report
-                        self.pause(reason="virtual_ledger_drift")
-                        rep_dict = vl_report.to_dict()
+                        self.invalidate_position_snapshot_cache()
+                        for b_sym, b_side in blocked_legs:
+                            next_blocked_legs.add((str(b_sym), str(b_side)))
                         orphan_positions.append(
                             {
                                 "symbol": vl_report.symbol,
-                                "side": "hedge" if vl_report.hedge_mode else "net",
+                                "side": blocked_legs[0][1] if len(blocked_legs) == 1 else ("hedge" if vl_report.hedge_mode else "net"),
                                 "contracts": str(vl_report.exchange_net_qty),
                                 "expected_contracts": str(vl_report.virtual_net_qty),
                                 "drift": str(max(vl_report.long_drift, vl_report.short_drift, vl_report.net_drift)),
+                                "drift_direction": "shortfall",
+                                "severity": "blocking",
+                                "blocked_legs": [list(leg) for leg in blocked_legs],
                                 "reason": "virtual_ledger_drift:" + ";".join(vl_report.reasons),
                             }
                         )
                         self.store.record_event(
                             "__reconcile__",
+                            "virtual_ledger_shortfall_blocked",
+                            rep_dict,
+                            ts_ms=reconcile_now_ms,
+                            account_id=self.account_id,
+                        )
+                    if vl_report.auto_paused:
+                        if first_failed_vl_report is None:
+                            first_failed_vl_report = vl_report
+                        self.pause(reason="virtual_ledger_drift")
+                        self.store.record_event(
+                            "__reconcile__",
                             "virtual_ledger_drift_paused",
                             rep_dict,
+                            ts_ms=reconcile_now_ms,
                             account_id=self.account_id,
                         )
                         _vl_notify_payload = dict(rep_dict)
-                        _vl_notify_payload["mode"] = (
-                            self._mode_tag()
-                        )
+                        _vl_notify_payload["mode"] = self._mode_tag()
                         _vl_notify_payload["reason"] = "virtual_ledger_drift:" + ";".join(
                             vl_report.reasons
                         )
@@ -6199,6 +7032,7 @@ class ExecutionRunner:
                             f"{_vl_notify_payload['mode']} 虚拟子账本与交易所仓位漂移 ({vl_report.symbol})，已自动暂停执行",
                             _vl_notify_payload,
                         )
+                self._shortfall_blocked_legs = next_blocked_legs
                 if first_failed_vl_report is not None:
                     self.virtual_ledger.last_reconcile = first_failed_vl_report
 
@@ -6257,7 +7091,7 @@ class ExecutionRunner:
                                 sl_still_open = False
                             else:
                                 sl_fetch_transient_error = True
-                                self._record_api_error("reconcile_verify_stop_order", str(sl_exc))
+                                self._record_api_error("reconcile_verify_stop_order", str(sl_exc), exc=sl_exc)
                                 errors.append(
                                     {
                                         "intent_id": r.intent_id,
@@ -6367,6 +7201,95 @@ class ExecutionRunner:
         if rem_qty <= ZERO:
             return None
 
+        # Module 3 (§3.3.2 & §3.3.3): 自愈前强制失效并刷新仓位快照；缺口态按 Q_ex 钳位 SL 绝不归零
+        self.invalidate_position_snapshot_cache()
+        _expected_side_heal = "long" if rec.intent.direction == TradeDirection.LONG else "short"
+        _is_plain_empty_dry_run = (
+            type(self.backend) is DryRunBackend
+            and not getattr(self.backend, "simulated_positions", None)
+        )
+        if not _is_plain_empty_dry_run and callable(getattr(self.backend, "fetch_positions", None)):
+            _fresh_positions = await self.get_positions_snapshot(
+                symbol=rec.intent.symbol,
+                force_refresh=True,
+                now_ms=now_ms,
+            )
+            if _fresh_positions is not None:
+                _ex_leg_qty = _extract_leg_position_qty(
+                    _fresh_positions, rec.intent.symbol, _expected_side_heal
+                )
+                if _ex_leg_qty <= ZERO and (
+                    self.virtual_ledger is not None
+                    or (rec.intent.symbol, _expected_side_heal) in self._shortfall_blocked_legs
+                ):
+                    # 全量短缺（Q_ex == 0）：安全收口，不再向交易所发送必拒的 reduceOnly 止损/平仓单
+                    self._flat_sl_mismatch_intent_ids.add(rec.intent_id)
+                    self.store.record_event(
+                        rec.intent_id,
+                        "missing_stop_loss_heal_failed",
+                        {
+                            "policy": policy,
+                            "error": "exchange_position_flat_zero_qty",
+                            "symbol": rec.intent.symbol,
+                            "expected_side": _expected_side_heal,
+                        },
+                        ts_ms=now_ms,
+                    )
+                    self.store.record_event(
+                        rec.intent_id,
+                        "shortfall_external_closed_writeoff",
+                        {
+                            "policy": policy,
+                            "symbol": rec.intent.symbol,
+                            "expected_side": _expected_side_heal,
+                            "rem_qty": str(rem_qty),
+                            "exchange_qty": "0",
+                        },
+                        ts_ms=now_ms,
+                    )
+                    self.store.record_event(
+                        rec.intent_id,
+                        "missing_stop_loss_position_already_flat",
+                        {
+                            "policy": policy,
+                            "symbol": rec.intent.symbol,
+                            "expected_side": _expected_side_heal,
+                            "filled_qty": rec.filled_qty,
+                            "rem_qty": str(rem_qty),
+                        },
+                        ts_ms=now_ms,
+                    )
+                    self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
+                    if self.config.strict_account_pause_on_drift or (
+                        (rec.intent.symbol, _expected_side_heal) not in self._shortfall_blocked_legs
+                        and self.virtual_ledger is None
+                    ):
+                        self.pause(reason="missing_sl_position_mismatch")
+                    return None
+                if _ex_leg_qty < rem_qty:
+                    # 部分短缺（0 < Q_ex < rem_qty）：钳位至 floor_to_step(min(rem_qty, Q_ex), amount_step)，绝不归零
+                    _clamped_qty, _writeoff_qty = compute_safe_close_qty(
+                        rem_qty,
+                        _ex_leg_qty,
+                        precision.amount_step,
+                        is_protective=True,
+                    )
+                    if _clamped_qty > ZERO:
+                        self.store.record_event(
+                            rec.intent_id,
+                            "missing_stop_loss_shortfall_clamped",
+                            {
+                                "symbol": rec.intent.symbol,
+                                "expected_side": _expected_side_heal,
+                                "original_rem_qty": str(rem_qty),
+                                "exchange_qty": str(_ex_leg_qty),
+                                "clamped_qty": str(_clamped_qty),
+                                "writeoff_qty": str(_writeoff_qty),
+                            },
+                            ts_ms=now_ms,
+                        )
+                        rem_qty = _clamped_qty
+
         if policy == "replace":
             sl_req = _build_sl_order(
                 rec.intent,
@@ -6413,7 +7336,7 @@ class ExecutionRunner:
                     sl_rejected_no_pos = _is_reduce_only_no_position_error(
                         exc=exc, order_res=sl_res_for_check
                     )
-                    self._record_api_error("heal_place_stop_loss", str(exc))
+                    self._record_api_error("heal_place_stop_loss", str(exc), exc=exc)
                     self.store.record_event(
                         rec.intent_id,
                         "missing_stop_loss_heal_failed",
@@ -6428,18 +7351,15 @@ class ExecutionRunner:
                             expected_side = (
                                 "long" if rec.intent.direction == TradeDirection.LONG else "short"
                             )
-                            try:
-                                backend_positions = await fetch_pos_fn(rec.intent.symbol)
-                            except Exception:  # noqa: BLE001
-                                backend_positions = None
+                            backend_positions = await self.get_positions_snapshot(
+                                symbol=rec.intent.symbol,
+                                force_refresh=True,
+                                now_ms=now_ms,
+                            )
                             if backend_positions is not None:
-                                leg_qty = ZERO
-                                for pos in backend_positions:
-                                    if pos.symbol != rec.intent.symbol:
-                                        continue
-                                    pos_side = str(pos.side or "").strip().lower()
-                                    if pos_side == expected_side:
-                                        leg_qty += abs(pos.contracts)
+                                leg_qty = _extract_leg_position_qty(
+                                    backend_positions, rec.intent.symbol, expected_side
+                                )
                                 if leg_qty <= ZERO:
                                     self._flat_sl_mismatch_intent_ids.add(rec.intent_id)
                                     self.store.record_event(
@@ -6940,7 +7860,7 @@ class ExecutionRunner:
                             rec.stop_order_id = sl_res.id
                             sl_covered_qty = placed.filled
                         except Exception as sl_exc:  # noqa: BLE001 - P0-04 追价成交后挂止损失败立即紧急平仓
-                            self._record_api_error("chase_place_stop_loss", str(sl_exc))
+                            self._record_api_error("chase_place_stop_loss", str(sl_exc), exc=sl_exc)
                             errors.append(
                                 {
                                     "intent_id": rec.intent_id,
@@ -7179,7 +8099,7 @@ class ExecutionRunner:
                                 rec.stop_order_id = sl_res.id
                                 sl_covered_qty = new_filled
                             except Exception as sl_exc:  # noqa: BLE001 - P0-04
-                                self._record_api_error("chase_place_stop_loss", str(sl_exc))
+                                self._record_api_error("chase_place_stop_loss", str(sl_exc), exc=sl_exc)
                                 errors.append(
                                     {
                                         "intent_id": rec.intent_id,
@@ -7538,7 +8458,7 @@ class ExecutionRunner:
                                     ts_ms=now_ms,
                                 )
                             except Exception as sl_exc:  # noqa: BLE001 - P0-04
-                                self._record_api_error("chase_place_stop_loss", str(sl_exc))
+                                self._record_api_error("chase_place_stop_loss", str(sl_exc), exc=sl_exc)
                                 errors.append(
                                     {
                                         "intent_id": rec.intent_id,
@@ -7574,7 +8494,7 @@ class ExecutionRunner:
                                 new_sl = await self.backend.place_order(sl_req)
                                 _ensure_sl_order_accepted(new_sl)
                             except Exception as sl_exc:  # noqa: BLE001 - P0-04 扩容止损失败立即紧急平仓未保护差额
-                                self._record_api_error("chase_resize_stop_loss", str(sl_exc))
+                                self._record_api_error("chase_resize_stop_loss", str(sl_exc), exc=sl_exc)
                                 errors.append(
                                     {
                                         "intent_id": rec.intent_id,
@@ -8009,28 +8929,45 @@ class ExecutionRunner:
         close_cid: Optional[str] = None
         _close_latency_ms: Optional[float] = None
         _exit_limit_px: Optional[Decimal] = None
+        _fc_leg_side = "long" if rec.intent.direction == TradeDirection.LONG else "short"
+        if (
+            rem_qty > ZERO
+            and not sl_already_filled
+            and not emergency
+            and rec.intent.strategy_id
+        ):
+            _cd_check_fn = getattr(self.store, "is_exit_cooldown_active", None)
+            if callable(_cd_check_fn):
+                _cd_active, _cd_rem_ms = _cd_check_fn(
+                    self.account_id,
+                    rec.intent.symbol,
+                    rec.intent.strategy_id,
+                    _fc_leg_side,
+                    requested_qty=rem_qty,
+                    now_ts_ms=now_ms,
+                )
+                if _cd_active:
+                    self.store.record_event(
+                        intent_id,
+                        "exit_cooldown_blocked",
+                        {
+                            "symbol": rec.intent.symbol,
+                            "strategy_id": rec.intent.strategy_id,
+                            "side": _fc_leg_side,
+                            "requested_qty": str(rem_qty),
+                            "remaining_ms": _cd_rem_ms,
+                        },
+                        ts_ms=now_ms,
+                    )
+                    return rec
+
         if rem_qty > ZERO and not sl_already_filled:
             exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
-            # AUD-RN-P1-07: Scoped prefix + monotonic sequence counter so retries never collide on client_id
-            prev_seq = self._close_cid_seq.get(intent_id, 0)
-            if prev_seq == 0:
-                try:
-                    prev_seq = sum(
-                        1
-                        for ev in self.store.list_events(intent_id)
-                        if ev.get("event_type") in ("auto_exit_executed", "auto_exit_close_failed", event_type)
-                    )
-                except Exception:  # noqa: BLE001
-                    prev_seq = 0
-                if isinstance(rec.client_order_ids, Mapping) and rec.client_order_ids.get("close_cid"):
-                    prev_seq = max(prev_seq, 1)
-            close_seq = prev_seq + 1
-            self._close_cid_seq[intent_id] = close_seq
-            close_cid = make_client_id(
-                _scoped_prefix("exex", self.client_id_prefix),
-                rec.intent.symbol,
-                close_seq,
-                extra=intent_id[:8],
+            close_role = "emergency_close" if emergency else "force_exit"
+            close_cid = self._next_close_client_id(
+                rec,
+                close_role,
+                event_types=("auto_exit_executed", "auto_exit_close_failed", event_type),
             )
             try:
                 if emergency:
@@ -8108,7 +9045,49 @@ class ExecutionRunner:
                     if effective_filled > ZERO:
                         synced_qty = min(effective_filled, synced_qty)
                     rec.closed_qty = str(synced_qty)
+                    self.invalidate_position_snapshot_cache()
+                    self._reset_strategy_rejection_on_fill(
+                        rec.intent.symbol,
+                        rec.intent.strategy_id,
+                        "EXIT",
+                        filled_qty=close_res.filled,
+                        now_ms=now_ms,
+                    )
             except Exception as close_exc:
+                if isinstance(
+                    close_exc,
+                    (
+                        GridAuthError,
+                        GridRateLimitError,
+                        GridNetworkTimeoutError,
+                        GridOrderRejected,
+                        GridTemporaryNetworkError,
+                    ),
+                ):
+                    self._record_api_error("force_close_intent", str(close_exc), exc=close_exc)
+
+                if isinstance(close_exc, GridOrderRejected) and not is_post_only_rejection(close_exc):
+                    self._record_strategy_rejection(
+                        rec.intent.symbol,
+                        rec.intent.strategy_id,
+                        "EXIT",
+                        exc=close_exc,
+                        now_ms=now_ms,
+                    )
+                    if not emergency and rec.intent.strategy_id and rem_qty > ZERO:
+                        _set_cd_fn = getattr(self.store, "set_exit_cooldown", None)
+                        if callable(_set_cd_fn):
+                            _set_cd_fn(
+                                self.account_id,
+                                rec.intent.symbol,
+                                rec.intent.strategy_id,
+                                _fc_leg_side,
+                                failed_qty=rem_qty,
+                                cooldown_ms=self.config.exit_cooldown_ms,
+                                error=str(close_exc),
+                                now_ts_ms=now_ms,
+                            )
+
                 if sl_canceled_before_close:
                     # AUD-RN-P1-07: Persist cleared stop_order_id and any partial SL fill before re-raising
                     rec.stop_order_id = None
@@ -8119,8 +9098,43 @@ class ExecutionRunner:
                             else effective_already_closed
                         )
                         rec.closed_qty = str(synced_sl_qty)
+
+                _close_payload = getattr(close_exc, "payload", None)
+                _close_outcome_unknown = isinstance(_close_payload, Mapping) and bool(
+                    _close_payload.get("outcome_unknown")
+                )
+                is_ambiguous_close = (
+                    isinstance(
+                        close_exc,
+                        (GridNetworkTimeoutError, GridRateLimitError, TimeoutError, asyncio.TimeoutError),
+                    )
+                    or _close_outcome_unknown
+                )
+
+                if is_ambiguous_close:
+                    if not isinstance(rec.client_order_ids, dict):
+                        rec.client_order_ids = {}
+                    pending_list = list(rec.client_order_ids.get("pending_reconcile_cids") or [])
+                    if close_cid not in pending_list:
+                        pending_list.append(close_cid)
+                    rec.client_order_ids["pending_reconcile_cids"] = pending_list
+                    meta_dict = rec.client_order_ids.get("pending_reconcile_meta")
+                    if not isinstance(meta_dict, dict):
+                        meta_dict = {}
+                        rec.client_order_ids["pending_reconcile_meta"] = meta_dict
+                    meta_dict[close_cid] = {
+                        "role": close_role,
+                        "qty": str(rem_qty),
+                        "ts_ms": now_ms,
+                    }
+                    rec.client_order_ids["close_cid"] = close_cid
+                    self._set_status(rec, IntentStatus.CLOSING)
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent(rec)
+                elif sl_canceled_before_close:
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
+
                 self.store.record_event(
                     intent_id,
                     "auto_exit_close_failed",
@@ -8128,10 +9142,66 @@ class ExecutionRunner:
                         "reason": reason,
                         "emergency": emergency,
                         "remaining_qty": str(rem_qty),
+                        "close_cid": close_cid,
+                        "reconcile_queued": is_ambiguous_close,
                         "error": str(close_exc),
                     },
                     ts_ms=now_ms,
                 )
+
+                if (
+                    not is_ambiguous_close
+                    and not _close_outcome_unknown
+                    and isinstance(close_exc, (GridOrderRejected, GridTemporaryNetworkError))
+                    and sl_canceled_before_close
+                    and rem_qty > ZERO
+                ):
+                    try:
+                        restore_sl_req = _build_sl_order(
+                            rec.intent,
+                            rem_qty,
+                            rec.intent.stop_loss,
+                            prec,
+                            suffix=f"rs{self._close_cid_seq.get(intent_id, 0)}",
+                            stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                            client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
+                        )
+                        if restore_sl_req.qty > ZERO:
+                            if isinstance(rec.client_order_ids, dict) and restore_sl_req.client_id:
+                                rec.client_order_ids["sl_cid"] = restore_sl_req.client_id
+                            restore_sl_res = await self.backend.place_order(restore_sl_req)
+                            _ensure_sl_order_accepted(restore_sl_res)
+                            rec.stop_order_id = restore_sl_res.id
+                            rec.updated_ts_ms = now_ms
+                            self.store.upsert_intent_with_event(
+                                rec,
+                                "stop_loss_restored_after_close_reject",
+                                {"stop_order_id": restore_sl_res.id, "qty": str(restore_sl_req.qty)},
+                                ts_ms=now_ms,
+                            )
+                    except Exception as sl_restore_exc:  # noqa: BLE001
+                        self.store.record_event(
+                            intent_id,
+                            "critical_unprotected_position",
+                            {
+                                "filled_qty": str(rem_qty),
+                                "reason": "close_rejected_and_sl_restore_failed",
+                                "error": str(sl_restore_exc),
+                                "close_error": str(close_exc),
+                            },
+                            ts_ms=now_ms,
+                        )
+                        await self._notify(
+                            "error",
+                            "平仓被拒且补挂保护性止损失败（裸仓告警）",
+                            {
+                                "intent_id": intent_id,
+                                "symbol": rec.intent.symbol,
+                                "qty": str(rem_qty),
+                                "error": str(sl_restore_exc),
+                            },
+                        )
                 raise
 
         if (

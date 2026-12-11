@@ -236,6 +236,32 @@ _SCHEMA_DDL_STATEMENTS: Tuple[str, ...] = (
         kpi_summary_json    TEXT NOT NULL
     )
     """,
+    # Table 8: exchange_order_pnl (Module 4 §3.4.1)
+    """
+    CREATE TABLE IF NOT EXISTS exchange_order_pnl (
+        id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id              TEXT NOT NULL,
+        dry_run                 INTEGER NOT NULL DEFAULT 0,
+        exchange                TEXT NOT NULL,
+        symbol                  TEXT NOT NULL,
+        exchange_order_id       TEXT NOT NULL,
+        client_order_id         TEXT,
+        strategy_id             TEXT,
+        cached_filled_qty       TEXT NOT NULL,
+        reported_realized_pnl   TEXT NOT NULL,
+        reported_fee_quote      TEXT NOT NULL DEFAULT '0',
+        reported_funding_quote  TEXT NOT NULL DEFAULT '0',
+        slippage_bps            TEXT,
+        reported_net_pnl        TEXT NOT NULL,
+        local_net_pnl           TEXT,
+        pnl_diff_quote          TEXT,
+        source                  TEXT NOT NULL,
+        fetched_ts_ms           INTEGER NOT NULL,
+        raw_json                TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(account_id, dry_run, exchange, symbol, exchange_order_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ex_order_pnl_acc_ts ON exchange_order_pnl (account_id, dry_run, fetched_ts_ms)",
 )
 
 # Table metadata for safe generic querying (whitelist against SQL injection)
@@ -329,6 +355,20 @@ _TABLE_META: Dict[str, Dict[str, Any]] = {
             "id", "created_ts_ms", "window_start_ts_ms", "window_end_ts_ms",
             "account_scope", "dry_run", "report_path", "warnings_count",
             "criticals_count", "kpi_summary_json",
+        }),
+    },
+    "exchange_order_pnl": {
+        "time_col": "fetched_ts_ms",
+        "account_col": "account_id",
+        "has_dry_run": True,
+        "order_cols": ("fetched_ts_ms", "id"),
+        "columns": frozenset({
+            "id", "account_id", "dry_run", "exchange", "symbol",
+            "exchange_order_id", "client_order_id", "strategy_id",
+            "cached_filled_qty", "reported_realized_pnl", "reported_fee_quote",
+            "reported_funding_quote", "slippage_bps", "reported_net_pnl",
+            "local_net_pnl", "pnl_diff_quote", "source", "fetched_ts_ms",
+            "raw_json",
         }),
     },
 }
@@ -1203,6 +1243,143 @@ class TelemetryStore:
             ),
         )
 
+    def record_exchange_order_pnl(
+        self,
+        *,
+        account_id: str,
+        dry_run: Union[bool, int] = False,
+        exchange: str,
+        symbol: str,
+        exchange_order_id: str,
+        cached_filled_qty: DecimalLike,
+        reported_realized_pnl: DecimalLike,
+        reported_fee_quote: DecimalLike = Decimal("0"),
+        reported_funding_quote: DecimalLike = Decimal("0"),
+        slippage_bps: Optional[DecimalLike] = None,
+        reported_net_pnl: Optional[DecimalLike] = None,
+        local_net_pnl: Optional[DecimalLike] = None,
+        pnl_diff_quote: Optional[DecimalLike] = None,
+        client_order_id: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        source: str = "my_trades",
+        fetched_ts_ms: Optional[int] = None,
+        raw: Optional[Union[Mapping[str, Any], str]] = None,
+        raw_json: Optional[Union[Mapping[str, Any], str]] = None,
+    ) -> bool:
+        """Upsert exchange-reported order PnL attribution with cached_filled_qty skip."""
+        try:
+            acc = str(account_id)
+            dry_int = 1 if dry_run else 0
+            exch = str(exchange)
+            sym = str(symbol)
+            ex_oid = str(exchange_order_id)
+            qty_dec = _parse_decimal(cached_filled_qty)
+            if qty_dec is None:
+                qty_dec = Decimal("0")
+            qty_str = str(qty_dec)
+
+            rpnl_dec = _parse_decimal(reported_realized_pnl)
+            if rpnl_dec is None:
+                rpnl_dec = Decimal("0")
+            rfee_dec = _parse_decimal(reported_fee_quote)
+            if rfee_dec is None:
+                rfee_dec = Decimal("0")
+            rfund_dec = _parse_decimal(reported_funding_quote)
+            if rfund_dec is None:
+                rfund_dec = Decimal("0")
+
+            if reported_net_pnl is not None:
+                rnet_dec = _parse_decimal(reported_net_pnl)
+                if rnet_dec is None:
+                    rnet_dec = rpnl_dec - rfee_dec + rfund_dec
+            else:
+                rnet_dec = rpnl_dec - rfee_dec + rfund_dec
+
+            lnet_dec = _parse_decimal(local_net_pnl) if local_net_pnl is not None else None
+            if pnl_diff_quote is not None:
+                diff_dec = _parse_decimal(pnl_diff_quote)
+            elif lnet_dec is not None:
+                diff_dec = rnet_dec - lnet_dec
+            else:
+                diff_dec = None
+
+            ts = int(fetched_ts_ms) if fetched_ts_ms is not None else int(time.time() * 1000)
+            raw_payload = raw_json if raw_json is not None else raw
+            params = (
+                acc,
+                dry_int,
+                exch,
+                sym,
+                ex_oid,
+                str(client_order_id) if client_order_id is not None else None,
+                str(strategy_id) if strategy_id is not None else None,
+                qty_str,
+                str(rpnl_dec),
+                str(rfee_dec),
+                str(rfund_dec),
+                _opt_dec_str(slippage_bps),
+                str(rnet_dec),
+                str(lnet_dec) if lnet_dec is not None else None,
+                str(diff_dec) if diff_dec is not None else None,
+                str(source or "my_trades"),
+                ts,
+                _dump_json(raw_payload, default="{}"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TelemetryStore record_exchange_order_pnl param error (isolated): %s", exc)
+            return False
+
+        def _upsert_with_cache_check(conn: sqlite3.Connection) -> None:
+            existing = conn.execute(
+                """
+                SELECT cached_filled_qty
+                FROM exchange_order_pnl
+                WHERE account_id = ? AND dry_run = ? AND exchange = ? AND symbol = ? AND exchange_order_id = ?
+                """,
+                (acc, dry_int, exch, sym, ex_oid),
+            ).fetchone()
+            if existing is not None:
+                existing_dec = _parse_decimal(existing["cached_filled_qty"])
+                if existing_dec is not None and existing_dec == qty_dec:
+                    return
+                if existing_dec is None and str(existing["cached_filled_qty"]) == qty_str:
+                    return
+            conn.execute(
+                """
+                INSERT INTO exchange_order_pnl (
+                    account_id, dry_run, exchange, symbol, exchange_order_id,
+                    client_order_id, strategy_id, cached_filled_qty,
+                    reported_realized_pnl, reported_fee_quote, reported_funding_quote,
+                    slippage_bps, reported_net_pnl, local_net_pnl, pnl_diff_quote,
+                    source, fetched_ts_ms, raw_json
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?
+                )
+                ON CONFLICT(account_id, dry_run, exchange, symbol, exchange_order_id)
+                DO UPDATE SET
+                    client_order_id = excluded.client_order_id,
+                    strategy_id = excluded.strategy_id,
+                    cached_filled_qty = excluded.cached_filled_qty,
+                    reported_realized_pnl = excluded.reported_realized_pnl,
+                    reported_fee_quote = excluded.reported_fee_quote,
+                    reported_funding_quote = excluded.reported_funding_quote,
+                    slippage_bps = excluded.slippage_bps,
+                    reported_net_pnl = excluded.reported_net_pnl,
+                    local_net_pnl = excluded.local_net_pnl,
+                    pnl_diff_quote = excluded.pnl_diff_quote,
+                    source = excluded.source,
+                    fetched_ts_ms = excluded.fetched_ts_ms,
+                    raw_json = excluded.raw_json
+                """,
+                params,
+            )
+
+        return self._run_write("record_exchange_order_pnl", _upsert_with_cache_check)
+
     # ------------------------------------------------------------------
     # Aggregation & Query Methods
     # ------------------------------------------------------------------
@@ -1587,6 +1764,38 @@ class TelemetryStore:
             end_ts_ms=end_ts_ms,
             account_id=scope,
             dry_run=dry_run,
+            limit=limit,
+            order_desc=order_desc,
+        )
+
+    def query_exchange_order_pnl(
+        self,
+        *,
+        start_ts_ms: Optional[int] = None,
+        end_ts_ms: Optional[int] = None,
+        account_id: Optional[str] = None,
+        dry_run: Optional[Union[bool, int]] = None,
+        exchange: Optional[str] = None,
+        symbol: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        exchange_order_id: Optional[str] = None,
+        source: Optional[str] = None,
+        limit: Optional[int] = None,
+        order_desc: bool = False,
+    ) -> List[Dict[str, Any]]:
+        return self.query_table(
+            "exchange_order_pnl",
+            start_ts_ms=start_ts_ms,
+            end_ts_ms=end_ts_ms,
+            account_id=account_id,
+            dry_run=dry_run,
+            extra_filters={
+                "exchange": exchange,
+                "symbol": symbol,
+                "strategy_id": strategy_id,
+                "exchange_order_id": exchange_order_id,
+                "source": source,
+            },
             limit=limit,
             order_desc=order_desc,
         )

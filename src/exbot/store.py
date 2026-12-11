@@ -17,13 +17,14 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from .intent import IntentStatus, TradeIntent
 
 __all__ = [
     "ConcurrencyError",
     "OptimisticLockError",
+    "StrategyCircuitSnapshot",
     "IntentRecord",
     "IntentStore",
 ]
@@ -37,6 +38,41 @@ class OptimisticLockError(ConcurrencyError):
     """乐观锁 CAS 版本号不匹配异常（AUD-RN-P2-01）。"""
 
 _VALID_WAL_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+_ZERO = Decimal("0")
+
+
+@dataclass(frozen=True)
+class StrategyCircuitSnapshot:
+    """持久化策略级熔断状态快照（Module 2 §3.2.1）。"""
+
+    account_id: str
+    symbol: str
+    strategy_id: str
+    action: str
+    consecutive_rejects: int
+    paused: bool
+    pause_reason: Optional[str] = None
+    last_reject_code: Optional[str] = None
+    last_reject_detail: Optional[str] = None
+    last_reject_ts_ms: int = 0
+    last_fill_ts_ms: int = 0
+    updated_ts_ms: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "account_id": self.account_id,
+            "symbol": self.symbol,
+            "strategy_id": self.strategy_id,
+            "action": self.action,
+            "consecutive_rejects": self.consecutive_rejects,
+            "paused": self.paused,
+            "pause_reason": self.pause_reason,
+            "last_reject_code": self.last_reject_code,
+            "last_reject_detail": self.last_reject_detail,
+            "last_reject_ts_ms": self.last_reject_ts_ms,
+            "last_fill_ts_ms": self.last_fill_ts_ms,
+            "updated_ts_ms": self.updated_ts_ms,
+        }
 
 
 @dataclass
@@ -320,6 +356,46 @@ class IntentStore:
                     pause_reason TEXT,
                     api_error_paused INTEGER NOT NULL DEFAULT 0,
                     updated_ts_ms INTEGER NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strategy_circuit_state (
+                    account_id              TEXT NOT NULL,
+                    symbol                  TEXT NOT NULL,
+                    strategy_id             TEXT NOT NULL,
+                    action                  TEXT NOT NULL,
+                    consecutive_rejects     INTEGER NOT NULL DEFAULT 0,
+                    paused                  INTEGER NOT NULL DEFAULT 0,
+                    pause_reason            TEXT,
+                    last_reject_code        TEXT,
+                    last_reject_detail      TEXT,
+                    last_reject_ts_ms       INTEGER NOT NULL DEFAULT 0,
+                    last_fill_ts_ms         INTEGER NOT NULL DEFAULT 0,
+                    updated_ts_ms           INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, symbol, strategy_id, action)
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_strat_circuit_paused
+                    ON strategy_circuit_state (account_id, paused, symbol, strategy_id)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS exit_cooldowns (
+                    account_id              TEXT NOT NULL,
+                    symbol                  TEXT NOT NULL,
+                    strategy_id             TEXT NOT NULL,
+                    side                    TEXT NOT NULL,
+                    failed_qty              TEXT NOT NULL,
+                    cooldown_until_ts_ms    INTEGER NOT NULL,
+                    last_error              TEXT,
+                    updated_ts_ms           INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, symbol, strategy_id, side)
                 )
                 """
             )
@@ -916,3 +992,322 @@ class IntentStore:
                     now_ms,
                 ),
             )
+
+    # -- 策略级持久化熔断与退出冷却（Module 2 §3.2.1）----------------------- #
+
+    @staticmethod
+    def _row_to_strategy_circuit(row: sqlite3.Row) -> StrategyCircuitSnapshot:
+        return StrategyCircuitSnapshot(
+            account_id=str(row["account_id"]),
+            symbol=str(row["symbol"]),
+            strategy_id=str(row["strategy_id"]),
+            action=str(row["action"]),
+            consecutive_rejects=int(row["consecutive_rejects"]),
+            paused=bool(row["paused"]),
+            pause_reason=row["pause_reason"],
+            last_reject_code=row["last_reject_code"],
+            last_reject_detail=row["last_reject_detail"],
+            last_reject_ts_ms=int(row["last_reject_ts_ms"]),
+            last_fill_ts_ms=int(row["last_fill_ts_ms"]),
+            updated_ts_ms=int(row["updated_ts_ms"]),
+        )
+
+    def get_strategy_circuit(
+        self,
+        account_id: str,
+        symbol: str,
+        strategy_id: str,
+        action: str = "ENTRY",
+    ) -> Optional[StrategyCircuitSnapshot]:
+        """查询单个 ``(account_id, symbol, strategy_id, action)`` 的持久化熔断状态。"""
+        acc = str(account_id or "default").strip() or "default"
+        sym = str(symbol or "").strip()
+        sid = str(strategy_id or "").strip()
+        act = str(action or "ENTRY").strip().upper()
+        row = self._conn.execute(
+            """
+            SELECT * FROM strategy_circuit_state
+            WHERE account_id = ? AND symbol = ? AND strategy_id = ? AND action = ?
+            """,
+            (acc, sym, sid, act),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_strategy_circuit(row)
+
+    def record_strategy_rejection(
+        self,
+        account_id: str,
+        symbol: str,
+        strategy_id: str,
+        action: str,
+        *,
+        reject_code: str = "",
+        reject_detail: str = "",
+        threshold: int = 5,
+        now_ts_ms: Optional[int] = None,
+    ) -> StrategyCircuitSnapshot:
+        """原子递增策略级连续拒单计数；达到 ``threshold``（默认 5）时置 ``paused=1``。"""
+        acc = str(account_id or "default").strip() or "default"
+        sym = str(symbol or "").strip()
+        sid = str(strategy_id or "").strip()
+        act = str(action or "ENTRY").strip().upper()
+        now = int(now_ts_ms) if now_ts_ms is not None else int(time.time() * 1000)
+        code = str(reject_code or "").strip()
+        detail = str(reject_detail or "").strip()
+        eff_threshold = int(threshold)
+
+        with self._write_tx():
+            existing = self._conn.execute(
+                """
+                SELECT consecutive_rejects, paused, pause_reason, last_fill_ts_ms
+                FROM strategy_circuit_state
+                WHERE account_id = ? AND symbol = ? AND strategy_id = ? AND action = ?
+                """,
+                (acc, sym, sid, act),
+            ).fetchone()
+            old_rejects = int(existing["consecutive_rejects"]) if existing is not None else 0
+            old_paused = int(existing["paused"]) if existing is not None else 0
+            old_reason = existing["pause_reason"] if existing is not None else None
+            last_fill_ts = int(existing["last_fill_ts_ms"]) if existing is not None else 0
+
+            new_rejects = old_rejects + 1
+            if eff_threshold > 0 and new_rejects >= eff_threshold:
+                new_paused = 1
+                new_reason = old_reason or f"strategy_circuit_paused:{act}:{code or 'rejected'}"
+            else:
+                new_paused = old_paused
+                new_reason = old_reason
+
+            self._conn.execute(
+                """
+                INSERT INTO strategy_circuit_state (
+                    account_id, symbol, strategy_id, action,
+                    consecutive_rejects, paused, pause_reason,
+                    last_reject_code, last_reject_detail,
+                    last_reject_ts_ms, last_fill_ts_ms, updated_ts_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, symbol, strategy_id, action) DO UPDATE SET
+                    consecutive_rejects=excluded.consecutive_rejects,
+                    paused=excluded.paused,
+                    pause_reason=excluded.pause_reason,
+                    last_reject_code=excluded.last_reject_code,
+                    last_reject_detail=excluded.last_reject_detail,
+                    last_reject_ts_ms=excluded.last_reject_ts_ms,
+                    updated_ts_ms=excluded.updated_ts_ms
+                """,
+                (
+                    acc,
+                    sym,
+                    sid,
+                    act,
+                    new_rejects,
+                    new_paused,
+                    new_reason,
+                    code or None,
+                    detail or None,
+                    now,
+                    last_fill_ts,
+                    now,
+                ),
+            )
+        return StrategyCircuitSnapshot(
+            account_id=acc,
+            symbol=sym,
+            strategy_id=sid,
+            action=act,
+            consecutive_rejects=new_rejects,
+            paused=bool(new_paused),
+            pause_reason=new_reason,
+            last_reject_code=code or None,
+            last_reject_detail=detail or None,
+            last_reject_ts_ms=now,
+            last_fill_ts_ms=last_fill_ts,
+            updated_ts_ms=now,
+        )
+
+    def reset_strategy_rejection_on_fill(
+        self,
+        account_id: str,
+        symbol: str,
+        strategy_id: str,
+        action: str,
+        *,
+        filled_qty: Decimal,
+        now_ts_ms: Optional[int] = None,
+    ) -> None:
+        """清零铁律：仅当 ``filled_qty > 0`` 时清零 ``consecutive_rejects`` 并更新 ``last_fill_ts_ms``。"""
+        try:
+            qty = filled_qty if isinstance(filled_qty, Decimal) else Decimal(str(filled_qty))
+        except Exception:  # noqa: BLE001
+            return
+        if qty <= _ZERO:
+            return
+        acc = str(account_id or "default").strip() or "default"
+        sym = str(symbol or "").strip()
+        sid = str(strategy_id or "").strip()
+        act = str(action or "ENTRY").strip().upper()
+        now = int(now_ts_ms) if now_ts_ms is not None else int(time.time() * 1000)
+        with self._write_tx():
+            self._conn.execute(
+                """
+                UPDATE strategy_circuit_state
+                SET consecutive_rejects = 0,
+                    last_fill_ts_ms = ?,
+                    updated_ts_ms = ?
+                WHERE account_id = ? AND symbol = ? AND strategy_id = ? AND action = ?
+                """,
+                (now, now, acc, sym, sid, act),
+            )
+
+    def resume_strategy_circuit(
+        self,
+        account_id: str,
+        symbol: str,
+        strategy_id: str,
+        *,
+        action: Optional[str] = None,
+        now_ts_ms: Optional[int] = None,
+    ) -> int:
+        """人工恢复策略熔断，重置 ``paused=0, consecutive_rejects=0``，返回影响行数。"""
+        acc = str(account_id or "default").strip() or "default"
+        sym = str(symbol or "").strip()
+        sid = str(strategy_id or "").strip()
+        now = int(now_ts_ms) if now_ts_ms is not None else int(time.time() * 1000)
+        with self._write_tx():
+            if action is not None:
+                act = str(action).strip().upper()
+                cur = self._conn.execute(
+                    """
+                    UPDATE strategy_circuit_state
+                    SET paused = 0,
+                        pause_reason = NULL,
+                        consecutive_rejects = 0,
+                        updated_ts_ms = ?
+                    WHERE account_id = ? AND symbol = ? AND strategy_id = ? AND action = ?
+                    """,
+                    (now, acc, sym, sid, act),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE strategy_circuit_state
+                    SET paused = 0,
+                        pause_reason = NULL,
+                        consecutive_rejects = 0,
+                        updated_ts_ms = ?
+                    WHERE account_id = ? AND symbol = ? AND strategy_id = ?
+                    """,
+                    (now, acc, sym, sid),
+                )
+            return int(cur.rowcount if cur.rowcount is not None else 0)
+
+    def list_paused_strategy_scopes(self, account_id: str) -> Set[str]:
+        """返回与 ``audit_monitor.normalize_audit_scope(strategy_id, symbol)`` 对齐的已熔断 L2 作用域集合。"""
+        from .audit_monitor import normalize_audit_scope
+
+        acc = str(account_id or "default").strip() or "default"
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT symbol, strategy_id
+            FROM strategy_circuit_state
+            WHERE account_id = ? AND paused = 1
+            """,
+            (acc,),
+        ).fetchall()
+        scopes: Set[str] = set()
+        for row in rows:
+            scopes.add(normalize_audit_scope(str(row["strategy_id"]), str(row["symbol"])))
+        return scopes
+
+    def list_paused_strategy_circuits(self, account_id: str) -> List[StrategyCircuitSnapshot]:
+        """列出指定账号所有处于 ``paused=1`` 状态的策略熔断快照。"""
+        acc = str(account_id or "default").strip() or "default"
+        rows = self._conn.execute(
+            """
+            SELECT * FROM strategy_circuit_state
+            WHERE account_id = ? AND paused = 1
+            ORDER BY symbol ASC, strategy_id ASC, action ASC
+            """,
+            (acc,),
+        ).fetchall()
+        return [self._row_to_strategy_circuit(row) for row in rows]
+
+    def set_exit_cooldown(
+        self,
+        account_id: str,
+        symbol: str,
+        strategy_id: str,
+        side: str,
+        *,
+        failed_qty: Decimal,
+        cooldown_ms: int = 60_000,
+        error: str = "",
+        now_ts_ms: Optional[int] = None,
+    ) -> None:
+        """为常规非保护性退出写入 60s 冷却记录；相同数量在冷却期内不再重复发单。"""
+        acc = str(account_id or "default").strip() or "default"
+        sym = str(symbol or "").strip()
+        sid = str(strategy_id or "").strip()
+        side_norm = str(side or "").strip().lower()
+        now = int(now_ts_ms) if now_ts_ms is not None else int(time.time() * 1000)
+        until = now + max(0, int(cooldown_ms))
+        qty_str = str(failed_qty if isinstance(failed_qty, Decimal) else Decimal(str(failed_qty)))
+        with self._write_tx():
+            self._conn.execute(
+                """
+                INSERT INTO exit_cooldowns (
+                    account_id, symbol, strategy_id, side,
+                    failed_qty, cooldown_until_ts_ms, last_error, updated_ts_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, symbol, strategy_id, side) DO UPDATE SET
+                    failed_qty=excluded.failed_qty,
+                    cooldown_until_ts_ms=excluded.cooldown_until_ts_ms,
+                    last_error=excluded.last_error,
+                    updated_ts_ms=excluded.updated_ts_ms
+                """,
+                (acc, sym, sid, side_norm, qty_str, until, str(error or "") or None, now),
+            )
+
+    def is_exit_cooldown_active(
+        self,
+        account_id: str,
+        symbol: str,
+        strategy_id: str,
+        side: str,
+        *,
+        requested_qty: Decimal,
+        now_ts_ms: Optional[int] = None,
+    ) -> Tuple[bool, int]:
+        """检查退出冷却是否生效；过期或 ``requested_qty != Decimal(failed_qty)`` 自动删除并解除。"""
+        acc = str(account_id or "default").strip() or "default"
+        sym = str(symbol or "").strip()
+        sid = str(strategy_id or "").strip()
+        side_norm = str(side or "").strip().lower()
+        now = int(now_ts_ms) if now_ts_ms is not None else int(time.time() * 1000)
+        row = self._conn.execute(
+            """
+            SELECT failed_qty, cooldown_until_ts_ms
+            FROM exit_cooldowns
+            WHERE account_id = ? AND symbol = ? AND strategy_id = ? AND side = ?
+            """,
+            (acc, sym, sid, side_norm),
+        ).fetchone()
+        if row is None:
+            return (False, 0)
+        until = int(row["cooldown_until_ts_ms"])
+        failed_dec = Decimal(str(row["failed_qty"]))
+        req_dec = requested_qty if isinstance(requested_qty, Decimal) else Decimal(str(requested_qty))
+        if now < until and req_dec == failed_dec:
+            return (True, until - now)
+        with self._write_tx():
+            self._conn.execute(
+                """
+                DELETE FROM exit_cooldowns
+                WHERE account_id = ? AND symbol = ? AND strategy_id = ? AND side = ?
+                """,
+                (acc, sym, sid, side_norm),
+            )
+        return (False, 0)

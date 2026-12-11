@@ -948,10 +948,15 @@ class MultiAccountSupervisor:
             margin_ratio_pct = None
 
         min_liq_dist_pct: Optional[float] = None
+        snap_fn = getattr(ctx.runner, "get_positions_snapshot", None)
         fetch_pos_fn = getattr(ctx.runner.backend, "fetch_positions", None)
-        if callable(fetch_pos_fn):
+        if callable(snap_fn) or callable(fetch_pos_fn):
             try:
-                positions = await fetch_pos_fn()
+                positions = (
+                    await snap_fn(now_ms=ts_ms)
+                    if callable(snap_fn)
+                    else await fetch_pos_fn()
+                )
                 dists: List[float] = []
                 for pos in positions or ():
                     try:
@@ -1904,15 +1909,35 @@ class MultiAccountSupervisor:
                     self._sync_health_audit_state(ctx)
                 if not scanner.enabled or ctx.paused or ctx.runner.paused or ctx.audit_draining:
                     continue
-                # P0-1: Scoped draining check per (symbol, strategy_id) — never block healthy sibling symbols
-                if mon is not None and callable(getattr(mon, "is_entry_blocked", None)):
-                    is_blk, blk_reason = mon.is_entry_blocked(
-                        symbol=scanner.config.symbol,
-                        strategy_id=scanner.config.strategy_id,
-                    )
+                # P0-1 / Module 2 (§3.2.2): 统一委托 runner.check_entry_gate(...)
+                # 仅在无持仓时前置短路；有持仓交由 scanner.scan_and_submit 维护退出与止损。
+                _has_open_pos = False
+                _resolve_pos_fn = getattr(scanner, "_resolve_open_strategy_position", None)
+                if callable(_resolve_pos_fn):
+                    try:
+                        _open_pos_chk, _ = _resolve_pos_fn(ctx.runner, scanner.config.strategy_id)
+                        _has_open_pos = _open_pos_chk is not None
+                    except Exception:  # noqa: BLE001
+                        _has_open_pos = False
+                if not _has_open_pos:
+                    _gate_fn = getattr(ctx.runner, "check_entry_gate", None)
+                    if callable(_gate_fn):
+                        is_blk, blk_reason = _gate_fn(
+                            scanner.config.symbol,
+                            scanner.config.strategy_id,
+                            fill_role="ENTRY",
+                            now_ms=ts,
+                        )
+                    elif mon is not None and callable(getattr(mon, "is_entry_blocked", None)):
+                        is_blk, blk_reason = mon.is_entry_blocked(
+                            symbol=scanner.config.symbol,
+                            strategy_id=scanner.config.strategy_id,
+                        )
+                    else:
+                        is_blk, blk_reason = (False, None)
                     if is_blk:
                         logger.info(
-                            "账号 %s 标的 %s 策略 %s 处于局部 DRAINING 隔离，跳过新开仓: %s",
+                            "账号 %s 标的 %s 策略 %s 被统一门控阻断，跳过新开仓: %s",
                             ctx.account_id,
                             scanner.config.symbol,
                             scanner.config.strategy_id,

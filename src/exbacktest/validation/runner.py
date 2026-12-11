@@ -25,6 +25,7 @@ __all__ = [
     "EvalSummary",
     "StressCheckResult",
     "evaluate_grid",
+    "extract_bar_returns",
     "run_derivatives_ablation",
     "run_stress_checks",
     "summarize_backtest_result",
@@ -61,6 +62,7 @@ class EvalSummary:
     gate_reasons: Tuple[str, ...]
     raw_score: float
     elapsed_sec: float
+    bar_returns: Tuple[float, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -156,6 +158,31 @@ def _compute_round_trip_returns(
     return tuple(pnls), tuple(rets)
 
 
+def extract_bar_returns(
+    result: BacktestResult,
+    *,
+    eval_start_ts: Optional[int] = None,
+) -> Tuple[float, ...]:
+    """从 ``BacktestResult.equity_curve`` 提取评估窗口内的逐 bar 单期收益率序列（供 DSR/CSCV 使用）。"""
+    curve = result.equity_curve
+    if eval_start_ts is not None and curve:
+        filtered = [pt for pt in curve if pt.ts >= eval_start_ts]
+        if len(filtered) >= 2:
+            curve = filtered
+    if len(curve) < 2:
+        return ()
+
+    rets: List[float] = []
+    for prev_pt, cur_pt in zip(curve[:-1], curve[1:]):
+        prev_eq = float(prev_pt.equity)
+        cur_eq = float(cur_pt.equity)
+        if math.isfinite(prev_eq) and math.isfinite(cur_eq) and prev_eq > 1e-12:
+            rets.append((cur_eq - prev_eq) / prev_eq)
+        else:
+            rets.append(0.0)
+    return tuple(rets)
+
+
 def summarize_backtest_result(
     *,
     coords: Tuple[int, ...],
@@ -220,6 +247,7 @@ def summarize_backtest_result(
     ret_pct = float(m.total_return_pct) if m.total_return_pct.is_finite() else float("nan")
     dd_pct = float(m.max_drawdown_pct) if m.max_drawdown_pct.is_finite() else float("nan")
     rt_pnls, rt_rets = _compute_round_trip_returns(result, init_eq)
+    bar_rets = extract_bar_returns(result, eval_start_ts=eval_start_ts)
 
     return EvalSummary(
         coords=tuple(coords),
@@ -242,6 +270,7 @@ def summarize_backtest_result(
         gate_reasons=tuple(reasons),
         raw_score=score,
         elapsed_sec=elapsed_sec,
+        bar_returns=bar_rets,
     )
 
 

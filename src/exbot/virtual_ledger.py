@@ -12,13 +12,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import Enum
 import json
 import logging
 import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     import fcntl
@@ -34,9 +35,13 @@ from .intent import TradeDirection
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "LegOwnershipStatus",
+    "LegReconcileDetail",
     "VirtualStrategyPosition",
     "VirtualReconcileReport",
     "PersistentVirtualLedger",
+    "compute_reconcile_tolerance",
+    "compute_safe_close_qty",
     "make_ledger_key",
     "split_ledger_key",
     "migrate_legacy_v32_state_if_needed",
@@ -166,6 +171,117 @@ class VirtualStrategyPosition:
         )
 
 
+class LegOwnershipStatus(str, Enum):
+    """非对称虚拟账本单腿对账状态（Module 3 §3.3.1）。"""
+
+    OK = "ok"
+    SURPLUS_WARNING = "surplus_warning"
+    SHORTFALL_BLOCKED = "shortfall_blocked"
+    SNAPSHOT_UNAVAILABLE = "snapshot_unavailable"
+
+
+@dataclass(frozen=True)
+class LegReconcileDetail:
+    """单腿对账明细（纯 Decimal，严禁 float）。"""
+
+    side: str
+    status: LegOwnershipStatus
+    drift_direction: Optional[Literal["surplus", "shortfall"]]
+    virtual_qty: Decimal
+    exchange_qty: Decimal
+    diff_qty: Decimal
+    tolerance: Decimal
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "side": self.side,
+            "status": self.status.value,
+            "drift_direction": self.drift_direction,
+            "virtual_qty": str(self.virtual_qty),
+            "exchange_qty": str(self.exchange_qty),
+            "diff_qty": str(self.diff_qty),
+            "tolerance": str(self.tolerance),
+        }
+
+
+_DEFAULT_REL_TOL = Decimal("0.002")
+_DEFAULT_QUOTE_TOL = Decimal("5.0")
+
+
+def _floor_to_step_dec(qty: Decimal, step: Decimal) -> Decimal:
+    if qty <= ZERO:
+        return ZERO
+    if step <= ZERO:
+        return qty
+    return (qty // step) * step
+
+
+def compute_reconcile_tolerance(
+    virtual_qty: Decimal,
+    amount_step: Decimal,
+    mark_price: Optional[Decimal] = None,
+    *,
+    rel_tol: Decimal = _DEFAULT_REL_TOL,
+    quote_tol: Decimal = _DEFAULT_QUOTE_TOL,
+) -> Decimal:
+    """纯 Decimal 容差公式：``max(amount_step, |Q_v| * 0.002, 5.0 / mark_price)``。"""
+    step = _dec(amount_step, Decimal("0.01"))
+    vq = abs(_dec(virtual_qty, ZERO))
+    rt = _dec(rel_tol, _DEFAULT_REL_TOL)
+    qt = _dec(quote_tol, _DEFAULT_QUOTE_TOL)
+    tol = step
+    rel_part = vq * rt
+    if rel_part > tol:
+        tol = rel_part
+    mp = _opt_dec(mark_price)
+    if mp is not None and mp > ZERO:
+        quote_part = qt / mp
+        if quote_part > tol:
+            tol = quote_part
+    return tol
+
+
+def compute_safe_close_qty(
+    strategy_qty: Decimal,
+    exchange_qty: Decimal,
+    amount_step: Decimal,
+    *,
+    other_strategies_qty: Decimal = ZERO,
+    is_protective: bool = True,
+) -> Tuple[Decimal, Decimal]:
+    """缺口态安全减仓/止损钳位计算（纯 Decimal，返回 ``(order_qty, writeoff_qty)``）。
+
+    - 常规减仓/止盈（``is_protective=False``）：
+      ``Q_order = floor_to_step(min(Q_s, max(0, Q_ex - Q_other)), amount_step)``；
+      若 ``Q_order < amount_step`` 则返回 ``(0, 0)`` 拒绝本次常规减仓且不核销账本。
+    - 保护性止损/紧急平仓（``is_protective=True``）：
+      只要 ``Q_ex > 0``，钳位至 ``floor_to_step(min(Q_s, Q_ex), amount_step)`` 绝不归零，
+      并计算 ``Q_writeoff = max(0, Q_s - Q_order)``；
+      全量短缺（``Q_ex <= 0``）返回 ``(0, Q_s)`` 安全收口。
+    """
+    q_s = max(ZERO, _dec(strategy_qty, ZERO))
+    q_ex = max(ZERO, _dec(exchange_qty, ZERO))
+    step = max(ZERO, _dec(amount_step, ZERO))
+    if q_s <= ZERO:
+        return (ZERO, ZERO)
+
+    if not is_protective:
+        q_other = max(ZERO, _dec(other_strategies_qty, ZERO))
+        avail = max(ZERO, q_ex - q_other)
+        raw_order = min(q_s, avail)
+        q_order = _floor_to_step_dec(raw_order, step)
+        if step > ZERO and q_order < step:
+            return (ZERO, ZERO)
+        return (q_order, ZERO)
+
+    if q_ex <= ZERO:
+        return (ZERO, q_s)
+    raw_order = min(q_s, q_ex)
+    q_order = _floor_to_step_dec(raw_order, step)
+    q_writeoff = max(ZERO, q_s - q_order)
+    return (q_order, q_writeoff)
+
+
 @dataclass(frozen=True)
 class VirtualReconcileReport:
     """Result of comparing virtual sub-ledger positions against live exchange positions."""
@@ -185,6 +301,10 @@ class VirtualReconcileReport:
     net_drift: Decimal
     amount_step: Decimal
     reasons: Tuple[str, ...] = ()
+    drift_direction: Optional[Literal["surplus", "shortfall"]] = None
+    blocked_legs: Tuple[Tuple[str, str], ...] = ()
+    surplus_legs: Tuple[Tuple[str, str], ...] = ()
+    leg_details: Tuple[LegReconcileDetail, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -203,6 +323,10 @@ class VirtualReconcileReport:
             "net_drift": str(self.net_drift),
             "amount_step": str(self.amount_step),
             "reasons": list(self.reasons),
+            "drift_direction": self.drift_direction,
+            "blocked_legs": [list(pair) for pair in self.blocked_legs],
+            "surplus_legs": [list(pair) for pair in self.surplus_legs],
+            "leg_details": [d.to_dict() for d in self.leg_details],
         }
 
 
@@ -608,12 +732,22 @@ class PersistentVirtualLedger:
         symbol: Optional[str] = None,
         hedge_mode: bool = True,
         amount_step: Decimal = Decimal("0.01"),
+        mark_price: Optional[Union[Decimal, str]] = None,
+        strict_account_pause_on_drift: Optional[bool] = None,
+        rel_tol: Decimal = _DEFAULT_REL_TOL,
+        quote_tol: Decimal = _DEFAULT_QUOTE_TOL,
     ) -> VirtualReconcileReport:
-        """Compare virtual sub-ledger against exchange positions in Hedge or One-Way mode.
+        """Compare virtual sub-ledger against exchange positions with asymmetric surplus/shortfall semantics.
 
-        Drift strictly greater than ``amount_step`` triggers ``ok=False, auto_paused=True``.
+        - ``SURPLUS_WARNING`` (``diff > tol``): ``ok=True, auto_paused=False, drift_direction="surplus"``.
+        - ``SHORTFALL_BLOCKED`` (``diff < -tol``): ``ok=False``, populates ``blocked_legs``;
+          sets ``auto_paused=True`` only when ``strict_account_pause_on_drift=True``,
+          unisolatable (``hedge_mode=False``), or legacy direct call (``strict_account_pause_on_drift=None``).
         """
         sym = symbol or self.symbol
+        step = _dec(amount_step, Decimal("0.01"))
+        resolved_mp = _opt_dec(mark_price)
+
         v_long = ZERO
         v_short = ZERO
         for pos in self.positions.values():
@@ -630,7 +764,8 @@ class PersistentVirtualLedger:
         for ep in exchange_positions:
             if ep.symbol != sym:
                 continue
-            contracts = abs(_dec(ep.contracts, ZERO))
+            raw_contracts = _dec(ep.contracts, ZERO)
+            contracts = abs(raw_contracts)
             if contracts <= ZERO:
                 continue
             side_l = str(ep.side or "").strip().lower()
@@ -638,6 +773,15 @@ class PersistentVirtualLedger:
                 e_long += contracts
             elif side_l == "short":
                 e_short += contracts
+            elif side_l == "net":
+                if raw_contracts > ZERO:
+                    e_long += raw_contracts
+                elif raw_contracts < ZERO:
+                    e_short += abs(raw_contracts)
+            if resolved_mp is None:
+                ep_mp = _opt_dec(getattr(ep, "mark_price", None))
+                if ep_mp is not None and ep_mp > ZERO:
+                    resolved_mp = ep_mp
         e_net = e_long - e_short
 
         long_drift = abs(v_long - e_long)
@@ -645,25 +789,137 @@ class PersistentVirtualLedger:
         net_drift = abs(v_net - e_net)
 
         reasons: List[str] = []
+        blocked_legs: List[Tuple[str, str]] = []
+        surplus_legs: List[Tuple[str, str]] = []
+        leg_details: List[LegReconcileDetail] = []
+
         if hedge_mode:
-            if long_drift > amount_step:
-                reasons.append(
-                    f"hedge_long_drift: virtual={v_long} vs exchange={e_long} (diff={long_drift} > {amount_step})"
+            for side_name, v_q, e_q in (("long", v_long, e_long), ("short", v_short, e_short)):
+                tol = compute_reconcile_tolerance(
+                    v_q, step, resolved_mp, rel_tol=rel_tol, quote_tol=quote_tol
                 )
-            if short_drift > amount_step:
-                reasons.append(
-                    f"hedge_short_drift: virtual={v_short} vs exchange={e_short} (diff={short_drift} > {amount_step})"
-                )
+                diff = e_q - v_q
+                if diff > tol:
+                    surplus_legs.append((sym, side_name))
+                    leg_details.append(
+                        LegReconcileDetail(
+                            side=side_name,
+                            status=LegOwnershipStatus.SURPLUS_WARNING,
+                            drift_direction="surplus",
+                            virtual_qty=v_q,
+                            exchange_qty=e_q,
+                            diff_qty=diff,
+                            tolerance=tol,
+                        )
+                    )
+                    reasons.append(
+                        f"hedge_{side_name}_surplus: virtual={v_q} vs exchange={e_q} (diff=+{diff} > {tol})"
+                    )
+                elif diff < -tol:
+                    blocked_legs.append((sym, side_name))
+                    leg_details.append(
+                        LegReconcileDetail(
+                            side=side_name,
+                            status=LegOwnershipStatus.SHORTFALL_BLOCKED,
+                            drift_direction="shortfall",
+                            virtual_qty=v_q,
+                            exchange_qty=e_q,
+                            diff_qty=diff,
+                            tolerance=tol,
+                        )
+                    )
+                    reasons.append(
+                        f"hedge_{side_name}_shortfall: virtual={v_q} vs exchange={e_q} (diff={diff} < -{tol})"
+                    )
+                else:
+                    leg_details.append(
+                        LegReconcileDetail(
+                            side=side_name,
+                            status=LegOwnershipStatus.OK,
+                            drift_direction=None,
+                            virtual_qty=v_q,
+                            exchange_qty=e_q,
+                            diff_qty=diff,
+                            tolerance=tol,
+                        )
+                    )
         else:
-            if net_drift > amount_step:
-                reasons.append(
-                    f"oneway_net_drift: virtual={v_net} vs exchange={e_net} (diff={net_drift} > {amount_step})"
+            tol = compute_reconcile_tolerance(
+                abs(v_net), step, resolved_mp, rel_tol=rel_tol, quote_tol=quote_tol
+            )
+            diff = e_net - v_net
+            if abs(diff) > tol:
+                # One-Way: surplus if exchange holds strictly more exposure in the same direction
+                # (or virtual is flat and exchange has untracked position); shortfall otherwise.
+                is_surplus = (
+                    (v_net == ZERO and e_net != ZERO)
+                    or (v_net > ZERO and e_net > v_net + tol)
+                    or (v_net < ZERO and e_net < v_net - tol)
+                )
+                if is_surplus:
+                    surplus_legs.append((sym, "net"))
+                    leg_details.append(
+                        LegReconcileDetail(
+                            side="net",
+                            status=LegOwnershipStatus.SURPLUS_WARNING,
+                            drift_direction="surplus",
+                            virtual_qty=v_net,
+                            exchange_qty=e_net,
+                            diff_qty=diff,
+                            tolerance=tol,
+                        )
+                    )
+                    reasons.append(
+                        f"oneway_net_surplus: virtual={v_net} vs exchange={e_net} (diff={diff}, tol={tol})"
+                    )
+                else:
+                    blocked_legs.append((sym, "net"))
+                    leg_details.append(
+                        LegReconcileDetail(
+                            side="net",
+                            status=LegOwnershipStatus.SHORTFALL_BLOCKED,
+                            drift_direction="shortfall",
+                            virtual_qty=v_net,
+                            exchange_qty=e_net,
+                            diff_qty=diff,
+                            tolerance=tol,
+                        )
+                    )
+                    reasons.append(
+                        f"oneway_net_shortfall: virtual={v_net} vs exchange={e_net} (diff={diff}, tol={tol})"
+                    )
+            else:
+                leg_details.append(
+                    LegReconcileDetail(
+                        side="net",
+                        status=LegOwnershipStatus.OK,
+                        drift_direction=None,
+                        virtual_qty=v_net,
+                        exchange_qty=e_net,
+                        diff_qty=diff,
+                        tolerance=tol,
+                    )
                 )
 
-        ok = len(reasons) == 0
+        has_shortfall = len(blocked_legs) > 0
+        has_surplus = len(surplus_legs) > 0
+        ok = not has_shortfall
+        drift_direction: Optional[Literal["surplus", "shortfall"]] = (
+            "shortfall" if has_shortfall else ("surplus" if has_surplus else None)
+        )
+        if not has_shortfall:
+            auto_paused = False
+        elif strict_account_pause_on_drift is True:
+            auto_paused = True
+        elif strict_account_pause_on_drift is False:
+            auto_paused = not bool(hedge_mode)
+        else:
+            # Backward-compatible default for legacy direct callers omitting strict_account_pause_on_drift
+            auto_paused = True
+
         report = VirtualReconcileReport(
             ok=ok,
-            auto_paused=not ok,
+            auto_paused=auto_paused,
             hedge_mode=bool(hedge_mode),
             symbol=sym,
             virtual_long_qty=v_long,
@@ -675,8 +931,12 @@ class PersistentVirtualLedger:
             long_drift=long_drift,
             short_drift=short_drift,
             net_drift=net_drift,
-            amount_step=amount_step,
+            amount_step=step,
             reasons=tuple(reasons),
+            drift_direction=drift_direction,
+            blocked_legs=tuple(blocked_legs),
+            surplus_legs=tuple(surplus_legs),
+            leg_details=tuple(leg_details),
         )
         self.last_reconcile = report
         return report

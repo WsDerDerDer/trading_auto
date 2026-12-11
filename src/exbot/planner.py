@@ -730,10 +730,12 @@ _ROLE_TAG_MAP: Dict[str, str] = {
     "entry": "en",
     "stop_loss": "sl",
     "sl": "sl",
+    "trailing_stop": "tr",
     "take_profit": "tp",
     "tp": "tp",
     "force_exit": "fx",
     "emergency_close": "ec",
+    "sl_failsafe": "sf",
 }
 
 _STRAT_TAG_TO_CANON: Dict[str, str] = {

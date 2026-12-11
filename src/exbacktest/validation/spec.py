@@ -552,6 +552,36 @@ class GatePolicy:
     min_stress_return_pct: Decimal = Decimal("0")
     min_stress_profit_factor: Decimal = Decimal("1.00")
     max_stress_drawdown_pct: Optional[Decimal] = None
+    min_dsr: Optional[float] = None
+    max_pbo: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.min_dsr is not None:
+            if not math.isfinite(self.min_dsr) or not (0.0 <= self.min_dsr <= 1.0):
+                raise ValueError(f"min_dsr 必须在 [0, 1] 之间: {self.min_dsr!r}")
+        if self.max_pbo is not None:
+            if not math.isfinite(self.max_pbo) or not (0.0 <= self.max_pbo <= 1.0):
+                raise ValueError(f"max_pbo 必须在 [0, 1] 之间: {self.max_pbo!r}")
+
+    def check_robustness(
+        self,
+        *,
+        dsr_prob: Optional[float] = None,
+        pbo: Optional[float] = None,
+    ) -> Tuple[bool, List[str]]:
+        """校验可选的 DSR / PBO 稳健性门禁（均默认 None 关闭；启用时 Fail-Closed）。"""
+        reasons: List[str] = []
+        if self.min_dsr is not None:
+            if dsr_prob is None or not math.isfinite(dsr_prob):
+                reasons.append("dsr=None")
+            elif dsr_prob < self.min_dsr:
+                reasons.append(f"dsr={dsr_prob:.4f}<{self.min_dsr:.4f}")
+        if self.max_pbo is not None:
+            if pbo is None or not math.isfinite(pbo):
+                reasons.append("pbo=None")
+            elif pbo > self.max_pbo:
+                reasons.append(f"pbo={pbo:.4f}>{self.max_pbo:.4f}")
+        return (len(reasons) == 0), reasons
 
     def _check_finite_core(self, metrics: BacktestMetrics, prefix: str) -> List[str]:
         bad: List[str] = []
@@ -663,6 +693,8 @@ class GatePolicy:
                 if self.max_stress_drawdown_pct is not None
                 else None
             ),
+            "min_dsr": self.min_dsr,
+            "max_pbo": self.max_pbo,
         }
 
 

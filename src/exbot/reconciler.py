@@ -120,6 +120,8 @@ def detect_position_drifts(
             reason_str = (
                 "untracked_position" if expected_qty <= ZERO else "position_qty_drift"
             )
+            drift_direction = "surplus" if drift > ZERO else "shortfall"
+            severity = "warning" if drift_direction == "surplus" else "blocking"
             drifts.append(
                 {
                     "symbol": pos.symbol,
@@ -127,6 +129,8 @@ def detect_position_drifts(
                     "contracts": str(pos.contracts),
                     "expected_contracts": str(expected_qty),
                     "drift": str(drift),
+                    "drift_direction": drift_direction,
+                    "severity": severity,
                     "reason": reason_str,
                     "entry_price": str(pos.entry_price)
                     if pos.entry_price is not None
@@ -153,6 +157,8 @@ def detect_position_drifts(
                     "contracts": "0",
                     "expected_contracts": str(expected_qty),
                     "drift": str(-expected_qty),
+                    "drift_direction": "shortfall",
+                    "severity": "blocking",
                     "reason": "missing_exchange_position",
                     "entry_price": None,
                 }

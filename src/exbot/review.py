@@ -80,6 +80,7 @@ _SELF_HEAL_FAILED_OR_MANUAL_EVENTS = frozenset({
     "critical_unprotected_position",
     "sl_failsafe_cancel_failed_paused",
     "virtual_ledger_drift_paused",
+    "virtual_ledger_shortfall_blocked",
     "order_not_found_position_conflict",
     "auto_exit_close_failed",
     "rollback_cancel_failed",
@@ -88,6 +89,7 @@ _SELF_HEAL_FAILED_OR_MANUAL_EVENTS = frozenset({
 _INCIDENT_DETECTED_EVENTS = frozenset({
     "missing_stop_loss_detected",
     "orphan_position_detected",
+    "virtual_ledger_surplus_warning",
 })
 
 # Strategy 6Y backtest baseline win rates from SelfAuditConfig (§4.3)
@@ -113,6 +115,8 @@ _RSS_GROWTH_CRITICAL_PCT = 30.0
 
 # §4.2 Reconciliation Threshold
 _EQUITY_RECON_WARN_PCT = 0.5
+_EXCHANGE_PNL_DIFF_WARN_QUOTE = Decimal("5.0")
+_EXCHANGE_PNL_DIFF_CRITICAL_QUOTE = Decimal("50.0")
 
 # §4.3 HMM Switch Thresholds
 _HMM_SWITCH_14D_WARN = 5
@@ -450,6 +454,7 @@ def _load_telemetry_data(
         "regime_allocation_history": [],
         "signal_evaluations": [],
         "system_health_samples": [],
+        "exchange_order_pnl": [],
     }
     conn = _open_readonly_sqlite(telemetry_db)
     if conn is None:
@@ -499,6 +504,12 @@ def _load_telemetry_data(
             has_dry_run=False,
             include_global_account=True,
         )
+        if _table_exists(conn, "exchange_order_pnl"):
+            data["exchange_order_pnl"] = _build_query(
+                "exchange_order_pnl",
+                "fetched_ts_ms",
+                "fetched_ts_ms ASC, id ASC",
+            )
     finally:
         conn.close()
 
@@ -851,6 +862,131 @@ def _build_stability_section(
 # ---------------------------------------------------------------------------
 
 
+def _build_exchange_pnl_reconciliation(
+    *,
+    exchange_order_pnl: Sequence[Dict[str, Any]],
+    alerts: List[ReviewAlert],
+    warn_threshold_quote: Decimal = _EXCHANGE_PNL_DIFF_WARN_QUOTE,
+    critical_threshold_quote: Decimal = _EXCHANGE_PNL_DIFF_CRITICAL_QUOTE,
+) -> Dict[str, Any]:
+    """Aggregate exchange-reported order PnL vs local trade_fills net PnL (Module 4 §3.4.1)."""
+    orders_count = len(exchange_order_pnl)
+    if orders_count == 0:
+        return {
+            "orders_count": 0,
+            "reconciled_count": 0,
+            "reported_realized_pnl_quote": "0",
+            "reported_fee_quote": "0",
+            "reported_funding_quote": "0",
+            "reported_net_pnl_quote": "0",
+            "local_net_pnl_quote": "0",
+            "cumulative_pnl_diff_quote": "0",
+            "avg_slippage_bps": None,
+            "p95_slippage_bps": None,
+            "max_abs_diff_quote": "0",
+            "max_diff_order_id": None,
+            "max_diff_symbol": None,
+            "status": "NO_DATA",
+        }
+
+    reconciled_count = 0
+    total_reported_realized = Decimal("0")
+    total_reported_fee = Decimal("0")
+    total_reported_funding = Decimal("0")
+    total_reported_net = Decimal("0")
+    total_local_net = Decimal("0")
+    cumulative_diff = Decimal("0")
+    slippage_samples: List[float] = []
+
+    max_abs_diff = Decimal("0")
+    max_diff_order_id: Optional[str] = None
+    max_diff_symbol: Optional[str] = None
+    max_diff_account: Optional[str] = None
+
+    for row in exchange_order_pnl:
+        r_real = _dec_or_zero(row.get("reported_realized_pnl"))
+        r_fee = _dec_or_zero(row.get("reported_fee_quote"))
+        r_fund = _dec_or_zero(row.get("reported_funding_quote"))
+        r_net_raw = _parse_decimal(row.get("reported_net_pnl"))
+        r_net = r_net_raw if r_net_raw is not None else (r_real - r_fee + r_fund)
+
+        total_reported_realized += r_real
+        total_reported_fee += r_fee
+        total_reported_funding += r_fund
+        total_reported_net += r_net
+
+        slip_f = _opt_float(row.get("slippage_bps"))
+        if slip_f is not None:
+            slippage_samples.append(slip_f)
+
+        l_net = _parse_decimal(row.get("local_net_pnl"))
+        diff = _parse_decimal(row.get("pnl_diff_quote"))
+        if diff is None and l_net is not None:
+            diff = r_net - l_net
+
+        if l_net is not None:
+            total_local_net += l_net
+        if diff is not None:
+            reconciled_count += 1
+            cumulative_diff += diff
+            abs_d = abs(diff)
+            if abs_d > max_abs_diff or (max_diff_order_id is None and abs_d >= Decimal("0")):
+                max_abs_diff = abs_d
+                max_diff_order_id = str(row.get("exchange_order_id") or "") or None
+                max_diff_symbol = str(row.get("symbol") or "") or None
+                max_diff_account = str(row.get("account_id") or "") or None
+
+    abs_cum = abs(cumulative_diff)
+    status = "OK"
+    if abs_cum > critical_threshold_quote or max_abs_diff > critical_threshold_quote:
+        status = "CRITICAL"
+        alerts.append(
+            ReviewAlert(
+                level="CRITICAL",
+                section="execution",
+                metric="exchange_pnl_reconciliation_diff_quote",
+                message=(
+                    f"交易所盈亏双轨累计偏差 {_dec_str(cumulative_diff, 4)} USDT "
+                    f"(最大单笔偏差 {_dec_str(max_abs_diff, 4)} USDT, 订单 {max_diff_order_id or 'N/A'}) "
+                    f"超过 CRITICAL 阈值 {_dec_str(critical_threshold_quote, 2)} USDT"
+                ),
+                account_id=max_diff_account,
+            )
+        )
+    elif abs_cum > warn_threshold_quote or max_abs_diff > warn_threshold_quote:
+        status = "WARN"
+        alerts.append(
+            ReviewAlert(
+                level="WARN",
+                section="execution",
+                metric="exchange_pnl_reconciliation_diff_quote",
+                message=(
+                    f"交易所盈亏双轨累计偏差 {_dec_str(cumulative_diff, 4)} USDT "
+                    f"(最大单笔偏差 {_dec_str(max_abs_diff, 4)} USDT, 订单 {max_diff_order_id or 'N/A'}) "
+                    f"超过 WARN 阈值 {_dec_str(warn_threshold_quote, 2)} USDT"
+                ),
+                account_id=max_diff_account,
+            )
+        )
+
+    return {
+        "orders_count": orders_count,
+        "reconciled_count": reconciled_count,
+        "reported_realized_pnl_quote": _dec_str(total_reported_realized, 6),
+        "reported_fee_quote": _dec_str(total_reported_fee, 6),
+        "reported_funding_quote": _dec_str(total_reported_funding, 6),
+        "reported_net_pnl_quote": _dec_str(total_reported_net, 6),
+        "local_net_pnl_quote": _dec_str(total_local_net, 6),
+        "cumulative_pnl_diff_quote": _dec_str(cumulative_diff, 6),
+        "avg_slippage_bps": _round_opt(_mean(slippage_samples), 3),
+        "p95_slippage_bps": _round_opt(_percentile(slippage_samples, 95.0), 3),
+        "max_abs_diff_quote": _dec_str(max_abs_diff, 6),
+        "max_diff_order_id": max_diff_order_id,
+        "max_diff_symbol": max_diff_symbol,
+        "status": status,
+    }
+
+
 def _build_execution_section(
     *,
     trade_fills: Sequence[Dict[str, Any]],
@@ -858,6 +994,7 @@ def _build_execution_section(
     daily_snapshots: Sequence[Dict[str, Any]],
     audit_events: Sequence[Dict[str, Any]],
     alerts: List[ReviewAlert],
+    exchange_order_pnl: Sequence[Dict[str, Any]] = (),
 ) -> Dict[str, Any]:
     # 1. Slippage grouped by fill_role
     fills_by_role: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -1126,6 +1263,10 @@ def _build_execution_section(
             "cost_drag_pct": _round_opt(cost_drag_pct, 2),
         },
         "equity_reconciliation": reconciliation_rows,
+        "exchange_pnl_reconciliation": _build_exchange_pnl_reconciliation(
+            exchange_order_pnl=exchange_order_pnl,
+            alerts=alerts,
+        ),
     }
 
 
@@ -1654,6 +1795,31 @@ def _render_sections_markdown_body(
         lines.append("- 当前窗口内无 `daily_account_snapshots` 记录，跳过净值勾稽。")
     lines.append("")
 
+    ex_recon = exe.get("exchange_pnl_reconciliation")
+    if isinstance(ex_recon, Mapping):
+        lines.extend([
+            f"{h3} 2.4 交易所盈亏双轨核对 (`exchange_order_pnl`)",
+            "",
+        ])
+        if int(ex_recon.get("orders_count") or 0) > 0:
+            lines.append(
+                f"- **核对笔数**：`{ex_recon['reconciled_count']}/{ex_recon['orders_count']}` | "
+                f"**状态**：`{ex_recon['status']}` | "
+                f"**交易所净盈亏**：`{ex_recon['reported_net_pnl_quote']} USDT` | "
+                f"**本地净盈亏**：`{ex_recon['local_net_pnl_quote']} USDT` | "
+                f"**累计偏差**：`{ex_recon['cumulative_pnl_diff_quote']} USDT`"
+            )
+            lines.append(
+                f"- **归因拆解**：已实现盈亏 `{ex_recon['reported_realized_pnl_quote']} USDT`，"
+                f"手续费 `{ex_recon['reported_fee_quote']} USDT`，"
+                f"资金费率 `{ex_recon['reported_funding_quote']} USDT`，"
+                f"平均/P95 滑点 `{_fmt_num(ex_recon.get('avg_slippage_bps'), 2)} / {_fmt_num(ex_recon.get('p95_slippage_bps'), 2)} bp`，"
+                f"最大单笔偏差 `{ex_recon['max_abs_diff_quote']} USDT` (订单 `{ex_recon.get('max_diff_order_id') or 'N/A'}`)"
+            )
+        else:
+            lines.append("- 当前窗口内无 `exchange_order_pnl` 记录，跳过双轨核对。")
+        lines.append("")
+
     # §4.3 Model & Routing
     port = mod["performance"]["portfolio"]
     by_strat = mod["performance"]["by_strategy"]
@@ -1810,6 +1976,7 @@ _DRY_RUN_SCOPED_TABLES: Tuple[str, ...] = (
     "daily_account_snapshots",
     "regime_allocation_history",
     "signal_evaluations",
+    "exchange_order_pnl",
 )
 
 
@@ -1875,6 +2042,7 @@ def _build_sections_for_mode(
         daily_snapshots=telemetry["daily_account_snapshots"],
         audit_events=audit_events,
         alerts=mode_alerts,
+        exchange_order_pnl=telemetry.get("exchange_order_pnl", ()),
     )
     model_section = _build_model_section(
         trade_fills=telemetry["trade_fills"],

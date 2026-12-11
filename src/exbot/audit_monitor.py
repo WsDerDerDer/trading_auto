@@ -812,6 +812,7 @@ class SelfAuditMonitor:
         self._draining_active: bool = False
         self._draining_reason: Optional[str] = None
         self._draining_by_scope: Dict[str, str] = {}
+        self._persisted_circuit_scopes: Dict[str, str] = {}
         self._slippage_bps_by_symbol: Dict[str, Deque[float]] = {}
         self._last_market_context: Dict[str, Any] = {}
         self._last_persist_ts_ms: int = 0
@@ -836,12 +837,54 @@ class SelfAuditMonitor:
         with self._state_lock:
             return tuple(sorted(self._draining_by_scope.keys()))
 
+    @property
+    def persisted_circuit_scopes(self) -> Tuple[str, ...]:
+        with self._state_lock:
+            return tuple(sorted(self._persisted_circuit_scopes.keys()))
+
+    def sync_strategy_circuit_scopes(
+        self,
+        paused_scopes: Any,
+    ) -> Dict[str, Any]:
+        """同步持久化策略熔断作用域到可观测快照，区分瞬时审计排空与永久人工确认态（Module 2 §3.2.2）。"""
+        with self._state_lock:
+            next_map: Dict[str, str] = {}
+            if isinstance(paused_scopes, Mapping):
+                for k, v in paused_scopes.items():
+                    sk = str(k or "").strip()
+                    if sk:
+                        next_map[sk] = str(v or "strategy_circuit_paused")
+            elif paused_scopes is not None:
+                for item in paused_scopes:
+                    sk = str(item or "").strip()
+                    if sk:
+                        next_map[sk] = "strategy_circuit_paused"
+            self._persisted_circuit_scopes = next_map
+            return self._status_snapshot_locked()
+
+    def set_strategy_circuit_paused(
+        self,
+        symbol: str,
+        strategy_id: str,
+        *,
+        paused: bool,
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """更新单个策略作用域的持久化熔断可观测状态并返回刷新后的快照。"""
+        scoped = normalize_audit_scope(strategy_id, symbol)
+        with self._state_lock:
+            if paused:
+                self._persisted_circuit_scopes[scoped] = str(reason or f"strategy_circuit_paused:{scoped}")
+            else:
+                self._persisted_circuit_scopes.pop(scoped, None)
+            return self._status_snapshot_locked()
+
     def is_entry_blocked(
         self,
         symbol: Optional[str] = None,
         strategy_id: Optional[str] = None,
     ) -> Tuple[bool, Optional[str]]:
-        """Check whether new entries are blocked for (symbol, strategy_id) under L0/L1/L2 draining (P0-1)."""
+        """Check whether new entries are blocked for (symbol, strategy_id) under L0/L1/L2 draining or persisted circuit (P0-1 / Module 2)."""
         with self._state_lock:
             if self._draining_active:
                 return (True, self._draining_reason)
@@ -852,10 +895,14 @@ class SelfAuditMonitor:
                 scoped = normalize_audit_scope(strategy_id, sym)
                 if scoped in self._draining_by_scope:
                     return (True, self._draining_by_scope[scoped])
+                if scoped in self._persisted_circuit_scopes:
+                    return (True, self._persisted_circuit_scopes[scoped])
             if strategy_id:
                 canon = normalize_audit_strategy_id(strategy_id)
                 if canon in self._draining_by_scope:
                     return (True, self._draining_by_scope[canon])
+                if canon in self._persisted_circuit_scopes:
+                    return (True, self._persisted_circuit_scopes[canon])
             return (False, None)
 
     def _get_or_create_ledger(self, scope: str) -> StrategyTradeLedger:
@@ -2363,6 +2410,8 @@ class SelfAuditMonitor:
             "draining_reason": self._draining_reason,
             "draining_scopes": sorted(self._draining_by_scope.keys()),
             "draining_by_scope": dict(self._draining_by_scope),
+            "persisted_circuit_scopes": sorted(self._persisted_circuit_scopes.keys()),
+            "persisted_circuit_by_scope": dict(self._persisted_circuit_scopes),
             "peak_equity": round(self._peak_equity, 2),
             "last_equity": round(self._last_equity, 2) if self._last_equity is not None else None,
             "dd_pct": round(computed_dd, 2) if computed_dd is not None else None,

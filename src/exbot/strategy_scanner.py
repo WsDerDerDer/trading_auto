@@ -2432,6 +2432,32 @@ class StrategyScanner:
                     **base_kw,
                 )
             )
+        # Module 2 (§3.2.2): 统一 L0/L1/L2 入场门控（仅在 open_pos is None 时短路，绝不阻断已有持仓退出与止损维护）
+        if open_pos is None:
+            gate_fn = getattr(runner, "check_entry_gate", None)
+            if callable(gate_fn):
+                is_gate_blocked, gate_reason = gate_fn(
+                    self.config.symbol,
+                    strat_key,
+                    fill_role="ENTRY",
+                    now_ms=now_ms,
+                )
+                if is_gate_blocked:
+                    await self._emit_audit_scanner_heartbeat(
+                        runner,
+                        now_ms=now_ms,
+                        bar_ts_ms=None,
+                        is_strategy_active=False,
+                        signal_generated=False,
+                        feed_ok=True,
+                    )
+                    return _finish(
+                        ScanResult(
+                            status="audit_blocked",
+                            detail=str(gate_reason or "entry_gate_blocked"),
+                            **base_kw,
+                        )
+                    )
         if self.regime_bridge is not None:
             is_allowed_new_entry = bool(self.regime_bridge.is_strategy_allowed_new_entry(strat_key))
             # P0-AUD-1: If blocked while flat ONLY because of TBV data degradation, allow
