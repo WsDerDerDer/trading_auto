@@ -88,6 +88,7 @@ ALLOWED_TRANSITIONS: Dict[IntentStatus, FrozenSet[IntentStatus]] = {
     ),
     IntentStatus.CLOSING: frozenset(
         {
+            IntentStatus.ACTIVE,
             IntentStatus.CLOSED,
         }
     ),

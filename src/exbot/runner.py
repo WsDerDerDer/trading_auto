@@ -1392,6 +1392,7 @@ class ExecutionRunner:
     def _get_op_lock(self) -> asyncio.Lock:
         # asyncio.Lock 在首次竞争等待时绑定 event loop；同一 runner 跨 loop 复用
         # （CLI 多次 asyncio.run / 测试复用）会抛 "bound to a different event loop"。
+        # AUD-RN-P2-03: 跨 loop 重建锁时同步清理旧 loop 绑定的全部锁元数据（owner/depth/collect_lock）。
         try:
             loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
         except RuntimeError:
@@ -1399,6 +1400,9 @@ class ExecutionRunner:
         if self._op_lock is None or (loop is not None and self._op_lock_loop is not loop):
             self._op_lock = asyncio.Lock()
             self._op_lock_loop = loop
+            self._op_lock_owner = None
+            self._op_lock_depth = 0
+            self._collect_lock = None
         return self._op_lock
 
     @asynccontextmanager
@@ -1410,6 +1414,7 @@ class ExecutionRunner:
         导致撤单后又补挂或状态覆盖。
         """
         task = asyncio.current_task()
+        lock = self._get_op_lock()
         if task is not None and self._op_lock_owner is task:
             self._op_lock_depth += 1
             try:
@@ -1417,15 +1422,15 @@ class ExecutionRunner:
             finally:
                 self._op_lock_depth -= 1
             return
-        lock = self._get_op_lock()
         await lock.acquire()
         self._op_lock_owner = task
         self._op_lock_depth = 1
         try:
             yield
         finally:
-            self._op_lock_owner = None
-            self._op_lock_depth = 0
+            if self._op_lock is lock:
+                self._op_lock_owner = None
+                self._op_lock_depth = 0
             lock.release()
 
     # -- API 异常计数与熔断 ----------------------------------------------- #
@@ -3523,6 +3528,117 @@ class ExecutionRunner:
                     ts_ms=now_ms,
                 )
 
+    def _get_oob_count(self, rec: IntentRecord) -> int:
+        """读取连续追价越界计数，并与 ``rec.client_order_ids['_oob_count']`` 对齐（AUD-RN-P2-03）。"""
+        mem = int(self._oob_counts.get(rec.intent_id, 0) or 0)
+        persisted = 0
+        if isinstance(rec.client_order_ids, Mapping):
+            raw = rec.client_order_ids.get("_oob_count")
+            if raw is not None:
+                try:
+                    persisted = max(0, int(raw))
+                except (TypeError, ValueError):
+                    persisted = 0
+        val = max(mem, persisted)
+        if val > 0:
+            self._oob_counts[rec.intent_id] = val
+        return val
+
+    def _set_oob_count(
+        self,
+        rec: IntentRecord,
+        count: int,
+        *,
+        persist: bool = True,
+    ) -> int:
+        """更新或清零连续追价越界计数，并同步持久化到 ``rec.client_order_ids['_oob_count']``（AUD-RN-P2-03）。"""
+        if count <= 0:
+            self._oob_counts.pop(rec.intent_id, None)
+            if isinstance(rec.client_order_ids, dict) and "_oob_count" in rec.client_order_ids:
+                rec.client_order_ids.pop("_oob_count", None)
+                if persist:
+                    self.store.upsert_intent(rec)
+            return 0
+        val = int(count)
+        self._oob_counts[rec.intent_id] = val
+        if not isinstance(rec.client_order_ids, dict):
+            rec.client_order_ids = {}
+        rec.client_order_ids["_oob_count"] = val
+        if persist:
+            self.store.upsert_intent(rec)
+        return val
+
+    def _get_not_found_count(
+        self,
+        intent_id: str,
+        role: str,
+        order_id: str,
+        *,
+        rec: Optional[IntentRecord] = None,
+    ) -> int:
+        """读取连续查无订单计数，并与 ``rec.client_order_ids['_not_found_counts']`` 对齐（AUD-RN-P2-03）。"""
+        key = f"{intent_id}:{role}:{order_id}"
+        subkey = f"{role}:{order_id}"
+        mem = int(self._not_found_counts.get(key, 0) or 0)
+        target_rec = rec if rec is not None else self.store.get_intent(intent_id)
+        persisted = 0
+        if target_rec is not None and isinstance(target_rec.client_order_ids, Mapping):
+            nf_map = target_rec.client_order_ids.get("_not_found_counts")
+            if isinstance(nf_map, Mapping):
+                raw = nf_map.get(subkey)
+                if raw is None:
+                    raw = nf_map.get(key)
+                if raw is not None:
+                    try:
+                        persisted = max(0, int(raw))
+                    except (TypeError, ValueError):
+                        persisted = 0
+        val = max(mem, persisted)
+        if val > 0:
+            self._not_found_counts[key] = val
+        return val
+
+    def _set_not_found_count(
+        self,
+        intent_id: str,
+        role: str,
+        order_id: str,
+        count: int,
+        *,
+        rec: Optional[IntentRecord] = None,
+        persist: bool = True,
+    ) -> int:
+        """更新或清零连续查无订单计数，并同步持久化到 ``rec.client_order_ids['_not_found_counts']``（AUD-RN-P2-03）。"""
+        key = f"{intent_id}:{role}:{order_id}"
+        subkey = f"{role}:{order_id}"
+        if count <= 0:
+            self._not_found_counts.pop(key, None)
+            target_rec = rec if rec is not None else self.store.get_intent(intent_id)
+            if target_rec is not None and isinstance(target_rec.client_order_ids, dict):
+                nf_map = target_rec.client_order_ids.get("_not_found_counts")
+                if isinstance(nf_map, dict) and (subkey in nf_map or key in nf_map):
+                    nf_map.pop(subkey, None)
+                    nf_map.pop(key, None)
+                    if not nf_map:
+                        target_rec.client_order_ids.pop("_not_found_counts", None)
+                    if persist:
+                        self.store.upsert_intent(target_rec)
+            return 0
+        val = int(count)
+        self._not_found_counts[key] = val
+        target_rec = rec if rec is not None else self.store.get_intent(intent_id)
+        if target_rec is not None:
+            if not isinstance(target_rec.client_order_ids, dict):
+                target_rec.client_order_ids = {}
+            nf_map = target_rec.client_order_ids.get("_not_found_counts")
+            if not isinstance(nf_map, dict):
+                nf_map = {}
+                target_rec.client_order_ids["_not_found_counts"] = nf_map
+            nf_map[subkey] = val
+            if persist:
+                self.store.upsert_intent(target_rec)
+        return val
+
     async def _safe_fetch_order(
         self,
         order_id: str,
@@ -3531,6 +3647,7 @@ class ExecutionRunner:
         intent_id: str,
         role: str,
         now_ms: int,
+        rec: Optional[IntentRecord] = None,
     ) -> Optional[OrderResult]:
         """单笔查单，失败只记事件，不中断整条意图对账（审计 P1-2）。
 
@@ -3550,14 +3667,14 @@ class ExecutionRunner:
         cached = self._ws_cached_order(order_id, now_ms)
         if cached is not None:
             self._record_api_ok()
-            self._not_found_counts.pop(f"{intent_id}:{role}:{order_id}", None)
+            self._set_not_found_count(intent_id, role, order_id, 0, rec=rec)
             return cached
         try:
             res = await self.backend.fetch_order(order_id, symbol)
         except Exception as exc:  # noqa: BLE001
             if self._is_order_not_found_error(exc):
                 return await self._handle_order_not_found_async(
-                    order_id, symbol, intent_id=intent_id, role=role, now_ms=now_ms
+                    order_id, symbol, intent_id=intent_id, role=role, now_ms=now_ms, rec=rec
                 )
             self._record_api_error(f"reconcile_fetch_{role}", str(exc))
             self.store.record_event(
@@ -3568,7 +3685,7 @@ class ExecutionRunner:
             )
             return None
         self._record_api_ok()
-        self._not_found_counts.pop(f"{intent_id}:{role}:{order_id}", None)
+        self._set_not_found_count(intent_id, role, order_id, 0, rec=rec)
         return res
 
     @staticmethod
@@ -3598,11 +3715,11 @@ class ExecutionRunner:
         intent_id: str,
         role: str,
         now_ms: int,
+        rec: Optional[IntentRecord] = None,
     ) -> Optional[OrderResult]:
         """订单查不到：计数并在达到阈值后返回合成终态（同步接口向后兼容）。"""
-        key = f"{intent_id}:{role}:{order_id}"
-        count = self._not_found_counts.get(key, 0) + 1
-        self._not_found_counts[key] = count
+        count = self._get_not_found_count(intent_id, role, order_id, rec=rec) + 1
+        self._set_not_found_count(intent_id, role, order_id, count, rec=rec)
         threshold = self.config.order_not_found_terminal_threshold
         if threshold <= 0 or count < threshold:
             self.store.record_event(
@@ -3642,17 +3759,17 @@ class ExecutionRunner:
         intent_id: str,
         role: str,
         now_ms: int,
+        rec: Optional[IntentRecord] = None,
     ) -> Optional[OrderResult]:
         """订单查不到异步处理：达到阈值前先核对近期成交/持仓防误判撤单（P1-03）。"""
-        key = f"{intent_id}:{role}:{order_id}"
-        next_count = self._not_found_counts.get(key, 0) + 1
+        next_count = self._get_not_found_count(intent_id, role, order_id, rec=rec) + 1
         threshold = self.config.order_not_found_terminal_threshold
         if threshold <= 0 or next_count < threshold:
             return self._handle_order_not_found(
-                order_id, symbol, intent_id=intent_id, role=role, now_ms=now_ms
+                order_id, symbol, intent_id=intent_id, role=role, now_ms=now_ms, rec=rec
             )
         count = next_count
-        self._not_found_counts[key] = count
+        self._set_not_found_count(intent_id, role, order_id, count, rec=rec)
 
         # P1-03: 合成 CANCELED(filled=0) 前先核对近期成交与交易所持仓，防止归档成交单被误判撤单导致脱管
         fetch_trades_fn = getattr(self.backend, "fetch_my_trades", None)
@@ -3705,7 +3822,7 @@ class ExecutionRunner:
                             )
                     if tot_qty > ZERO:
                         avg_px = (tot_notional / tot_qty) if tot_notional > ZERO else None
-                        self._not_found_counts.pop(key, None)
+                        self._set_not_found_count(intent_id, role, order_id, 0, rec=rec)
                         self.store.record_event(
                             intent_id,
                             "order_recovered_from_trades",
@@ -3953,7 +4070,7 @@ class ExecutionRunner:
             total_notional = ZERO
             for oid in entry_ids:
                 e_ord = await self._safe_fetch_order(
-                    oid, rec.intent.symbol, intent_id=intent_id, role="entry", now_ms=now_ms
+                    oid, rec.intent.symbol, intent_id=intent_id, role="entry", now_ms=now_ms, rec=rec
                 )
                 if e_ord is None:
                     # 单笔查单失败：不把该单当作终态，本轮跳过（下一轮重试）。
@@ -4053,7 +4170,7 @@ class ExecutionRunner:
         tp_fetch_incomplete = False
         for tp_id in rec.tp_order_ids:
             tp_ord = await self._safe_fetch_order(
-                tp_id, rec.intent.symbol, intent_id=intent_id, role="take_profit", now_ms=now_ms
+                tp_id, rec.intent.symbol, intent_id=intent_id, role="take_profit", now_ms=now_ms, rec=rec
             )
             tp_ord_by_id[tp_id] = tp_ord
             if tp_ord is None:
@@ -4345,6 +4462,7 @@ class ExecutionRunner:
                 intent_id=intent_id,
                 role="stop_loss",
                 now_ms=now_ms,
+                rec=rec,
             )
             if sl_ord is not None and sl_ord.status == OrderStatus.CLOSED:
                 for tp_id, tp_ord in tp_ord_by_id.items():
@@ -4477,6 +4595,7 @@ class ExecutionRunner:
                                 intent_id=intent_id,
                                 role="stop_loss",
                                 now_ms=now_ms,
+                                rec=rec,
                             )
 
         # 2.2 v3.2 Stop-Limit 失灵兜底：标记价击穿 hard_sl 超过 stop_limit_failsafe_pct 且原生 SL 未成交时紧急市价平仓
@@ -4587,6 +4706,7 @@ class ExecutionRunner:
                                 intent_id=intent_id,
                                 role="stop_loss",
                                 now_ms=now_ms,
+                                rec=rec,
                             )
                             if verify_sl is not None and verify_sl.status == OrderStatus.CLOSED:
                                 sl_filled_during_cancel = verify_sl
@@ -4938,6 +5058,7 @@ class ExecutionRunner:
                 intent_id=intent_id,
                 role="force_exit",
                 now_ms=now_ms,
+                rec=rec,
             )
             if close_ord is not None and close_ord.status == OrderStatus.CLOSED:
                 if rec.stop_order_id:
@@ -5038,7 +5159,7 @@ class ExecutionRunner:
                     self.store.upsert_intent(rec)
             if close_ord is not None and close_ord.is_terminal and close_ord.status != OrderStatus.CLOSED:
                 old_close_id = rec.close_order_id
-                rec.status = IntentStatus.ACTIVE
+                self._set_status(rec, IntentStatus.ACTIVE)
                 rec.close_order_id = None
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent_with_event(
@@ -5153,7 +5274,7 @@ class ExecutionRunner:
             if prev_status == IntentStatus.CLOSING and any(
                 o.is_terminal and o.status != OrderStatus.CLOSED for o in tp_ords
             ):
-                rec.status = IntentStatus.ACTIVE
+                self._set_status(rec, IntentStatus.ACTIVE)
                 rec.tp_order_ids = [o.id for o in tp_ords if o.status == OrderStatus.CLOSED and o.id]
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
@@ -6231,7 +6352,7 @@ class ExecutionRunner:
         tp_fetch_incomplete = False
         for tp_id in rec.tp_order_ids:
             tp_ord = await self._safe_fetch_order(
-                tp_id, rec.intent.symbol, intent_id=rec.intent_id, role="take_profit", now_ms=now_ms
+                tp_id, rec.intent.symbol, intent_id=rec.intent_id, role="take_profit", now_ms=now_ms, rec=rec
             )
             if tp_ord is None:
                 # 止盈状态未拉全时 rem_qty 会被高估；本轮不自愈，下轮重试。
@@ -7268,7 +7389,7 @@ class ExecutionRunner:
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
             if not any_slippage_oob:
-                self._oob_counts.pop(rec.intent_id, None)
+                self._set_oob_count(rec, 0)
             elif (
                 not chased_any
                 and not deferred_any
@@ -7276,8 +7397,8 @@ class ExecutionRunner:
                 and rec.status == IntentStatus.ENTERING
                 and self.config.chase_max_oob_checks > 0
             ):
-                oob_seq = self._oob_counts.get(rec.intent_id, 0) + 1
-                self._oob_counts[rec.intent_id] = oob_seq
+                oob_seq = self._get_oob_count(rec) + 1
+                self._set_oob_count(rec, oob_seq)
                 self._last_chase_ts_ms[rec.intent_id] = now_ms
                 self.store.record_event(
                     rec.intent_id,

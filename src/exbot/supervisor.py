@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import logging
 import os
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 import time
@@ -52,6 +53,35 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _VALID_ENVIRONMENTS = frozenset({"live", "sandbox"})
+
+
+def _run_sqlite_wal_checkpoint_file(db_path: str, mode: str = "TRUNCATE") -> Tuple[int, int, int]:
+    """在工作线程中通过短连接执行 SQLite WAL checkpoint，避免跨线程复用主线程连接或阻塞事件循环。"""
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        row = conn.execute(f"PRAGMA wal_checkpoint({mode});").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+    finally:
+        conn.close()
+
+
+def _run_sqlite_archive_old_audit_events_file(
+    db_path: str,
+    older_than_ts_ms: int,
+    archive_path: Path,
+) -> int:
+    """在工作线程中通过独立短连接归档并清理历史审计事件，避免阻塞异步事件循环。"""
+    worker_store = IntentStore(db_path)
+    try:
+        return worker_store.archive_old_audit_events(
+            older_than_ts_ms,
+            archive_path=archive_path,
+        )
+    finally:
+        worker_store.close()
 
 
 @dataclass(frozen=True)
@@ -1520,10 +1550,20 @@ class MultiAccountSupervisor:
             return False
 
     async def _run_maintenance_cycle(self, now_ms: Optional[int] = None) -> None:
-        """OBS-P2-2: 执行每 5 分钟 WAL checkpoint 与每 24 小时归档/清理维护（严格隔离）。"""
+        """OBS-P2-2 / AUD-SR-P2-01: 执行每 5 分钟 WAL checkpoint 与每 24 小时归档/清理维护（工作线程异步隔离）。"""
         ts_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        raw_db_path = getattr(self.store, "db_path", None)
+        db_path_str = str(raw_db_path).strip() if raw_db_path else ""
+        is_file_intent_store = (
+            isinstance(self.store, IntentStore)
+            and bool(db_path_str)
+            and db_path_str != ":memory:"
+        )
         try:
-            self.store.wal_checkpoint("TRUNCATE")
+            if is_file_intent_store and "wal_checkpoint" not in getattr(self.store, "__dict__", {}):
+                await asyncio.to_thread(_run_sqlite_wal_checkpoint_file, db_path_str, "TRUNCATE")
+            elif not (isinstance(self.store, IntentStore) and db_path_str == ":memory:"):
+                await asyncio.to_thread(self.store.wal_checkpoint, "TRUNCATE")
         except Exception as exc:  # noqa: BLE001
             logger.warning("定期 WAL checkpoint 失败: %s", exc)
 
@@ -1549,20 +1589,27 @@ class MultiAccountSupervisor:
         ):
             self._last_daily_maintenance_ts_ms = ts_ms
             older_than_30d = ts_ms - 30 * 86_400_000
-            raw_db_path = getattr(self.store, "db_path", None)
             if (
-                raw_db_path
-                and str(raw_db_path).strip()
-                and str(raw_db_path).strip() != ":memory:"
+                db_path_str
+                and db_path_str != ":memory:"
                 and callable(getattr(self.store, "archive_old_audit_events", None))
             ):
                 try:
                     utc_tag = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y%m%d")
-                    archive_path = Path(str(raw_db_path)).parent / "audit_archive" / f"audit_events_{utc_tag}.jsonl"
-                    self.store.archive_old_audit_events(
-                        older_than_30d,
-                        archive_path=archive_path,
-                    )
+                    archive_path = Path(db_path_str).parent / "audit_archive" / f"audit_events_{utc_tag}.jsonl"
+                    if is_file_intent_store and "archive_old_audit_events" not in getattr(self.store, "__dict__", {}):
+                        await asyncio.to_thread(
+                            _run_sqlite_archive_old_audit_events_file,
+                            db_path_str,
+                            older_than_30d,
+                            archive_path,
+                        )
+                    else:
+                        await asyncio.to_thread(
+                            self.store.archive_old_audit_events,
+                            older_than_30d,
+                            archive_path=archive_path,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("历史审计事件归档失败（已隔离）: %s", exc)
 

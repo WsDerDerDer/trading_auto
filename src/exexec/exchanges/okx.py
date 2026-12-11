@@ -45,6 +45,7 @@ from .common import (
     ensure_okx_response_ok,
     first_present,
     floor_to_step,
+    format_decimal,
     is_contract_symbol,
     is_inverse_contract_symbol,
     is_post_only_rejection,
@@ -118,8 +119,9 @@ _CONFLICT_ERROR_PHRASES = (
     "parameter",
 )
 
-#: OKX 订单不存在错误码（ccxt 映射到 ``OrderNotFound``，这里再用文本兜底）。
-_ORDER_NOT_FOUND_CODES = ("51400", "51401", "51603")
+#: OKX 订单 / 条件单 / 算法单不存在或已终结错误码（ccxt 映射到 ``OrderNotFound``，这里再用文本兜底）。
+#: 51400=订单不存在/已成交/已撤，51401=已撤单，51402=已完成，51410=条件/算法单撤单失败（不存在或已撤），51603=订单/算法单不存在。
+_ORDER_NOT_FOUND_CODES = ("51400", "51401", "51402", "51410", "51603")
 
 
 def _is_endpoint_gone_text(text: str) -> bool:
@@ -358,7 +360,7 @@ class OkxAdapter(ExchangeAdapter):
         try:
             return str(self._ex.currency_to_precision(code, amount))
         except Exception:  # noqa: BLE001
-            return str(amount)
+            return format_decimal(amount)
 
     def _cache_order(self, order: OrderResult) -> OrderResult:
         if order.id:
@@ -682,6 +684,75 @@ class OkxAdapter(ExchangeAdapter):
         )
         return params
 
+    async def _resolve_market_reference_price(self, symbol: str, side: Side) -> Optional[Decimal]:
+        """在非 reduce_only 市价开仓做 min_notional 预检时尝试读取行情参考价。"""
+        if not callable(getattr(self._ex, "fetch_ticker", None)):
+            return None
+        try:
+            ticker = await self.fetch_ticker(symbol)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.debug("okx._resolve_market_reference_price(%s) 获取行情失败（跳过预检）: %s", symbol, exc)
+            return None
+        preferred = (
+            (ticker.ask, ticker.last, ticker.bid)
+            if side is Side.BUY
+            else (ticker.bid, ticker.last, ticker.ask)
+        )
+        for px in preferred:
+            if px is not None and px > ZERO:
+                return px
+        return None
+
+    async def _check_min_notional_precheck(
+        self,
+        *,
+        operation: str,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        precision: MarketPrecision,
+        reduce_only: bool,
+        close_position: bool = False,
+        price: Optional[Decimal] = None,
+        fetch_ticker_fallback: bool = False,
+    ) -> None:
+        """AUD-EX-P2-05: 非平仓路径统一执行 min_notional 预检；reduce_only / closePosition 绝不拦截。"""
+        if reduce_only or close_position:
+            return
+        if precision.min_notional is None or precision.min_notional <= ZERO:
+            return
+        is_inverse = self._is_inverse_market(symbol)
+        if is_inverse:
+            notional = calc_notional_quote(
+                Decimal("1"),
+                qty,
+                contract_size=precision.contract_size,
+                is_inverse=True,
+            )
+        else:
+            ref_price = price if (price is not None and price > ZERO) else None
+            if ref_price is None and fetch_ticker_fallback:
+                ref_price = await self._resolve_market_reference_price(symbol, side)
+            if ref_price is None or ref_price <= ZERO:
+                return
+            notional = calc_notional_quote(
+                ref_price,
+                qty,
+                contract_size=precision.contract_size,
+                is_inverse=False,
+            )
+        if notional < precision.min_notional:
+            raise GridOrderRejected(
+                self.id,
+                operation,
+                f"名义金额 {notional} 小于最小名义金额 {precision.min_notional}",
+                payload={
+                    "notional": format_decimal(notional),
+                    "min_notional": format_decimal(precision.min_notional),
+                    "symbol": symbol,
+                },
+            )
+
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
         precision = await self.market_precision(req.symbol)
         price, qty = quantize_order(req.price, req.qty, precision)
@@ -714,7 +785,12 @@ class OkxAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                req.symbol, "limit", str(req.side), str(qty), str(price), params
+                req.symbol,
+                "limit",
+                str(req.side),
+                format_decimal(qty),
+                format_decimal(price),
+                params,
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_order", exc, post_only=post_only) from exc
@@ -809,13 +885,23 @@ class OkxAdapter(ExchangeAdapter):
         else:
             td_mode = "cash"
         params: Dict[str, Any] = {"tdMode": td_mode}
+        await self._check_min_notional_precheck(
+            operation="create_stop_market_order",
+            symbol=symbol,
+            side=side,
+            qty=q_qty,
+            precision=precision,
+            reduce_only=bool(reduce_only),
+            close_position=bool(params.get("closePosition")),
+            price=q_stop,
+        )
         if reduce_only and is_contract:
             # OKX V5 实测：ordType='trigger' + reduceOnly=True 会报 51205；
             # 合约止损平仓必须走 ordType='conditional'（stopLossPrice + slOrdPx='-1'）
-            params["stopLossPrice"] = str(q_stop)
+            params["stopLossPrice"] = format_decimal(q_stop)
             params["slOrdPx"] = "-1"
         else:
-            params["triggerPrice"] = str(q_stop)
+            params["triggerPrice"] = format_decimal(q_stop)
         self._apply_position_mode_params(
             params,
             is_contract=is_contract,
@@ -830,7 +916,7 @@ class OkxAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                symbol, "market", str(side), str(q_qty), None, params
+                symbol, "market", str(side), format_decimal(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_market_order", exc) from exc
@@ -913,13 +999,23 @@ class OkxAdapter(ExchangeAdapter):
         else:
             td_mode = "cash"
         params: Dict[str, Any] = {"tdMode": td_mode}
+        await self._check_min_notional_precheck(
+            operation="create_stop_limit_order",
+            symbol=symbol,
+            side=side,
+            qty=q_qty,
+            precision=precision,
+            reduce_only=bool(reduce_only),
+            close_position=bool(params.get("closePosition")),
+            price=q_price,
+        )
         if reduce_only and is_contract:
             # OKX V5 实测：ordType='trigger' + reduceOnly=True 会报 51205；
             # 合约止损限价单走 ordType='conditional'（stopLossPrice + slOrdPx）
-            params["stopLossPrice"] = str(q_stop)
-            params["slOrdPx"] = str(q_price)
+            params["stopLossPrice"] = format_decimal(q_stop)
+            params["slOrdPx"] = format_decimal(q_price)
         else:
-            params["triggerPrice"] = str(q_stop)
+            params["triggerPrice"] = format_decimal(q_stop)
         self._apply_position_mode_params(
             params,
             is_contract=is_contract,
@@ -934,7 +1030,12 @@ class OkxAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                symbol, "limit", str(side), str(q_qty), str(q_price), params
+                symbol,
+                "limit",
+                str(side),
+                format_decimal(q_qty),
+                format_decimal(q_price),
+                params,
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_limit_order", exc) from exc
@@ -998,6 +1099,7 @@ class OkxAdapter(ExchangeAdapter):
         margin: Optional[bool] = None,
         client_id: Optional[str] = None,
         position_side: Optional[str] = None,
+        reference_price: Optional[Decimal] = None,
     ) -> OrderResult:
         """提交市价单；支持现货杠杆 ``tdMode``（P0-09），仅合约市场传 ``reduceOnly``。"""
         precision = await self.market_precision(symbol)
@@ -1041,6 +1143,18 @@ class OkxAdapter(ExchangeAdapter):
             else:
                 td_mode = "cash"
         params: Dict[str, Any] = {"tdMode": td_mode}
+        ref_px = to_decimal(reference_price) if reference_price is not None else None
+        await self._check_min_notional_precheck(
+            operation="create_market_order",
+            symbol=symbol,
+            side=side,
+            qty=q_qty,
+            precision=precision,
+            reduce_only=bool(reduce_only),
+            close_position=bool(params.get("closePosition")),
+            price=ref_px,
+            fetch_ticker_fallback=True,
+        )
         self._apply_position_mode_params(
             params,
             is_contract=is_contract,
@@ -1054,7 +1168,7 @@ class OkxAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                symbol, "market", str(side), str(q_qty), None, params
+                symbol, "market", str(side), format_decimal(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_market_order", exc) from exc

@@ -47,6 +47,7 @@ __all__ = [
     "attach_secret_log_guard",
     "_attach_secret_log_guard",
     # 适配器共用的纯函数 / 解析器
+    "format_decimal",
     "decimal_str",
     "quantize_order",
     "coerce_int_ts",
@@ -270,6 +271,25 @@ def derive_fallback_client_id(
 # --------------------------------------------------------------------------- #
 
 _DECIMAL_MAX_SIGNIFICANT = 28
+
+
+def format_decimal(d: Decimal) -> str:
+    """将 :class:`Decimal` 格式化为定点十进制字符串（AUD-EX-P2-01）。
+
+    避免 ``Decimal('1E-7')`` 通过 ``str()`` 序列化为科学计数法导致 Binance ``-1100``
+    或 OKX 参数校验失败；同时妥善归一化 ``-0`` / ``0.00`` -> ``"0"`` 并去掉整数与小数尾随零。
+    """
+    dec = d if isinstance(d, Decimal) else _as_decimal(d, "d")
+    if not dec.is_finite():
+        raise ValueError(f"format_decimal 不支持非有限数值: {dec!r}")
+    if dec == ZERO:
+        return "0"
+    rendered = format(dec, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    if rendered in ("", "-0"):
+        return "0"
+    return rendered
 
 
 def decimal_str(value: Any, default: Optional[Decimal] = None) -> Optional[Decimal]:
@@ -776,7 +796,7 @@ def parse_order_result(order: Mapping[str, Any], *,
         order_id = first_present(info, "ordId", "algoId", "orderId")
     client_id = first_present(order, "clientOrderId")
     if (client_id is None or (isinstance(client_id, str) and not client_id.strip())) and info:
-        client_id = next((v for k in ("algoClOrdId", "clOrdId", "clientOrderId", "origClientOrderId") for v in (info.get(k),) if isinstance(v, str) and v.strip()), None)
+        client_id = next((v for k in ("algoClOrdId", "clientAlgoId", "clOrdId", "clientOrderId", "origClientOrderId") for v in (info.get(k),) if isinstance(v, str) and v.strip()), None)
     if isinstance(client_id, str) and not client_id.strip():
         client_id = None
 

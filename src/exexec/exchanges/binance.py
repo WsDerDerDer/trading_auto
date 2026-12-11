@@ -43,6 +43,7 @@ from .common import (
     derive_fallback_client_id,
     first_present,
     floor_to_step,
+    format_decimal,
     is_contract_symbol,
     is_inverse_contract_symbol,
     is_post_only_rejection,
@@ -124,6 +125,14 @@ class BinanceAdapter(ExchangeAdapter):
         )
         self._strict_precision: bool = bool(
             getattr(exchange_cfg, "strict_precision", True)
+        )
+        raw_retry_delay = getattr(exchange_cfg, "retry_algo_delay", None)
+        self.retry_algo_delay: float = max(
+            0.0, float(0.5 if raw_retry_delay is None else raw_retry_delay)
+        )
+        raw_cancel_delay = getattr(exchange_cfg, "cancel_retry_algo_delay", None)
+        self._cancel_retry_algo_delay: float = max(
+            0.0, float(0.15 if raw_cancel_delay is None else raw_cancel_delay)
         )
         recv_window = int(getattr(exchange_cfg, "recv_window_ms", 5000) or 5000)
         timeout_ms = int(getattr(exchange_cfg, "timeout_ms", 10000) or 10000)
@@ -569,6 +578,75 @@ class BinanceAdapter(ExchangeAdapter):
         )
         return params
 
+    async def _resolve_market_reference_price(self, symbol: str, side: Side) -> Optional[Decimal]:
+        """在非 reduce_only 市价开仓做 min_notional 预检时尝试读取行情参考价。"""
+        if not callable(getattr(self._ex, "fetch_ticker", None)):
+            return None
+        try:
+            ticker = await self.fetch_ticker(symbol)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.debug("binance._resolve_market_reference_price(%s) 获取行情失败（跳过预检）: %s", symbol, exc)
+            return None
+        preferred = (
+            (ticker.ask, ticker.last, ticker.bid)
+            if side is Side.BUY
+            else (ticker.bid, ticker.last, ticker.ask)
+        )
+        for px in preferred:
+            if px is not None and px > ZERO:
+                return px
+        return None
+
+    async def _check_min_notional_precheck(
+        self,
+        *,
+        operation: str,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        precision: MarketPrecision,
+        reduce_only: bool,
+        close_position: bool = False,
+        price: Optional[Decimal] = None,
+        fetch_ticker_fallback: bool = False,
+    ) -> None:
+        """AUD-EX-P2-05: 非平仓路径统一执行 min_notional 预检；reduce_only / closePosition 绝不拦截。"""
+        if reduce_only or close_position:
+            return
+        if precision.min_notional is None or precision.min_notional <= ZERO:
+            return
+        is_inverse = self._is_inverse_market(symbol)
+        if is_inverse:
+            notional = calc_notional_quote(
+                Decimal("1"),
+                qty,
+                contract_size=precision.contract_size,
+                is_inverse=True,
+            )
+        else:
+            ref_price = price if (price is not None and price > ZERO) else None
+            if ref_price is None and fetch_ticker_fallback:
+                ref_price = await self._resolve_market_reference_price(symbol, side)
+            if ref_price is None or ref_price <= ZERO:
+                return
+            notional = calc_notional_quote(
+                ref_price,
+                qty,
+                contract_size=precision.contract_size,
+                is_inverse=False,
+            )
+        if notional < precision.min_notional:
+            raise GridOrderRejected(
+                self.id,
+                operation,
+                f"名义金额 {notional} 小于最小名义金额 {precision.min_notional}",
+                payload={
+                    "notional": format_decimal(notional),
+                    "min_notional": format_decimal(precision.min_notional),
+                    "symbol": symbol,
+                },
+            )
+
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
         precision = await self.market_precision(req.symbol)
         price, qty = quantize_order(req.price, req.qty, precision)
@@ -601,7 +679,12 @@ class BinanceAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                req.symbol, "limit", str(req.side), str(qty), str(price), params
+                req.symbol,
+                "limit",
+                str(req.side),
+                format_decimal(qty),
+                format_decimal(price),
+                params,
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_order", exc, post_only=post_only) from exc
@@ -687,7 +770,17 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
-        params["stopPrice"] = str(q_stop)
+        await self._check_min_notional_precheck(
+            operation="create_stop_market_order",
+            symbol=symbol,
+            side=side,
+            qty=q_qty,
+            precision=precision,
+            reduce_only=bool(reduce_only),
+            close_position=bool(params.get("closePosition")),
+            price=q_stop,
+        )
+        params["stopPrice"] = format_decimal(q_stop)
         self._apply_position_mode_params(
             params,
             is_contract=is_contract,
@@ -701,7 +794,7 @@ class BinanceAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                symbol, "STOP_MARKET", str(side), str(q_qty), None, params
+                symbol, "STOP_MARKET", str(side), format_decimal(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_market_order", exc) from exc
@@ -778,7 +871,17 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
-        params["stopPrice"] = str(q_stop)
+        await self._check_min_notional_precheck(
+            operation="create_stop_limit_order",
+            symbol=symbol,
+            side=side,
+            qty=q_qty,
+            precision=precision,
+            reduce_only=bool(reduce_only),
+            close_position=bool(params.get("closePosition")),
+            price=q_price,
+        )
+        params["stopPrice"] = format_decimal(q_stop)
         params["timeInForce"] = "GTC"
         # P0-09: 合约市场按单/双向持仓模式传递 positionSide 或 reduceOnly
         self._apply_position_mode_params(
@@ -795,7 +898,12 @@ class BinanceAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                symbol, ccxt_type, str(side), str(q_qty), str(q_price), params
+                symbol,
+                ccxt_type,
+                str(side),
+                format_decimal(q_qty),
+                format_decimal(q_price),
+                params,
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_limit_order", exc) from exc
@@ -826,6 +934,7 @@ class BinanceAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         client_id: Optional[str] = None,
         position_side: Optional[str] = None,
+        reference_price: Optional[Decimal] = None,
     ) -> OrderResult:
         """提交市价单（用于紧急平仓）；仅合约市场传递 ``reduceOnly``（P0-09）。"""
         precision = await self.market_precision(symbol)
@@ -854,6 +963,18 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
+        ref_px = to_decimal(reference_price) if reference_price is not None else None
+        await self._check_min_notional_precheck(
+            operation="create_market_order",
+            symbol=symbol,
+            side=side,
+            qty=q_qty,
+            precision=precision,
+            reduce_only=bool(reduce_only),
+            close_position=bool(params.get("closePosition")),
+            price=ref_px,
+            fetch_ticker_fallback=True,
+        )
         self._apply_position_mode_params(
             params,
             is_contract=is_contract,
@@ -867,7 +988,7 @@ class BinanceAdapter(ExchangeAdapter):
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                symbol, "market", str(side), str(q_qty), None, params
+                symbol, "market", str(side), format_decimal(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_market_order", exc) from exc
@@ -888,13 +1009,29 @@ class BinanceAdapter(ExchangeAdapter):
         )
         return self._cache_order(result)
 
-    async def _fetch_order_quiet(self, order_id: str, symbol: str) -> Optional[OrderResult]:
+    async def _fetch_order_quiet(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        retry_algo_delay: Optional[float] = None,
+    ) -> Optional[OrderResult]:
         try:
-            return await self.fetch_order(order_id, symbol)
+            return await self.fetch_order(
+                order_id,
+                symbol,
+                retry_algo_delay=retry_algo_delay,
+            )
         except GridOrderNotFoundError:
             return None
 
-    async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
+    async def cancel_order(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        retry_algo_delay: Optional[float] = None,
+    ) -> OrderResult:
         """撤单（P0-05 / P1-04）。
 
         * 正常返回时直接解析交易所最新快照，保留真实 ``status``（如 ``CLOSED``）
@@ -938,7 +1075,14 @@ class BinanceAdapter(ExchangeAdapter):
         if not_found:
             # P0-05 / AUD-EX-P0-02: 撤单遇 OrderNotFound 时，必须先查 fetch_order 核实真实终态；
             # 反查无结果且本地无终态快照时严禁伪造 CANCELED(filled=0)，上抛 GridOrderNotFoundError 由调用方按持仓对账。
-            snapshot = await self._fetch_order_quiet(order_id, symbol)
+            cancel_delay = (
+                min(self.retry_algo_delay, self._cancel_retry_algo_delay)
+                if retry_algo_delay is None
+                else max(0.0, float(retry_algo_delay))
+            )
+            snapshot = await self._fetch_order_quiet(
+                order_id, symbol, retry_algo_delay=cancel_delay
+            )
             if snapshot is not None:
                 return self._cache_order(snapshot)
             if cached is not None and cached.is_terminal:
@@ -967,7 +1111,14 @@ class BinanceAdapter(ExchangeAdapter):
             # 保留交易所返回的真实终态（例如 CLOSED / CANCELED）与真实 filled；
             # 若撤单响应状态为 UNKNOWN，绝不伪造 CANCELED，回落到 _fetch_order_quiet 核实终态（AUD-EX-P0-02）。
             return self._cache_order(candidate)
-        snapshot = await self._fetch_order_quiet(order_id, symbol)
+        cancel_delay = (
+            min(self.retry_algo_delay, self._cancel_retry_algo_delay)
+            if retry_algo_delay is None
+            else max(0.0, float(retry_algo_delay))
+        )
+        snapshot = await self._fetch_order_quiet(
+            order_id, symbol, retry_algo_delay=cancel_delay
+        )
         if snapshot is not None:
             return self._cache_order(snapshot)
         if cached is not None and cached.is_terminal:
@@ -1044,11 +1195,17 @@ class BinanceAdapter(ExchangeAdapter):
         order_id: str,
         symbol: str,
         *,
+        retry_algo_delay: Optional[float] = None,
         _visited: frozenset[str] = frozenset(),
     ) -> OrderResult:
         self._require_markets("fetch_order")
         is_contract = self._is_contract_market(symbol)
         params = self._margin_params(symbol=symbol)
+        effective_delay = (
+            self.retry_algo_delay
+            if retry_algo_delay is None
+            else max(0.0, float(retry_algo_delay))
+        )
         await self._acquire_limit()
         try:
             payload = await self._ex.fetch_order(order_id, symbol, params)
@@ -1065,7 +1222,8 @@ class BinanceAdapter(ExchangeAdapter):
                     self._report_rate_headers()
                     trigger_translated = self._fail("fetch_order", trigger_exc)
                     if self._is_order_not_found(trigger_exc, trigger_translated):
-                        await asyncio.sleep(0.5)
+                        if effective_delay > 0:
+                            await asyncio.sleep(effective_delay)
                         await self._acquire_limit()
                         try:
                             payload = await self._ex.fetch_order(
@@ -1089,13 +1247,19 @@ class BinanceAdapter(ExchangeAdapter):
             self._order_from_payload(payload, operation="fetch_order",
                                      fallback_symbol=symbol)
         )
-        return await self._maybe_penetrate_algo_order(result, symbol, _visited=_visited)
+        return await self._maybe_penetrate_algo_order(
+            result,
+            symbol,
+            retry_algo_delay=effective_delay,
+            _visited=_visited,
+        )
 
     async def _maybe_penetrate_algo_order(
         self,
         result: OrderResult,
         symbol: str,
         *,
+        retry_algo_delay: Optional[float] = None,
         _visited: frozenset[str] = frozenset(),
     ) -> OrderResult:
         """AUD-EX-P0-06: Binance Algo 条件单触发后自动穿透查询真实子单（actualOrderId）。"""
@@ -1124,7 +1288,12 @@ class BinanceAdapter(ExchangeAdapter):
             return result
         next_visited = _visited | ({parent_id, child_id} if parent_id else {child_id})
         try:
-            child = await self.fetch_order(child_id, symbol, _visited=next_visited)
+            child = await self.fetch_order(
+                child_id,
+                symbol,
+                retry_algo_delay=retry_algo_delay,
+                _visited=next_visited,
+            )
         except GridOrderNotFoundError:
             _LOG.warning(
                 "binance.fetch_order(%s): Algo 条件单(%s)已触发但子单 actualOrderId=%s 暂未查到，保留原结果",
@@ -1222,18 +1391,46 @@ class BinanceAdapter(ExchangeAdapter):
                 entries.extend(algo_payload)
         results: List[OrderResult] = []
         seen_ids: set[str] = set()
+        seen_client_ids: set[str] = set()
         for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
-            parsed = self._cache_order(
-                self._order_from_payload(entry, operation="fetch_open_orders",
-                                         fallback_symbol=symbol)
+            parsed = self._order_from_payload(
+                entry,
+                operation="fetch_open_orders",
+                fallback_symbol=symbol,
             )
+            info = entry.get("info") if isinstance(entry.get("info"), Mapping) else {}
+            raw_actual_id = (
+                first_present(info, "actualOrderId")
+                or first_present(entry, "actualOrderId")
+            )
+            actual_id = str(raw_actual_id).strip() if raw_actual_id is not None else ""
+            if actual_id == "0":
+                actual_id = ""
+            cid = parsed.client_id
+            if not cid and info:
+                raw_cid = first_present(
+                    info, "clientAlgoId", "algoClOrdId", "clientOrderId", "origClientOrderId"
+                )
+                if raw_cid is not None:
+                    cid = str(raw_cid).strip() or None
+
+            # AUD-EX-P2-02: 普通挂单与 Algo 条件单按 (order_id, actualOrderId, client_order_id) 母子单去重
             if parsed.id and parsed.id in seen_ids:
                 continue
+            if actual_id and actual_id in seen_ids:
+                continue
+            if cid and cid in seen_client_ids:
+                continue
+
             if parsed.id:
                 seen_ids.add(parsed.id)
-            results.append(parsed)
+            if actual_id:
+                seen_ids.add(actual_id)
+            if cid:
+                seen_client_ids.add(cid)
+            results.append(self._cache_order(parsed))
         return results
 
     async def fetch_my_trades(
@@ -1892,10 +2089,33 @@ class BinanceAdapter(ExchangeAdapter):
             pos_leverage = decimal_str(first_present(entry, "leverage"))
             if pos_leverage is None:
                 pos_leverage = decimal_str(first_present(info, "leverage"))
+            raw_side = first_present(entry, "side")
+            if raw_side is None:
+                pos_side_info = first_present(info, "positionSide")
+                if pos_side_info is not None:
+                    ps_norm = str(pos_side_info).strip().lower()
+                    if ps_norm in ("long", "short"):
+                        raw_side = ps_norm
+                    elif ps_norm == "both":
+                        if contracts == ZERO:
+                            raw_side = "net"
+                        else:
+                            raw_amt = decimal_str(first_present(info, "positionAmt"))
+                            if raw_amt is not None and raw_amt < ZERO:
+                                raw_side = "short"
+                            elif raw_amt is not None and raw_amt > ZERO:
+                                raw_side = "long"
+                            else:
+                                raw_side = "net"
+                    else:
+                        raw_side = ps_norm
+            side_norm = str(raw_side or "net").strip().lower()
+            if side_norm not in ("long", "short", "net"):
+                side_norm = "net"
             positions.append(
                 Position(
                     symbol=pos_symbol,
-                    side=str(first_present(entry, "side") or first_present(info, "positionSide") or "net"),
+                    side=side_norm,
                     contracts=contracts,
                     contract_size=contract_size,
                     notional=decimal_str(first_present(entry, "notional")),

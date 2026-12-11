@@ -1695,7 +1695,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="策略配置 YAML 路径（默认 configs/strategies.yaml）",
     )
     sp_multi_watch.add_argument("--account", default=None, help="可选：仅运行指定 account_id")
-    sp_multi_watch.add_argument("--state-db", default="exbot_state.sqlite", help="SQLite 状态库路径")
+    sp_multi_watch.add_argument("--state-db", default="data/exbot_state.sqlite", help="SQLite 状态库路径（默认 data/exbot_state.sqlite）")
     sp_multi_watch.add_argument("--policy", default=None, help="默认 AccountRiskPolicy YAML 路径")
     sp_multi_watch.add_argument("--interval", type=float, default=5.0, help="主循环轮询间隔（秒）")
     sp_multi_watch.add_argument("--max-iterations", type=int, default=None, help="最大轮询次数（省略则持续运行）")

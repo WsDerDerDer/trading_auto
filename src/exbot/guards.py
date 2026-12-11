@@ -135,12 +135,16 @@ DEFAULT_MACRO_EVENTS_2026: Tuple[MacroEvent, ...] = (
     MacroEvent("PPI", et_to_utc_ms(2026, 9, 10, 8, 30)),
     MacroEvent("PPI", et_to_utc_ms(2026, 10, 15, 8, 30)),
     MacroEvent("PPI", et_to_utc_ms(2026, 11, 13, 8, 30)),
+    # AUD-SC-P2-04: 补齐 2026-12 美国 PPI（BLS 官方排期：Nov 2026 PPI，2026-12-15 08:30 ET）
+    MacroEvent("PPI", et_to_utc_ms(2026, 12, 15, 8, 30)),
     # PCE (08:30 ET)
     MacroEvent("PCE", et_to_utc_ms(2026, 7, 31, 8, 30)),
     MacroEvent("PCE", et_to_utc_ms(2026, 8, 27, 8, 30)),
     MacroEvent("PCE", et_to_utc_ms(2026, 9, 30, 8, 30)),
     MacroEvent("PCE", et_to_utc_ms(2026, 10, 29, 8, 30)),
     MacroEvent("PCE", et_to_utc_ms(2026, 11, 25, 8, 30)),
+    # AUD-SC-P2-04: 补齐 2026-12 美国 PCE（BEA 官方排期：Nov 2026 Personal Income and Outlays，2026-12-23 08:30 ET）
+    MacroEvent("PCE", et_to_utc_ms(2026, 12, 23, 8, 30)),
     # ISM Mfg PMI (10:00 ET)
     MacroEvent("ISM", et_to_utc_ms(2026, 7, 1, 10, 0)),
     MacroEvent("ISM", et_to_utc_ms(2026, 8, 3, 10, 0)),
@@ -409,6 +413,8 @@ class ExecutionGuard:
         self._last_dynamic_refresh_ms: Optional[int] = None
         self._last_dynamic_error: Optional[str] = None
         self._dynamic_failures: int = 0
+        # AUD-SC-P2-04: 宏观事件表耗尽一次性告警状态标记（防刷屏）
+        self._exhausted_warned: bool = False
 
     @property
     def events(self) -> Tuple[MacroEvent, ...]:
@@ -442,6 +448,7 @@ class ExecutionGuard:
             fetched_ts_ms if fetched_ts_ms is not None else int(datetime.now(tz=UTC).timestamp() * 1000)
         )
         self._last_dynamic_error = None
+        self._exhausted_warned = False
 
     def needs_dynamic_refresh(self, now_ms: int) -> bool:
         """是否到了下一次动态刷新时间点（失败后按指数退避重试）。"""
@@ -529,6 +536,20 @@ class ExecutionGuard:
                 return symbol in ev_syms
         return True
 
+    def _warn_if_events_exhausted(self, ts_ms: int) -> None:
+        """AUD-SC-P2-04: 宏观日历耗尽时记录一次性 WARNING，避免静默失效且不刷屏。"""
+        if self.events_exhausted(ts_ms):
+            if not self._exhausted_warned:
+                self._exhausted_warned = True
+                logger.warning(
+                    "ExecutionGuard 宏观事件日历已耗尽（ts_ms=%d 之后无未来事件，总事件数=%d），"
+                    "宏观黑窗护栏将静默失效，请尽快更新静态事件表或启用动态刷新。",
+                    ts_ms,
+                    len(self.events),
+                )
+        else:
+            self._exhausted_warned = False
+
     def find_active_macro_event(
         self,
         ts_ms: int,
@@ -539,6 +560,7 @@ class ExecutionGuard:
         """若 ``ts_ms`` 落在任一适用宏观/标的事件 ``[-before, +after]`` 窗口内，返回该事件。"""
         if not self.config.macro_blackout_enabled:
             return None
+        self._warn_if_events_exhausted(ts_ms)
         b_ms = int(self.config.macro_before_hours * 3_600_000)
         a_ms = int(self.config.macro_after_hours * 3_600_000)
         for ev in self.events:

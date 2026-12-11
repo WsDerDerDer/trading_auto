@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal
 from enum import Enum
+import math
 import re
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, TYPE_CHECKING
 
@@ -174,6 +175,13 @@ class AssetProfile:
             raise ValueError("single_day_shock_pct must be in (0, 1)")
         if float(self.target_annual_vol) <= 0.0:
             raise ValueError("target_annual_vol must be > 0")
+        # AUD-SC-P2-06: 补齐 mmr / liq_fee_rate 合法性校验
+        mmr_f = float(self.mmr)
+        if not (math.isfinite(mmr_f) and 0.0 <= mmr_f < 1.0):
+            raise ValueError(f"mmr must be in [0, 1), got {self.mmr}")
+        liq_f = float(self.liq_fee_rate)
+        if not (math.isfinite(liq_f) and 0.0 <= liq_f < 1.0):
+            raise ValueError(f"liq_fee_rate must be in [0, 1), got {self.liq_fee_rate}")
         if int(self.min_history_bars) < 0:
             raise ValueError("min_history_bars must be >= 0")
 
@@ -185,8 +193,25 @@ class AssetProfile:
         if not self.settle_currency:
             object.__setattr__(self, "settle_currency", settle)
 
-        if not isinstance(self.us_open_max_leverage, Decimal):
-            object.__setattr__(self, "us_open_max_leverage", Decimal(str(self.us_open_max_leverage)))
+        # AUD-SC-P2-06: 补齐 us_open_max_leverage 合法性校验（非 None 时必须在 (0, 100] 且有限）
+        if self.us_open_max_leverage is not None:
+            if not isinstance(self.us_open_max_leverage, Decimal):
+                try:
+                    object.__setattr__(
+                        self, "us_open_max_leverage", Decimal(str(self.us_open_max_leverage))
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(
+                        f"us_open_max_leverage must be a valid number in (0, 100], got {self.us_open_max_leverage!r}"
+                    ) from exc
+            if (
+                not self.us_open_max_leverage.is_finite()
+                or self.us_open_max_leverage <= Decimal("0")
+                or self.us_open_max_leverage > Decimal("100")
+            ):
+                raise ValueError(
+                    f"us_open_max_leverage must be in (0, 100], got {self.us_open_max_leverage}"
+                )
         if not isinstance(self.funding_interval_hours, Decimal):
             object.__setattr__(
                 self, "funding_interval_hours", Decimal(str(self.funding_interval_hours))

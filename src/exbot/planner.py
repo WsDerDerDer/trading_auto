@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from exexec.exchanges.common import floor_to_step, make_client_id, quantize_to_step
 from exexec.models import ZERO, MarketPrecision, Side
@@ -279,17 +279,87 @@ def default_precision_for_symbol(
 
 
 def _split_qty(total_qty: Decimal, n: int, step: Decimal) -> List[Decimal]:
-    """把总数量均匀切成 n 份并按 step 向下取整，余数归入最后一笔。"""
+    """把总数量均匀切成 n 份并按 step 向下取整，余数按 step 量化后归入最后一笔（AUD-EX-P2-03）。"""
+    q_total = floor_to_step(total_qty, step)
+    if q_total <= ZERO:
+        return []
     if n <= 1:
-        return [total_qty]
-    per = floor_to_step(total_qty / Decimal(n), step)
+        return [q_total]
+    per = floor_to_step(q_total / Decimal(n), step)
     if per <= ZERO:
-        return [total_qty]
+        return [q_total]
     slices = [per] * (n - 1)
-    rem = total_qty - per * Decimal(n - 1)
+    rem = floor_to_step(q_total - per * Decimal(n - 1), step)
     if rem > ZERO:
         slices.append(rem)
     return slices
+
+
+def _allocate_tp_qtys(
+    total_qty: Decimal,
+    ratios: Sequence[Decimal],
+    step: Decimal,
+    min_amt: Decimal,
+) -> List[Tuple[int, Decimal]]:
+    """按权重将 TP 总数量分配到各可行档位（AUD-EX-P2-03）。
+
+    保证：
+    * 所有返回档位数量均满足 ``q >= min_amt`` 且为 ``step`` 的整数倍；
+    * 当某档因低于 ``min_amt`` 被跳过时，按权重重新分配至剩余可行档位（最大余数法），
+      不盲目全部堆积至末档；
+    * 分配总量严格 ``<= floor_to_step(total_qty, step) <= total_qty``。
+    """
+    q_total = floor_to_step(total_qty, step)
+    if q_total < min_amt or not ratios:
+        return []
+    active: List[Tuple[int, Decimal]] = [
+        (idx, r) for idx, r in enumerate(ratios) if r > ZERO
+    ]
+    if not active:
+        return []
+    total_ratio = sum((r for _, r in active), ZERO)
+    if total_ratio <= ZERO:
+        return []
+    budget = q_total if total_ratio >= ONE else floor_to_step(q_total * total_ratio, step)
+    if budget < min_amt:
+        return []
+
+    while active:
+        active_sum = sum((r for _, r in active), ZERO)
+        if active_sum <= ZERO:
+            return []
+        exact_shares: List[Tuple[int, Decimal, Decimal, Decimal]] = []
+        allocated = ZERO
+        for idx, ratio in active:
+            exact = (budget * ratio) / active_sum
+            base = floor_to_step(exact, step)
+            frac = exact - base
+            exact_shares.append((idx, ratio, base, frac))
+            allocated += base
+
+        rem = floor_to_step(budget - allocated, step)
+        qtys: Dict[int, Decimal] = {idx: base for idx, _, base, _ in exact_shares}
+        if rem >= step:
+            extra_steps = int((rem / step).to_integral_value())
+            # 最大余数法按步长分配尾差；余数相同时偏置靠后档位，保持无跳档场景与既有行为一致
+            order = sorted(exact_shares, key=lambda item: (-item[3], -item[0]))
+            for i in range(extra_steps):
+                target_idx = order[i % len(order)][0]
+                qtys[target_idx] = floor_to_step(qtys[target_idx] + step, step)
+
+        infeasible = [
+            (idx, ratio, qtys[idx])
+            for idx, ratio, base, frac in exact_shares
+            if (base + frac) < min_amt or qtys[idx] < min_amt
+        ]
+        if not infeasible:
+            return [(idx, qtys[idx]) for idx, _ in active if qtys[idx] >= min_amt]
+
+        # 每次剔除权重最小（同权重剔除靠后）的一档不可行档位并按权重重算
+        drop_idx = min(infeasible, key=lambda item: (item[1], item[2], -item[0]))[0]
+        active = [(idx, ratio) for idx, ratio in active if idx != drop_idx]
+
+    return []
 
 
 def _stop_limit_price(
@@ -429,18 +499,14 @@ def _build_tp_orders(
     min_amt = precision.min_amount or step
     q_total = floor_to_step(qty, step)
     tp_orders: List[PlannedOrder] = []
-    allocated = ZERO
-    total_ratio = sum((t.ratio for t in intent.take_profits), ZERO)
-    prefix = _scoped_prefix("extp", client_id_prefix)
-    for idx, tp in enumerate(intent.take_profits):
-        is_last = idx == len(intent.take_profits) - 1
-        if is_last and total_ratio == ONE:
-            q_tp = q_total - allocated
-        else:
-            q_tp = floor_to_step(q_total * tp.ratio, step)
-        if q_tp < min_amt:
-            continue
-        allocated += q_tp
+    allocations = _allocate_tp_qtys(
+        q_total,
+        [t.ratio for t in intent.take_profits],
+        step,
+        min_amt,
+    )
+    for idx, q_tp in allocations:
+        tp = intent.take_profits[idx]
         q_tp_px = quantize_to_step(tp.price, tick)
         extra = f"{intent.intent_id[:4]}{suffix}" if suffix else intent.intent_id[:6]
         cid = _resolve_order_client_id(
@@ -591,6 +657,7 @@ def build_execution_plan(
                 )
             )
 
+    sl_qty = floor_to_step(total_qty, step)
     sl_limit = _stop_limit_price(
         intent.direction,
         risk_res.quantized_stop_loss,
@@ -602,28 +669,25 @@ def build_execution_plan(
         symbol=intent.symbol,
         side=exit_side,
         order_type="stop_limit",
-        qty=total_qty,
+        qty=sl_qty,
         price=sl_limit,
         stop_price=risk_res.quantized_stop_loss,
         post_only=False,
         reduce_only=True,
         margin=is_margin,
         client_id=_resolve_order_client_id("exsl", "stop_loss", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
-                position_side=eff_position_side,
+        position_side=eff_position_side,
     )
 
     tp_orders: List[PlannedOrder] = []
-    allocated = ZERO
-    total_tp_ratio = sum((t.ratio for t in intent.take_profits), ZERO)
-    for idx, tp in enumerate(intent.take_profits):
-        is_last = idx == len(intent.take_profits) - 1
-        if is_last and total_tp_ratio == ONE:
-            q_tp = total_qty - allocated
-        else:
-            q_tp = floor_to_step(total_qty * tp.ratio, step)
-        if q_tp < min_amt:
-            continue
-        allocated += q_tp
+    tp_allocations = _allocate_tp_qtys(
+        total_qty,
+        [t.ratio for t in intent.take_profits],
+        step,
+        min_amt,
+    )
+    for idx, q_tp in tp_allocations:
+        tp = intent.take_profits[idx]
         q_tp_px = quantize_to_step(tp.price, tick)
         tp_orders.append(
             PlannedOrder(

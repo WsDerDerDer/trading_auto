@@ -133,11 +133,32 @@ class PortfolioRiskAllocatorConfig:
             raise ValueError("rebalance_weekday_utc must be in [0, 6]")
         if self.inv_vol_window_days < 2 or self.inv_vol_min_periods_days < 2:
             raise ValueError("inv_vol_window_days and inv_vol_min_periods_days must be >= 2")
-        if not (0.0 < self.btc_weight_min <= self.btc_weight_max <= 1.0):
+        if not (
+            math.isfinite(self.btc_weight_min)
+            and math.isfinite(self.btc_weight_max)
+            and 0.0 < self.btc_weight_min <= self.btc_weight_max <= 1.0
+        ):
             raise ValueError("btc_weight_min/max invalid")
-        if not (0.0 < self.eth_weight_min <= self.eth_weight_max <= 1.0):
+        if not (
+            math.isfinite(self.eth_weight_min)
+            and math.isfinite(self.eth_weight_max)
+            and 0.0 < self.eth_weight_min <= self.eth_weight_max <= 1.0
+        ):
             raise ValueError("eth_weight_min/max invalid")
-        if not (0.0 < self.warmup_btc_weight < 1.0):
+        # AUD-SC-P2-05: 交叉权重可行域校验（确保存在满足 w_btc + w_eth == 1.0 的可行解）
+        if self.btc_weight_min + self.eth_weight_min > 1.0 + 1e-9:
+            raise ValueError(
+                f"Infeasible weight bounds: btc_weight_min ({self.btc_weight_min}) + "
+                f"eth_weight_min ({self.eth_weight_min}) = "
+                f"{self.btc_weight_min + self.eth_weight_min:.6f} > 1.0"
+            )
+        if self.btc_weight_max + self.eth_weight_max < 1.0 - 1e-9:
+            raise ValueError(
+                f"Infeasible weight bounds: btc_weight_max ({self.btc_weight_max}) + "
+                f"eth_weight_max ({self.eth_weight_max}) = "
+                f"{self.btc_weight_max + self.eth_weight_max:.6f} < 1.0"
+            )
+        if not (math.isfinite(self.warmup_btc_weight) and 0.0 < self.warmup_btc_weight < 1.0):
             raise ValueError("warmup_btc_weight must be in (0, 1)")
         if self.portfolio_vol_window_days < 2 or self.portfolio_vol_min_periods_days < 2:
             raise ValueError("portfolio_vol_window_days/min_periods_days must be >= 2")
@@ -335,6 +356,10 @@ class PortfolioRiskAllocator:
         self._last_refresh_date: Optional[str] = None
         self._last_sleeve_unrealized: Dict[str, float] = {}
         self._last_sleeve_equity: Dict[str, float] = {}
+        # AUD-SC-P2-05: 记录最近一次 record_sleeve_daily_pnl 的日期及前一日基线，实现同日幂等覆盖
+        self._last_pnl_date: Optional[str] = None
+        self._last_pnl_prev_unrealized: Dict[str, float] = {}
+        self._last_pnl_prev_equity: Dict[str, float] = {}
         self._snapshot: Optional[PortfolioAllocationSnapshot] = None
         self._on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = (
             on_snapshot_recorded
@@ -461,9 +486,11 @@ class PortfolioRiskAllocator:
         re = float(eth_return)
         if not (math.isfinite(rb) and math.isfinite(re)):
             raise ValueError(f"Non-finite sleeve returns: btc={btc_return!r}, eth={eth_return!r}")
+        is_new_day = d_str not in self._btc_daily_returns or d_str not in self._eth_daily_returns
         self._btc_daily_returns[d_str] = rb
         self._eth_daily_returns[d_str] = re
-        self._live_recorded_count += 1
+        if is_new_day:
+            self._live_recorded_count += 1
         if persist and self.state_path is not None:
             self.save()
 
@@ -482,14 +509,32 @@ class PortfolioRiskAllocator:
         Formula (Stage P1-Review P0-2):
           ``r_{sym,t} = (realized_pnl_{sym,t} + (unrealized_pnl_{sym,t} - unrealized_pnl_{sym,t-1})) / sleeve_allocated_equity_{sym,t-1}``
         """
+        d_str = str(utc_date).strip()
+        if not _is_valid_date_str(d_str):
+            raise ValueError(f"Invalid utc_date: {utc_date!r}")
+
         cfg = self.config
         btc_sym = cfg.btc_symbol
         eth_sym = cfg.eth_symbol
 
+        # AUD-SC-P2-05: 同一 utc_date 重复调用时复用前一日基线进行幂等覆盖，
+        # 避免第二次调用把当日 unrealized 当成前一日基线导致 delta_unreal 被清零或重复累加。
+        same_day_overwrite = self._last_pnl_date == d_str
+        if same_day_overwrite:
+            base_unreal_map = self._last_pnl_prev_unrealized
+            base_equity_map = self._last_pnl_prev_equity
+        else:
+            base_unreal_map = dict(self._last_sleeve_unrealized)
+            base_equity_map = dict(self._last_sleeve_equity)
+            if self._last_pnl_date is None or d_str > self._last_pnl_date:
+                self._last_pnl_prev_unrealized = base_unreal_map
+                self._last_pnl_prev_equity = base_equity_map
+                self._last_pnl_date = d_str
+
         def _calc_sym_ret(sym: str, fallback_w: float) -> float:
             realized = float(realized_pnl_by_symbol.get(sym, 0.0) or 0.0)
             unreal = float(unrealized_pnl_by_symbol.get(sym, 0.0) or 0.0)
-            prev_unreal = float(self._last_sleeve_unrealized.get(sym, 0.0))
+            prev_unreal = float(base_unreal_map.get(sym, 0.0))
             delta_unreal = unreal - prev_unreal
 
             prev_eq: Optional[float] = None
@@ -497,17 +542,18 @@ class PortfolioRiskAllocator:
                 cand = float(prev_sleeve_equity_by_symbol[sym])
                 if math.isfinite(cand) and cand > 1e-9:
                     prev_eq = cand
-            if prev_eq is None and sym in self._last_sleeve_equity:
-                cand = float(self._last_sleeve_equity[sym])
+            if prev_eq is None and sym in base_equity_map:
+                cand = float(base_equity_map[sym])
                 if math.isfinite(cand) and cand > 1e-9:
                     prev_eq = cand
             if prev_eq is None and total_equity is not None and float(total_equity) > 1e-9:
                 prev_eq = float(total_equity) * fallback_w
 
-            self._last_sleeve_unrealized[sym] = unreal
-            if total_equity is not None and float(total_equity) > 1e-9:
-                w_cur, ov_cur = self.get_allocation(sym)
-                self._last_sleeve_equity[sym] = max(1e-9, float(total_equity) * w_cur * ov_cur)
+            if self._last_pnl_date == d_str:
+                self._last_sleeve_unrealized[sym] = unreal
+                if total_equity is not None and float(total_equity) > 1e-9:
+                    w_cur, ov_cur = self.get_allocation(sym)
+                    self._last_sleeve_equity[sym] = max(1e-9, float(total_equity) * w_cur * ov_cur)
 
             if prev_eq is None or prev_eq <= 1e-9:
                 return 0.0
@@ -761,6 +807,9 @@ class PortfolioRiskAllocator:
             "live_recorded_count": int(self._live_recorded_count),
             "last_sleeve_unrealized": {k: float(v) for k, v in self._last_sleeve_unrealized.items()},
             "last_sleeve_equity": {k: float(v) for k, v in self._last_sleeve_equity.items()},
+            "last_pnl_date": self._last_pnl_date,
+            "last_pnl_prev_unrealized": {k: float(v) for k, v in self._last_pnl_prev_unrealized.items()},
+            "last_pnl_prev_equity": {k: float(v) for k, v in self._last_pnl_prev_equity.items()},
             "btc_daily_returns": {k: float(v) for k, v in sorted(self._btc_daily_returns.items())},
             "eth_daily_returns": {k: float(v) for k, v in sorted(self._eth_daily_returns.items())},
             "snapshot": self._snapshot.to_dict() if self._snapshot is not None else None,
@@ -843,6 +892,21 @@ class PortfolioRiskAllocator:
         raw_eq = raw.get("last_sleeve_equity")
         if isinstance(raw_eq, Mapping):
             self._last_sleeve_equity = {str(k): float(v) for k, v in raw_eq.items() if math.isfinite(float(v))}
+        self._last_pnl_date = (
+            str(raw["last_pnl_date"])
+            if raw.get("last_pnl_date") is not None
+            else None
+        )
+        raw_prev_unr = raw.get("last_pnl_prev_unrealized")
+        if isinstance(raw_prev_unr, Mapping):
+            self._last_pnl_prev_unrealized = {
+                str(k): float(v) for k, v in raw_prev_unr.items() if math.isfinite(float(v))
+            }
+        raw_prev_eq = raw.get("last_pnl_prev_equity")
+        if isinstance(raw_prev_eq, Mapping):
+            self._last_pnl_prev_equity = {
+                str(k): float(v) for k, v in raw_prev_eq.items() if math.isfinite(float(v))
+            }
 
         raw_snap = raw.get("snapshot")
         if isinstance(raw_snap, Mapping):

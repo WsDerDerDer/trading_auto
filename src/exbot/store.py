@@ -8,20 +8,33 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+import os
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from .intent import IntentStatus, TradeIntent
 
 __all__ = [
+    "ConcurrencyError",
+    "OptimisticLockError",
     "IntentRecord",
     "IntentStore",
 ]
+
+
+class ConcurrencyError(RuntimeError):
+    """数据库并发写冲突异常基类（AUD-RN-P2-01）。"""
+
+
+class OptimisticLockError(ConcurrencyError):
+    """乐观锁 CAS 版本号不匹配异常（AUD-RN-P2-01）。"""
 
 _VALID_WAL_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
 
@@ -162,7 +175,7 @@ class IntentStore:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, timeout=5.0)
+        self._conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._configure_connection()
         self._init_schema()
@@ -171,16 +184,32 @@ class IntentStore:
         """启用 WAL 与 busy_timeout，避免 CLI / 只读工具与守护进程并发访问时 ``database is locked``。"""
         if self.db_path == ":memory:":
             return
-        with self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        """显式开启 ``BEGIN IMMEDIATE`` 写事务，避免默认 ``DEFERRED`` 升级死锁与 ``SQLITE_BUSY``（AUD-RN-P2-01）。"""
+        if self._conn.in_transaction:
+            yield self._conn
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
 
     def close(self) -> None:
         self._conn.close()
 
     def _init_schema(self) -> None:
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS intents (
@@ -317,7 +346,11 @@ class IntentStore:
         *,
         archive_path: Optional[Union[str, Path]] = None,
     ) -> int:
-        """归档并清理早于 ``older_than_ts_ms`` 的 ``audit_events`` 记录，返回清理条数。"""
+        """归档并清理早于 ``older_than_ts_ms`` 的 ``audit_events`` 记录，返回清理条数（AUD-RN-P2-01）。
+
+        先写临时归档文件 -> ``flush()`` + ``os.fsync()`` -> ``os.replace()`` 原子落盘，
+        随后在同一 ``BEGIN IMMEDIATE`` 事务中仅按已归档的 ``id <= max_archived_id`` 精确删除。
+        """
         cutoff = int(older_than_ts_ms)
         rows = self._conn.execute(
             "SELECT * FROM audit_events WHERE ts_ms < ? ORDER BY id ASC",
@@ -326,27 +359,59 @@ class IntentStore:
         if not rows:
             return 0
 
+        max_archived_id = max(int(row["id"]) for row in rows)
+
         if archive_path is not None:
             out_path = Path(archive_path)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            with out_path.open("a", encoding="utf-8") as fh:
-                for row in rows:
-                    keys = set(row.keys())
-                    entry = {
-                        "id": int(row["id"]),
-                        "ts_ms": int(row["ts_ms"]),
-                        "intent_id": row["intent_id"],
-                        "event_type": row["event_type"],
-                        "payload": json.loads(row["payload_json"]),
-                        "account_id": str(row["account_id"]) if "account_id" in keys and row["account_id"] else "default",
-                        "strategy_id": row["strategy_id"] if "strategy_id" in keys else None,
-                    }
-                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(out_path.parent),
+                prefix=f".{out_path.name}.",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    if out_path.exists():
+                        with out_path.open("r", encoding="utf-8") as existing_fh:
+                            while True:
+                                chunk = existing_fh.read(65536)
+                                if not chunk:
+                                    break
+                                fh.write(chunk)
+                    for row in rows:
+                        keys = set(row.keys())
+                        entry = {
+                            "id": int(row["id"]),
+                            "ts_ms": int(row["ts_ms"]),
+                            "intent_id": row["intent_id"],
+                            "event_type": row["event_type"],
+                            "payload": json.loads(row["payload_json"]),
+                            "account_id": str(row["account_id"]) if "account_id" in keys and row["account_id"] else "default",
+                            "strategy_id": row["strategy_id"] if "strategy_id" in keys else None,
+                        }
+                        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, out_path)
+                try:
+                    dir_fd = os.open(str(out_path.parent), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
 
-        with self._conn:
+        with self._write_tx():
             cur = self._conn.execute(
-                "DELETE FROM audit_events WHERE ts_ms < ?",
-                (cutoff,),
+                "DELETE FROM audit_events WHERE ts_ms < ? AND id <= ?",
+                (cutoff, max_archived_id),
             )
             deleted = int(cur.rowcount if cur.rowcount is not None else len(rows))
         return deleted
@@ -361,7 +426,7 @@ class IntentStore:
         fetched_ts_ms: int,
     ) -> int:
         """用最新拉取结果整体替换动态宏观事件缓存（同一 ``source`` 维度）。"""
-        with self._conn:
+        with self._write_tx():
             self._conn.execute("DELETE FROM macro_events WHERE source = ?", (source,))
             self._conn.executemany(
                 """
@@ -386,15 +451,88 @@ class IntentStore:
             )
         return [(str(r["name"]), int(r["ts_ms"]), int(r["fetched_ts_ms"])) for r in cur.fetchall()]
 
-    def _execute_upsert_intent(self, rec: IntentRecord, now_ms: int) -> None:
+    def _execute_upsert_intent(
+        self,
+        rec: IntentRecord,
+        now_ms: int,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> None:
         created = rec.created_ts_ms or now_ms
         updated = rec.updated_ts_ms or now_ms
         entry_ids = rec.get_entry_order_ids()
         entry_order_id_str = ",".join(entry_ids) if entry_ids else rec.entry_order_id
         rec.entry_order_ids = entry_ids
         rec.entry_order_id = entry_order_id_str
+        intent_json_str = json.dumps(rec.intent.to_dict(), ensure_ascii=False)
+        tp_ids_json = json.dumps(rec.tp_order_ids, ensure_ascii=False)
+        cids_json = json.dumps(rec.client_order_ids or {}, ensure_ascii=False, default=str)
+        eids_json = json.dumps(entry_ids, ensure_ascii=False)
+        eff_acc = rec.account_id or "default"
+
+        if expected_version is not None:
+            exp_v = int(expected_version)
+            next_version = exp_v + 1
+            cur = self._conn.execute(
+                """
+                UPDATE intents SET
+                    status=?,
+                    dry_run=?,
+                    intent_json=?,
+                    suggested_qty=?,
+                    effective_leverage=?,
+                    entry_order_id=?,
+                    stop_order_id=?,
+                    tp_order_ids_json=?,
+                    filled_qty=?,
+                    closed_qty=?,
+                    avg_entry_price=?,
+                    realized_pnl=?,
+                    reject_reason=?,
+                    activated_ts_ms=?,
+                    updated_ts_ms=?,
+                    client_order_ids_json=?,
+                    entry_order_ids_json=?,
+                    close_order_id=?,
+                    account_id=?,
+                    strategy_id=?,
+                    version=?
+                WHERE intent_id=? AND version=?
+                """,
+                (
+                    str(rec.status),
+                    1 if rec.dry_run else 0,
+                    intent_json_str,
+                    rec.suggested_qty,
+                    rec.effective_leverage,
+                    entry_order_id_str,
+                    rec.stop_order_id,
+                    tp_ids_json,
+                    rec.filled_qty,
+                    rec.closed_qty,
+                    rec.avg_entry_price,
+                    rec.realized_pnl,
+                    rec.reject_reason,
+                    rec.activated_ts_ms,
+                    updated,
+                    cids_json,
+                    eids_json,
+                    rec.close_order_id,
+                    eff_acc,
+                    rec.strategy_id,
+                    next_version,
+                    rec.intent_id,
+                    exp_v,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise OptimisticLockError(
+                    f"乐观锁 CAS 更新失败: intent_id={rec.intent_id!r}, expected_version={exp_v}"
+                )
+            rec.version = next_version
+            return
+
         next_version = int(rec.version) + 1
-        rec.version = next_version
         self._conn.execute(
             """
             INSERT INTO intents (
@@ -432,12 +570,12 @@ class IntentStore:
                 rec.intent_id,
                 str(rec.status),
                 1 if rec.dry_run else 0,
-                json.dumps(rec.intent.to_dict(), ensure_ascii=False),
+                intent_json_str,
                 rec.suggested_qty,
                 rec.effective_leverage,
                 entry_order_id_str,
                 rec.stop_order_id,
-                json.dumps(rec.tp_order_ids, ensure_ascii=False),
+                tp_ids_json,
                 rec.filled_qty,
                 rec.closed_qty,
                 rec.avg_entry_price,
@@ -446,14 +584,15 @@ class IntentStore:
                 rec.activated_ts_ms,
                 created,
                 updated,
-                json.dumps(rec.client_order_ids or {}, ensure_ascii=False, default=str),
-                json.dumps(entry_ids, ensure_ascii=False),
+                cids_json,
+                eids_json,
                 rec.close_order_id,
-                rec.account_id or "default",
+                eff_acc,
                 rec.strategy_id,
                 next_version,
             ),
         )
+        rec.version = next_version
 
     def _execute_record_event(
         self,
@@ -480,10 +619,15 @@ class IntentStore:
             ),
         )
 
-    def upsert_intent(self, rec: IntentRecord) -> None:
+    def upsert_intent(
+        self,
+        rec: IntentRecord,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> None:
         now_ms = int(time.time() * 1000)
-        with self._conn:
-            self._execute_upsert_intent(rec, now_ms)
+        with self._write_tx():
+            self._execute_upsert_intent(rec, now_ms, expected_version=expected_version)
 
     def upsert_intent_with_event(
         self,
@@ -494,13 +638,14 @@ class IntentStore:
         ts_ms: Optional[int] = None,
         account_id: Optional[str] = None,
         strategy_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
     ) -> None:
-        """在单个 SQLite 事务中原子写入意图快照与审计事件（P0-07）。"""
+        """在单个 SQLite ``BEGIN IMMEDIATE`` 事务中原子写入意图快照与审计事件（P0-07 / AUD-RN-P2-01）。"""
         now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
         eff_acc = str(account_id or rec.account_id or "default")
         eff_strat = strategy_id if strategy_id is not None else rec.strategy_id
-        with self._conn:
-            self._execute_upsert_intent(rec, now_ms)
+        with self._write_tx():
+            self._execute_upsert_intent(rec, now_ms, expected_version=expected_version)
             self._execute_record_event(
                 rec.intent_id,
                 event_type,
@@ -521,7 +666,7 @@ class IntentStore:
         strategy_id: Optional[str] = None,
     ) -> None:
         now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
-        with self._conn:
+        with self._write_tx():
             self._execute_record_event(
                 intent_id,
                 event_type,
@@ -752,7 +897,7 @@ class IntentStore:
         """持久化指定账号的暂停/熔断状态，重启后由 ExecutionRunner 自动恢复。"""
         acc = str(account_id or "default").strip() or "default"
         now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
-        with self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO runner_state (account_id, paused, pause_reason, api_error_paused, updated_ts_ms)

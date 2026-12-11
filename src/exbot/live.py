@@ -24,7 +24,12 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 from dotenv import dotenv_values
 
 from exdata.technicals import atr as compute_wilder_atr
-from exexec.accounts import AccountProfile, AccountRegistry, SecretProvider
+from exexec.accounts import (
+    RECOMMENDED_MAX_CLIENT_ID_PREFIX_LEN,
+    AccountProfile,
+    AccountRegistry,
+    SecretProvider,
+)
 from exexec.exchanges import AdapterPool, DualLayerRateLimiter
 from exexec.exchanges.base import Secrets
 from exexec.exchanges.binance import BinanceAdapter
@@ -55,6 +60,8 @@ __all__ = [
     "build_routing_v32_components",
     "HedgeModeConfigError",
     "validate_account_hedge_mode_bindings",
+    "resolve_default_audit_state_dir",
+    "emit_multi_account_startup_warnings",
     "run_live_daemon",
     "run_multi_account_daemon",
 ]
@@ -1557,13 +1564,77 @@ def resolve_account_audit_config(
 
     return eff_base
 
+def resolve_default_audit_state_dir(
+    state_db: str | Path,
+    audit_state_dir: Optional[Union[str, Path]] = None,
+) -> Path:
+    """AUD-SR-P2-03: 解析自审状态目录；未显式传入时锚定到 ``state_db`` 同级 ``audit/``，避免受 CWD 影响。"""
+    if audit_state_dir is not None:
+        return Path(audit_state_dir)
+    raw_db = str(state_db or "").strip()
+    if raw_db and raw_db != ":memory:":
+        return Path(raw_db).resolve().parent / "audit"
+    return Path("state").resolve()
+
+
+def _is_default_root_env_file(env_file: Optional[str]) -> bool:
+    """判断账号 ``env_file`` 是否为空或指向仓库根目录默认 ``.env``。"""
+    raw = str(env_file or "").strip()
+    if not raw:
+        return True
+    if raw in {".env", "./.env"}:
+        return True
+    p = Path(raw)
+    if p.name == ".env" and str(p.parent) in {".", ""}:
+        return True
+    try:
+        if p.resolve() == Path(".env").resolve():
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def emit_multi_account_startup_warnings(profiles: Sequence[AccountProfile]) -> List[str]:
+    """AUD-SR-P2-04: 多账号启动非阻断安全检查，仅记录 WARNING 不阻断启动。"""
+    warnings: List[str] = []
+    if len(profiles) >= 2:
+        default_env_live = [
+            p.account_id
+            for p in profiles
+            if not p.sandbox and _is_default_root_env_file(p.env_file)
+        ]
+        if default_env_live:
+            msg = (
+                f"多账号实盘安全提示：实盘账号 {', '.join(default_env_live)} "
+                "未配置独立 env_file 或指向根目录默认 .env，建议按账号拆分独立密钥文件"
+                "（如 .secrets/<account_id>.env 并设置 chmod 600）以降低跨账号凭证混淆风险。"
+            )
+            logger.warning("%s", msg)
+            warnings.append(msg)
+
+    for profile in profiles:
+        prefix = str(profile.client_id_prefix or "").strip()
+        if len(prefix) > RECOMMENDED_MAX_CLIENT_ID_PREFIX_LEN:
+            msg = (
+                f"账号 {profile.account_id!r} 的 client_id_prefix={prefix!r} "
+                f"长度({len(prefix)})超出 {RECOMMENDED_MAX_CLIENT_ID_PREFIX_LEN} 字符约定，"
+                f"实际下单将被截断为前 {RECOMMENDED_MAX_CLIENT_ID_PREFIX_LEN} 字符 {prefix[:RECOMMENDED_MAX_CLIENT_ID_PREFIX_LEN]!r}，"
+                "多账号场景下存在前缀碰撞风险，建议缩短至 <= 4 字符。"
+            )
+            logger.warning("%s", msg)
+            warnings.append(msg)
+
+    return warnings
+
+
 async def run_multi_account_daemon(
     *,
     accounts_source: Optional[Union[str, Path, AccountRegistry]] = None,
     strategies_source: Optional[Union[str, Path, Mapping[str, Any]]] = None,
     accounts_config: Optional[Union[str, Path, AccountRegistry]] = None,
     strategies_config: Optional[Union[str, Path, Mapping[str, Any]]] = None,
-    state_db: str | Path = "exbot_state.sqlite",
+    state_db: str | Path = "data/exbot_state.sqlite",
     account_id: Optional[str] = None,
     live: bool = False,
     confirm_live: bool = False,
@@ -1611,6 +1682,8 @@ async def run_multi_account_daemon(
         target_account_ids = registry.list_ids()
         bindings = list(all_bindings)
 
+    emit_multi_account_startup_warnings([registry.get(acc_id) for acc_id in target_account_ids])
+
     portfolio_guard = PortfolioRiskGuard(portfolio_policy)
     router = router_override or AccountBackendRouter(registry, secret_provider=secret_provider)
     store = IntentStore(state_db)
@@ -1651,7 +1724,7 @@ async def run_multi_account_daemon(
         routing_by_symbol=routing_by_symbol_cfg,
     )
 
-    state_dir = Path(audit_state_dir) if audit_state_dir is not None else Path("state")
+    state_dir = resolve_default_audit_state_dir(state_db, audit_state_dir)
     audit_journal = SelfAuditJournal(
         sqlite_path=state_dir / "self_audit.db",
         jsonl_path=state_dir / "self_audit_journal.jsonl",

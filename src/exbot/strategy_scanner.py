@@ -364,6 +364,9 @@ class StrategyScanner:
         self._funding_cache_rows: List[Dict[str, Any]] = []
         self._funding_cache_ts_ms: Optional[int] = None
         self._data_degradation_reasons: Dict[str, set[str]] = {}
+        # AUD-SC-P2-03: SOFT_HALT 告警去重/冷却状态 (symbol, strategy_key) -> alert snapshot
+        self._soft_halt_notify_state: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._soft_halt_notify_cooldown_ms: int = 6 * 3_600_000
 
     def _is_v32_enabled(self) -> bool:
         return (
@@ -1705,8 +1708,16 @@ class StrategyScanner:
                     res = await res
                 if res is not None:
                     val = Decimal(str(res))
-                    if val > ZERO:
-                        equity = val
+                    if not val.is_finite() or val <= ZERO:
+                        # AUD-SC-P2-01: balance_fn 显式返回 <= 0 时立即 fail-closed，
+                        # 严禁穿透回退到 backend.fetch_balance() 或 equity_fallback。
+                        logger.warning(
+                            "AUD-SC-P2-01: balance_fn(%s) 返回非正余额 (%s)，fail-closed 返回 0",
+                            ccy,
+                            val,
+                        )
+                        return ZERO
+                    equity = val
             if equity is None:
                 fetch_bal = getattr(runner.backend, "fetch_balance", None)
                 if callable(fetch_bal):
@@ -1825,7 +1836,14 @@ class StrategyScanner:
         else:
             max_notional = quantize_to_step(equity * notional_lev, Decimal("0.01"))
         if max_notional <= ZERO:
-            max_notional = Decimal("30.00")
+            # AUD-SC-P2-02: max_notional <= 0 时 fail-closed 跳过开仓，移除 30.00 USDT 硬编码兜底
+            logger.warning(
+                "AUD-SC-P2-02: max_notional <= 0 (%s, equity=%s, notional_override=%s)，跳过开仓",
+                max_notional,
+                equity,
+                notional_override,
+            )
+            return None
 
         stop_dist_pct = abs(entry_px - sl_px) / entry_px
         risk_budget = (
@@ -3509,6 +3527,7 @@ class StrategyScanner:
                 self.regime_bridge.sync_lifecycles_to_ledger(
                     self.virtual_ledger, soft_halt=lev_dec.soft_halt, symbol=self.config.symbol
                 )
+            _sh_key = (self.config.symbol, strat_key)
             if lev_dec.dd_tier.value == "SOFT_HALT":
                 mode_tag = self._mode_badge(runner)
                 cur_reg = (
@@ -3516,7 +3535,33 @@ class StrategyScanner:
                     if (self.regime_bridge is not None and self.regime_bridge.snapshot is not None)
                     else None
                 )
-                if not getattr(self.leverage_controller, "_soft_halt_notified", False):
+                # AUD-SC-P2-03: 去重与冷却节流，避免 dd_soft_halt_mult > 0 时每根 K 线重复刷屏。
+                # 仅在首次进入 SOFT_HALT、状态恶化（恢复底仓 -> 完全停开 或 杠杆乘数进一步下调）
+                # 或超过冷却窗口时再次发送告警；退出 SOFT_HALT 后重置状态。
+                prev_alert = self._soft_halt_notify_state.get(_sh_key)
+                cur_soft_halt = bool(lev_dec.soft_halt)
+                cur_mult = round(float(lev_dec.leverage_multiplier), 6)
+                should_notify = False
+                if prev_alert is None:
+                    should_notify = True
+                else:
+                    worsened = (
+                        (cur_soft_halt and not bool(prev_alert.get("soft_halt", False)))
+                        or (cur_mult < float(prev_alert.get("mult", cur_mult)) - 1e-6)
+                    )
+                    cooldown_expired = (
+                        int(now_ms) - int(prev_alert.get("ts_ms", 0))
+                        >= int(self._soft_halt_notify_cooldown_ms)
+                    )
+                    if worsened or cooldown_expired:
+                        should_notify = True
+                if should_notify:
+                    self._soft_halt_notify_state[_sh_key] = {
+                        "dd_tier": lev_dec.dd_tier.value,
+                        "soft_halt": cur_soft_halt,
+                        "mult": cur_mult,
+                        "ts_ms": int(now_ms),
+                    }
                     setattr(self.leverage_controller, "_soft_halt_notified", True)
                     notify_msg = (
                         f"{mode_tag} 动态杠杆进入 SOFT_HALT（回撤保护，全策略平滑 DRAINING）"
@@ -3538,6 +3583,9 @@ class StrategyScanner:
                             "reason": lev_dec.reason,
                         },
                     )
+            else:
+                self._soft_halt_notify_state.pop(_sh_key, None)
+                setattr(self.leverage_controller, "_soft_halt_notified", False)
             if lev_dec.soft_halt:
                 return _finish(
                     ScanResult(
@@ -3548,7 +3596,6 @@ class StrategyScanner:
                         **base_kw,
                     )
                 )
-            setattr(self.leverage_controller, "_soft_halt_notified", False)
             ref_entry_px = maker_entry if maker_entry is not None else latest_bar.close
             same_dir_open: Optional[float] = None
             if (

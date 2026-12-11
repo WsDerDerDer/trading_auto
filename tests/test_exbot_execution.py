@@ -442,7 +442,7 @@ async def test_adapter_backend_and_exchange_stop_market_offline(tmp_path: Path) 
     okx._ex.create_order.assert_awaited_once()
     call_args = okx._ex.create_order.call_args[0]
     assert call_args[1] == "market"
-    assert call_args[5]["stopLossPrice"] == "27.50"
+    assert call_args[5]["stopLossPrice"] == "27.5"
     assert call_args[5]["slOrdPx"] == "-1"
     assert call_args[5]["tdMode"] == "cross"
     assert call_args[5]["reduceOnly"] is True
@@ -473,7 +473,7 @@ async def test_adapter_backend_and_exchange_stop_market_offline(tmp_path: Path) 
     assert bn_res.id == "bn-sl-1"
     bn_args = bn._ex.create_order.call_args[0]
     assert bn_args[1] == "STOP_MARKET"
-    assert bn_args[5]["stopPrice"] == "27.50"
+    assert bn_args[5]["stopPrice"] == "27.5"
     assert bn_args[5]["reduceOnly"] is True
     store.close()
 
@@ -2988,7 +2988,7 @@ async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path
     bn_args = bn._ex.create_order.call_args[0]
     assert bn_args[1] == "STOP"
     assert bn_args[4] == "27.44"
-    assert bn_args[5]["stopPrice"] == "27.50"
+    assert bn_args[5]["stopPrice"] == "27.5"
     assert bn_args[5]["timeInForce"] == "GTC"
     assert bn_args[5]["reduceOnly"] is True
 
@@ -3004,7 +3004,7 @@ async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path
     bn_spot_args = bn._ex.create_order.call_args[0]
     assert bn_spot_args[1] == "STOP_LOSS_LIMIT"
     assert bn_spot_args[4] == "27.44"
-    assert bn_spot_args[5]["stopPrice"] == "27.50"
+    assert bn_spot_args[5]["stopPrice"] == "27.5"
 
     # 2. OkxAdapter.create_stop_limit_order (limit + triggerPrice)
     okx_cfg = ExchangeConfig(name="okx", sandbox=True)
@@ -3042,7 +3042,7 @@ async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path
     okx_args = okx._ex.create_order.call_args[0]
     assert okx_args[1] == "limit"
     assert okx_args[4] == "27.44"
-    assert okx_args[5]["stopLossPrice"] == "27.50"
+    assert okx_args[5]["stopLossPrice"] == "27.5"
     assert okx_args[5]["slOrdPx"] == "27.44"
 
     # 3. Non-emergency force_exit_intent uses limit order; if OPEN in live, keeps SL intact & enters CLOSING

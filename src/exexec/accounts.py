@@ -25,6 +25,7 @@ from .exchanges.base import Secrets
 from .models import MarginMode
 
 __all__ = [
+    "RECOMMENDED_MAX_CLIENT_ID_PREFIX_LEN",
     "AccountProfile",
     "SecretProvider",
     "AccountRegistry",
@@ -34,6 +35,7 @@ _LOG = logging.getLogger(__name__)
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _CLIENT_PREFIX_RE = re.compile(r"^[A-Za-z0-9]{2,8}$")
+RECOMMENDED_MAX_CLIENT_ID_PREFIX_LEN = 4
 _VALID_ENVIRONMENTS = frozenset({"live", "sandbox"})
 
 

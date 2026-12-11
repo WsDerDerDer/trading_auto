@@ -234,6 +234,7 @@ class HealthMetricsServer:
         sqlite_check: Optional[SqliteCheckFn] = None,
         heartbeat_timeout_sec: float = 60.0,
         degraded_heartbeat_sec: Optional[float] = None,
+        startup_grace_sec: float = 60.0,
         check_timeout_sec: float = 2.0,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
@@ -250,6 +251,7 @@ class HealthMetricsServer:
         self._degraded_heartbeat_sec = (
             float(degraded_heartbeat_sec) if degraded_heartbeat_sec is not None else None
         )
+        self._startup_grace_sec = max(0.0, float(startup_grace_sec))
         self._check_timeout_sec = float(check_timeout_sec)
         self._clock = clock if clock is not None else time.time
 
@@ -263,6 +265,14 @@ class HealthMetricsServer:
     @property
     def is_running(self) -> bool:
         return self._server is not None and self._server.is_serving()
+
+    @property
+    def started_at(self) -> float:
+        return self._started_at
+
+    @property
+    def startup_grace_sec(self) -> float:
+        return self._startup_grace_sec
 
     @property
     def bound_host(self) -> str:
@@ -384,8 +394,12 @@ class HealthMetricsServer:
             check_error = f"{type(exc).__name__}: {exc}"
 
         status = "ok"
+        reason: Optional[str] = None
         if not sqlite_ok:
             status = "unhealthy"
+        elif last_hb is None and (now - self._started_at) > self._startup_grace_sec:
+            status = "startup_stalled"
+            reason = "no_heartbeat_within_startup_grace"
         elif last_heartbeat_age_sec is not None and last_heartbeat_age_sec > self._heartbeat_timeout_sec:
             status = "unhealthy"
         elif (
@@ -415,6 +429,8 @@ class HealthMetricsServer:
             "accounts": accounts_snapshot,
             "self_audit": audit_snapshot,
         }
+        if reason is not None:
+            payload["reason"] = reason
         if check_error is not None:
             payload["error"] = check_error
         return http_code, payload

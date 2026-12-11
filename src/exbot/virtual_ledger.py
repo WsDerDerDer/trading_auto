@@ -9,6 +9,7 @@ a single exchange margin account, with atomic JSON persistence
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 import json
@@ -17,7 +18,12 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from exexec.models import ZERO, Position, to_decimal
 from routing.types import ALL_STRATEGY_IDS, StrategyLifecycle
@@ -687,29 +693,63 @@ class PersistentVirtualLedger:
             },
         }
 
+    @staticmethod
+    def _fsync_dir(dir_path: Path) -> None:
+        """Fsync parent directory so rename/directory entry survives power loss (AUD-RN-P2-04)."""
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    @contextmanager
+    def _state_file_lock(self) -> Iterator[None]:
+        """Acquire cross-process advisory exclusive lock on sibling ``.lock`` file (AUD-RN-P2-04)."""
+        if self.state_path is None:
+            yield
+            return
+        parent = self.state_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        lock_path = parent / f".{self.state_path.name}.lock"
+        if fcntl is None:
+            yield
+            return
+        with lock_path.open("a+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
     def save(self) -> None:
-        """Atomically persist ledger JSON via tempfile -> flush + fsync -> os.replace."""
+        """Atomically persist ledger JSON under cross-process flock + file/dir fsync (AUD-RN-P2-04)."""
         if self.state_path is None:
             return
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(self.state_path.parent),
-            prefix=f".{self.state_path.name}.",
-            suffix=".tmp",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, self.state_path)
-        except Exception:
+        parent = self.state_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        with self._state_file_lock():
+            payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(parent),
+                prefix=f".{self.state_path.name}.",
+                suffix=".tmp",
+            )
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, self.state_path)
+                try:
+                    self._fsync_dir(parent)
+                except OSError:
+                    pass
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
 
     def load(self) -> None:
         """Load persisted ledger JSON (v3.2 or v3.3) from ``self.state_path``.

@@ -190,10 +190,23 @@ class OrderStatus(_StrEnum):
                 return member
         if needle in ("cancelled", "canceled", "mmp_canceled"):
             return cls.CANCELED
-        if needle in ("live", "partially_filled", "new"):
+        if needle in (
+            "live",
+            "active",
+            "ok",
+            "new",
+            "partially_filled",
+            "partially-filled",
+            "canceling",
+            "cancelling",
+            "pending_cancel",
+            "pending",
+        ):
             return cls.OPEN
         if needle in ("filled",):
             return cls.CLOSED
+        if needle in ("expired_in_match",):
+            return cls.EXPIRED
         return cls.UNKNOWN
 
 
@@ -393,7 +406,10 @@ class Position:
     raw: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.side = str(self.side or "net").strip().lower()
+        raw_side = str(self.side or "net").strip().lower()
+        if raw_side == "both":
+            raw_side = "net"
+        self.side = raw_side
         self.contracts = to_decimal(self.contracts) or ZERO  # type: ignore[assignment]
         self.contract_size = to_decimal(self.contract_size) or Decimal("1")  # type: ignore[assignment]
         for name in (
