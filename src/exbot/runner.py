@@ -197,6 +197,8 @@ class RunnerConfig:
     ws_enabled: bool = False
     #: WS 健康时的兜底 REST 对账间隔（秒）。必须 >= poll_interval_sec 才算「降频」。
     ws_poll_interval_sec: float = 30.0
+    #: 显式放行单向持仓（hedge_mode=False）同标的多策略并发，默认 False 保持 Fail-Safe。
+    allow_oneway_multi_strategy: bool = False
     #: WS ticker 缓存有效期（毫秒）；超期视为陈旧，读价自动回退 REST。
     ws_stale_ms: int = 5_000
     #: 启动后等待首个 ticker 推送的宽限期（毫秒）。宽限期内不做健康判定，

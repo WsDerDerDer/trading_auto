@@ -190,8 +190,8 @@ def test_aud_sr_p0_06_validate_hedge_mode_blocks_live_and_warns_sandbox_or_shado
         hedge_mode=False,
     )
 
-    # Live non-shadow with hedge_mode=False -> blocked
-    with pytest.raises(HedgeModeConfigError):
+    # Live non-shadow with hedge_mode=False & default allow_oneway_multi_strategy=False -> blocked
+    with pytest.raises(HedgeModeConfigError, match="allow_oneway_multi_strategy"):
         validate_account_hedge_mode_bindings(live_prof, bindings, shadow_mode=False)
 
     # Live shadow -> warn only, not blocked
@@ -263,7 +263,8 @@ async def test_aud_sr_p0_06_daemon_blocks_live_account_with_hedge_mode_false(
         encoding="utf-8",
     )
 
-    with pytest.raises(HedgeModeConfigError):
+    # Single account (all accounts fail) -> RuntimeError mentioning HedgeModeConfigError
+    with pytest.raises(RuntimeError, match="HedgeModeConfigError"):
         await run_multi_account_daemon(
             accounts_source=acc_yaml,
             strategies_source=strat_yaml,
@@ -274,6 +275,281 @@ async def test_aud_sr_p0_06_daemon_blocks_live_account_with_hedge_mode_false(
             install_signals=False,
             audit_state_dir=tmp_path / "audit",
         )
+
+
+def test_aud_sr_p0_06_allow_oneway_multi_strategy_exemptions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """显式开关 allow_oneway_multi_strategy=True（三入口）放行实盘单向多策略并记录 WARNING。"""
+    bindings = [
+        _make_binding("bn_sub_trackc", "RBOT", "SOXL/USDT:USDT", enabled=True),
+        _make_binding("bn_sub_trackc", "BMOM_B2", "SOXL/USDT:USDT", enabled=True),
+        _make_binding("bn_sub_trackc", "BBSS_C1", "SOXL/USDT:USDT", enabled=True),
+    ]
+
+    # 1. AccountProfile.allow_oneway_multi_strategy=True (via AccountRegistry.from_dict YAML path)
+    reg = AccountRegistry.from_dict(
+        {
+            "accounts": {
+                "bn_sub_trackc": {
+                    "exchange": "binance",
+                    "environment": "live",
+                    "hedge_mode": False,
+                    "allow_oneway_multi_strategy": True,
+                }
+            }
+        }
+    )
+    prof_top = reg.get("bn_sub_trackc")
+    assert prof_top.allow_oneway_multi_strategy is True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        w1 = validate_account_hedge_mode_bindings(prof_top, bindings, shadow_mode=False)
+    assert len(w1) == 1
+    assert "allow_oneway_multi_strategy=True" in w1[0]
+    assert "bn_sub_trackc" in w1[0] and "RBOT" in w1[0]
+    assert any("allow_oneway_multi_strategy=True" in r.message for r in caplog.records)
+
+    # 2. profile.runner["allow_oneway_multi_strategy"]=True
+    prof_runner = AccountProfile(
+        account_id="bn_sub_trackc",
+        exchange="binance",
+        environment="live",
+        hedge_mode=False,
+        runner={"allow_oneway_multi_strategy": True},
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        w2 = validate_account_hedge_mode_bindings(prof_runner, bindings, shadow_mode=False)
+    assert len(w2) == 1
+    assert "allow_oneway_multi_strategy=True" in w2[0]
+    assert any("allow_oneway_multi_strategy=True" in r.message for r in caplog.records)
+
+    # 3. Explicit keyword argument allow_oneway_multi_strategy=True
+    prof_default = AccountProfile(
+        account_id="bn_sub_trackc",
+        exchange="binance",
+        environment="live",
+        hedge_mode=False,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        w3 = validate_account_hedge_mode_bindings(
+            prof_default,
+            bindings,
+            shadow_mode=False,
+            allow_oneway_multi_strategy=True,
+        )
+    assert len(w3) == 1
+    assert "allow_oneway_multi_strategy=True" in w3[0]
+    assert any("allow_oneway_multi_strategy=True" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_aud_sr_p0_06_multi_account_isolates_hedge_mode_failure_from_healthy_account(
+    tmp_path: Path,
+) -> None:
+    """多账号中 A 账号触发 HedgeModeConfigError 被隔离为 unhealthy，B 健康账号正常启动运行。"""
+    acc_yaml = tmp_path / "accounts.yaml"
+    acc_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "accounts": {
+                    "acc_bad_oneway": {
+                        "exchange": "binance",
+                        "environment": "live",
+                        "hedge_mode": False,
+                        "policy": {"allow_live": True},
+                        "runner": {"shadow_mode": False, "confirm_live": True},
+                    },
+                    "acc_healthy": {
+                        "exchange": "binance",
+                        "environment": "live",
+                        "hedge_mode": False,
+                        "policy": {"allow_live": True},
+                        "runner": {"shadow_mode": False, "confirm_live": True},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    strat_yaml = tmp_path / "strategies.yaml"
+    strat_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "strategies": [
+                    {
+                        "strategy_id": "S1",
+                        "account_id": "acc_bad_oneway",
+                        "strategy_name": "Regime_Breakout_OI_Trend",
+                        "symbol": "SOXL/USDT:USDT",
+                        "enabled": True,
+                    },
+                    {
+                        "strategy_id": "S2",
+                        "account_id": "acc_bad_oneway",
+                        "strategy_name": "Bear_BounceShort_30m",
+                        "symbol": "SOXL/USDT:USDT",
+                        "enabled": True,
+                    },
+                    {
+                        "strategy_id": "MAIN_RBOT",
+                        "account_id": "acc_healthy",
+                        "environment": "live",
+                        "strategy_name": "Regime_Breakout_OI_Trend",
+                        "symbol": "SOXL/USDT:USDT",
+                        "enabled": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _MockRouter:
+        def __init__(self) -> None:
+            self.backend = DryRunBackend()
+            self.backend.set_price("SOXL/USDT:USDT", Decimal("40"))
+
+        def get_backend(self, account_id: str, *, expect_sandbox: Optional[bool] = None) -> Any:
+            return self.backend
+
+        async def close_all(self) -> None:
+            pass
+
+    notifications: List[Tuple[str, str, Dict[str, Any]]] = []
+
+    class _CapNotifier:
+        async def notify(self, ev_type: str, title: str, details: Dict[str, Any]) -> None:
+            notifications.append((ev_type, title, dict(details)))
+
+    res = await run_multi_account_daemon(
+        accounts_source=acc_yaml,
+        strategies_source=strat_yaml,
+        state_db=tmp_path / "state.sqlite",
+        live=True,
+        confirm_live=True,
+        poll_interval_sec=0.01,
+        max_iterations=1,
+        router_override=_MockRouter(),  # type: ignore[arg-type]
+        notifier=_CapNotifier(),
+        install_signals=False,
+        audit_state_dir=tmp_path / "audit",
+    )
+
+    assert "acc_healthy" in res
+    assert "acc_bad_oneway" not in res
+    assert len(res["acc_healthy"]) == 1
+    fail_evs = [n for n in notifications if n[0] == "account_startup_failed"]
+    assert len(fail_evs) == 1
+    assert fail_evs[0][2]["account_id"] == "acc_bad_oneway"
+    assert fail_evs[0][2]["status"] == "unhealthy"
+    assert fail_evs[0][2]["error_type"] == "HedgeModeConfigError"
+
+
+@pytest.mark.asyncio
+async def test_aud_sr_p0_06_daemon_allows_live_oneway_with_runner_override_and_audits(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """实盘账号开启 runner.allow_oneway_multi_strategy: true 正常启动，并在 store 与 notifier 留痕。"""
+    acc_yaml = tmp_path / "accounts.yaml"
+    acc_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "accounts": {
+                    "bn_sub_trackc": {
+                        "exchange": "binance",
+                        "environment": "live",
+                        "hedge_mode": False,
+                        "policy": {"allow_live": True},
+                        "runner": {
+                            "shadow_mode": False,
+                            "confirm_live": True,
+                            "allow_oneway_multi_strategy": True,
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    strat_yaml = tmp_path / "strategies.yaml"
+    strat_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "strategies": [
+                    {
+                        "strategy_id": "RBOT",
+                        "account_id": "bn_sub_trackc",
+                        "environment": "live",
+                        "strategy_name": "Regime_Breakout_OI_Trend",
+                        "symbol": "SOXL/USDT:USDT",
+                        "enabled": True,
+                    },
+                    {
+                        "strategy_id": "BBSS",
+                        "account_id": "bn_sub_trackc",
+                        "environment": "live",
+                        "strategy_name": "Bear_BounceShort_30m",
+                        "symbol": "SOXL/USDT:USDT",
+                        "enabled": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _MockRouter:
+        def __init__(self) -> None:
+            self.backend = DryRunBackend()
+            self.backend.set_price("SOXL/USDT:USDT", Decimal("40"))
+
+        def get_backend(self, account_id: str, *, expect_sandbox: Optional[bool] = None) -> Any:
+            return self.backend
+
+        async def close_all(self) -> None:
+            pass
+
+    notifications: List[Tuple[str, str, Dict[str, Any]]] = []
+
+    class _CapNotifier:
+        async def notify(self, ev_type: str, title: str, details: Dict[str, Any]) -> None:
+            notifications.append((ev_type, title, dict(details)))
+
+    db_path = tmp_path / "state.sqlite"
+    with caplog.at_level(logging.WARNING):
+        res = await run_multi_account_daemon(
+            accounts_source=acc_yaml,
+            strategies_source=strat_yaml,
+            state_db=db_path,
+            live=True,
+            confirm_live=True,
+            poll_interval_sec=0.01,
+            max_iterations=1,
+            router_override=_MockRouter(),  # type: ignore[arg-type]
+            notifier=_CapNotifier(),
+            install_signals=False,
+            audit_state_dir=tmp_path / "audit",
+        )
+
+    assert "bn_sub_trackc" in res
+    assert len(res["bn_sub_trackc"]) == 1
+    assert any("allow_oneway_multi_strategy=True" in r.message for r in caplog.records)
+
+    store = IntentStore(db_path)
+    try:
+        events = store.list_events("__account__:bn_sub_trackc")
+        assert any(e["event_type"] == "oneway_multi_strategy_override" for e in events)
+        ov = [e for e in events if e["event_type"] == "oneway_multi_strategy_override"][0]
+        assert ov["payload"]["allow_oneway_multi_strategy"] is True
+        assert ov["payload"]["account_id"] == "bn_sub_trackc"
+    finally:
+        store.close()
+
+    assert any(n[0] == "oneway_multi_strategy_override" for n in notifications)
 
 
 # --------------------------------------------------------------------------- #

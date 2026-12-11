@@ -52,6 +52,7 @@ class AccountProfile:
     hedge_mode: bool = False
     allow_position_mode_switch: bool = False
     allow_virtual_subledger_concurrency: bool = False
+    allow_oneway_multi_strategy: bool = False
     recv_window_ms: int = 5000
     timeout_ms: int = 10000
     client_id_prefix: str = ""
@@ -120,6 +121,11 @@ class AccountProfile:
             self,
             "allow_virtual_subledger_concurrency",
             bool(self.allow_virtual_subledger_concurrency),
+        )
+        object.__setattr__(
+            self,
+            "allow_oneway_multi_strategy",
+            bool(self.allow_oneway_multi_strategy),
         )
         object.__setattr__(self, "recv_window_ms", int(self.recv_window_ms))
         object.__setattr__(self, "timeout_ms", int(self.timeout_ms))
@@ -339,6 +345,9 @@ class AccountRegistry:
                 allow_position_mode_switch=bool(raw.get("allow_position_mode_switch", False)),
                 allow_virtual_subledger_concurrency=bool(
                     raw.get("allow_virtual_subledger_concurrency", False)
+                ),
+                allow_oneway_multi_strategy=bool(
+                    raw.get("allow_oneway_multi_strategy", False)
                 ),
                 recv_window_ms=int(raw.get("recv_window_ms", 5000)),
                 timeout_ms=int(raw.get("timeout_ms", 10000)),

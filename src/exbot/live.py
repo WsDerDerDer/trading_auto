@@ -946,12 +946,15 @@ def validate_account_hedge_mode_bindings(
     bindings: Sequence[Any],
     *,
     shadow_mode: bool = False,
+    allow_oneway_multi_strategy: bool = False,
 ) -> List[str]:
     """校验单账号同标的多策略并发时的 hedge_mode 安全约束（AUD-SR-P0-06）。
 
     * ``hedge_mode=True``：直接放行；
     * ``hedge_mode=False`` 且同一标的绑定 >= 2 个启用策略：
-      - 实盘非影子账号（``not profile.sandbox and not shadow_mode``）：抛出 :class:`HedgeModeConfigError` 阻断启动；
+      - 实盘非影子账号（``not profile.sandbox and not shadow_mode``）：
+        - 未开启显式豁免（``eff_allow=False``）：抛出 :class:`HedgeModeConfigError` 阻断该账号初始化；
+        - 已开启显式豁免（``allow_oneway_multi_strategy=True``）：记录明确 WARNING 日志并放行；
       - 沙盒或影子账号（``profile.sandbox or shadow_mode``）：记录 WARNING 日志并返回告警列表。
     """
     if bool(getattr(profile, "hedge_mode", False)):
@@ -970,21 +973,43 @@ def validate_account_hedge_mode_bindings(
         sid = str(getattr(b, "strategy_id", "") or getattr(b, "strategy_name", "") or "unknown")
         by_sym.setdefault(sym, []).append(sid)
 
+    raw_runner = getattr(profile, "runner", None)
+    runner_allow = (
+        _parse_bool_extra(raw_runner.get("allow_oneway_multi_strategy", False))
+        if isinstance(raw_runner, Mapping)
+        and raw_runner.get("allow_oneway_multi_strategy") is not None
+        else False
+    )
+    eff_allow = (
+        bool(allow_oneway_multi_strategy)
+        or bool(getattr(profile, "allow_oneway_multi_strategy", False))
+        or runner_allow
+    )
+    is_live_non_shadow = (not bool(getattr(profile, "sandbox", False))) and (not bool(shadow_mode))
+
     warnings: List[str] = []
     for sym, sids in sorted(by_sym.items()):
         if len(sids) >= 2:
-            msg = (
-                f"账号 {acc_id!r} 在标的 {sym} 上并发绑定了 {len(sids)} 个启用策略 "
-                f"({', '.join(sids)})，但 hedge_mode=False（单向持仓模式）；"
-                f"同标的多策略并发存在仓位互抵与 reduceOnly 冲突风险，请将账号配置为 hedge_mode: true"
-            )
+            if is_live_non_shadow and eff_allow:
+                msg = (
+                    f"账号 {acc_id!r} 在标的 {sym} 上并发绑定了 {len(sids)} 个启用策略 "
+                    f"({', '.join(sids)})，当前 hedge_mode=False（单向持仓模式），"
+                    f"已通过 allow_oneway_multi_strategy=True 显式放行"
+                )
+            else:
+                msg = (
+                    f"账号 {acc_id!r} 在标的 {sym} 上并发绑定了 {len(sids)} 个启用策略 "
+                    f"({', '.join(sids)})，但 hedge_mode=False（单向持仓模式）；"
+                    f"同标的多策略并发存在仓位互抵与 reduceOnly 冲突风险，请将账号配置为 hedge_mode: true"
+                    f"（如需在单向净额 + 虚拟子账本模式下显式放行，可配置 allow_oneway_multi_strategy: true "
+                    f"或 runner.allow_oneway_multi_strategy: true）"
+                )
             warnings.append(msg)
 
     if not warnings:
         return []
 
-    is_live_non_shadow = (not bool(getattr(profile, "sandbox", False))) and (not bool(shadow_mode))
-    if is_live_non_shadow:
+    if is_live_non_shadow and not eff_allow:
         raise HedgeModeConfigError("; ".join(warnings))
     for msg in warnings:
         logger.warning("%s", msg)
@@ -1129,6 +1154,8 @@ def runner_config_from_profile(
         kw["chase_fallback_to_taker"] = _parse_bool_extra(raw["chase_fallback_to_taker"])
     if raw.get("chase_max_oob_checks") is not None:
         kw["chase_max_oob_checks"] = int(raw["chase_max_oob_checks"])
+    if raw.get("allow_oneway_multi_strategy") is not None:
+        kw["allow_oneway_multi_strategy"] = _parse_bool_extra(raw["allow_oneway_multi_strategy"])
     return RunnerConfig(**kw)
 
 
@@ -1676,11 +1703,50 @@ async def run_multi_account_daemon(
                         f"账号 {acc_id!r} 配置为 live，必须同时满足 live=True、confirm_live=True 且 policy.allow_live=True"
                     )
                 acc_bindings = [b for b in bindings if b.account_id == acc_id]
-                validate_account_hedge_mode_bindings(
+                eff_allow_oneway = (
+                    bool(getattr(acc_runner_cfg, "allow_oneway_multi_strategy", False))
+                    or bool(getattr(profile, "allow_oneway_multi_strategy", False))
+                )
+                hedge_warnings = validate_account_hedge_mode_bindings(
                     profile,
                     acc_bindings,
                     shadow_mode=shadow_only,
+                    allow_oneway_multi_strategy=eff_allow_oneway,
                 )
+                if hedge_warnings and (not profile.sandbox) and (not shadow_only) and eff_allow_oneway:
+                    try:
+                        store.record_event(
+                            f"__account__:{acc_id}",
+                            "oneway_multi_strategy_override",
+                            {
+                                "account_id": acc_id,
+                                "hedge_mode": False,
+                                "allow_oneway_multi_strategy": True,
+                                "warnings": list(hedge_warnings),
+                            },
+                            account_id=acc_id,
+                        )
+                    except Exception as _ev_exc:  # noqa: BLE001
+                        logger.warning(
+                            "写入 oneway_multi_strategy_override 审计事件失败 (%s): %s",
+                            acc_id,
+                            _ev_exc,
+                        )
+                    if notifier is not None and callable(getattr(notifier, "notify", None)):
+                        try:
+                            _nres = notifier.notify(
+                                "oneway_multi_strategy_override",
+                                f"账号 {acc_id} 单向持仓多策略并发已通过 allow_oneway_multi_strategy=True 显式放行",
+                                {
+                                    "account_id": acc_id,
+                                    "allow_oneway_multi_strategy": True,
+                                    "warnings": "; ".join(hedge_warnings),
+                                },
+                            )
+                            if inspect.isawaitable(_nres):
+                                await _nres
+                        except Exception:  # noqa: BLE001
+                            pass
                 acc_is_paper = bool(
                     acc_runner_cfg.shadow_mode and acc_runner_cfg.shadow_execution == "paper"
                 )
@@ -1980,7 +2046,7 @@ async def run_multi_account_daemon(
                         except Exception:  # noqa: BLE001
                             pass
                     health_server.set_account_status(acc_id, "ok", **_hs_kwargs)
-            except (PermissionError, HedgeModeConfigError):
+            except PermissionError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 err_reason = f"{type(exc).__name__}: {exc}"
