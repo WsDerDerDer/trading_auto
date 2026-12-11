@@ -1205,38 +1205,6 @@ class TelegramNotifier:
         await self.send_text(text, reply_markup=reply_markup)
 
 
-class PaperTaggedNotifier:
-    """只发不收的通知器包装：给纸面/影子实例的消息加固定前缀。
-
-    纸面实例与实盘共用同一 bot token 时，两个进程**绝对不能**同时 ``getUpdates``
-    （Telegram 返回 409 并互相抢消息，导致实盘指令失效）。因此纸面实例只构造
-    notifier、不构造 controller，并用本包装加 ``[PAPER]`` 前缀与实盘消息区分。
-
-    所有属性访问透传给被包装的 notifier（``close`` / ``last_error`` / ``config`` 等）。
-    """
-
-    def __init__(self, inner: Any, tag: str = "[PAPER]") -> None:
-        self._inner = inner
-        self._tag = str(tag).strip() or "[PAPER]"
-
-    async def notify(
-        self,
-        event_type: str,
-        title: str,
-        details: Mapping[str, Any],
-        *,
-        now_sec: Optional[float] = None,
-    ) -> None:
-        tagged_title = title if str(title).startswith(self._tag) else f"{self._tag} {title}"
-        await self._inner.notify(event_type, tagged_title, details, now_sec=now_sec)
-
-    def __getattr__(self, name: str) -> Any:
-        if name in ("_inner", "_tag"):
-            # 防止属性尚未初始化时 __getattr__ 递归调用自身
-            raise AttributeError(name)
-        return getattr(self._inner, name)
-
-
 class TelegramBotController:
     """Telegram Bot 交互式菜单、内联键盘与指令轮询控制器。"""
 
