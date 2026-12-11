@@ -53,7 +53,8 @@ from exbot.runner import (
     ExecutionRunner,
     RunnerConfig,
 )
-from exbot.store import IntentStore
+from exbot.planner import PlannedOrder
+from exbot.store import IntentRecord, IntentStore
 from exbot.strategy_scanner import StrategyScanner, StrategyScannerConfig
 from exbot.virtual_ledger import PersistentVirtualLedger
 from exexec.accounts import AccountProfile
@@ -1127,3 +1128,316 @@ accounts:
     assert captured[1]["exchange"] == "binance"
     assert captured[1]["quote_currency"] == "USDT"
     assert captured[1]["hedge_mode"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 9. Production Incident Regressions: SL reject loop & Multi-symbol VL drift
+# --------------------------------------------------------------------------- #
+
+
+def test_incident_active_eth_intent_empty_paper_backend_breaks_sl_reject_loop(
+    tmp_path: Path,
+) -> None:
+    """Exact incident reproduction: ACTIVE ETH intent in SQLite + empty PaperBackend.
+
+    _heal_missing_stop_loss must NOT save the REJECTED stop_order_id, must NOT loop
+    infinitely across reconcile_all ticks, must record missing_stop_loss_position_already_flat,
+    and must pause the runner fail-closed.
+    """
+    eth_sym = "ETH/USDT:USDT"
+    eth_prec = MarketPrecision(
+        price_tick=Decimal("0.01"),
+        amount_step=Decimal("0.001"),
+        min_amount=Decimal("0.001"),
+        min_notional=Decimal("5"),
+        contract_size=Decimal("1"),
+    )
+    md = _StubMarketData(price=Decimal("2500"))
+    audit_file = tmp_path / "incident_audit.jsonl"
+    paper_backend = _build_paper_backend(
+        tmp_path, md, audit_path=audit_file, hedge_mode=True, account_id="btc_eth_joint_shadow"
+    )
+    # PaperBackend has NO open ETH position (simulating empty/new paper state after restart)
+    assert asyncio.run(paper_backend.fetch_positions(eth_sym)) == []
+
+    store = IntentStore(":memory:")
+    intent = _intent(
+        "eth_incident_1",
+        symbol=eth_sym,
+        execution_mode=ExecutionMode.BRACKET,
+        entry=Decimal("2500"),
+        sl=Decimal("2400"),
+        tp=Decimal("2700"),
+        dry_run=False,
+    )
+    active_rec = IntentRecord(
+        intent_id=intent.intent_id,
+        intent=intent,
+        status=IntentStatus.ACTIVE,
+        dry_run=False,
+        suggested_qty="0.193",
+        effective_leverage="2",
+        entry_order_id="paper_ord_old_1",
+        stop_order_id=None,
+        filled_qty="0.193",
+        avg_entry_price="2500",
+        created_ts_ms=md.ts_ms - 60_000,
+        updated_ts_ms=md.ts_ms - 60_000,
+        activated_ts_ms=md.ts_ms - 60_000,
+        account_id="btc_eth_joint_shadow",
+    )
+    store.upsert_intent(active_rec)
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=False),
+        store=store,
+        backend=paper_backend,
+        config=RunnerConfig(
+            shadow_mode=True,
+            shadow_execution="paper",
+            confirm_live=False,
+            shadow_audit_path=str(audit_file),
+            missing_stop_loss_policy="replace",
+            chase_enabled=False,
+        ),
+        account_id="btc_eth_joint_shadow",
+        hedge_mode=True,
+    )
+
+    # First reconcile_all detects missing SL, attempts replace -> REJECTED(reduce_only_no_position)
+    # -> verifies backend position is flat -> pauses runner & records already_flat event.
+    summary1 = asyncio.run(
+        runner.reconcile_all(
+            symbols=[eth_sym],
+            precision_by_symbol={eth_sym: eth_prec},
+            ts_ms=md.ts_ms,
+        )
+    )
+    assert len(summary1.missing_stop_losses) == 1
+    assert runner.paused is True
+
+    rec_after = store.get_intent(intent.intent_id)
+    assert rec_after is not None
+    # Crucial: rejected order ID must NEVER be stored as rec.stop_order_id!
+    assert rec_after.stop_order_id is None
+
+    events = store.list_events(intent.intent_id)
+    ev_types = [ev.get("event_type") for ev in events]
+    assert "missing_stop_loss_healed" not in ev_types
+    assert "missing_stop_loss_heal_failed" in ev_types
+    assert "missing_stop_loss_position_already_flat" in ev_types
+
+    def _reject_count() -> int:
+        if not audit_file.exists():
+            return 0
+        rows = [
+            json.loads(line)
+            for line in audit_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        return sum(
+            1
+            for r in rows
+            if r.get("event_type") == "paper_order_rejected"
+            and r.get("reason") == "reduce_only_no_position"
+        )
+
+    assert _reject_count() == 1
+
+    detected_before = sum(
+        1 for ev in store.list_events(intent.intent_id) if ev.get("event_type") == "missing_stop_loss_detected"
+    )
+    assert detected_before == 1
+
+    # Subsequent reconcile_all ticks (15s later) must NOT spam additional reduce_only_no_position rejects
+    # OR repeated missing_stop_loss_detected audit events while paused
+    asyncio.run(
+        runner.reconcile_all(
+            symbols=[eth_sym],
+            precision_by_symbol={eth_sym: eth_prec},
+            ts_ms=md.ts_ms + 15_000,
+        )
+    )
+    asyncio.run(
+        runner.reconcile_all(
+            symbols=[eth_sym],
+            precision_by_symbol={eth_sym: eth_prec},
+            ts_ms=md.ts_ms + 30_000,
+        )
+    )
+    assert _reject_count() == 1
+    detected_after = sum(
+        1 for ev in store.list_events(intent.intent_id) if ev.get("event_type") == "missing_stop_loss_detected"
+    )
+    assert detected_after == 1
+
+
+def test_multi_symbol_virtual_ledger_reconcile_catches_eth_drift_when_primary_is_btc(
+    tmp_path: Path,
+) -> None:
+    """AUD-RN-P0-06: ETH virtual-ledger drift (0.969 vs 0) must be caught even when
+    virtual_ledger.symbol == 'BTC/USDT:USDT'.
+    """
+    btc_sym = "BTC/USDT:USDT"
+    eth_sym = "ETH/USDT:USDT"
+    btc_prec = _precision()
+    eth_prec = MarketPrecision(
+        price_tick=Decimal("0.01"),
+        amount_step=Decimal("0.001"),
+        min_amount=Decimal("0.001"),
+        min_notional=Decimal("5"),
+        contract_size=Decimal("1"),
+    )
+
+    md = _StubMarketData(price=Decimal("50000"))
+    paper_backend = _build_paper_backend(
+        tmp_path, md, hedge_mode=True, account_id="btc_eth_joint_shadow"
+    )
+    # PaperBackend has 0 BTC and 0 ETH positions
+    vledger = PersistentVirtualLedger(
+        state_path=tmp_path / "vl_multi.json",
+        symbol=btc_sym,
+    )
+    # Record 2 ETH LONG entries totaling 0.969 ETH in virtual ledger (BTC stays 0)
+    vledger.record_fill(
+        "strat_eth",
+        signed_qty=Decimal("0.193"),
+        price=Decimal("2500"),
+        symbol=eth_sym,
+        ts_ms=md.ts_ms,
+    )
+    vledger.record_fill(
+        "strat_eth",
+        signed_qty=Decimal("0.776"),
+        price=Decimal("2500"),
+        symbol=eth_sym,
+        ts_ms=md.ts_ms + 1_000,
+    )
+
+    store = IntentStore(":memory:")
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=False),
+        store=store,
+        backend=paper_backend,
+        config=RunnerConfig(
+            shadow_mode=True,
+            shadow_execution="paper",
+            confirm_live=False,
+            chase_enabled=False,
+        ),
+        account_id="btc_eth_joint_shadow",
+        hedge_mode=True,
+        virtual_ledger=vledger,
+    )
+
+    summary = asyncio.run(
+        runner.reconcile_all(
+            symbols=[btc_sym, eth_sym],
+            precision_by_symbol={btc_sym: btc_prec, eth_sym: eth_prec},
+            ts_ms=md.ts_ms + 5_000,
+        )
+    )
+    assert runner.paused is True
+    assert vledger.last_reconcile is not None
+    assert vledger.last_reconcile.ok is False
+    assert vledger.last_reconcile.symbol == eth_sym
+    assert vledger.last_reconcile.virtual_long_qty == Decimal("0.969")
+    assert vledger.last_reconcile.exchange_long_qty == Decimal("0")
+
+    eth_drifts = [
+        item
+        for item in summary.orphan_positions
+        if item.get("symbol") == eth_sym
+        and str(item.get("reason", "")).startswith("virtual_ledger_drift:")
+    ]
+    assert len(eth_drifts) == 1
+    assert eth_drifts[0]["expected_contracts"] == "0.969"
+    assert eth_drifts[0]["contracts"] == "0"
+
+
+def test_reconcile_intent_does_not_claim_rejected_sl_by_client_order_id(
+    tmp_path: Path,
+) -> None:
+    """reconcile_intent must NOT claim a REJECTED SL order via client_order_id."""
+    eth_sym = "ETH/USDT:USDT"
+    eth_prec = MarketPrecision(
+        price_tick=Decimal("0.01"),
+        amount_step=Decimal("0.001"),
+        min_amount=Decimal("0.001"),
+        min_notional=Decimal("5"),
+        contract_size=Decimal("1"),
+    )
+    md = _StubMarketData(price=Decimal("2500"))
+    paper_backend = _build_paper_backend(
+        tmp_path, md, hedge_mode=True, account_id="cid_guard_acc"
+    )
+
+    # Place a reduce_only SL order with no position -> PaperBackend returns REJECTED and indexes client_id
+    sl_cid = "exsl_eth_rejected_1"
+    rej_sl = asyncio.run(
+        paper_backend.place_order(
+            PlannedOrder(
+                role="stop_loss",
+                symbol=eth_sym,
+                side=Side.SELL,
+                order_type="stop_limit",
+                qty=Decimal("0.193"),
+                price=Decimal("2395"),
+                stop_price=Decimal("2400"),
+                reduce_only=True,
+                client_id=sl_cid,
+                position_side="LONG",
+            )
+        )
+    )
+    assert rej_sl.status == OrderStatus.REJECTED
+
+    store = IntentStore(":memory:")
+    intent = _intent(
+        "eth_cid_guard_1",
+        symbol=eth_sym,
+        execution_mode=ExecutionMode.BRACKET,
+        entry=Decimal("2500"),
+        sl=Decimal("2400"),
+        tp=Decimal("2700"),
+        dry_run=False,
+    )
+    rec = IntentRecord(
+        intent_id=intent.intent_id,
+        intent=intent,
+        status=IntentStatus.ACTIVE,
+        dry_run=False,
+        suggested_qty="0.193",
+        effective_leverage="2",
+        entry_order_id="paper_ord_old_1",
+        stop_order_id=None,
+        filled_qty="0.193",
+        avg_entry_price="2500",
+        client_order_ids={"sl_cid": sl_cid},
+        created_ts_ms=md.ts_ms - 60_000,
+        updated_ts_ms=md.ts_ms - 60_000,
+        activated_ts_ms=md.ts_ms - 60_000,
+        account_id="cid_guard_acc",
+    )
+    store.upsert_intent(rec)
+
+    runner = ExecutionRunner(
+        policy=_policy(allow_live=False),
+        store=store,
+        backend=paper_backend,
+        config=RunnerConfig(
+            shadow_mode=True,
+            shadow_execution="paper",
+            confirm_live=False,
+            chase_enabled=False,
+        ),
+        account_id="cid_guard_acc",
+        hedge_mode=True,
+    )
+
+    updated = asyncio.run(
+        runner.reconcile_intent(intent.intent_id, precision=eth_prec, ts_ms=md.ts_ms)
+    )
+    assert updated.stop_order_id is None
+    ev_types = [ev.get("event_type") for ev in store.list_events(intent.intent_id)]
+    assert "order_claimed_by_client_id" not in ev_types

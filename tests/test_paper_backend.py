@@ -1637,3 +1637,300 @@ def test_reset_paper_state_file_custom_exchange_and_quote_currency(tmp_path: Pat
     assert summary["exchange"] == "okx"
     assert summary["quote_currency"] == "USDC"
     assert Decimal(summary["initial_equity"]) == Decimal("12500")
+
+
+# --------------------------------------------------------------------------- #
+# Regression tests for persistence on fill, cold-boot init, and op_lock
+# --------------------------------------------------------------------------- #
+
+
+def test_init_creates_initial_state_file_on_cold_boot(tmp_path: Path) -> None:
+    state_file = tmp_path / "cold_boot_paper_state.json"
+    assert not state_file.exists()
+
+    src = FakeMarketDataSource()
+    cfg = PaperConfig(initial_equity=Decimal("10000"), state_path=str(state_file))
+    _ = _make_backend(src, account_id="cold_boot_acc", hedge_mode=True, config=cfg)
+
+    assert state_file.is_file()
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    assert raw["account_id"] == "cold_boot_acc"
+    assert raw["hedge_mode"] is True
+    assert Decimal(raw["wallet_balance"]) == Decimal("10000")
+    assert raw["positions"] == []
+
+
+@pytest.mark.asyncio
+async def test_execute_fill_persists_state_even_if_next_order_in_step_symbol_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_file = tmp_path / "eth_fill_persist.json"
+    audit_file = tmp_path / "eth_fill_audit.jsonl"
+    clock = MutableClock(start_ms=1_700_010_000_000)
+    src = FakeMarketDataSource()
+    src.tickers["ETH/USDT:USDT"] = _make_ticker(
+        "ETH/USDT:USDT", "2600", bid="2599", ask="2601", ts_ms=clock.now_ms
+    )
+    cfg = PaperConfig(
+        initial_equity=Decimal("10000"),
+        maker_fee_rate=ZERO,
+        taker_fee_rate=ZERO,
+        enable_intrabar_fill=False,
+        state_path=str(state_file),
+        audit_path=str(audit_file),
+    )
+    backend = _make_backend(src, account_id="eth_acc", hedge_mode=True, config=cfg, clock=clock)
+
+    o1 = await backend.place_order(
+        PlannedOrder(
+            role="entry",
+            symbol="ETH/USDT:USDT",
+            side=Side.BUY,
+            order_type="limit",
+            qty=Decimal("0.193"),
+            price=Decimal("2500"),
+            position_side="LONG",
+        )
+    )
+    o2 = await backend.place_order(
+        PlannedOrder(
+            role="entry",
+            symbol="ETH/USDT:USDT",
+            side=Side.BUY,
+            order_type="limit",
+            qty=Decimal("0.776"),
+            price=Decimal("2500"),
+            position_side="LONG",
+        )
+    )
+    assert o1.status == OrderStatus.OPEN
+    assert o2.status == OrderStatus.OPEN
+
+    orig_exec_fill = backend._execute_fill
+    call_count = 0
+
+    def _flaky_exec_fill(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("boom_on_order_2")
+        return orig_exec_fill(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "_execute_fill", _flaky_exec_fill)
+
+    clock.advance(5_000)
+    trigger_ticker = _make_ticker(
+        "ETH/USDT:USDT", "2490", bid="2489", ask="2490", ts_ms=clock.now_ms
+    )
+    with pytest.raises(RuntimeError, match="boom_on_order_2"):
+        await backend.step_symbol("ETH/USDT:USDT", trigger_ticker)
+
+    # Audit emitted 1 fill -> disk state MUST already have that position & trade persisted!
+    audit_lines = [
+        json.loads(line)
+        for line in audit_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    fill_events = [row for row in audit_lines if row.get("event_type") == "paper_order_filled"]
+    assert len(fill_events) == 1
+
+    reloaded = _make_backend(src, account_id="eth_acc", hedge_mode=True, config=cfg, clock=clock)
+    pos_list = await reloaded.fetch_positions("ETH/USDT:USDT")
+    assert len(pos_list) == 1
+    assert pos_list[0].side == "long"
+    assert pos_list[0].contracts == Decimal("0.193")
+    trades = await reloaded.fetch_my_trades("ETH/USDT:USDT")
+    assert len(trades) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_fetch_ticker_place_order_cancel_order_no_deadlock_or_corruption(
+    tmp_path: Path,
+) -> None:
+    import asyncio as _asyncio
+
+    class _SlowAsyncMarketData(FakeMarketDataSource):
+        async def fetch_ticker(self, symbol: str) -> Ticker:
+            await _asyncio.sleep(0.005)
+            return self.tickers[symbol]
+
+        async def fetch_ohlcv(
+            self, symbol: str, *, timeframe: str = "4h", limit: int = 60
+        ) -> List[List[Any]]:
+            await _asyncio.sleep(0.005)
+            return list(self.ohlcv.get((symbol, timeframe), []))
+
+    clock = MutableClock(start_ms=1_700_020_000_000)
+    src = _SlowAsyncMarketData()
+    src.tickers["ETH/USDT:USDT"] = _make_ticker(
+        "ETH/USDT:USDT", "2500", bid="2499", ask="2501", ts_ms=clock.now_ms
+    )
+    cfg = PaperConfig(
+        initial_equity=Decimal("20000"),
+        taker_slippage_bps=ZERO,
+        taker_fee_rate=ZERO,
+        maker_fee_rate=ZERO,
+        state_path=str(tmp_path / "concurrent_state.json"),
+    )
+    backend = _make_backend(src, account_id="conc_acc", hedge_mode=True, config=cfg, clock=clock)
+
+    # Pre-place a resting limit order far from market to cancel concurrently
+    resting = await backend.place_order(
+        PlannedOrder(
+            role="entry",
+            symbol="ETH/USDT:USDT",
+            side=Side.BUY,
+            order_type="limit",
+            qty=Decimal("0.500"),
+            price=Decimal("2000"),
+            position_side="LONG",
+        )
+    )
+
+    async def _market_buy(idx: int) -> OrderResult:
+        return await backend.place_order(
+            PlannedOrder(
+                role="entry",
+                symbol="ETH/USDT:USDT",
+                side=Side.BUY,
+                order_type="market",
+                qty=Decimal("0.100"),
+                price=None,
+                position_side="LONG",
+                client_id=f"conc_buy_{idx}",
+            )
+        )
+
+    results = await _asyncio.wait_for(
+        _asyncio.gather(
+            backend.fetch_ticker("ETH/USDT:USDT"),
+            _market_buy(1),
+            backend.cancel_order(resting.id, "ETH/USDT:USDT"),
+            _market_buy(2),
+            backend.fetch_open_orders("ETH/USDT:USDT"),
+            backend.fetch_ticker("ETH/USDT:USDT"),
+            _market_buy(3),
+        ),
+        timeout=5.0,
+    )
+    cancel_res = results[2]
+    assert cancel_res.status == OrderStatus.CANCELED
+
+    positions = await backend.fetch_positions("ETH/USDT:USDT")
+    assert len(positions) == 1
+    assert positions[0].side == "long"
+    assert positions[0].contracts == Decimal("0.300")
+    trades = await backend.fetch_my_trades("ETH/USDT:USDT")
+    assert len(trades) == 3
+
+
+@pytest.mark.asyncio
+async def test_stop_limit_trigger_without_immediate_fill_persists_triggered_flag(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "sl_gap_trigger.json"
+    clock = MutableClock(start_ms=1_700_030_000_000)
+    src = FakeMarketDataSource()
+    src.tickers["ETH/USDT:USDT"] = _make_ticker(
+        "ETH/USDT:USDT", "2500", bid="2499", ask="2501", ts_ms=clock.now_ms
+    )
+    cfg = PaperConfig(
+        initial_equity=Decimal("10000"),
+        taker_slippage_bps=ZERO,
+        taker_fee_rate=ZERO,
+        enable_intrabar_fill=False,
+        state_path=str(state_file),
+    )
+    backend = _make_backend(src, account_id="gap_acc", hedge_mode=True, config=cfg, clock=clock)
+
+    await backend.place_order(
+        PlannedOrder(
+            role="entry",
+            symbol="ETH/USDT:USDT",
+            side=Side.BUY,
+            order_type="market",
+            qty=Decimal("0.5"),
+            price=None,
+            position_side="LONG",
+        )
+    )
+    sl_ord = await backend.place_order(
+        PlannedOrder(
+            role="stop_loss",
+            symbol="ETH/USDT:USDT",
+            side=Side.SELL,
+            order_type="stop_limit",
+            qty=Decimal("0.5"),
+            price=Decimal("2445"),
+            stop_price=Decimal("2450"),
+            reduce_only=True,
+            position_side="LONG",
+        )
+    )
+    assert sl_ord.status == OrderStatus.OPEN
+
+    # Gap down below both stop_price (2450) and limit price (2445) -> triggers but stays OPEN
+    clock.advance(5_000)
+    gap_ticker = _make_ticker(
+        "ETH/USDT:USDT", "2400", bid="2399", ask="2401", mark="2400", ts_ms=clock.now_ms
+    )
+    changed = await backend.step_symbol("ETH/USDT:USDT", gap_ticker)
+    assert changed == []
+
+    # Verify state.json on disk persisted triggered=True!
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    sl_rows = [o for o in raw["orders"] if o["order_id"] == sl_ord.id]
+    assert len(sl_rows) == 1
+    assert sl_rows[0]["status"] == "open"
+    assert sl_rows[0]["triggered"] is True
+
+
+@pytest.mark.asyncio
+async def test_execute_fill_persists_state_before_audit_and_avoids_double_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_file = tmp_path / "order_seq.json"
+    audit_file = tmp_path / "order_seq_audit.jsonl"
+    clock = MutableClock(start_ms=1_700_040_000_000)
+    src = FakeMarketDataSource()
+    src.tickers["ETH/USDT:USDT"] = _make_ticker(
+        "ETH/USDT:USDT", "2500", bid="2499", ask="2501", ts_ms=clock.now_ms
+    )
+    cfg = PaperConfig(
+        initial_equity=Decimal("10000"),
+        taker_slippage_bps=ZERO,
+        taker_fee_rate=ZERO,
+        enable_intrabar_fill=False,
+        state_path=str(state_file),
+        audit_path=str(audit_file),
+    )
+    backend = _make_backend(src, account_id="seq_acc", hedge_mode=True, config=cfg, clock=clock)
+
+    events_order: List[str] = []
+    orig_save = backend.save_state
+    orig_audit = backend._audit
+
+    def _spy_save() -> None:
+        events_order.append("save_state")
+        orig_save()
+
+    def _spy_audit(event_type: str, payload: Mapping[str, Any]) -> None:
+        events_order.append(f"audit:{event_type}")
+        orig_audit(event_type, payload)
+
+    monkeypatch.setattr(backend, "save_state", _spy_save)
+    monkeypatch.setattr(backend, "_audit", _spy_audit)
+
+    res = await backend.place_order(
+        PlannedOrder(
+            role="entry",
+            symbol="ETH/USDT:USDT",
+            side=Side.BUY,
+            order_type="market",
+            qty=Decimal("0.2"),
+            price=None,
+            position_side="LONG",
+        )
+    )
+    assert res.status == OrderStatus.CLOSED
+    assert events_order == ["save_state", "audit:paper_order_filled"]

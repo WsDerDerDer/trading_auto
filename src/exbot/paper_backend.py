@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import inspect
 import json
@@ -592,9 +593,13 @@ class PaperBackend:
         self._last_funding_check_ms: Dict[str, int] = {}
         self._last_funding_window: Dict[str, int] = {}
         self._last_intrabar_check_ms: Dict[str, int] = {}
+        self._op_lock: asyncio.Lock = asyncio.Lock()
 
-        if self.config.state_path and Path(self.config.state_path).is_file():
-            self.load_state()
+        if self.config.state_path:
+            if Path(self.config.state_path).is_file():
+                self.load_state()
+            else:
+                self.save_state()
 
     def _now_ms(self) -> int:
         return int(self._clock_ms_fn())
@@ -771,8 +776,9 @@ class PaperBackend:
         return False
 
     async def close(self) -> None:
-        if self.config.state_path:
-            self.save_state()
+        async with self._op_lock:
+            if self.config.state_path:
+                self.save_state()
         try:
             fn = getattr(self._market_data, "close")
         except AttributeError:
@@ -832,14 +838,50 @@ class PaperBackend:
         order_type = str(order.order_type or "limit").strip().lower()
         leg = self._resolve_leg(order.position_side)
 
-        # 1. client_id 幂等检查
+        # Fast-path: already indexed client_id needs no external REST prefetch
+        if order.client_id:
+            async with self._op_lock:
+                existing_oid = self._client_id_index.get((symbol, order.client_id))
+                if existing_oid and existing_oid in self._orders:
+                    return self._orders[existing_oid].to_order_result()
+
+        # Prefetch precision outside _op_lock (cached after first call)
+        prec = await self.market_precision(symbol)
+
+        # Prefetch ticker outside _op_lock ONLY when needed (market/limit with empty cache
+        # and not obviously rejected upfront by qty_below_step or reduce_only_no_position)
+        if order_type in ("market", "limit") and self._last_tickers.get(symbol) is None:
+            q_qty_pre = floor_to_step(_require_decimal(order.qty, "qty"), prec.amount_step)
+            pos_pre = self._positions.get((symbol, leg))
+            is_hedge_close_pre = self.hedge_mode and (
+                (leg == "LONG" and side is Side.SELL) or (leg == "SHORT" and side is Side.BUY)
+            )
+            eff_ro_pre = bool(order.reduce_only) or is_hedge_close_pre
+            will_reject_pre = q_qty_pre <= ZERO or (
+                eff_ro_pre and not self._is_reducing_order(leg, side, pos_pre)
+            )
+            if not will_reject_pre:
+                try:
+                    await self._fetch_raw_ticker(symbol)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        async with self._op_lock:
+            return self._place_order_locked(order, prec)
+
+    def _place_order_locked(self, order: PlannedOrder, prec: MarketPrecision) -> OrderResult:
+        symbol = order.symbol
+        side = Side.from_value(order.side)
+        order_type = str(order.order_type or "limit").strip().lower()
+        leg = self._resolve_leg(order.position_side)
+
+        # 1. client_id 幂等检查（锁内复检）
         if order.client_id:
             existing_oid = self._client_id_index.get((symbol, order.client_id))
             if existing_oid and existing_oid in self._orders:
                 return self._orders[existing_oid].to_order_result()
 
         # 2. 参数与精度量化
-        prec = await self.market_precision(symbol)
         q_qty = floor_to_step(_require_decimal(order.qty, "qty"), prec.amount_step)
         q_price = (
             quantize_to_step(_require_decimal(order.price, "price"), prec.price_tick)
@@ -977,11 +1019,6 @@ class PaperBackend:
         # 6. 市价单：立即按盘口 + taker_slippage_bps 成交
         if order_type == "market":
             ticker = self._last_tickers.get(symbol)
-            if ticker is None:
-                try:
-                    ticker = await self._fetch_raw_ticker(symbol)
-                except Exception:  # noqa: BLE001
-                    ticker = None
             base_px: Optional[Decimal] = None
             if ticker is not None:
                 if side is Side.BUY:
@@ -1001,18 +1038,11 @@ class PaperBackend:
             slip = self.config.taker_slippage_bps / _BPS_DIVISOR
             fill_px = base_px * (ONE + slip) if side is Side.BUY else base_px * (ONE - slip)
             self._execute_fill(rec, fill_px, q_qty, is_maker=False, fill_ts_ms=now_ms, prec=prec)
-            if self.config.state_path:
-                self.save_state()
             return rec.to_order_result()
 
         # 7. 限价单：检查 GTX / 立即穿价 / IOC / FOK / 挂单
         assert q_price is not None
         ticker = self._last_tickers.get(symbol)
-        if ticker is None:
-            try:
-                ticker = await self._fetch_raw_ticker(symbol)
-            except Exception:  # noqa: BLE001
-                ticker = None
         crosses = False
         counterparty_px: Optional[Decimal] = None
         if ticker is not None:
@@ -1050,8 +1080,6 @@ class PaperBackend:
                 return rec.to_order_result()
             assert counterparty_px is not None
             self._execute_fill(rec, counterparty_px, q_qty, is_maker=False, fill_ts_ms=now_ms, prec=prec)
-            if self.config.state_path:
-                self.save_state()
             return rec.to_order_result()
 
         # 未立即穿价
@@ -1112,63 +1140,127 @@ class PaperBackend:
         return await self.place_order(order)
 
     async def cancel_order(self, order_id: str, symbol: str) -> OrderResult:
-        # 撤单前先按缓存 ticker 检查是否已触价成交
-        cached_ticker = self._last_tickers.get(symbol)
-        if cached_ticker is not None:
-            await self.step_symbol(symbol, cached_ticker)
+        ohlcv_1m = (
+            await self._prefetch_intrabar_1m_if_needed(symbol)
+            if self._last_tickers.get(symbol) is not None
+            else None
+        )
+        async with self._op_lock:
+            # 撤单前先按缓存 ticker 检查是否已触价成交
+            cached_ticker = self._last_tickers.get(symbol)
+            if cached_ticker is not None:
+                self._step_symbol_locked(symbol, cached_ticker, ohlcv_1m=ohlcv_1m)
 
-        rec = self._orders.get(order_id)
-        if rec is None or rec.symbol != symbol:
-            raise KeyError(f"PaperBackend order not found: order_id={order_id!r}, symbol={symbol!r}")
+            rec = self._orders.get(order_id)
+            if rec is None or rec.symbol != symbol:
+                raise KeyError(f"PaperBackend order not found: order_id={order_id!r}, symbol={symbol!r}")
 
-        if rec.status == OrderStatus.OPEN:
-            rec.status = OrderStatus.CANCELED
-            rec.updated_ts_ms = self._now_ms()
-            self._audit(
-                "paper_order_canceled",
-                {"order_id": order_id, "client_id": rec.client_id, "symbol": symbol},
-            )
-            if self.config.state_path:
-                self.save_state()
-        return rec.to_order_result()
+            if rec.status == OrderStatus.OPEN:
+                rec.status = OrderStatus.CANCELED
+                rec.updated_ts_ms = self._now_ms()
+                if self.config.state_path:
+                    self.save_state()
+                self._audit(
+                    "paper_order_canceled",
+                    {"order_id": order_id, "client_id": rec.client_id, "symbol": symbol},
+                )
+            return rec.to_order_result()
 
     async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
-        cached_ticker = self._last_tickers.get(symbol)
-        if cached_ticker is not None:
-            await self.step_symbol(symbol, cached_ticker)
+        ohlcv_1m = (
+            await self._prefetch_intrabar_1m_if_needed(symbol)
+            if self._last_tickers.get(symbol) is not None
+            else None
+        )
+        async with self._op_lock:
+            cached_ticker = self._last_tickers.get(symbol)
+            if cached_ticker is not None:
+                self._step_symbol_locked(symbol, cached_ticker, ohlcv_1m=ohlcv_1m)
 
-        rec = self._orders.get(order_id)
-        if rec is None or rec.symbol != symbol:
-            raise KeyError(f"PaperBackend order not found: order_id={order_id!r}, symbol={symbol!r}")
-        return rec.to_order_result()
+            rec = self._orders.get(order_id)
+            if rec is None or rec.symbol != symbol:
+                raise KeyError(f"PaperBackend order not found: order_id={order_id!r}, symbol={symbol!r}")
+            return rec.to_order_result()
 
     async def fetch_order_by_client_id(
         self, client_id: str, symbol: str
     ) -> Optional[OrderResult]:
-        cached_ticker = self._last_tickers.get(symbol)
-        if cached_ticker is not None:
-            await self.step_symbol(symbol, cached_ticker)
+        ohlcv_1m = (
+            await self._prefetch_intrabar_1m_if_needed(symbol)
+            if self._last_tickers.get(symbol) is not None
+            else None
+        )
+        async with self._op_lock:
+            cached_ticker = self._last_tickers.get(symbol)
+            if cached_ticker is not None:
+                self._step_symbol_locked(symbol, cached_ticker, ohlcv_1m=ohlcv_1m)
 
-        oid = self._client_id_index.get((symbol, client_id))
-        if not oid:
-            return None
-        rec = self._orders.get(oid)
-        return rec.to_order_result() if rec is not None else None
+            oid = self._client_id_index.get((symbol, client_id))
+            if not oid:
+                return None
+            rec = self._orders.get(oid)
+            return rec.to_order_result() if rec is not None else None
 
     async def fetch_open_orders(self, symbol: str) -> List[OrderResult]:
-        cached_ticker = self._last_tickers.get(symbol)
-        if cached_ticker is not None:
-            await self.step_symbol(symbol, cached_ticker)
+        ohlcv_1m = (
+            await self._prefetch_intrabar_1m_if_needed(symbol)
+            if self._last_tickers.get(symbol) is not None
+            else None
+        )
+        async with self._op_lock:
+            cached_ticker = self._last_tickers.get(symbol)
+            if cached_ticker is not None:
+                self._step_symbol_locked(symbol, cached_ticker, ohlcv_1m=ohlcv_1m)
 
-        return [
-            rec.to_order_result()
-            for rec in self._orders.values()
-            if rec.symbol == symbol and rec.status == OrderStatus.OPEN
-        ]
+            return [
+                rec.to_order_result()
+                for rec in self._orders.values()
+                if rec.symbol == symbol and rec.status == OrderStatus.OPEN
+            ]
 
     # -- 撮合推进（Tick + 1m 插针 + 条件单） -------------------------------- #
 
+    async def _prefetch_intrabar_1m_if_needed(
+        self, symbol: str
+    ) -> Optional[List[List[Any]]]:
+        """Fetch recent 1m OHLCV outside ``_op_lock`` when intrabar fill is enabled."""
+        if not self.config.enable_intrabar_fill:
+            return None
+        has_open = any(
+            rec.symbol == symbol and rec.status == OrderStatus.OPEN
+            for rec in self._orders.values()
+        )
+        if not has_open:
+            return None
+        wall_now = self._now_ms()
+        last_ib_chk = self._last_intrabar_check_ms.get(symbol)
+        if (
+            last_ib_chk is not None
+            and wall_now >= last_ib_chk
+            and (wall_now - last_ib_chk) < _INTRABAR_CHECK_COOLDOWN_MS
+        ):
+            return None
+        self._last_intrabar_check_ms[symbol] = wall_now
+        try:
+            return await self.fetch_ohlcv(symbol, timeframe="1m", limit=3)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("PaperBackend intrabar 1m fetch(%s) ignored: %s", symbol, exc)
+            return None
+
     async def step_symbol(
+        self,
+        symbol: str,
+        ticker: Optional[Ticker] = None,
+        *,
+        ohlcv_1m: Optional[Sequence[Sequence[Any]]] = None,
+    ) -> List[OrderResult]:
+        eff_ohlcv_1m = ohlcv_1m
+        if eff_ohlcv_1m is None:
+            eff_ohlcv_1m = await self._prefetch_intrabar_1m_if_needed(symbol)
+        async with self._op_lock:
+            return self._step_symbol_locked(symbol, ticker, ohlcv_1m=eff_ohlcv_1m)
+
+    def _step_symbol_locked(
         self,
         symbol: str,
         ticker: Optional[Ticker] = None,
@@ -1207,18 +1299,6 @@ class PaperBackend:
             else (eff_ticker.last if eff_ticker is not None else None)
         )
 
-        # 预处理 1m K 线（启用插针补检且存在活动挂单时，按 30s 节流自动拉取近期 1m K 线）
-        if self.config.enable_intrabar_fill and ohlcv_1m is None:
-            wall_now = self._now_ms()
-            last_ib_chk = self._last_intrabar_check_ms.get(symbol)
-            if last_ib_chk is None or wall_now < last_ib_chk or (wall_now - last_ib_chk) >= _INTRABAR_CHECK_COOLDOWN_MS:
-                self._last_intrabar_check_ms[symbol] = wall_now
-                try:
-                    ohlcv_1m = await self.fetch_ohlcv(symbol, timeframe="1m", limit=3)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("PaperBackend intrabar 1m fetch(%s) ignored: %s", symbol, exc)
-                    ohlcv_1m = None
-
         parsed_bars: List[Tuple[int, Decimal, Decimal, Decimal]] = []
         if self.config.enable_intrabar_fill and ohlcv_1m:
             for bar in ohlcv_1m:
@@ -1239,115 +1319,122 @@ class PaperBackend:
         changed: List[OrderResult] = []
         state_dirty = False
 
-        for rec in open_orders:
-            if rec.status != OrderStatus.OPEN:
-                continue
-
-            post_bars = [b for b in parsed_bars if b[0] >= rec.created_ts_ms]
-            bar_max_high = max((b[1] for b in post_bars), default=None)
-            bar_min_low = min((b[2] for b in post_bars), default=None)
-            bar_last_close = post_bars[-1][3] if post_bars else None
-
-            # A. 未触发的条件单（stop_market / stop_limit）
-            if rec.is_conditional and not rec.triggered:
-                assert rec.stop_price is not None
-                ticker_triggered = False
-                bar_triggered = False
-                if rec.side is Side.SELL:
-                    if mark_px is not None and mark_px <= rec.stop_price:
-                        ticker_triggered = True
-                    if bar_min_low is not None and bar_min_low <= rec.stop_price:
-                        bar_triggered = True
-                else:
-                    if mark_px is not None and mark_px >= rec.stop_price:
-                        ticker_triggered = True
-                    if bar_max_high is not None and bar_max_high >= rec.stop_price:
-                        bar_triggered = True
-
-                if not (ticker_triggered or bar_triggered):
+        try:
+            for rec in open_orders:
+                if rec.status != OrderStatus.OPEN:
                     continue
 
-                rec.triggered = True
-                rec.updated_ts_ms = now_ms
-                state_dirty = True
-                self._audit(
-                    "paper_stop_triggered",
-                    {
-                        "order_id": rec.order_id,
-                        "client_id": rec.client_id,
-                        "symbol": symbol,
-                        "order_type": rec.order_type,
-                        "side": str(rec.side),
-                        "stop_price": str(rec.stop_price),
-                        "mark_price": str(mark_px) if mark_px is not None else None,
-                    },
-                )
+                post_bars = [b for b in parsed_bars if b[0] >= rec.created_ts_ms]
+                bar_max_high = max((b[1] for b in post_bars), default=None)
+                bar_min_low = min((b[2] for b in post_bars), default=None)
+                bar_last_close = post_bars[-1][3] if post_bars else None
 
-                if rec.order_type == "stop_market":
-                    if ticker_triggered:
-                        base_px = (
-                            (bid_px or mark_px or rec.stop_price)
-                            if rec.side is Side.SELL
-                            else (ask_px or mark_px or rec.stop_price)
-                        )
+                # A. 未触发的条件单（stop_market / stop_limit）
+                if rec.is_conditional and not rec.triggered:
+                    assert rec.stop_price is not None
+                    ticker_triggered = False
+                    bar_triggered = False
+                    if rec.side is Side.SELL:
+                        if mark_px is not None and mark_px <= rec.stop_price:
+                            ticker_triggered = True
+                        if bar_min_low is not None and bar_min_low <= rec.stop_price:
+                            bar_triggered = True
                     else:
-                        base_px = rec.stop_price
-                    slip = self.config.stop_slippage_bps / _BPS_DIVISOR
-                    fill_px = base_px * (ONE + slip) if rec.side is Side.BUY else base_px * (ONE - slip)
-                    self._execute_fill(rec, fill_px, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
-                    changed.append(rec.to_order_result())
+                        if mark_px is not None and mark_px >= rec.stop_price:
+                            ticker_triggered = True
+                        if bar_max_high is not None and bar_max_high >= rec.stop_price:
+                            bar_triggered = True
+
+                    if not (ticker_triggered or bar_triggered):
+                        continue
+
+                    rec.triggered = True
+                    rec.updated_ts_ms = now_ms
+                    state_dirty = True
+                    self._audit(
+                        "paper_stop_triggered",
+                        {
+                            "order_id": rec.order_id,
+                            "client_id": rec.client_id,
+                            "symbol": symbol,
+                            "order_type": rec.order_type,
+                            "side": str(rec.side),
+                            "stop_price": str(rec.stop_price),
+                            "mark_price": str(mark_px) if mark_px is not None else None,
+                        },
+                    )
+
+                    if rec.order_type == "stop_market":
+                        if ticker_triggered:
+                            base_px = (
+                                (bid_px or mark_px or rec.stop_price)
+                                if rec.side is Side.SELL
+                                else (ask_px or mark_px or rec.stop_price)
+                            )
+                        else:
+                            base_px = rec.stop_price
+                        slip = self.config.stop_slippage_bps / _BPS_DIVISOR
+                        fill_px = base_px * (ONE + slip) if rec.side is Side.BUY else base_px * (ONE - slip)
+                        self._execute_fill(rec, fill_px, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
+                        changed.append(rec.to_order_result())
+                        state_dirty = False
+                        continue
+
+                    # stop_limit 触发后转为限价单：检查当前行情是否在限价保护范围内
+                    assert rec.price is not None
+                    wick_only = bar_triggered and not ticker_triggered
+                    if rec.side is Side.SELL:
+                        mkt_px = bid_px if bid_px is not None else mark_px
+                        if mkt_px is not None:
+                            eff_px = min(mkt_px, rec.stop_price) if wick_only else mkt_px
+                            if eff_px >= rec.price:
+                                self._execute_fill(rec, eff_px, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
+                                changed.append(rec.to_order_result())
+                                state_dirty = False
+                            # 否则行情跳空跌穿 rec.price，保持 OPEN 以触发 Runner stop_limit_failsafe_pct
+                        elif bar_last_close is not None and bar_last_close >= rec.price:
+                            self._execute_fill(rec, rec.price, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
+                            changed.append(rec.to_order_result())
+                            state_dirty = False
+                    else:
+                        mkt_px = ask_px if ask_px is not None else mark_px
+                        if mkt_px is not None:
+                            eff_px = max(mkt_px, rec.stop_price) if wick_only else mkt_px
+                            if eff_px <= rec.price:
+                                self._execute_fill(rec, eff_px, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
+                                changed.append(rec.to_order_result())
+                                state_dirty = False
+                            # 否则行情跳空突破 rec.price，保持 OPEN 以触发 Runner stop_limit_failsafe_pct
+                        elif bar_last_close is not None and bar_last_close <= rec.price:
+                            self._execute_fill(rec, rec.price, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
+                            changed.append(rec.to_order_result())
+                            state_dirty = False
                     continue
 
-                # stop_limit 触发后转为限价单：检查当前行情是否在限价保护范围内
-                assert rec.price is not None
-                wick_only = bar_triggered and not ticker_triggered
-                if rec.side is Side.SELL:
-                    mkt_px = bid_px if bid_px is not None else mark_px
-                    if mkt_px is not None:
-                        eff_px = min(mkt_px, rec.stop_price) if wick_only else mkt_px
-                        if eff_px >= rec.price:
-                            self._execute_fill(rec, eff_px, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
-                            changed.append(rec.to_order_result())
-                        # 否则行情跳空跌穿 rec.price，保持 OPEN 以触发 Runner stop_limit_failsafe_pct
-                    elif bar_last_close is not None and bar_last_close >= rec.price:
-                        self._execute_fill(rec, rec.price, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
-                        changed.append(rec.to_order_result())
+                # B. 挂单限价单（含已触发的 stop_limit）
+                if rec.price is None:
+                    continue
+                touched = False
+                if rec.side is Side.BUY:
+                    if ask_px is not None and ask_px <= rec.price:
+                        touched = True
+                    elif bar_min_low is not None and bar_min_low <= rec.price:
+                        touched = True
                 else:
-                    mkt_px = ask_px if ask_px is not None else mark_px
-                    if mkt_px is not None:
-                        eff_px = max(mkt_px, rec.stop_price) if wick_only else mkt_px
-                        if eff_px <= rec.price:
-                            self._execute_fill(rec, eff_px, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
-                            changed.append(rec.to_order_result())
-                        # 否则行情跳空突破 rec.price，保持 OPEN 以触发 Runner stop_limit_failsafe_pct
-                    elif bar_last_close is not None and bar_last_close <= rec.price:
-                        self._execute_fill(rec, rec.price, rec.remaining, is_maker=False, fill_ts_ms=now_ms, prec=prec)
-                        changed.append(rec.to_order_result())
-                continue
+                    if bid_px is not None and bid_px >= rec.price:
+                        touched = True
+                    elif bar_max_high is not None and bar_max_high >= rec.price:
+                        touched = True
 
-            # B. 挂单限价单（含已触发的 stop_limit）
-            if rec.price is None:
-                continue
-            touched = False
-            if rec.side is Side.BUY:
-                if ask_px is not None and ask_px <= rec.price:
-                    touched = True
-                elif bar_min_low is not None and bar_min_low <= rec.price:
-                    touched = True
-            else:
-                if bid_px is not None and bid_px >= rec.price:
-                    touched = True
-                elif bar_max_high is not None and bar_max_high >= rec.price:
-                    touched = True
+                if touched:
+                    self._execute_fill(rec, rec.price, rec.remaining, is_maker=True, fill_ts_ms=now_ms, prec=prec)
+                    changed.append(rec.to_order_result())
+                    state_dirty = False
 
-            if touched:
-                self._execute_fill(rec, rec.price, rec.remaining, is_maker=True, fill_ts_ms=now_ms, prec=prec)
-                changed.append(rec.to_order_result())
-                state_dirty = True
-
-        self._refresh_equity_metrics()
-        if state_dirty and self.config.state_path:
-            self.save_state()
+        finally:
+            self._refresh_equity_metrics()
+            if state_dirty and self.config.state_path:
+                self.save_state()
         return changed
 
     def _execute_fill(
@@ -1375,6 +1462,8 @@ class PaperBackend:
                 rec.status = OrderStatus.CANCELED
                 rec.updated_ts_ms = fill_ts_ms
                 rec.raw["reason"] = "reduce_only_position_gone"
+                if self.config.state_path:
+                    self.save_state()
                 self._audit(
                     "paper_order_canceled",
                     {"order_id": rec.order_id, "symbol": rec.symbol, "reason": "reduce_only_position_gone"},
@@ -1387,6 +1476,8 @@ class PaperBackend:
         if fill_qty <= ZERO:
             rec.status = OrderStatus.CANCELED
             rec.updated_ts_ms = fill_ts_ms
+            if self.config.state_path:
+                self.save_state()
             return
 
         contract_size = prec.contract_size if prec.contract_size > ZERO else ONE
@@ -1477,6 +1568,8 @@ class PaperBackend:
         self._trades.append(trade_record)
         self._updated_ts_ms = fill_ts_ms
         self._refresh_equity_metrics()
+        if self.config.state_path:
+            self.save_state()
 
         self._audit(
             "paper_order_filled",
@@ -1671,31 +1764,47 @@ class PaperBackend:
     ) -> List[Dict[str, Any]]:
         if not self.config.enable_funding:
             return []
+        async with self._op_lock:
+            active_legs = [
+                pos
+                for pos in self._positions.values()
+                if pos.symbol == symbol and pos.qty != ZERO
+            ]
+            if not active_legs:
+                return []
+
+            ts_now = int(now_ms) if now_ms is not None else self._now_ms()
+            win_idx = ts_now // _FUNDING_WINDOW_MS
+            last_win = self._last_funding_window.get(symbol)
+            last_chk = self._last_funding_check_ms.get(symbol)
+
+            if last_chk is not None:
+                if ts_now < last_chk:
+                    return []
+                if last_win == win_idx and (ts_now - last_chk) < _FUNDING_CHECK_COOLDOWN_MS:
+                    return []
+
+            self._last_funding_check_ms[symbol] = ts_now
+            self._last_funding_window[symbol] = win_idx
+            earliest_open = min(pos.opened_ts_ms for pos in active_legs)
+
+        # Fetch funding history outside _op_lock so REST I/O never blocks other symbols
+        history = await self.fetch_funding_rate_history(symbol, since=earliest_open, limit=30)
+        if not history:
+            return []
+
+        async with self._op_lock:
+            return self._apply_funding_history_locked(symbol, history, ts_now)
+
+    def _apply_funding_history_locked(
+        self, symbol: str, history: Sequence[Any], ts_now: int
+    ) -> List[Dict[str, Any]]:
         active_legs = [
             pos
             for pos in self._positions.values()
             if pos.symbol == symbol and pos.qty != ZERO
         ]
         if not active_legs:
-            return []
-
-        ts_now = int(now_ms) if now_ms is not None else self._now_ms()
-        win_idx = ts_now // _FUNDING_WINDOW_MS
-        last_win = self._last_funding_window.get(symbol)
-        last_chk = self._last_funding_check_ms.get(symbol)
-
-        if last_chk is not None:
-            if ts_now < last_chk:
-                return []
-            if last_win == win_idx and (ts_now - last_chk) < _FUNDING_CHECK_COOLDOWN_MS:
-                return []
-
-        self._last_funding_check_ms[symbol] = ts_now
-        self._last_funding_window[symbol] = win_idx
-
-        earliest_open = min(pos.opened_ts_ms for pos in active_legs)
-        history = await self.fetch_funding_rate_history(symbol, since=earliest_open, limit=30)
-        if not history:
             return []
 
         # 按时间戳升序结算
