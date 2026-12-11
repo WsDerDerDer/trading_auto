@@ -1393,6 +1393,33 @@ class BinanceAdapter(ExchangeAdapter):
                 return val if isinstance(val, bool) else str(val).strip().lower() == "true"
         return None
 
+    async def _fetch_margin_type(self, symbol: str) -> Optional[str]:
+        """读取标的当前保证金模式（``cross`` / ``isolated``）；读不到返回 ``None``。
+
+        用 ``positionRisk`` 的 ``marginType`` 字段，避免为幂等判断多打一个端点。
+        """
+        raw = getattr(self._ex, "fapiPrivateGetPositionRisk", None)
+        if not callable(raw):
+            return None
+        try:
+            market = self._ex.market(symbol)
+            native = market.get("id") or symbol
+        except Exception:  # noqa: BLE001
+            native = symbol
+        await self._acquire_limit()
+        try:
+            rows = await raw({"symbol": native})
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            self._report_rate_headers()
+        for row in rows or []:
+            if isinstance(row, Mapping):
+                mt = row.get("marginType")
+                if mt:
+                    return str(mt).strip().lower()
+        return None
+
     async def _ensure_net_position_mode(self, symbol: str) -> None:
         """确保 Binance 合约账户处于单向持仓模式（P0-02：默认只检不切）。"""
         self._require_markets("prepare_margin")
@@ -1436,10 +1463,14 @@ class BinanceAdapter(ExchangeAdapter):
                 )
             self._require_markets("prepare_margin")
             await self._ensure_net_position_mode(symbol)
-            calls = [
-                lambda: self._ex.set_margin_mode(str(resolved), symbol),
-                lambda: self._ex.set_leverage(int(leverage), symbol),
-            ]
+            calls = []
+            current_margin = await self._fetch_margin_type(symbol)
+            if current_margin != str(resolved).strip().lower():
+                # 只在确实需要时改保证金模式。Binance 在「已有挂单」时对
+                # set_margin_mode 返回 -4067（position side cannot be changed），
+                # 即使目标模式与当前一致也会被拒 —— 先读后写消除这条噪声与漏扫。
+                calls.append(lambda: self._ex.set_margin_mode(str(resolved), symbol))
+            calls.append(lambda: self._ex.set_leverage(int(leverage), symbol))
             for call in calls:
                 await self._acquire_limit()
                 try:
