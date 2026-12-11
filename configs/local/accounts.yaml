@@ -38,10 +38,13 @@ accounts:
     api_key_env: BN_SUB_TRACKC_API_KEY
     secret_env: BN_SUB_TRACKC_API_SECRET
     margin_mode: cross                             # 全仓统一保证金池（UnifiedMarginLedger）
-    hedge_mode: true                               # 已在币安切为双向持仓，允许虚拟子账本同时持有多空腿
+    # 交易所实测（2026-12-11 08:45 CST）：positionSide/dual dualSidePosition=false，
+    # 所有成交与挂单 positionSide=BOTH —— 该子账号实际是【单向持仓】。
+    # 若这里写 true，主动平仓会带 positionSide=SHORT → Binance -4061 拒单（裸仓风险）。
+    hedge_mode: false
     default_type: "future"
     default_symbol: "SOXL/USDT:USDT"
-    allow_position_mode_switch: false              # 已手动对齐双向持仓，禁止程序自动切换持仓模式
+    allow_position_mode_switch: false              # 禁止程序自动改持仓模式，模式以交易所为准
     recv_window_ms: 5000
     timeout_ms: 10000
     client_id_prefix: "tcs"
