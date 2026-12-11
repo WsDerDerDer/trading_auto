@@ -403,6 +403,7 @@ class LiveRegimeRouterBridge:
         registry: Optional[StrategyRegistry] = None,
         router_type: str = "hmm_2state",
         min_dwell_days: int = 7,
+        on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.account_id: str = str(account_id or "default")
         self.symbol: str = str(
@@ -458,6 +459,9 @@ class LiveRegimeRouterBridge:
         self.last_error: Optional[str] = None
         self.last_refresh_triggered: bool = False
         self.last_regime_switched: bool = False
+        self._on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = (
+            on_snapshot_recorded
+        )
 
         if auto_load and self.snapshot_path is not None and self.snapshot_path.exists():
             self.load_snapshot()
@@ -741,6 +745,7 @@ class LiveRegimeRouterBridge:
         self.last_refresh_triggered = True
         self.last_regime_switched = regime_switched
         self.save_snapshot()
+        self._emit_history_callback(snap, source="regime_bridge")
         return snap
 
     def set_manual_override(
@@ -778,6 +783,7 @@ class LiveRegimeRouterBridge:
         )
         self._snapshot = snap
         self.save_snapshot()
+        self._emit_history_callback(snap, source="manual_override")
         return snap
 
     def set_degraded_strategies(
@@ -828,6 +834,7 @@ class LiveRegimeRouterBridge:
             )
             self._snapshot = snap
             self.save_snapshot()
+            self._emit_history_callback(snap, source="degraded_overlay")
         if ledger is not None:
             self.sync_lifecycles_to_ledger(ledger, symbol=symbol or self.symbol)
         return self._snapshot
@@ -922,6 +929,44 @@ class LiveRegimeRouterBridge:
             result[sid] = lc
         ledger.save()
         return result
+
+    def _emit_history_callback(self, snap: RegimeSnapshot, *, source: str) -> None:
+        if self._on_snapshot_recorded is None:
+            return
+        try:
+            payload: Dict[str, Any] = {
+                "ts_ms": int(snap.as_of_ts),
+                "utc_date": snap.utc_date,
+                "account_id": snap.account_id or self.account_id,
+                "symbol": snap.symbol or self.symbol,
+                "source": str(source),
+                "regime": (
+                    snap.regime.value
+                    if isinstance(snap.regime, RegimeState)
+                    else str(snap.regime)
+                ),
+                "prev_regime": (
+                    str(snap.prev_regime) if snap.prev_regime is not None else None
+                ),
+                "regime_switched": bool(snap.regime_switched),
+                "alpha_probs": dict(snap.alpha_probs),
+                "min_diag_a": snap.min_diag_A,
+                "active_strategies": list(snap.active_strategies),
+                "strategy_weights": dict(snap.weights),
+                "manual_override": (
+                    snap.manual_override.value
+                    if isinstance(snap.manual_override, ManualRoutingOverride)
+                    else str(snap.manual_override)
+                ),
+                "reason": snap.reason,
+            }
+            self._on_snapshot_recorded(payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "LiveRegimeRouterBridge on_snapshot_recorded callback failed (source=%s): %s",
+                source,
+                exc,
+            )
 
     def save_snapshot(self) -> None:
         if self.snapshot_path is None or self._snapshot is None:

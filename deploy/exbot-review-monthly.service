@@ -1,0 +1,48 @@
+# Production systemd oneshot service for automated monthly review reports (OBS-P2-3 / P2-4)
+# Triggered by exbot-review-monthly.timer (1st of every month at 01:00 UTC).
+# Install to: /etc/systemd/system/exbot-review-monthly.service
+# Manual run:
+#   sudo systemctl start exbot-review-monthly.service
+#   journalctl -u exbot-review-monthly.service -n 100 --no-pager
+
+[Unit]
+Description=exbot Automated Monthly Live Review Report (30d)
+Documentation=https://github.com/WsDerDerDer/trading_auto
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=exbot
+Group=exbot
+WorkingDirectory=/opt/trading_auto
+EnvironmentFile=/opt/trading_auto/.env
+Environment=PYTHONUNBUFFERED=1
+
+# Monthly 30-day live-only full-account review across state, telemetry, and self-audit SQLite databases
+ExecStart=/opt/trading_auto/.venv/bin/exbot review \
+  --window 30d \
+  --account all \
+  --dry-run live \
+  --state-db /opt/trading_auto/data/exbot_state.sqlite \
+  --telemetry-db /opt/trading_auto/state/telemetry.db \
+  --audit-db /opt/trading_auto/state/self_audit.db \
+  --out-dir /opt/trading_auto/reports/reviews \
+  --tg-notify
+
+# Security hardening (aligned with exbot-review.service & exbot.service)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/trading_auto/data /opt/trading_auto/state /opt/trading_auto/reports /opt/trading_auto/logs
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=exbot-review-monthly

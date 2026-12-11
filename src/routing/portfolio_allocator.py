@@ -29,7 +29,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +319,7 @@ class PortfolioRiskAllocator:
         config: Optional[PortfolioRiskAllocatorConfig] = None,
         *,
         auto_load: bool = True,
+        on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.config: PortfolioRiskAllocatorConfig = config or PortfolioRiskAllocatorConfig()
         self.state_path: Optional[Path] = (
@@ -335,6 +336,9 @@ class PortfolioRiskAllocator:
         self._last_sleeve_unrealized: Dict[str, float] = {}
         self._last_sleeve_equity: Dict[str, float] = {}
         self._snapshot: Optional[PortfolioAllocationSnapshot] = None
+        self._on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = (
+            on_snapshot_recorded
+        )
 
         if auto_load:
             if self.config.seed_sleeve_returns_path:
@@ -676,6 +680,32 @@ class PortfolioRiskAllocator:
         self._last_refresh_date = utc_today
         return snap
 
+    def _emit_history_callback(self, snap: PortfolioAllocationSnapshot) -> None:
+        if self._on_snapshot_recorded is None:
+            return
+        try:
+            payload: Dict[str, Any] = {
+                "ts_ms": int(snap.as_of_ts_ms),
+                "utc_date": str(snap.utc_date),
+                "account_id": str(self.config.account_id),
+                "symbol": "PORTFOLIO",
+                "source": "portfolio_allocator",
+                "portfolio_weights": dict(snap.weights),
+                "leverage_mult": float(snap.overlay_mult),
+                "rv20_ann_pct": (
+                    round(float(snap.rv_20d) * 100.0, 4)
+                    if snap.rv_20d is not None
+                    else None
+                ),
+                "reason": str(snap.reason),
+            }
+            self._on_snapshot_recorded(payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "PortfolioRiskAllocator on_snapshot_recorded callback failed: %s",
+                exc,
+            )
+
     def refresh_if_due(
         self,
         as_of_ts_ms: int,
@@ -690,6 +720,7 @@ class PortfolioRiskAllocator:
         snap = self.evaluate(as_of_ts_ms, force_rebalance=force)
         if persist and self.state_path is not None:
             self.save()
+        self._emit_history_callback(snap)
         return snap
 
     def get_allocation(self, symbol: str) -> Tuple[float, float]:

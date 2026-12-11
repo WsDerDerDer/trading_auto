@@ -347,6 +347,16 @@ class ExchangeAdapter(abc.ABC):
         latest = await self.fetch_funding_rate(symbol)
         return [latest]
 
+    async def fetch_funding_payments(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        since_ms: Optional[int] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """拉取账户永续合约资金费率实际结算流水（默认返回空列表）。"""
+        return []
+
     # -- WebSocket --------------------------------------------------------- #
 
     @abc.abstractmethod

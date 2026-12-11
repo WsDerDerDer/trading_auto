@@ -20,6 +20,7 @@ import json
 import math
 import sys
 import time
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -548,6 +549,16 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     trailing_mult = to_decimal(getattr(args, "trailing_atr_mult", "2.0"))
 
     store = IntentStore(args.state_db)
+    telemetry_store: Optional[Any] = None
+    raw_watch_tdb = getattr(args, "telemetry_db", None)
+    if (
+        not bool(getattr(args, "no_telemetry", False))
+        and raw_watch_tdb is not None
+        and str(raw_watch_tdb).strip()
+    ):
+        from .telemetry_store import TelemetryStore
+
+        telemetry_store = TelemetryStore(str(raw_watch_tdb).strip())
     notifier, tg_ctrl = _build_telegram_wiring(getattr(args, "no_telegram", False))
     archive_store: Optional[Any] = None
     data_collector: Optional[Any] = None
@@ -624,7 +635,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         trailing_atr_mult=trailing_mult,
                         macro_regime=args.macro_regime,
                         max_capital_quote=max_capital_quote,
-                    )
+                    ),
+                    telemetry_store=telemetry_store,
                 )
 
             async def _watch_live() -> Any:
@@ -676,6 +688,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                             api_error_pause_threshold=api_err_threshold,
                         ),
                         notifier=notifier,
+                        telemetry_store=telemetry_store,
                     )
                     now_ms_fn = (lambda: int(args.ts_ms)) if args.ts_ms is not None else None
                     return await runner.run_loop(
@@ -738,6 +751,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 api_error_pause_threshold=api_err_threshold,
             ),
             notifier=notifier,
+            telemetry_store=telemetry_store,
         )
         dry_scanner: Optional[StrategyScanner] = None
         if strategy_name:
@@ -752,7 +766,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     trailing_atr_mult=trailing_mult,
                     macro_regime=args.macro_regime,
                     max_capital_quote=max_capital_quote,
-                )
+                ),
+                telemetry_store=telemetry_store,
             )
         now_ms_fn = (lambda: int(args.ts_ms)) if args.ts_ms is not None else None
 
@@ -800,6 +815,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     finally:
         if archive_store is not None:
             archive_store.close()
+        if telemetry_store is not None:
+            telemetry_store.close()
         store.close()
 
 
@@ -993,23 +1010,33 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
     )
     notifier, tg_ctrl = _build_telegram_wiring(no_tg)
 
+    raw_tdb = getattr(args, "telemetry_db", None)
+    if bool(getattr(args, "no_telemetry", False)) or raw_tdb is None or not str(raw_tdb).strip():
+        effective_telemetry_db: Optional[str] = None
+    else:
+        effective_telemetry_db = str(raw_tdb).strip()
+
     async def _run_multi() -> Any:
         stop_event = asyncio.Event()
         try:
-            res = run_daemon_fn(
-                accounts_source=str(accounts_path),
-                strategies_source=str(strategies_path),
-                state_db=args.state_db,
-                account_id=selected_account,
-                live=bool(getattr(args, "live", False)),
-                confirm_live=bool(getattr(args, "confirm_live", False)),
-                poll_interval_sec=float(args.interval),
-                max_iterations=args.max_iterations,
-                stop_event=stop_event,
-                ws_enabled=bool(getattr(args, "ws_enabled", False)),
-                telegram_controller=tg_ctrl,
-                notifier=notifier,
-                install_signals=True,
+            res = _call_with_supported_kwargs(
+                run_daemon_fn,
+                {
+                    "accounts_source": str(accounts_path),
+                    "strategies_source": str(strategies_path),
+                    "state_db": args.state_db,
+                    "account_id": selected_account,
+                    "live": bool(getattr(args, "live", False)),
+                    "confirm_live": bool(getattr(args, "confirm_live", False)),
+                    "poll_interval_sec": float(args.interval),
+                    "max_iterations": args.max_iterations,
+                    "stop_event": stop_event,
+                    "ws_enabled": bool(getattr(args, "ws_enabled", False)),
+                    "telegram_controller": tg_ctrl,
+                    "notifier": notifier,
+                    "install_signals": True,
+                    "telemetry_db": effective_telemetry_db,
+                },
             )
             if asyncio.iscoroutine(res):
                 res = await res
@@ -1043,6 +1070,133 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
         payload["iterations"] = len(result)
         payload["result"] = _serialize_multi_result(result)
     _emit(payload, args.json)
+    return EXIT_OK
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    """自动化定期复盘命令（OBS-P2-3）：汇总三库数据，产出 Markdown/JSON 报告并可选推送 Telegram。"""
+    from .review import ReviewConfig, generate_review_report
+
+    dry_mode = str(getattr(args, "dry_run", "live") or "live").strip().lower()
+    if dry_mode == "live":
+        dry_run_filter: Optional[bool] = False
+    elif dry_mode == "sandbox":
+        dry_run_filter = True
+    elif dry_mode == "all":
+        dry_run_filter = None
+    else:
+        raise ValueError(f"--dry-run 仅支持 live / sandbox / all，当前 {dry_mode!r}")
+
+    fmt = str(getattr(args, "format", "both") or "both").strip().lower()
+    if fmt not in ("md", "json", "both"):
+        raise ValueError(f"--format 仅支持 md / json / both，当前 {fmt!r}")
+
+    now_ms = int(time.time() * 1000)
+    ts_tag = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+    md_out_path: Optional[Path] = None
+    json_out_path: Optional[Path] = None
+    raw_out = getattr(args, "out", None)
+    raw_out_dir = getattr(args, "out_dir", None)
+
+    if raw_out:
+        out_p = Path(str(raw_out))
+        if fmt == "md":
+            md_out_path = out_p
+        elif fmt == "json":
+            json_out_path = out_p
+        else:
+            if out_p.suffix.lower() == ".json":
+                json_out_path = out_p
+                md_out_path = out_p.with_suffix(".md")
+            else:
+                md_out_path = out_p
+                json_out_path = out_p.with_suffix(".json")
+    elif raw_out_dir:
+        out_dir = Path(str(raw_out_dir))
+        if fmt in ("md", "both"):
+            md_out_path = out_dir / f"review_{ts_tag}.md"
+        if fmt in ("json", "both"):
+            json_out_path = out_dir / f"review_{ts_tag}.json"
+
+    primary_report_path = md_out_path or json_out_path
+
+    cfg = ReviewConfig(
+        window=str(getattr(args, "window", "7d") or "7d"),
+        account_scope=str(getattr(args, "account", "all") or "all"),
+        dry_run=dry_run_filter,
+        state_db=getattr(args, "state_db", "data/exbot_state.sqlite"),
+        telemetry_db=getattr(args, "telemetry_db", "state/telemetry.db"),
+        audit_db=getattr(args, "audit_db", "state/self_audit.db"),
+        now_ms=now_ms,
+    )
+    report = generate_review_report(
+        cfg,
+        record_run=not bool(getattr(args, "no_record", False)),
+        report_path=primary_report_path,
+    )
+
+    written_files: List[str] = []
+    if md_out_path is not None:
+        md_out_path.parent.mkdir(parents=True, exist_ok=True)
+        md_out_path.write_text(report.markdown, encoding="utf-8")
+        written_files.append(str(md_out_path))
+    if json_out_path is not None:
+        json_out_path.parent.mkdir(parents=True, exist_ok=True)
+        json_out_path.write_text(
+            json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        written_files.append(str(json_out_path))
+
+    tg_notified = False
+    if bool(getattr(args, "tg_notify", False)):
+        tg_cfg = load_telegram_config()
+        if tg_cfg is not None:
+            notifier = TelegramNotifier(tg_cfg)
+
+            async def _send_review_tg() -> bool:
+                try:
+                    return bool(await notifier.send_text(report.format_telegram_summary()))
+                finally:
+                    if hasattr(notifier, "close"):
+                        notifier.close()
+
+            try:
+                tg_notified = asyncio.run(_send_review_tg())
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(f"Telegram 复盘摘要发送失败（已忽略）: {mask_secrets(str(exc))}\n")
+
+    report_dict = report.to_dict()
+    if getattr(args, "json", False):
+        _emit(
+            {
+                "command": "review",
+                "window": cfg.window,
+                "account_scope": report.account_scope,
+                "dry_run": report.dry_run,
+                "written_files": written_files,
+                "warnings_count": report_dict["warnings_count"],
+                "criticals_count": report_dict["criticals_count"],
+                "tg_notified": tg_notified,
+                "report": report_dict,
+            },
+            True,
+        )
+    elif written_files:
+        sys.stdout.write(
+            f"复盘报告已生成 (window={cfg.window}, account={report.account_scope}, "
+            f"warnings={report_dict['warnings_count']}, criticals={report_dict['criticals_count']}, "
+            f"tg_notified={tg_notified}):\n"
+        )
+        for fp in written_files:
+            sys.stdout.write(f"  - {fp}\n")
+    elif fmt == "json":
+        sys.stdout.write(json.dumps(report_dict, ensure_ascii=False, indent=2) + "\n")
+    else:
+        sys.stdout.write(report.markdown)
+        if not report.markdown.endswith("\n"):
+            sys.stdout.write("\n")
     return EXIT_OK
 
 
@@ -1170,6 +1324,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选：启用结构化 JSON 日志轮转输出路径",
     )
     sp_watch.add_argument(
+        "--telemetry-db",
+        default=None,
+        help="可选：遥测 SQLite 数据库路径（传空串或 --no-telemetry 关闭）",
+    )
+    sp_watch.add_argument(
+        "--no-telemetry",
+        action="store_true",
+        help="关闭遥测落盘（优先级高于 --telemetry-db）",
+    )
+    sp_watch.add_argument(
         "--atr-timeframe",
         default=None,
         help="实时 ATR 计算周期（默认与 --strategy 执行周期对齐，无策略时为 4h）",
@@ -1274,10 +1438,72 @@ def build_parser() -> argparse.ArgumentParser:
     sp_multi_watch.add_argument("--confirm-live", action="store_true", help="二次确认实盘模式")
     sp_multi_watch.add_argument("--ws-enabled", action="store_true", help="启用公私分离 WebSocket 状态总线")
     sp_multi_watch.add_argument("--log-file", default=None, help="可选：结构化 JSON 日志轮转输出路径")
+    sp_multi_watch.add_argument(
+        "--telemetry-db",
+        default="state/telemetry.db",
+        help="遥测 SQLite 数据库路径（默认 state/telemetry.db，传空串关闭）",
+    )
+    sp_multi_watch.add_argument(
+        "--no-telemetry",
+        action="store_true",
+        help="关闭全部遥测落盘（优先级高于 --telemetry-db）",
+    )
     sp_multi_watch.add_argument("--tg-enable", action="store_true", help="显式启用 Telegram 通知与指令控制")
     sp_multi_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令控制")
     sp_multi_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_multi_watch.set_defaults(func=_cmd_multi_watch)
+
+    sp_review = sub.add_parser(
+        "review",
+        help="自动化定期实盘复盘（汇总状态库/遥测库/自审库，产出 Markdown/JSON 报告）",
+    )
+    sp_review.add_argument("--window", default="7d", help="复盘时间窗口（如 24h、2d、7d、30d，默认 7d）")
+    sp_review.add_argument("--account", default="all", help="账号范围（all 或指定 account_id，默认 all）")
+    sp_review.add_argument(
+        "--dry-run",
+        default="live",
+        choices=("live", "sandbox", "all"),
+        help="环境过滤模式（live / sandbox / all，默认 live）",
+    )
+    sp_review.add_argument(
+        "--state-db",
+        default="data/exbot_state.sqlite",
+        help="交易状态 SQLite 路径（默认 data/exbot_state.sqlite）",
+    )
+    sp_review.add_argument(
+        "--telemetry-db",
+        default="state/telemetry.db",
+        help="遥测时序 SQLite 路径（默认 state/telemetry.db）",
+    )
+    sp_review.add_argument(
+        "--audit-db",
+        default="state/self_audit.db",
+        help="自审计 SQLite 路径（默认 state/self_audit.db）",
+    )
+    sp_review.add_argument("--out", default=None, help="可选：单个报告输出文件路径")
+    sp_review.add_argument(
+        "--out-dir",
+        default=None,
+        help="可选：报告输出目录（自动生成 review_YYYYMMDD_HHMMSS.md 与 .json）",
+    )
+    sp_review.add_argument(
+        "--format",
+        default="both",
+        choices=("md", "json", "both"),
+        help="输出格式（md / json / both，默认 both）",
+    )
+    sp_review.add_argument(
+        "--tg-notify",
+        action="store_true",
+        help="若已配置 Telegram 环境变量，推送复盘核心摘要与预警项",
+    )
+    sp_review.add_argument(
+        "--no-record",
+        action="store_true",
+        help="仅生成报告，不写入 telemetry.db 的 review_runs 台账",
+    )
+    sp_review.add_argument("--json", action="store_true", help="输出单行 JSON")
+    sp_review.set_defaults(func=_cmd_review)
 
     return p
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import math
 import re
@@ -55,6 +56,8 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 ONE = Decimal("1")
+_SIGNAL_EVAL_SKIP_STATUSES = frozenset({"already_evaluated", "throttled", "disabled"})
+_MAX_SIGNAL_FEATURES_BYTES = 4096
 
 _STRATEGY_SLUGS: Dict[str, str] = {
     "Dual_Mode_Regime_Router": "dmrr",
@@ -257,6 +260,7 @@ class StrategyScanner:
         audit_monitor: Optional[Any] = None,
         asset_profile: Optional[Any] = None,
         portfolio_allocator: Optional[Any] = None,
+        telemetry_store: Optional[Any] = None,
     ) -> None:
         self.config = config
         self.enabled: bool = bool(config.enabled)
@@ -270,6 +274,7 @@ class StrategyScanner:
         self.audit_monitor = audit_monitor
         self.asset_profile = asset_profile if asset_profile is not None else config.asset_profile
         self.portfolio_allocator = portfolio_allocator
+        self.telemetry_store = telemetry_store
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
         self._last_exit_bar_ts: Optional[int] = None
@@ -410,6 +415,256 @@ class StrategyScanner:
                     )
         except Exception as exc:  # noqa: BLE001
             logger.warning("audit scanner heartbeat isolated: %s", exc)
+
+    @staticmethod
+    def _sanitize_feature_value(val: Any, *, depth: int = 0) -> Any:
+        """递归清理特征值，排除历史 K 线数组与非有限浮点，保证 JSON 紧凑安全。"""
+        if depth > 4:
+            return None
+        if val is None or isinstance(val, (bool, int, str)):
+            return val
+        if isinstance(val, float):
+            return val if math.isfinite(val) else None
+        if isinstance(val, Decimal):
+            return str(val) if val.is_finite() else None
+        if isinstance(val, Bar):
+            return None
+        if isinstance(val, Mapping):
+            out: Dict[str, Any] = {}
+            for k, v in val.items():
+                if isinstance(v, Bar):
+                    continue
+                if isinstance(v, (list, tuple)) and len(v) > 16:
+                    continue
+                out[str(k)] = StrategyScanner._sanitize_feature_value(v, depth=depth + 1)
+            return out
+        if isinstance(val, (list, tuple)):
+            if len(val) > 16:
+                return None
+            return [
+                StrategyScanner._sanitize_feature_value(x, depth=depth + 1)
+                for x in val
+                if not isinstance(x, Bar)
+            ]
+        return str(val)
+
+    @classmethod
+    def _build_compact_signal_features(
+        cls,
+        snapshot: Optional[Mapping[str, Any]],
+        *,
+        session_label: Optional[str] = None,
+        max_bytes: int = _MAX_SIGNAL_FEATURES_BYTES,
+    ) -> Dict[str, Any]:
+        """构造精简的 features 字典（<= 4KB），仅保留 metrics、评分与时段标签。"""
+        features: Dict[str, Any] = {}
+        if isinstance(snapshot, Mapping):
+            metrics = snapshot.get("metrics")
+            if isinstance(metrics, Mapping):
+                features["metrics"] = cls._sanitize_feature_value(metrics)
+            long_score = snapshot.get("long_score")
+            if isinstance(long_score, (list, tuple)) and len(long_score) == 2:
+                features["long_score"] = [int(long_score[0]), int(long_score[1])]
+            short_score = snapshot.get("short_score")
+            if isinstance(short_score, (list, tuple)) and len(short_score) == 2:
+                features["short_score"] = [int(short_score[0]), int(short_score[1])]
+            snap_session = snapshot.get("session_label")
+            if snap_session is not None:
+                features["session_label"] = str(snap_session)
+        if "session_label" not in features and session_label is not None:
+            features["session_label"] = str(session_label)
+
+        encoded = json.dumps(features, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return features
+
+        trimmed = dict(features)
+        trimmed["_truncated"] = True
+        trimmed["_orig_bytes"] = len(encoded)
+        metrics_obj = trimmed.get("metrics")
+        if isinstance(metrics_obj, dict):
+            metrics_copy = dict(metrics_obj)
+            trimmed["metrics"] = metrics_copy
+            for key in sorted(
+                list(metrics_copy.keys()),
+                key=lambda k: len(
+                    json.dumps(metrics_copy[k], ensure_ascii=False, default=str).encode("utf-8")
+                ),
+                reverse=True,
+            ):
+                if (
+                    len(json.dumps(trimmed, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+                    <= max_bytes
+                ):
+                    return trimmed
+                metrics_copy.pop(key, None)
+        if (
+            len(json.dumps(trimmed, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+            <= max_bytes
+        ):
+            return trimmed
+        trimmed.pop("metrics", None)
+        if (
+            len(json.dumps(trimmed, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+            <= max_bytes
+        ):
+            return trimmed
+        return {"_truncated": True, "_orig_bytes": len(encoded)}
+
+    def _record_signal_evaluation(
+        self,
+        result: ScanResult,
+        *,
+        now_ms: int,
+        runner: Any = None,
+        latest_bar: Optional[Bar] = None,
+        regime_at_eval: Optional[str] = None,
+        weight_at_eval: Optional[float] = None,
+        leverage_at_eval: Optional[float] = None,
+    ) -> None:
+        """异常完全隔离地将新收盘 bar 评估结果写入 TelemetryStore.signal_evaluations。"""
+        if self.telemetry_store is None:
+            return
+        try:
+            if result.bar_ts is None or result.status in _SIGNAL_EVAL_SKIP_STATUSES:
+                return
+
+            bar_ts_ms = int(result.bar_ts)
+            snap: Optional[Mapping[str, Any]] = (
+                self._last_signal_snapshot
+                if isinstance(self._last_signal_snapshot, Mapping)
+                else None
+            )
+            if snap is not None and snap.get("bar_ts") is not None and int(snap["bar_ts"]) != bar_ts_ms:
+                snap = None
+
+            runner_cfg = getattr(runner, "config", None) if runner is not None else None
+            if runner_cfg is not None and hasattr(runner_cfg, "shadow_mode"):
+                dry_run = bool(runner_cfg.shadow_mode) or (not self.config.live)
+            else:
+                dry_run = not self.config.live
+
+            raw_close: Any = None
+            if latest_bar is not None and getattr(latest_bar, "close", None) is not None:
+                raw_close = latest_bar.close
+            elif snap is not None and snap.get("close") is not None:
+                raw_close = snap.get("close")
+            close_price_str = str(Decimal(str(raw_close))) if raw_close is not None else "0"
+
+            if snap is not None and "blocked_session" in snap:
+                blocked_session = bool(snap["blocked_session"])
+                session_label = snap.get("session_label")
+            else:
+                eff_prof = self.asset_profile
+                if eff_prof is None and runner is not None:
+                    runner_profs = getattr(runner, "asset_profiles", None)
+                    if isinstance(runner_profs, Mapping):
+                        eff_prof = runner_profs.get(self.config.symbol)
+                is_24x7 = bool(getattr(eff_prof, "is_24x7", False))
+                blocked_session, session_label = self._session_status(bar_ts_ms, is_24x7=is_24x7)
+
+            strat_key = (
+                self.config.strategy_id
+                if self.config.strategy_id != "default"
+                else self.config.strategy_name
+            )
+
+            eff_regime = regime_at_eval
+            if eff_regime is None and self.regime_bridge is not None:
+                rb_snap = getattr(self.regime_bridge, "snapshot", None)
+                rb_reg = getattr(rb_snap, "regime", None) if rb_snap is not None else None
+                if rb_reg is not None:
+                    eff_regime = str(getattr(rb_reg, "value", rb_reg))
+            if eff_regime is None and self.config.macro_regime is not None:
+                eff_regime = str(self.config.macro_regime)
+
+            eff_weight: Optional[float] = weight_at_eval
+            if eff_weight is None and self.regime_bridge is not None and callable(
+                getattr(self.regime_bridge, "weight_for_strategy", None)
+            ):
+                try:
+                    w_val = float(self.regime_bridge.weight_for_strategy(strat_key))
+                    if math.isfinite(w_val):
+                        eff_weight = w_val
+                except Exception:  # noqa: BLE001
+                    eff_weight = None
+            elif eff_weight is not None:
+                w_f = float(eff_weight)
+                eff_weight = w_f if math.isfinite(w_f) else None
+
+            eff_leverage: Optional[float] = leverage_at_eval
+            if eff_leverage is None and self.leverage_controller is not None:
+                try:
+                    last_dec = getattr(self.leverage_controller, "last_decision", None)
+                    if last_dec is not None and getattr(last_dec, "leverage_multiplier", None) is not None:
+                        lv = float(last_dec.leverage_multiplier)
+                        if math.isfinite(lv):
+                            eff_leverage = lv
+                    elif callable(getattr(self.leverage_controller, "to_state_dict", None)):
+                        ls = self.leverage_controller.to_state_dict() or {}
+                        ld = ls.get("last_decision") or {}
+                        if ld.get("leverage_multiplier") is not None:
+                            lv = float(ld["leverage_multiplier"])
+                            if math.isfinite(lv):
+                                eff_leverage = lv
+                except Exception:  # noqa: BLE001
+                    eff_leverage = None
+            elif eff_leverage is not None:
+                l_f = float(eff_leverage)
+                eff_leverage = l_f if math.isfinite(l_f) else None
+
+            features = self._build_compact_signal_features(
+                snap,
+                session_label=str(session_label) if session_label is not None else None,
+            )
+
+            self.telemetry_store.record_signal_evaluation(
+                ts_ms=int(now_ms),
+                bar_ts_ms=bar_ts_ms,
+                account_id=str(self.config.account_id),
+                dry_run=dry_run,
+                exchange=str(self.config.exchange),
+                symbol=str(result.symbol or self.config.symbol),
+                strategy_id=str(self.config.strategy_id),
+                strategy_name=str(result.strategy_name or self.config.strategy_name),
+                exec_timeframe=str(result.exec_timeframe or self.exec_timeframe),
+                close_price=close_price_str,
+                status=str(result.status),
+                direction=str(result.direction) if result.direction is not None else None,
+                intent_id=str(result.intent_id) if result.intent_id is not None else None,
+                blocked_session=blocked_session,
+                regime_at_eval=eff_regime,
+                weight_at_eval=eff_weight,
+                leverage_at_eval=eff_leverage,
+                detail=str(result.detail) if result.detail is not None else None,
+                features=features,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("telemetry record_signal_evaluation isolated error: %s", exc)
+
+    def _finalize_scan_result(
+        self,
+        result: ScanResult,
+        *,
+        now_ms: int,
+        runner: Any = None,
+        latest_bar: Optional[Bar] = None,
+        regime_at_eval: Optional[str] = None,
+        weight_at_eval: Optional[float] = None,
+        leverage_at_eval: Optional[float] = None,
+    ) -> ScanResult:
+        """统一收口扫盘结果：保存 ``_last_result`` 并隔离写入信号漏斗遥测。"""
+        self._last_result = result
+        self._record_signal_evaluation(
+            result,
+            now_ms=now_ms,
+            runner=runner,
+            latest_bar=latest_bar,
+            regime_at_eval=regime_at_eval,
+            weight_at_eval=weight_at_eval,
+            leverage_at_eval=leverage_at_eval,
+        )
+        return result
 
     @property
     def last_result(self) -> Optional[ScanResult]:
@@ -1778,9 +2033,21 @@ class StrategyScanner:
             "exec_timeframe": self.exec_timeframe,
         }
 
+        latest_bar: Optional[Bar] = None
+        eval_regime: Optional[str] = None
+        eval_weight: Optional[float] = None
+        eval_leverage: Optional[float] = None
+
         def _finish(res: ScanResult) -> ScanResult:
-            self._last_result = res
-            return res
+            return self._finalize_scan_result(
+                res,
+                now_ms=now_ms,
+                runner=runner,
+                latest_bar=latest_bar,
+                regime_at_eval=eval_regime,
+                weight_at_eval=eval_weight,
+                leverage_at_eval=eval_leverage,
+            )
 
         if not self.enabled:
             return _finish(ScanResult(status="disabled", **base_kw))
@@ -1841,6 +2108,8 @@ class StrategyScanner:
                 except Exception:  # noqa: BLE001
                     fresh_daily_bars = None
             snap_new = self.regime_bridge.refresh_if_due(now_ms, daily_bars=fresh_daily_bars)
+            if snap_new is not None and getattr(snap_new, "regime", None) is not None:
+                eval_regime = str(getattr(snap_new.regime, "value", snap_new.regime))
             if (
                 getattr(self.regime_bridge, "last_refresh_triggered", False)
                 and self.leverage_controller is not None
@@ -2242,6 +2511,7 @@ class StrategyScanner:
             if self.regime_bridge is not None:
                 w = Decimal(str(self.regime_bridge.weight_for_strategy(strat_key)))
             alloc_equity = avail_eq * sym_cap_w * overlay_mult_dec * w
+            eval_weight = float(sym_cap_w * overlay_mult_dec * w)
             if alloc_equity <= ZERO and open_pos is None:
                 return _finish(
                     ScanResult(
@@ -2253,6 +2523,7 @@ class StrategyScanner:
                 )
         elif eff_portfolio_allocator is not None:
             alloc_equity = equity * sym_cap_w * overlay_mult_dec
+            eval_weight = float(sym_cap_w * overlay_mult_dec)
             if alloc_equity <= ZERO and open_pos is None:
                 return _finish(
                     ScanResult(
@@ -2808,6 +3079,8 @@ class StrategyScanner:
                     gross_notional_open=gross_open,
                     regime=cur_regime_str,
                 )
+            if getattr(lev_dec, "leverage_multiplier", None) is not None:
+                eval_leverage = float(lev_dec.leverage_multiplier)
             if self.regime_bridge is not None and self.virtual_ledger is not None:
                 self.regime_bridge.sync_lifecycles_to_ledger(
                     self.virtual_ledger, soft_halt=lev_dec.soft_halt, symbol=self.config.symbol
@@ -2885,6 +3158,8 @@ class StrategyScanner:
                 tp1_frac=getattr(plan, "tp1_frac", ZERO) or ZERO,
                 same_dir_notional_open=same_dir_open,
             )
+            if getattr(adj, "effective_leverage", None) is not None:
+                eval_leverage = float(adj.effective_leverage)
             if not adj.accepted:
                 mode_tag = self._mode_badge(runner)
                 cur_reg = (
@@ -2935,7 +3210,12 @@ class StrategyScanner:
             collapse_tp_override=collapse_tp_override,
         )
         if intent is None:
+            if eval_leverage is None:
+                _plan_lev = lev_override if lev_override is not None else getattr(getattr(plan, "sizing", None), "target_leverage", None)
+                if _plan_lev is not None:
+                    eval_leverage = float(_plan_lev)
             return _finish(ScanResult(status="invalid_geometry", bar_ts=latest_bar.ts, **base_kw))
+        eval_leverage = float(intent.leverage)
 
         rec = await runner.submit_intent(
             intent,

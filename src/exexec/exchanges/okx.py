@@ -1819,6 +1819,153 @@ class OkxAdapter(ExchangeAdapter):
             )
         return out or [await self.fetch_funding_rate(symbol)]
 
+    def _normalize_funding_symbol(self, inst_id: Any, *, ccy: str = "") -> str:
+        raw_id = str(inst_id or "").strip()
+        if not raw_id:
+            return ""
+        if "/" in raw_id:
+            return raw_id
+        safe_symbol = getattr(self._ex, "safe_symbol", None)
+        if callable(safe_symbol):
+            for args in ((raw_id, None, None, "swap"), (raw_id,)):
+                try:
+                    resolved = safe_symbol(*args)
+                    if isinstance(resolved, str) and "/" in resolved:
+                        return resolved
+                except TypeError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    break
+        markets_by_id = getattr(self._ex, "markets_by_id", None)
+        if isinstance(markets_by_id, Mapping) and raw_id in markets_by_id:
+            entry = markets_by_id[raw_id]
+            if isinstance(entry, (list, tuple)):
+                for m in entry:
+                    if isinstance(m, Mapping) and (m.get("swap") or m.get("contract") or m.get("future")) and m.get("symbol"):
+                        return str(m["symbol"])
+                for m in entry:
+                    if isinstance(m, Mapping) and m.get("symbol"):
+                        return str(m["symbol"])
+            elif isinstance(entry, Mapping) and entry.get("symbol"):
+                return str(entry["symbol"])
+        parts = raw_id.split("-")
+        if len(parts) >= 3 and parts[2].upper() == "SWAP":
+            base, quote = parts[0].upper(), parts[1].upper()
+            ccy_up = str(ccy or "").strip().upper()
+            settle = ccy_up if ccy_up in (base, quote) else quote
+            return f"{base}/{quote}:{settle}"
+        if len(parts) == 2:
+            return f"{parts[0].upper()}/{parts[1].upper()}"
+        return raw_id
+
+    async def fetch_funding_payments(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        since_ms: Optional[int] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """拉取 OKX 永续合约资金费率实际结算流水（``privateGetAccountBills(type="8")``）。"""
+        self._require_markets("fetch_funding_payments")
+        bills_fn = getattr(self._ex, "privateGetAccountBills", None)
+        if not callable(bills_fn):
+            _LOG.warning("okx.fetch_funding_payments: 底层 ccxt 实例不支持 privateGetAccountBills，返回空列表")
+            return []
+        params: Dict[str, Any] = {
+            "type": "8",
+            "limit": str(min(max(1, int(limit)), 100)),
+        }
+        if since_ms is not None:
+            begin_ts = coerce_int_ts(since_ms)
+            if begin_ts is not None:
+                params["begin"] = str(begin_ts)
+        await self._acquire_limit()
+        try:
+            response = await bills_fn(params)
+        except Exception as exc:  # noqa: BLE001
+            if _is_endpoint_gone(exc):
+                _LOG.warning("okx.fetch_funding_payments 端点不可用（返回空列表）: %s", exc)
+                return []
+            translated = self._fail("fetch_funding_payments", exc)
+            if isinstance(translated, GridNotSupported) or self.sandbox:
+                _LOG.warning("okx.fetch_funding_payments 不可用（返回空列表）: %s", translated)
+                return []
+            raise translated from exc
+        finally:
+            self._report_rate_headers()
+        if isinstance(response, Mapping) and "code" in response:
+            try:
+                ensure_okx_response_ok(
+                    scrub_secrets(response, self._secrets),
+                    operation="fetch_funding_payments",
+                    symbol=symbol,
+                )
+            except GridExchangeError as exc:
+                if self.sandbox:
+                    _LOG.warning("okx.fetch_funding_payments 沙箱返回异常（返回空列表）: %s", exc)
+                    return []
+                raise
+        target_symbols = set()
+        target_inst_ids = set()
+        if symbol:
+            target_symbols.add(str(symbol).strip())
+            try:
+                market = self._ex.market(symbol)
+                if isinstance(market, Mapping):
+                    if market.get("symbol"):
+                        target_symbols.add(str(market["symbol"]).strip())
+                    if market.get("id"):
+                        target_inst_ids.add(str(market["id"]).strip())
+            except Exception:  # noqa: BLE001
+                pass
+        results: List[Dict[str, Any]] = []
+        for row in self._rows(response):
+            bill_type = first_present(row, "type")
+            if bill_type is not None and str(bill_type).strip() != "8":
+                continue
+            ts_ms = coerce_int_ts(first_present(row, "ts", "timestamp"))
+            if ts_ms is None:
+                continue
+            pnl_dec = decimal_str(first_present(row, "pnl"))
+            bal_chg_dec = decimal_str(first_present(row, "balChg"))
+            if pnl_dec is not None and (pnl_dec != ZERO or bal_chg_dec is None):
+                payment_dec = pnl_dec
+            else:
+                payment_dec = bal_chg_dec
+            if payment_dec is None:
+                continue
+            payment_quote = str(payment_dec)
+            currency = str(first_present(row, "ccy", "currency") or "USDT").strip().upper()
+            raw_inst_id = str(first_present(row, "instId") or "").strip()
+            norm_symbol = self._normalize_funding_symbol(raw_inst_id, ccy=currency)
+            if symbol:
+                if norm_symbol not in target_symbols and (
+                    not target_inst_ids or raw_inst_id not in target_inst_ids
+                ):
+                    continue
+            raw_bill_id = first_present(row, "billId", "id")
+            exchange_bill_id = (
+                str(raw_bill_id).strip()
+                if raw_bill_id is not None
+                else f"{norm_symbol}:{ts_ms}:{payment_quote}"
+            )
+            fr_dec = decimal_str(first_present(row, "fundingRate"))
+            notional_dec = decimal_str(first_present(row, "positionNotional", "notional"))
+            results.append(
+                {
+                    "exchange_bill_id": exchange_bill_id,
+                    "ts_ms": ts_ms,
+                    "symbol": norm_symbol,
+                    "funding_rate": str(fr_dec) if fr_dec is not None else None,
+                    "position_notional": str(notional_dec) if notional_dec is not None else None,
+                    "payment_quote": payment_quote,
+                    "currency": currency,
+                    "source": "exchange_bill",
+                    "raw": dict(row),
+                }
+            )
+        return results
+
     # -- WebSocket --------------------------------------------------------- #
 
     def supports_ws(self) -> bool:

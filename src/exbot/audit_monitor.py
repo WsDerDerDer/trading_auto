@@ -794,6 +794,8 @@ class SelfAuditMonitor:
         self._audited_intent_ids_set: Set[str] = set()
         self._audited_entry_intent_ids: Deque[str] = deque(maxlen=self._MAX_DEDUP_IDS)
         self._audited_entry_intent_ids_set: Set[str] = set()
+        self._audited_exit_fill_keys: Deque[str] = deque(maxlen=self._MAX_DEDUP_IDS)
+        self._audited_exit_fill_keys_set: Set[str] = set()
 
         # Liveness (feed stale + active-state signal drought) & margin trackers
         self._last_feed_ts_ms: Optional[int] = None
@@ -902,6 +904,7 @@ class SelfAuditMonitor:
                 "chase_outcomes": [bool(x) for x in self._chase_outcomes],
                 "audited_intent_ids": list(self._audited_intent_ids),
                 "audited_entry_intent_ids": list(self._audited_entry_intent_ids),
+                "audited_exit_fill_keys": list(self._audited_exit_fill_keys),
             },
             "liveness_and_margin": {
                 "last_feed_ts_ms": self._last_feed_ts_ms,
@@ -1035,6 +1038,11 @@ class SelfAuditMonitor:
                         ][-self._MAX_DEDUP_IDS :]
                         self._audited_entry_intent_ids = deque(entry_ids, maxlen=self._MAX_DEDUP_IDS)
                         self._audited_entry_intent_ids_set = set(entry_ids)
+                        exit_keys = [
+                            str(x) for x in (exe.get("audited_exit_fill_keys") or [])
+                        ][-self._MAX_DEDUP_IDS :]
+                        self._audited_exit_fill_keys = deque(exit_keys, maxlen=self._MAX_DEDUP_IDS)
+                        self._audited_exit_fill_keys_set = set(exit_keys)
 
                     lm = st.get("liveness_and_margin") or {}
                     if isinstance(lm, dict):
@@ -1857,23 +1865,46 @@ class SelfAuditMonitor:
         chase_filled: bool = True,
         intent_id: Optional[str] = None,
         symbol: Optional[str] = None,
+        is_exit: bool = False,
+        fill_role: str = "ENTRY",
+        order_id: Optional[str] = None,
     ) -> AuditEvaluationResult:
-        """Track implementation shortfall (adverse slippage in bp) and chase fill rate."""
+        """Track implementation shortfall (adverse slippage in bp) and chase fill rate.
+
+        Supports both entry fills (``is_exit=False``) and exit fills (``is_exit=True``,
+        e.g. ``SL``, ``TRAIL_SL``, ``TP``, ``FORCE_EXIT``, ``EMERGENCY_CLOSE``, ``SL_FAILSAFE``).
+        Exit fills use a separate deduplication set so audited entry intents never suppress
+        exit slippage monitoring, and do not pollute ``_chase_outcomes``.
+        """
         with self._state_lock:
             cfg = self._config_for_symbol(symbol)
             emitted: List[AuditEvent] = []
+            is_exit_flag = bool(is_exit)
+            role_norm = str(fill_role or ("EXIT" if is_exit_flag else "ENTRY")).strip().upper()
+            if not role_norm:
+                role_norm = "EXIT" if is_exit_flag else "ENTRY"
 
             if intent_id:
                 iid = str(intent_id).strip()
-                if iid and not self._record_dedup_id(
-                    self._audited_entry_intent_ids, self._audited_entry_intent_ids_set, iid
-                ):
-                    return self._build_result_locked(emitted)
+                if iid:
+                    if is_exit_flag:
+                        oid_clean = str(order_id).strip() if order_id else ""
+                        exit_key = f"{iid}:{role_norm}:{oid_clean}" if oid_clean else f"{iid}:{role_norm}"
+                        if not self._record_dedup_id(
+                            self._audited_exit_fill_keys, self._audited_exit_fill_keys_set, exit_key
+                        ):
+                            return self._build_result_locked(emitted)
+                    else:
+                        if not self._record_dedup_id(
+                            self._audited_entry_intent_ids, self._audited_entry_intent_ids_set, iid
+                        ):
+                            return self._build_result_locked(emitted)
 
             canon_sid = normalize_audit_strategy_id(strategy_id)
-            self._chase_outcomes.append(bool(chase_filled))
+            if not is_exit_flag:
+                self._chase_outcomes.append(bool(chase_filled))
 
-            if chase_filled and ref_price > 1e-9 and fill_price > 1e-9:
+            if (is_exit_flag or chase_filled) and ref_price > 1e-9 and fill_price > 1e-9:
                 is_buy = str(side).strip().lower() in {"buy", "long"}
                 adverse_bp = (
                     ((fill_price - ref_price) / ref_price * 10_000.0)
@@ -1890,15 +1921,29 @@ class SelfAuditMonitor:
                     sym_dq = self._slippage_bps
 
                 if adverse_bp >= cfg.slippage_single_warn_bp:
+                    single_rule_id = "EXEC_EXIT_SLIPPAGE_SPIKE" if is_exit_flag else "EXEC_SINGLE_SLIPPAGE_SPIKE"
+                    single_summary = (
+                        f"出场单({role_norm})异常不利滑点 {adverse_bp:.1f}bp"
+                        if is_exit_flag
+                        else f"单笔异常不利滑点 {adverse_bp:.1f}bp"
+                    )
                     ev = self._maybe_emit(
                         ts_ms=ts_ms,
                         strategy_id=canon_sid,
                         level=AuditLevel.L1_WARN,
                         category=AuditCategory.EXECUTION,
-                        rule_id="EXEC_SINGLE_SLIPPAGE_SPIKE",
-                        summary=f"单笔异常不利滑点 {adverse_bp:.1f}bp",
-                        reason_detail=f"ref={ref_price:.4f}, fill={fill_price:.4f}, side={side}, slip={adverse_bp:.1f}bp >= {cfg.slippage_single_warn_bp:.1f}bp",
-                        metrics={"adverse_bp": round(adverse_bp, 2)},
+                        rule_id=single_rule_id,
+                        summary=single_summary,
+                        reason_detail=(
+                            f"role={role_norm}, is_exit={is_exit_flag}, "
+                            f"ref={ref_price:.4f}, fill={fill_price:.4f}, side={side}, "
+                            f"slip={adverse_bp:.1f}bp >= {cfg.slippage_single_warn_bp:.1f}bp"
+                        ),
+                        metrics={
+                            "adverse_bp": round(adverse_bp, 2),
+                            "fill_role": role_norm,
+                            "is_exit": is_exit_flag,
+                        },
                         thresholds={"single_warn_bp": cfg.slippage_single_warn_bp},
                         market_context=dict(self._last_market_context),
                     )
@@ -1917,7 +1962,13 @@ class SelfAuditMonitor:
                             rule_id="EXEC_SLIPPAGE_BLOWUP",
                             summary=f"近 {len(recent)} 笔平均不利滑点飙升至 {avg_bp:.1f}bp，触发流动性保护",
                             reason_detail=f"avg_slip={avg_bp:.1f}bp >= {cfg.slippage_avg_protect_bp:.1f}bp（已突破2倍成本压力线）",
-                            metrics={"avg_slip_bp": round(avg_bp, 2), "n_fills": len(recent), "symbol": symbol},
+                            metrics={
+                                "avg_slip_bp": round(avg_bp, 2),
+                                "n_fills": len(recent),
+                                "symbol": symbol,
+                                "fill_role": role_norm,
+                                "is_exit": is_exit_flag,
+                            },
                             thresholds={"protect_bp": cfg.slippage_avg_protect_bp},
                             market_context=dict(self._last_market_context),
                             draining_scope=symbol if symbol else None,
@@ -1933,14 +1984,19 @@ class SelfAuditMonitor:
                             rule_id="EXEC_SLIPPAGE_DRIFT_WARN",
                             summary=f"近 {len(recent)} 笔平均滑点偏高 ({avg_bp:.1f}bp vs 基线 5bp)",
                             reason_detail=f"avg_slip={avg_bp:.1f}bp >= {cfg.slippage_avg_warn_bp:.1f}bp",
-                            metrics={"avg_slip_bp": round(avg_bp, 2), "n_fills": len(recent)},
+                            metrics={
+                                "avg_slip_bp": round(avg_bp, 2),
+                                "n_fills": len(recent),
+                                "fill_role": role_norm,
+                                "is_exit": is_exit_flag,
+                            },
                             thresholds={"warn_bp": cfg.slippage_avg_warn_bp},
                             market_context=dict(self._last_market_context),
                         )
                         if ev:
                             emitted.append(ev)
 
-            if len(self._chase_outcomes) >= 10:
+            if not is_exit_flag and len(self._chase_outcomes) >= 10:
                 fail_rate = sum(1 for ok in self._chase_outcomes if not ok) / len(self._chase_outcomes)
                 if fail_rate >= cfg.chase_fail_rate_warn:
                     ev = self._maybe_emit(

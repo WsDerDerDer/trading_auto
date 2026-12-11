@@ -1,0 +1,18 @@
+# Logrotate configuration for exbot JSONL structured logs (OBS-P2-2)
+# Install to: /etc/logrotate.d/exbot
+# Dry-run test:
+#   sudo logrotate -d /etc/logrotate.d/exbot
+# Force test:
+#   sudo logrotate -f /etc/logrotate.d/exbot
+
+/opt/trading_auto/logs/exbot.jsonl {
+    su exbot exbot
+    daily
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    dateext
+}

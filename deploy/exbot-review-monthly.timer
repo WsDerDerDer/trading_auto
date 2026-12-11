@@ -1,0 +1,16 @@
+[Unit]
+Description=Schedule Trading Auto Monthly Review Report (1st of every month 01:00 UTC)
+Documentation=file:///opt/trading_auto/docs/LIVE_OBSERVABILITY_AND_REVIEW_BLUEPRINT.md
+
+[Timer]
+# 每月 1 日 UTC 01:00 触发月度 30d 复盘
+OnCalendar=*-*-01 01:00:00 UTC
+# 错过调度（如服务器停机维护）则在恢复后自动补跑一次
+Persistent=true
+# 60s 随机抖动避免整点 I/O 尖峰
+RandomizedDelaySec=60s
+AccuracySec=1min
+Unit=exbot-review-monthly.service
+
+[Install]
+WantedBy=timers.target

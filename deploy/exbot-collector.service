@@ -1,0 +1,66 @@
+# Production systemd companion service for market data archive collector (OBS-P2-2)
+# Decouples klines / funding / OI / LSR archival from the live trading daemon.
+# Install to: /etc/systemd/system/exbot-collector.service
+# Then run:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable exbot-collector.service
+#   sudo systemctl start exbot-collector.service
+
+[Unit]
+Description=exbot Market Data Archive Collector Daemon
+Documentation=https://github.com/WsDerDerDer/trading_auto
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=exbot
+Group=exbot
+WorkingDirectory=/opt/trading_auto
+EnvironmentFile=/opt/trading_auto/.env
+Environment=PYTHONUNBUFFERED=1
+
+# CLI arguments supported by scripts/collect_market_data.py:
+#   --db <path>                 SQLite archive path (isolated from exbot_state.sqlite)
+#   --daemon                    Run continuously on a wall-clock-aligned schedule with gap auto-fill
+#   --interval-seconds <sec>    Polling interval in daemon mode (default: 1800 = 30m)
+#   --auto-compress-days <days> Automatically compress rows older than N days into cold chunks after each cycle
+# Optional flags (uncomment/add as needed):
+#   --assets BTC,ETH,SOL        Override default asset presets
+#   --timeframes 15m,1h,4h      Override default kline timeframes
+#   --tg-notify                 Send Telegram summary after each cycle
+#   --backup-dir /opt/trading_auto/data/backups  Enable local snapshot backups
+ExecStart=/opt/trading_auto/.venv/bin/python /opt/trading_auto/scripts/collect_market_data.py \
+  --db /opt/trading_auto/data/market_archive.sqlite \
+  --daemon \
+  --interval-seconds 1800 \
+  --auto-compress-days 90
+
+# Graceful shutdown coordinated with collect_market_data.py SIGTERM handler
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Security hardening (aligned with exbot.service)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/trading_auto/data /opt/trading_auto/logs
+
+# Logging & file descriptors
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=exbot-collector
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

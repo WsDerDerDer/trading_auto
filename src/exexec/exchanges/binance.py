@@ -1740,6 +1740,146 @@ class BinanceAdapter(ExchangeAdapter):
             )
         return out or [await self.fetch_funding_rate(symbol)]
 
+    def _normalize_funding_symbol(
+        self,
+        raw_symbol: Any,
+        *,
+        fallback_symbol: Optional[str] = None,
+        asset: str = "",
+    ) -> str:
+        text = str(raw_symbol or "").strip()
+        if not text:
+            return str(fallback_symbol or "")
+        if "/" in text:
+            return text
+        safe_symbol = getattr(self._ex, "safe_symbol", None)
+        if callable(safe_symbol):
+            for args in ((text, None, None, "swap"), (text,)):
+                try:
+                    resolved = safe_symbol(*args)
+                    if isinstance(resolved, str) and "/" in resolved:
+                        return resolved
+                except TypeError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    break
+        markets_by_id = getattr(self._ex, "markets_by_id", None)
+        if isinstance(markets_by_id, Mapping) and text in markets_by_id:
+            entry = markets_by_id[text]
+            if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
+                for m in entry:
+                    if isinstance(m, Mapping) and (m.get("swap") or m.get("contract") or m.get("future")) and m.get("symbol"):
+                        return str(m["symbol"])
+                for m in entry:
+                    if isinstance(m, Mapping) and m.get("symbol"):
+                        return str(m["symbol"])
+            elif isinstance(entry, Mapping) and entry.get("symbol"):
+                return str(entry["symbol"])
+        if fallback_symbol:
+            fb_id = str(fallback_symbol).replace("/", "").split(":")[0].upper()
+            if fb_id == text.upper():
+                return str(fallback_symbol)
+        asset_up = str(asset or "").strip().upper()
+        if asset_up and text.upper().endswith(asset_up) and len(text) > len(asset_up):
+            base = text[: -len(asset_up)].upper()
+            return f"{base}/{asset_up}:{asset_up}"
+        return text
+
+    async def fetch_funding_payments(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        since_ms: Optional[int] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """拉取 Binance USDT-M 永续合约资金费率实际结算流水（``fapiPrivateGetIncome``）。"""
+        self._require_markets("fetch_funding_payments")
+        fapi_fn = getattr(self._ex, "fapiPrivateGetIncome", None)
+        if not callable(fapi_fn):
+            _LOG.warning("binance.fetch_funding_payments: 底层 ccxt 实例不支持 fapiPrivateGetIncome，返回空列表")
+            return []
+        params: Dict[str, Any] = {
+            "incomeType": "FUNDING_FEE",
+            "limit": min(max(1, int(limit)), 1000),
+        }
+        if symbol:
+            market_id: Optional[str] = None
+            market_id_fn = getattr(self._ex, "market_id", None)
+            if callable(market_id_fn):
+                try:
+                    market_id = str(market_id_fn(symbol))
+                except Exception:  # noqa: BLE001
+                    market_id = None
+            if not market_id:
+                try:
+                    market = self._ex.market(symbol)
+                    if isinstance(market, Mapping) and market.get("id"):
+                        market_id = str(market["id"])
+                except Exception:  # noqa: BLE001
+                    market_id = None
+            if not market_id:
+                market_id = str(symbol).replace("/", "").split(":")[0]
+            params["symbol"] = market_id
+        if since_ms is not None:
+            start_ts = coerce_int_ts(since_ms)
+            if start_ts is not None:
+                params["startTime"] = start_ts
+        await self._acquire_limit()
+        try:
+            rows = await fapi_fn(params)
+        except Exception as exc:  # noqa: BLE001
+            translated = self._fail("fetch_funding_payments", exc)
+            if isinstance(translated, GridNotSupported) or self.sandbox:
+                _LOG.warning("binance.fetch_funding_payments 不可用（返回空列表）: %s", translated)
+                return []
+            raise translated from exc
+        finally:
+            self._report_rate_headers()
+        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+            return []
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            income_type = first_present(row, "incomeType")
+            if income_type is not None and str(income_type).strip().upper() != "FUNDING_FEE":
+                continue
+            ts_ms = coerce_int_ts(first_present(row, "time", "timestamp"))
+            if ts_ms is None:
+                continue
+            payment_dec = decimal_str(first_present(row, "income"))
+            if payment_dec is None:
+                continue
+            payment_quote = str(payment_dec)
+            currency = str(first_present(row, "asset", "currency") or "USDT").strip().upper()
+            norm_symbol = self._normalize_funding_symbol(
+                row.get("symbol"),
+                fallback_symbol=symbol,
+                asset=currency,
+            )
+            raw_tran_id = first_present(row, "tranId", "id")
+            exchange_bill_id = (
+                str(raw_tran_id).strip()
+                if raw_tran_id is not None
+                else f"{norm_symbol}:{ts_ms}:{payment_quote}"
+            )
+            fr_dec = decimal_str(first_present(row, "fundingRate"))
+            notional_dec = decimal_str(first_present(row, "positionNotional", "notional"))
+            results.append(
+                {
+                    "exchange_bill_id": exchange_bill_id,
+                    "ts_ms": ts_ms,
+                    "symbol": norm_symbol,
+                    "funding_rate": str(fr_dec) if fr_dec is not None else None,
+                    "position_notional": str(notional_dec) if notional_dec is not None else None,
+                    "payment_quote": payment_quote,
+                    "currency": currency,
+                    "source": "exchange_bill",
+                    "raw": dict(row),
+                }
+            )
+        return results
+
     async def fetch_ohlcv_extended(
         self,
         symbol: str,

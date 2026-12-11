@@ -1,4 +1,4 @@
-# Production systemd service unit template for exbot (P2-09)
+# Production systemd service unit template for exbot (P2-09 / OBS-P2-2)
 # Install to: /etc/systemd/system/exbot.service
 # Then run:
 #   sudo systemctl daemon-reload
@@ -21,13 +21,15 @@ Environment=PYTHONUNBUFFERED=1
 Environment=EXBOT_HEALTH_HOST=127.0.0.1
 Environment=EXBOT_HEALTH_PORT=9108
 
-# Multi-account live watch mode (v3.3 with self-audit & dynamic leverage)
+# Multi-account live watch mode (v3.3 with self-audit, dynamic leverage & observability)
 # Default template example: exbot multi-watch --accounts-config configs/accounts.yaml --live --confirm-live
 ExecStart=/opt/trading_auto/.venv/bin/exbot multi-watch \
   --accounts-config /opt/trading_auto/configs/local/accounts.yaml \
   --strategies-config /opt/trading_auto/configs/local/strategies.yaml \
   --live --confirm-live --ws-enabled --tg-enable \
-  --state-db /opt/trading_auto/data/exbot_state.sqlite
+  --state-db /opt/trading_auto/data/exbot_state.sqlite \
+  --log-file /opt/trading_auto/logs/exbot.jsonl \
+  --telemetry-db /opt/trading_auto/state/telemetry.db
 
 # Graceful shutdown coordinated with exbot SIGTERM handler
 KillSignal=SIGTERM

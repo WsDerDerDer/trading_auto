@@ -14,9 +14,17 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import os
+import sys
 from datetime import datetime, timedelta, timezone
 import time
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    resource = None  # type: ignore[assignment]
 from collections import deque
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -163,6 +171,7 @@ class MultiAccountSupervisor:
         audit_monitors: Optional[Mapping[str, Any]] = None,
         audit_journal: Optional[Any] = None,
         health_server: Optional[Any] = None,
+        telemetry_store: Optional[Any] = None,
     ) -> None:
         if not contexts:
             raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
@@ -189,10 +198,25 @@ class MultiAccountSupervisor:
         self.audit_monitors: Dict[str, Any] = dict(audit_monitors or {})
         self.audit_journal: Optional[Any] = audit_journal
         self.health_server: Optional[Any] = health_server
+        self.telemetry_store: Optional[Any] = telemetry_store
         self._last_audit_daily_date: Dict[str, str] = {}
         self._last_allocator_daily_date: Dict[str, str] = {}
         self._last_margin_sample_ts_ms: Dict[str, int] = {}
         self._margin_sample_interval_ms: int = 30_000
+        self._last_margin_metrics: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        self._last_funding_sync_ts_ms: Dict[str, int] = {}
+        self._funding_sync_interval_ms: int = 3_600_000
+        self._last_reconcile_duration_ms: Dict[str, float] = {}
+        self._last_health_sample_ts_ms: int = 0
+        self._health_sample_interval_ms: int = 60_000
+        self._health_api_errors_accum: Dict[str, int] = {}
+        self._health_429_accum: Dict[str, int] = {}
+        self._health_ws_reconnects_accum: Dict[str, int] = {}
+        self._health_last_runner_api_errors: Dict[str, int] = {}
+        self._health_last_runner_429: Dict[str, int] = {}
+        self._health_last_ws_reconnects: Dict[str, int] = {}
+        self._last_daily_maintenance_ts_ms: int = 0
+        self._daily_maintenance_interval_ms: int = 86_400_000
 
         for acc_id, ctx in self._contexts.items():
             if acc_id in self.audit_monitors and ctx.audit_monitor is None:
@@ -442,7 +466,9 @@ class MultiAccountSupervisor:
             else [self.get_context(account_id).account_id]
         )
         for acc_id in target_ids:
-            self._contexts[acc_id].pause(reason=reason)
+            ctx = self._contexts[acc_id]
+            ctx.pause(reason=reason)
+            self._sync_health_audit_state(ctx)
         return {"action": "pause", "account_ids": target_ids, "paused": True, "reason": reason}
 
     def pause(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
@@ -580,6 +606,134 @@ class MultiAccountSupervisor:
             accounts_out[acc_id] = snap
         return {"accounts": accounts_out}
 
+    @staticmethod
+    def _ctx_is_dry_run(ctx: AccountContext) -> bool:
+        cfg = getattr(ctx.runner, "config", None)
+        return bool(ctx.sandbox or getattr(cfg, "shadow_mode", False))
+
+    @staticmethod
+    def _compute_account_health_status(ctx: AccountContext) -> Tuple[str, str]:
+        cb_tripped = bool(getattr(ctx.api_error_breaker, "tripped", False))
+        cb_state = "open" if cb_tripped else "closed"
+        if ctx.paused or ctx.runner.paused:
+            status_str = "paused"
+        elif ctx.audit_draining:
+            status_str = "degraded"
+        else:
+            status_str = "ok"
+        return status_str, cb_state
+
+    def _record_api_error_telemetry(self, ctx: AccountContext, err_text: str) -> None:
+        acc_id = ctx.account_id
+        self._health_api_errors_accum[acc_id] = self._health_api_errors_accum.get(acc_id, 0) + 1
+        low = str(err_text or "").lower()
+        if "429" in low or "rate limit" in low or "too many requests" in low:
+            self._health_429_accum[acc_id] = self._health_429_accum.get(acc_id, 0) + 1
+
+    def _extract_ws_ages_sec(
+        self,
+        ctx: AccountContext,
+        ts_ms: int,
+    ) -> Tuple[Optional[float], Optional[float], Dict[str, float]]:
+        ws_pub_age: Optional[float] = None
+        ws_priv_age: Optional[float] = None
+        per_symbol_ages: Dict[str, float] = {}
+        try:
+            if self.public_ws_pool is not None and callable(getattr(self.public_ws_pool, "status", None)):
+                pub_stat = self.public_ws_pool.status(ts_ms) or {}
+                age_map = pub_stat.get("ticker_age_ms") or {}
+                ex_prefix = f"{ctx.exchange}:"
+                sym_set = set(ctx.symbols or ())
+                ages: List[float] = []
+                for k, raw_ms in age_map.items():
+                    if raw_ms is None:
+                        continue
+                    k_str = str(k)
+                    if not k_str.startswith(ex_prefix):
+                        continue
+                    sym_name = k_str[len(ex_prefix):]
+                    if sym_set and sym_name not in sym_set:
+                        continue
+                    age_s = max(0.0, float(raw_ms) / 1000.0)
+                    per_symbol_ages[sym_name] = age_s
+                    ages.append(age_s)
+                if ages:
+                    ws_pub_age = max(ages)
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            if ctx.private_ws is not None and callable(getattr(ctx.private_ws, "status", None)):
+                priv_stat = ctx.private_ws.status(ts_ms) or {}
+                last_ord_ts = priv_stat.get("last_order_ts_ms")
+                if last_ord_ts is not None and int(last_ord_ts) > 0:
+                    ws_priv_age = max(0.0, (ts_ms - int(last_ord_ts)) / 1000.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+        return ws_pub_age, ws_priv_age, per_symbol_ages
+
+    def _extract_ws_reconnect_count(self, ctx: AccountContext, ts_ms: int) -> int:
+        """提取当前账号关联的公共/私有 WS 累计重连次数（兼容 reconnect_count / reconnects）。"""
+        total = 0
+
+        def _sum_reconnect_fields(obj: Any, *, filter_exchange: Optional[str] = None) -> int:
+            acc = 0
+            if isinstance(obj, Mapping):
+                if "reconnect_count" in obj and isinstance(obj["reconnect_count"], (int, float)):
+                    acc += max(0, int(obj["reconnect_count"]))
+                elif "reconnects" in obj and isinstance(obj["reconnects"], (int, float)):
+                    acc += max(0, int(obj["reconnects"]))
+                for k, v in obj.items():
+                    if k in ("reconnect_count", "reconnects"):
+                        continue
+                    if isinstance(v, Mapping):
+                        if filter_exchange and k in ("exchanges", "by_exchange", "clients"):
+                            ex_v = v.get(filter_exchange)
+                            if isinstance(ex_v, Mapping):
+                                acc += _sum_reconnect_fields(ex_v)
+                        else:
+                            acc += _sum_reconnect_fields(v, filter_exchange=filter_exchange)
+                    elif isinstance(v, (list, tuple)):
+                        for item in v:
+                            if isinstance(item, Mapping):
+                                item_ex = item.get("exchange")
+                                if filter_exchange and item_ex and str(item_ex) != filter_exchange:
+                                    continue
+                                acc += _sum_reconnect_fields(item)
+            return acc
+
+        try:
+            if self.public_ws_pool is not None and callable(getattr(self.public_ws_pool, "status", None)):
+                pub_stat = self.public_ws_pool.status(ts_ms) or {}
+                total += _sum_reconnect_fields(pub_stat, filter_exchange=ctx.exchange)
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            if ctx.private_ws is not None and callable(getattr(ctx.private_ws, "status", None)):
+                priv_stat = ctx.private_ws.status(ts_ms) or {}
+                total += _sum_reconnect_fields(priv_stat)
+        except Exception:  # noqa: BLE001
+            pass
+
+        return total
+
+    def _sync_health_ws_freshness(self, ctx: AccountContext, ts_ms: int) -> None:
+        hs = self.health_server
+        if hs is None or getattr(hs, "registry", None) is None:
+            return
+        try:
+            _, ws_priv_age, per_symbol_ages = self._extract_ws_ages_sec(ctx, ts_ms)
+            reg = hs.registry
+            if callable(getattr(reg, "set_ws_freshness", None)):
+                for sym_name, age_s in per_symbol_ages.items():
+                    reg.set_ws_freshness(ctx.account_id, sym_name, age_s)
+                if ws_priv_age is not None:
+                    reg.set_ws_freshness(ctx.account_id, "__private__", ws_priv_age)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _sync_health_audit_state(self, ctx: AccountContext) -> None:
         hs = self.health_server
         if hs is None:
@@ -595,6 +749,14 @@ class MultiAccountSupervisor:
                     level=str(snap.get("level", "L2_PROTECT" if ctx.audit_draining else "OK")),
                     cusum_sigma=snap.get("cusum_sigma"),
                     dd_pct=snap.get("dd_pct"),
+                )
+            if hasattr(hs, "set_account_status"):
+                status_str, cb_state = self._compute_account_health_status(ctx)
+                hs.set_account_status(
+                    ctx.account_id,
+                    status_str,
+                    circuit_breaker=cb_state,
+                    exchange=ctx.exchange,
                 )
         except Exception:  # noqa: BLE001
             pass
@@ -642,6 +804,7 @@ class MultiAccountSupervisor:
             account_id=ctx.account_id,
         )
         if active_cnt <= 0:
+            self._last_margin_metrics[ctx.account_id] = (None, None)
             res = await safe_audit_invoke(
                 mon,
                 "record_margin_snapshot",
@@ -697,6 +860,7 @@ class MultiAccountSupervisor:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("账号 %s fetch_positions 强平距离采样异常: %s", ctx.account_id, exc)
 
+        self._last_margin_metrics[ctx.account_id] = (margin_ratio_pct, min_liq_dist_pct)
         res = await safe_audit_invoke(
             mon,
             "record_margin_snapshot",
@@ -734,13 +898,19 @@ class MultiAccountSupervisor:
 
         # 账户级权益严格取自当前 ctx（严禁混用全局 self.virtual_ledger）
         equity_val: Optional[float] = None
+        equity_dec_str: Optional[str] = None
+        available_balance_dec: Optional[Any] = None
         fetch_bal_fn = getattr(ctx.runner.backend, "fetch_balance", None)
         if callable(fetch_bal_fn):
             try:
                 bal = await fetch_bal_fn("USDT")
                 tot = getattr(bal, "total", None)
+                free_bal = getattr(bal, "free", None)
+                if free_bal is not None:
+                    available_balance_dec = free_bal
                 if tot is not None and float(tot) > 0.0:
                     equity_val = float(tot)
+                    equity_dec_str = str(tot)
             except Exception:  # noqa: BLE001
                 equity_val = None
         if equity_val is None and getattr(ctx.runner, "virtual_ledger", None) is not None:
@@ -753,9 +923,10 @@ class MultiAccountSupervisor:
         if equity_val is None:
             return
 
-        active_cnt = ctx.runner.store.active_count(dry_run=ctx.sandbox, account_id=ctx.account_id)
+        is_dry_audit = self._ctx_is_dry_run(ctx)
+        active_cnt = ctx.runner.store.active_count(dry_run=is_dry_audit, account_id=ctx.account_id)
         daily_pnl = ctx.runner.daily_realized_pnl(
-            now_ms=ts_ms, dry_run=ctx.sandbox, account_id=ctx.account_id
+            now_ms=ts_ms, dry_run=is_dry_audit, account_id=ctx.account_id
         )
         has_active_exposure = bool(active_cnt > 0 or daily_pnl != Decimal("0"))
 
@@ -822,19 +993,131 @@ class MultiAccountSupervisor:
                     hmm_regime=s_reg,
                 )
 
-        res = await safe_audit_invoke(
-            mon,
-            "record_daily_snapshot",
-            ts_ms=ts_ms,
-            equity=equity_val,
-            has_active_exposure=has_active_exposure,
-            market_daily_ret_pct=None if market_by_symbol else market_daily_ret_pct,
-            rv20_ann_pct=None if market_by_symbol else rv20_ann_pct,
-            hmm_regime=hmm_regime,
-            market_by_symbol=market_by_symbol,
-        )
         self._last_audit_daily_date[ctx.account_id] = utc_date
-        await self._apply_audit_result(ctx, res)
+        if mon is not None:
+            res = await safe_audit_invoke(
+                mon,
+                "record_daily_snapshot",
+                ts_ms=ts_ms,
+                equity=equity_val,
+                has_active_exposure=has_active_exposure,
+                market_daily_ret_pct=None if market_by_symbol else market_daily_ret_pct,
+                rv20_ann_pct=None if market_by_symbol else rv20_ann_pct,
+                hmm_regime=hmm_regime,
+                market_by_symbol=market_by_symbol,
+            )
+            await self._apply_audit_result(ctx, res)
+
+        # OBS-P0-4: 每日净值快照落盘至 telemetry.db（严格异常隔离）
+        if self.telemetry_store is not None:
+            try:
+                day_start_ms = int(
+                    utc_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
+                )
+                day_end_ms = day_start_ms + 86_400_000
+                is_dry = self._ctx_is_dry_run(ctx)
+                costs = (
+                    self.telemetry_store.sum_daily_costs(
+                        ctx.account_id, is_dry, day_start_ms, day_end_ms
+                    )
+                    if callable(getattr(self.telemetry_store, "sum_daily_costs", None))
+                    else {}
+                )
+                vl = getattr(ctx.runner, "virtual_ledger", None)
+                sleeve_breakdown: Dict[str, Any] = {}
+                unrealized_pnl: Optional[Decimal] = None
+                if vl is not None:
+                    if callable(getattr(vl, "summary", None)):
+                        try:
+                            raw_sum = vl.summary()
+                            if isinstance(raw_sum, Mapping):
+                                sleeve_breakdown = dict(raw_sum)
+                        except Exception:  # noqa: BLE001
+                            sleeve_breakdown = {}
+                    mark_map = dict(getattr(ctx.runner, "_last_mark_prices", None) or {})
+                    prec_map = getattr(ctx, "precision_by_symbol", None) or {}
+                    u_acc = Decimal("0")
+                    has_u = False
+                    for pos in getattr(vl, "positions", {}).values():
+                        if not getattr(pos, "is_open", False):
+                            continue
+                        sym_k = str(getattr(pos, "symbol", "") or "")
+                        px = mark_map.get(sym_k) or getattr(pos, "entry_price", None)
+                        if px is not None:
+                            px_d = Decimal(str(px))
+                            if px_d > Decimal("0"):
+                                prec_obj = prec_map.get(sym_k)
+                                raw_cs = getattr(prec_obj, "contract_size", None) if prec_obj is not None else None
+                                contract_size = Decimal(str(raw_cs)) if raw_cs is not None else Decimal("1")
+                                u_acc += (
+                                    Decimal(str(pos.qty))
+                                    * contract_size
+                                    * (px_d - Decimal(str(pos.entry_price)))
+                                )
+                                has_u = True
+                    if has_u:
+                        unrealized_pnl = u_acc
+
+                lev_tier: Optional[str] = None
+                eff_lev_max: Optional[float] = None
+                lc_candidates = list(lcs_map.values()) if lcs_map else ([lc] if lc is not None else [])
+                for cand_lc in lc_candidates:
+                    if cand_lc is not None and callable(getattr(cand_lc, "to_state_dict", None)):
+                        try:
+                            st = cand_lc.to_state_dict() or {}
+                            if lev_tier is None and st.get("dd_tier") is not None:
+                                lev_tier = str(st.get("dd_tier"))
+                            for lv_k in ("effective_leverage", "last_leverage", "current_leverage", "max_leverage"):
+                                lv_v = st.get(lv_k)
+                                if lv_v is not None:
+                                    lv_f = float(lv_v)
+                                    eff_lev_max = lv_f if eff_lev_max is None else max(eff_lev_max, lv_f)
+                                    break
+                        except Exception:  # noqa: BLE001
+                            continue
+
+                mon_snap = mon.status_snapshot() if callable(getattr(mon, "status_snapshot", None)) else {}
+                peak_eq = mon_snap.get("peak_equity")
+                if peak_eq is None or float(peak_eq) <= 0.0:
+                    peak_eq = equity_dec_str if equity_dec_str is not None else str(equity_val)
+                margin_ratio_pct, min_liq_dist_pct = self._last_margin_metrics.get(
+                    ctx.account_id, (None, None)
+                )
+
+                self.telemetry_store.record_daily_snapshot(
+                    utc_date=utc_date,
+                    account_id=ctx.account_id,
+                    dry_run=is_dry,
+                    ts_ms=ts_ms,
+                    exchange=ctx.exchange,
+                    equity_quote=equity_dec_str if equity_dec_str is not None else str(equity_val),
+                    available_balance_quote=available_balance_dec,
+                    unrealized_pnl_quote=unrealized_pnl,
+                    daily_realized_gross=costs.get("realized_gross", Decimal("0")),
+                    daily_fee_quote=costs.get("fee_quote", Decimal("0")),
+                    daily_funding_quote=costs.get("funding_quote", Decimal("0")),
+                    daily_realized_net=costs.get("realized_net", Decimal("0")),
+                    peak_equity_quote=peak_eq,
+                    drawdown_pct=float(mon_snap.get("dd_pct") or 0.0),
+                    cusum_sigma=float(mon_snap.get("cusum_sigma") or 0.0),
+                    underwater_days=int(mon_snap.get("underwater_days") or 0),
+                    margin_ratio_pct=margin_ratio_pct,
+                    min_liq_distance_pct=min_liq_dist_pct,
+                    active_positions_count=int(active_cnt),
+                    leverage_tier=lev_tier,
+                    effective_leverage_max=eff_lev_max,
+                    audit_level=str(
+                        mon_snap.get("level") or ("L2_PROTECT" if ctx.audit_draining else "OK")
+                    ),
+                    draining_active=bool(mon_snap.get("draining_active", ctx.audit_draining)),
+                    sleeve_breakdown=sleeve_breakdown,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "账号 %s 每日净值快照写入 telemetry_store 异常（已隔离）: %s",
+                    ctx.account_id,
+                    exc,
+                )
 
     async def _refresh_account_portfolio_allocator(self, ctx: AccountContext, ts_ms: int) -> None:
         """每日 UTC 00:00 聚合分品种策略净值日收益并刷新 PortfolioRiskAllocator（严格 Opt-In / 故障隔离）。"""
@@ -905,6 +1188,225 @@ class MultiAccountSupervisor:
         except Exception as exc:  # noqa: BLE001
             logger.warning("账号 %s PortfolioRiskAllocator 每日刷新异常（已隔离）: %s", ctx.account_id, exc)
 
+    async def _sync_account_funding_payments(self, ctx: AccountContext, ts_ms: int) -> None:
+        """OBS-P0-3: 每小时同步永续合约资金费率实际结算流水并幂等写入 telemetry.db。"""
+        if self.telemetry_store is None:
+            return
+        last_ts = self._last_funding_sync_ts_ms.get(ctx.account_id, 0)
+        if last_ts > 0 and (ts_ms - last_ts) < self._funding_sync_interval_ms:
+            return
+        try:
+            fetch_fn = getattr(ctx.runner.backend, "fetch_funding_payments", None)
+            if not callable(fetch_fn):
+                inner_adapter = getattr(ctx.runner.backend, "_adapter", None)
+                fetch_fn = (
+                    getattr(inner_adapter, "fetch_funding_payments", None)
+                    if inner_adapter is not None
+                    else None
+                )
+            if not callable(fetch_fn):
+                self._last_funding_sync_ts_ms[ctx.account_id] = ts_ms
+                return
+
+            since_ms = max(0, last_ts - 60_000) if last_ts > 0 else max(0, ts_ms - 86_400_000)
+            res = fetch_fn(since_ms=since_ms)
+            rows = await res if inspect.isawaitable(res) else res
+            is_dry = self._ctx_is_dry_run(ctx)
+            for row in rows or ():
+                if not isinstance(row, Mapping):
+                    continue
+                bill_id = row.get("exchange_bill_id") or row.get("bill_id") or row.get("id")
+                pay_q = row.get("payment_quote")
+                if bill_id is None or pay_q is None:
+                    continue
+                self.telemetry_store.record_funding_payment(
+                    ts_ms=row.get("ts_ms", ts_ms),
+                    account_id=ctx.account_id,
+                    dry_run=is_dry,
+                    exchange=ctx.exchange,
+                    symbol=str(row.get("symbol") or (ctx.symbols[0] if ctx.symbols else "")),
+                    exchange_bill_id=str(bill_id),
+                    funding_rate=row.get("funding_rate"),
+                    position_notional=row.get("position_notional"),
+                    payment_quote=pay_q,
+                    currency=str(row.get("currency") or "USDT"),
+                    source=str(row.get("source") or "exchange_bill"),
+                    raw=row.get("raw") if "raw" in row else row,
+                )
+            self._last_funding_sync_ts_ms[ctx.account_id] = ts_ms
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "账号 %s 资金费率流水同步异常（已隔离）: %s",
+                ctx.account_id,
+                exc,
+            )
+
+    def _sample_system_health(self, ts_ms: int, loop_duration_ms: float) -> None:
+        """OBS-P2-1: 每 60s 节流采样全账号及进程级 __global__ 健康指标写入 system_health_samples。"""
+        if self.telemetry_store is None:
+            return
+        if (
+            self._last_health_sample_ts_ms > 0
+            and (ts_ms - self._last_health_sample_ts_ms) < self._health_sample_interval_ms
+        ):
+            return
+        self._last_health_sample_ts_ms = ts_ms
+        try:
+            total_active = 0
+            any_draining = False
+            any_cb_open = False
+            any_degraded_or_paused = False
+
+            for acc_id, ctx in self._contexts.items():
+                reconcile_ms = self._last_reconcile_duration_ms.get(acc_id)
+                cur_runner_err = int(getattr(ctx.runner, "_api_errors_total", 0) or 0)
+                prev_runner_err = self._health_last_runner_api_errors.get(acc_id, 0)
+                runner_err_delta = max(0, cur_runner_err - prev_runner_err)
+                self._health_last_runner_api_errors[acc_id] = cur_runner_err
+
+                cur_runner_429 = int(getattr(ctx.runner, "_rate_limit_429_total", 0) or 0)
+                prev_runner_429 = self._health_last_runner_429.get(acc_id, 0)
+                runner_429_delta = max(0, cur_runner_429 - prev_runner_429)
+                self._health_last_runner_429[acc_id] = cur_runner_429
+
+                cur_ws_reconn = self._extract_ws_reconnect_count(ctx, ts_ms)
+                prev_ws_reconn = self._health_last_ws_reconnects.get(acc_id, 0)
+                ws_reconn_counter_delta = max(0, cur_ws_reconn - prev_ws_reconn)
+                self._health_last_ws_reconnects[acc_id] = cur_ws_reconn
+
+                api_err_delta = self._health_api_errors_accum.pop(acc_id, 0) + runner_err_delta
+                rl_429_delta = self._health_429_accum.pop(acc_id, 0) + runner_429_delta
+                ws_reconn_delta = self._health_ws_reconnects_accum.pop(acc_id, 0) + ws_reconn_counter_delta
+                ws_pub_age, ws_priv_age, _ = self._extract_ws_ages_sec(ctx, ts_ms)
+                try:
+                    active_cnt = int(
+                        ctx.runner.store.active_count(
+                            dry_run=self._ctx_is_dry_run(ctx),
+                            account_id=acc_id,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    active_cnt = 0
+                status_str, cb_state = self._compute_account_health_status(ctx)
+                total_active += active_cnt
+                if ctx.audit_draining:
+                    any_draining = True
+                if cb_state == "open":
+                    any_cb_open = True
+                if status_str != "ok":
+                    any_degraded_or_paused = True
+
+                self.telemetry_store.record_system_health_sample(
+                    ts_ms=ts_ms,
+                    account_id=acc_id,
+                    exchange=ctx.exchange,
+                    loop_duration_ms=float(loop_duration_ms),
+                    reconcile_duration_ms=reconcile_ms,
+                    api_errors_delta=api_err_delta,
+                    rate_limit_429_delta=rl_429_delta,
+                    ws_public_age_sec=ws_pub_age,
+                    ws_private_age_sec=ws_priv_age,
+                    ws_reconnects_delta=ws_reconn_delta,
+                    active_positions=active_cnt,
+                    account_status=status_str,
+                    circuit_breaker_state=cb_state,
+                    audit_draining=bool(ctx.audit_draining),
+                )
+
+            process_rss_mb: Optional[float] = None
+            if resource is not None:
+                try:
+                    raw_rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+                    if raw_rss > 0.0:
+                        if sys.platform == "darwin":
+                            process_rss_mb = raw_rss / (1024.0 * 1024.0)
+                        else:
+                            process_rss_mb = raw_rss / 1024.0
+                except Exception:  # noqa: BLE001
+                    process_rss_mb = None
+
+            open_fds: Optional[int] = None
+            try:
+                open_fds = len(os.listdir("/proc/self/fd"))
+            except Exception:  # noqa: BLE001
+                open_fds = None
+
+            self.telemetry_store.record_system_health_sample(
+                ts_ms=ts_ms,
+                account_id="__global__",
+                exchange=None,
+                loop_duration_ms=float(loop_duration_ms),
+                reconcile_duration_ms=None,
+                api_errors_delta=0,
+                rate_limit_429_delta=0,
+                ws_public_age_sec=None,
+                ws_private_age_sec=None,
+                ws_reconnects_delta=0,
+                active_positions=total_active,
+                account_status="degraded" if any_degraded_or_paused else "ok",
+                circuit_breaker_state="open" if any_cb_open else "closed",
+                audit_draining=any_draining,
+                process_rss_mb=process_rss_mb,
+                open_fds=open_fds,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("系统健康遥测采样异常（已隔离）: %s", exc)
+
+    async def _run_maintenance_cycle(self, now_ms: Optional[int] = None) -> None:
+        """OBS-P2-2: 执行每 5 分钟 WAL checkpoint 与每 24 小时归档/清理维护（严格隔离）。"""
+        ts_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        try:
+            self.store.wal_checkpoint("TRUNCATE")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("定期 WAL checkpoint 失败: %s", exc)
+
+        if self.audit_journal is not None and callable(
+            getattr(self.audit_journal, "wal_checkpoint", None)
+        ):
+            try:
+                await asyncio.to_thread(self.audit_journal.wal_checkpoint, "PASSIVE")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("自审数据库 WAL checkpoint 失败: %s", exc)
+
+        if self.telemetry_store is not None and callable(
+            getattr(self.telemetry_store, "wal_checkpoint", None)
+        ):
+            try:
+                await asyncio.to_thread(self.telemetry_store.wal_checkpoint, "PASSIVE")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("遥测数据库 WAL checkpoint 失败: %s", exc)
+
+        if (
+            self._last_daily_maintenance_ts_ms == 0
+            or (ts_ms - self._last_daily_maintenance_ts_ms) >= self._daily_maintenance_interval_ms
+        ):
+            self._last_daily_maintenance_ts_ms = ts_ms
+            older_than_30d = ts_ms - 30 * 86_400_000
+            raw_db_path = getattr(self.store, "db_path", None)
+            if (
+                raw_db_path
+                and str(raw_db_path).strip()
+                and str(raw_db_path).strip() != ":memory:"
+                and callable(getattr(self.store, "archive_old_audit_events", None))
+            ):
+                try:
+                    utc_tag = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y%m%d")
+                    archive_path = Path(str(raw_db_path)).parent / "audit_archive" / f"audit_events_{utc_tag}.jsonl"
+                    self.store.archive_old_audit_events(
+                        older_than_30d,
+                        archive_path=archive_path,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("历史审计事件归档失败（已隔离）: %s", exc)
+
+            if self.telemetry_store is not None and callable(
+                getattr(self.telemetry_store, "prune_old_records", None)
+            ):
+                try:
+                    await asyncio.to_thread(self.telemetry_store.prune_old_records, now_ms=ts_ms)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("遥测数据库过期数据清理失败（已隔离）: %s", exc)
+
     async def panic_account(
         self,
         account_id: str,
@@ -930,6 +1432,7 @@ class MultiAccountSupervisor:
             ctx = self._contexts[acc_id]
             async with ctx.op_lock:  # type: ignore[union-attr]
                 ctx.pause(reason=reason)
+                self._sync_health_audit_state(ctx)
                 non_term = ctx.runner.store.list_non_terminal_intents(account_id=acc_id)
                 closed_ids: List[str] = []
                 errors: List[Dict[str, str]] = []
@@ -997,8 +1500,11 @@ class MultiAccountSupervisor:
         ctx = self.get_context(account_id)
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
 
+        loop_t0 = time.perf_counter()
         async with ctx.op_lock:  # type: ignore[union-attr]
             if ctx.paused or ctx.runner.paused:
+                self._sync_health_audit_state(ctx)
+                self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
                 return ReconcileSummary(
                     checked_intents=0,
                     reconciled_intents=0,
@@ -1021,6 +1527,7 @@ class MultiAccountSupervisor:
                     exc,
                 )
 
+            rec_t0 = time.perf_counter()
             try:
                 summary = await ctx.runner.reconcile_all(
                     precision_by_symbol=eff_precision,
@@ -1028,13 +1535,33 @@ class MultiAccountSupervisor:
                     symbols=ctx.symbols or None,
                     ts_ms=ts,
                 )
+                rec_elapsed_sec = max(0.0, time.perf_counter() - rec_t0)
+                self._last_reconcile_duration_ms[ctx.account_id] = rec_elapsed_sec * 1000.0
+                if self.health_server is not None and getattr(self.health_server, "registry", None) is not None:
+                    try:
+                        reg = self.health_server.registry
+                        if callable(getattr(reg, "observe_reconcile_duration", None)):
+                            reg.observe_reconcile_duration(ctx.account_id, rec_elapsed_sec)
+                        if callable(getattr(reg, "set_active_positions", None)):
+                            active_cnt_m = ctx.runner.store.active_count(
+                                dry_run=self._ctx_is_dry_run(ctx),
+                                account_id=ctx.account_id,
+                            )
+                            reg.set_active_positions(ctx.account_id, ctx.exchange, active_cnt_m)
+                    except Exception:  # noqa: BLE001
+                        pass
                 ctx.api_error_breaker.record_ok()
                 if ctx.runner.paused and not ctx.paused:
                     ctx.pause(reason="virtual_ledger_drift")
             except Exception as exc:  # noqa: BLE001
+                rec_elapsed_sec = max(0.0, time.perf_counter() - rec_t0)
+                self._last_reconcile_duration_ms[ctx.account_id] = rec_elapsed_sec * 1000.0
+                self._record_api_error_telemetry(ctx, str(exc))
                 tripped = ctx.api_error_breaker.record_error("reconcile_all", str(exc))
                 if tripped:
                     ctx.pause(reason=f"api_error_breaker:{exc}")
+                self._sync_health_audit_state(ctx)
+                self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
                 logger.warning("账号 %s 对账异常: %s", acc_id_safe(account_id), exc)
                 return ReconcileSummary(
                     checked_intents=0,
@@ -1055,6 +1582,7 @@ class MultiAccountSupervisor:
                         )
                         if chase_errors:
                             first_err = str(chase_errors[0].get("error", "chase_entering_error"))
+                            self._record_api_error_telemetry(ctx, first_err)
                             if ctx.api_error_breaker.record_error("chase_entering", first_err):
                                 ctx.pause(reason=f"api_error_breaker:{first_err}")
                             summary = replace(
@@ -1062,6 +1590,7 @@ class MultiAccountSupervisor:
                                 errors=summary.errors + tuple(chase_errors),
                             )
                     except Exception as exc:  # noqa: BLE001
+                        self._record_api_error_telemetry(ctx, str(exc))
                         if ctx.api_error_breaker.record_error("chase_entering", str(exc)):
                             ctx.pause(reason=f"api_error_breaker:{exc}")
                         logger.warning(
@@ -1092,6 +1621,7 @@ class MultiAccountSupervisor:
                     )
                     if trail_errors:
                         first_err = str(trail_errors[0].get("error", "trailing_stop_error"))
+                        self._record_api_error_telemetry(ctx, first_err)
                         if ctx.api_error_breaker.record_error("trailing_stop", first_err):
                             ctx.pause(reason=f"api_error_breaker:{first_err}")
                         summary = replace(
@@ -1099,6 +1629,7 @@ class MultiAccountSupervisor:
                             errors=summary.errors + tuple(trail_errors),
                         )
                 except Exception as exc:  # noqa: BLE001
+                    self._record_api_error_telemetry(ctx, str(exc))
                     if ctx.api_error_breaker.record_error("trailing_stop", str(exc)):
                         ctx.pause(reason=f"api_error_breaker:{exc}")
                     logger.warning(
@@ -1112,13 +1643,16 @@ class MultiAccountSupervisor:
                         + ({"account_id": account_id, "stage": "trailing_stop", "error": str(exc)},),
                     )
 
+            await self._sync_account_funding_payments(ctx, ts)
             await self._refresh_account_portfolio_allocator(ctx, ts)
             mon = self.audit_monitors.get(ctx.account_id) or ctx.audit_monitor
             if mon is not None:
                 await self._sample_account_margin_audit(ctx, mon, ts)
+            if mon is not None or self.telemetry_store is not None:
                 await self._sample_account_daily_audit(ctx, mon, ts)
-                if getattr(mon, "draining_active", False) and not ctx.audit_draining:
-                    ctx.enter_audit_draining(reason=str(getattr(mon, "draining_reason", "audit_l2_protect")))
+            if mon is not None and getattr(mon, "draining_active", False) and not ctx.audit_draining:
+                ctx.enter_audit_draining(reason=str(getattr(mon, "draining_reason", "audit_l2_protect")))
+            self._sync_health_ws_freshness(ctx, ts)
             self._sync_health_audit_state(ctx)
             if self.health_server is not None and hasattr(self.health_server, "record_heartbeat"):
                 try:
@@ -1194,6 +1728,7 @@ class MultiAccountSupervisor:
                         )
                     self._sync_health_audit_state(ctx)
                     break
+            self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
             return summary
 
     async def run(
@@ -1245,7 +1780,7 @@ class MultiAccountSupervisor:
                 except asyncio.TimeoutError:
                     continue
 
-        async def _wal_loop() -> None:
+        async def _maintenance_loop() -> None:
             if wal_checkpoint_interval_sec <= 0 or max_iterations is not None:
                 return
             while not eff_stop.is_set():
@@ -1253,20 +1788,11 @@ class MultiAccountSupervisor:
                     await asyncio.wait_for(eff_stop.wait(), timeout=wal_checkpoint_interval_sec)
                     break
                 except asyncio.TimeoutError:
-                    try:
-                        self.store.wal_checkpoint("TRUNCATE")
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("定期 WAL checkpoint 失败: %s", exc)
-                    if self.audit_journal is not None and callable(
-                        getattr(self.audit_journal, "wal_checkpoint", None)
-                    ):
-                        try:
-                            await asyncio.to_thread(self.audit_journal.wal_checkpoint, "PASSIVE")
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning("自审数据库 WAL checkpoint 失败: %s", exc)
+                    maint_ts = now_ms_fn() if now_ms_fn is not None else int(time.time() * 1000)
+                    await self._run_maintenance_cycle(maint_ts)
 
         tasks = [asyncio.create_task(_account_loop(acc_id)) for acc_id in self.list_account_ids()]
-        wal_task = asyncio.create_task(_wal_loop())
+        wal_task = asyncio.create_task(_maintenance_loop())
         try:
             await asyncio.gather(*tasks)
         finally:

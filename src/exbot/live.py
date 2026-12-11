@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import signal
+import time
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -507,6 +508,38 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _open_optional_telemetry_store(
+    telemetry_db: Optional[Union[str, Path]],
+) -> Optional[Any]:
+    if telemetry_db is None:
+        return None
+    raw = str(telemetry_db).strip()
+    if not raw:
+        return None
+    from .telemetry_store import TelemetryStore
+
+    return TelemetryStore(raw)
+
+
+def _make_regime_allocation_callback(
+    telemetry_store: Optional[Any],
+    *,
+    account_id: str,
+    dry_run: bool,
+) -> Optional[Callable[[Dict[str, Any]], None]]:
+    if telemetry_store is None:
+        return None
+
+    def _on_snapshot(payload: Dict[str, Any]) -> None:
+        telemetry_store.record_regime_allocation(
+            payload,
+            account_id=account_id,
+            dry_run=dry_run,
+        )
+
+    return _on_snapshot
+
+
 async def run_live_daemon(
     *,
     policy: AccountRiskPolicy,
@@ -550,6 +583,7 @@ async def run_live_daemon(
     leverage_controller: Optional[Any] = None,
     asset_profile: Optional[Any] = None,
     asset_profile_registry: Optional[Any] = None,
+    telemetry_db: Optional[Union[str, Path]] = None,
 ) -> list[ReconcileSummary]:
     """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram/健康服务 -> 执行 run_loop。"""
     if not confirm_live or not policy.allow_live:
@@ -567,6 +601,7 @@ async def run_live_daemon(
         env_path=env_path,
     )
     store = IntentStore(state_db)
+    telemetry_store = _open_optional_telemetry_store(telemetry_db)
     tg_ctrl: Optional[TelegramBotController] = None
     notifier: Optional[TelegramNotifier] = None
     if enable_telegram:
@@ -622,6 +657,23 @@ async def run_live_daemon(
             else:
                 single_asset_profiles[sym] = eff_profile_reg.resolve(sym)
 
+        if (
+            regime_bridge is not None
+            and telemetry_store is not None
+            and getattr(regime_bridge, "_on_snapshot_recorded", None) is None
+        ):
+            regime_bridge._on_snapshot_recorded = _make_regime_allocation_callback(
+                telemetry_store,
+                account_id="default",
+                dry_run=bool(shadow_mode or sandbox),
+            )
+        if (
+            strategy_scanner is not None
+            and telemetry_store is not None
+            and getattr(strategy_scanner, "telemetry_store", None) is None
+        ):
+            strategy_scanner.telemetry_store = telemetry_store
+
         if regime_bridge is not None and getattr(regime_bridge, "_router", None) is None:
             await _bootstrap_regime_bridge_on_startup(
                 regime_bridge,
@@ -661,6 +713,8 @@ async def run_live_daemon(
             leverage_controller=leverage_controller,
             asset_profiles=single_asset_profiles or None,
             asset_profile_registry=eff_profile_reg,
+            telemetry_store=telemetry_store,
+            health_server=health_server,
         )
         price_fn = make_live_price_fn(backend)
         scanner_strat = getattr(getattr(strategy_scanner, "config", None), "strategy_name", None)
@@ -722,6 +776,8 @@ async def run_live_daemon(
         elif notifier is not None and hasattr(notifier, "close"):
             notifier.close()
         await backend.close()
+        if telemetry_store is not None:
+            telemetry_store.close()
         store.close()
 
 
@@ -893,6 +949,7 @@ def build_routing_v32_components(
     daily_bars: Optional[Sequence[Any]] = None,
     daily_bars_provider: Optional[Callable[..., Any]] = None,
     multi_symbol_scoped: bool = False,
+    on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
     """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。
 
@@ -1013,6 +1070,7 @@ def build_routing_v32_components(
         routing_policy=routing_policy,
         router_type=router_type,
         min_dwell_days=min_dwell_days,
+        on_snapshot_recorded=on_snapshot_recorded,
     )
     virtual_ledger = PersistentVirtualLedger(
         state_path=vl_path,
@@ -1056,6 +1114,7 @@ def build_portfolio_allocator(
     strategies_source: Union[str, Path, Mapping[str, Any]],
     *,
     account_id: str = "default",
+    on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Optional[Any]:
     """按配置可选构建 :class:`~routing.portfolio_allocator.PortfolioRiskAllocator`（严格 Opt-In）。
 
@@ -1085,7 +1144,7 @@ def build_portfolio_allocator(
     cfg = PortfolioRiskAllocatorConfig.from_dict(palloc_raw, account_id=norm_acc)
     if not cfg.enabled:
         return None
-    return PortfolioRiskAllocator(cfg)
+    return PortfolioRiskAllocator(cfg, on_snapshot_recorded=on_snapshot_recorded)
 
 
 async def _bootstrap_regime_bridge_on_startup(
@@ -1174,6 +1233,7 @@ async def run_multi_account_daemon(
     install_signals: bool = True,
     audit_state_dir: Optional[Union[str, Path]] = None,
     audit_config: Optional[Any] = None,
+    telemetry_db: Optional[Union[str, Path]] = None,
 ) -> Dict[str, List[ReconcileSummary]]:
     """多账号多策略并发守护入口（P2-04 / P2-05 / P2-06 / P2-09）。"""
     resolved_accounts = accounts_source if accounts_source is not None else accounts_config
@@ -1202,6 +1262,7 @@ async def run_multi_account_daemon(
     portfolio_guard = PortfolioRiskGuard(portfolio_policy)
     router = router_override or AccountBackendRouter(registry, secret_provider=secret_provider)
     store = IntentStore(state_db)
+    telemetry_store = _open_optional_telemetry_store(telemetry_db)
 
     eff_stop = stop_event if stop_event is not None else asyncio.Event()
     cleanup_signals: Optional[Callable[[], None]] = None
@@ -1381,6 +1442,12 @@ async def run_multi_account_daemon(
             acc_rb: Optional[Any] = None
             acc_vl: Optional[Any] = None
             acc_lc: Optional[Any] = None
+            acc_is_dry = bool(acc_runner_cfg.shadow_mode or profile.sandbox)
+            acc_regime_cb = _make_regime_allocation_callback(
+                telemetry_store,
+                account_id=acc_id,
+                dry_run=acc_is_dry,
+            )
             is_multi_sym_acc = len(acc_target_symbols) > 1
             for sym in acc_target_symbols:
                 sym_prof = asset_profile_registry.resolve(sym)
@@ -1391,8 +1458,11 @@ async def run_multi_account_daemon(
                     account_id=acc_id,
                     symbol=sym,
                     multi_symbol_scoped=is_multi_sym_acc,
+                    on_snapshot_recorded=acc_regime_cb,
                 )
                 if sym_rb is not None:
+                    if acc_regime_cb is not None and getattr(sym_rb, "_on_snapshot_recorded", None) is None:
+                        sym_rb._on_snapshot_recorded = acc_regime_cb
                     if getattr(sym_rb, "_router", None) is None:
                         await _bootstrap_regime_bridge_on_startup(
                             sym_rb,
@@ -1463,8 +1533,14 @@ async def run_multi_account_daemon(
             acc_portfolio_allocator = build_portfolio_allocator(
                 resolved_strategies,
                 account_id=acc_id,
+                on_snapshot_recorded=acc_regime_cb,
             )
             if acc_portfolio_allocator is not None:
+                if (
+                    acc_regime_cb is not None
+                    and getattr(acc_portfolio_allocator, "_on_snapshot_recorded", None) is None
+                ):
+                    acc_portfolio_allocator._on_snapshot_recorded = acc_regime_cb
                 try:
                     acc_portfolio_allocator.refresh_if_due(int(time.time() * 1000))
                 except Exception as _pa_exc:  # noqa: BLE001
@@ -1495,6 +1571,8 @@ async def run_multi_account_daemon(
                 asset_profiles=acc_asset_profiles or None,
                 asset_profile_registry=asset_profile_registry,
                 portfolio_allocator=acc_portfolio_allocator,
+                telemetry_store=telemetry_store,
+                health_server=health_server,
             )
             contexts[acc_id] = AccountContext(
                 account_id=acc_id,
@@ -1579,6 +1657,7 @@ async def run_multi_account_daemon(
                     audit_monitor=audit_monitors.get(b.account_id),
                     asset_profile=b_asset_profile,
                     portfolio_allocator=getattr(b_runner, "portfolio_allocator", None) if b_runner is not None else None,
+                    telemetry_store=telemetry_store,
                 )
             )
 
@@ -1595,6 +1674,7 @@ async def run_multi_account_daemon(
             audit_monitors=audit_monitors,
             audit_journal=audit_journal,
             health_server=health_server,
+            telemetry_store=telemetry_store,
         )
 
         if telegram_controller is not None:
@@ -1662,5 +1742,7 @@ async def run_multi_account_daemon(
         if cleanup_signals is not None:
             cleanup_signals()
         await router.close_all()
+        if telemetry_store is not None:
+            telemetry_store.close()
         audit_journal.close()
         store.close()

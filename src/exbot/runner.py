@@ -832,6 +832,8 @@ class ExecutionRunner:
         asset_profiles: Optional[Mapping[str, Any]] = None,
         asset_profile_registry: Optional[Any] = None,
         portfolio_allocator: Optional[Any] = None,
+        telemetry_store: Optional[Any] = None,
+        health_server: Optional[Any] = None,
     ) -> None:
         self.policy = policy
         self.store = store or IntentStore(":memory:")
@@ -865,6 +867,10 @@ class ExecutionRunner:
             else (next(iter(self.leverage_controllers.values())) if self.leverage_controllers else None)
         )
         self.audit_monitor: Optional[Any] = audit_monitor
+        self.telemetry_store: Optional[Any] = telemetry_store
+        self.health_server: Optional[Any] = health_server
+        self._api_errors_total: int = 0
+        self._rate_limit_429_total: int = 0
         self._last_mark_prices: Dict[str, Decimal] = {}
         self._audited_closed_intents: Set[str] = set()
         self._audited_entry_intents: Set[str] = set()
@@ -1089,9 +1095,390 @@ class ExecutionRunner:
     def _record_api_ok(self) -> None:
         self._consecutive_api_errors = 0
 
+    def _resolve_exchange_name(self, rec: Optional[IntentRecord] = None) -> str:
+        if rec is not None:
+            ex = getattr(getattr(rec, "intent", None), "exchange", None)
+            if ex:
+                return str(ex).strip().lower()
+        for obj in (self.backend, getattr(self.backend, "_adapter", None)):
+            if obj is None:
+                continue
+            for attr in ("exchange", "exchange_id", "exchange_name", "name"):
+                val = getattr(obj, attr, None)
+                if isinstance(val, str) and val.strip():
+                    return val.strip().lower()
+        if isinstance(self.backend, DryRunBackend):
+            return "dry_run"
+        return "unknown"
+
+    def _observe_order_latency(self, latency_ms: float) -> None:
+        """OBS-P2-1: 隔离上报下单延迟至 health_server（秒）。"""
+        if self.health_server is None:
+            return
+        try:
+            registry = getattr(self.health_server, "registry", None)
+            if registry is not None:
+                registry.observe_order_latency(
+                    self.account_id, max(0.0, float(latency_ms)) / 1000.0
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("health_server observe_order_latency isolated: %s", exc)
+
+    async def _place_order_timed(self, order: PlannedOrder) -> Tuple[OrderResult, float]:
+        """封装下单调用并计时上报下单延迟（OBS-P2-1）。"""
+        t0 = time.perf_counter()
+        res = await self.backend.place_order(order)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        self._observe_order_latency(latency_ms)
+        return res, latency_ms
+
+    @staticmethod
+    def _resolve_sl_fill_role(rec: IntentRecord, sl_ord: OrderResult) -> str:
+        cid = str(getattr(sl_ord, "client_id", None) or "").lower()
+        if "extr" in cid or "trail" in cid:
+            return "TRAIL_SL"
+        if sl_ord.stop_price is not None and rec.intent.stop_loss is not None:
+            if sl_ord.stop_price != rec.intent.stop_loss:
+                return "TRAIL_SL"
+        return "SL"
+
+    @staticmethod
+    def _resolve_tp_ref_price(
+        rec: IntentRecord, tp_ord: OrderResult, idx: int = 0
+    ) -> Optional[Decimal]:
+        if tp_ord.price is not None and tp_ord.price > ZERO:
+            return tp_ord.price
+        tps = getattr(rec.intent, "take_profits", None) or ()
+        if 0 <= idx < len(tps):
+            return tps[idx].price
+        return None
+
+    @staticmethod
+    def _convert_fee_to_quote(
+        fee_cost: Decimal,
+        fee_currency: Optional[str],
+        symbol: str,
+        fill_price: Decimal,
+    ) -> Tuple[Decimal, Optional[str]]:
+        if fee_cost == ZERO:
+            return ZERO, None
+        ccy = str(fee_currency or "").strip().upper()
+        base_ccy = ""
+        quote_ccy = "USDT"
+        sym_clean = str(symbol or "").strip().upper()
+        if "/" in sym_clean:
+            base_part, rest = sym_clean.split("/", 1)
+            base_ccy = base_part.strip()
+            quote_ccy = rest.split(":", 1)[0].strip() or "USDT"
+        if not ccy or ccy in {quote_ccy, "USDT", "USDC", "USD", "FDUSD"}:
+            return fee_cost, None
+        if base_ccy and ccy == base_ccy and fill_price > ZERO:
+            return fee_cost * fill_price, None
+        return fee_cost, ccy
+
+    async def _backfill_order_fee(
+        self,
+        symbol: str,
+        order_id: Optional[str],
+    ) -> Tuple[Optional[Decimal], Optional[str], Optional[str]]:
+        """OBS-P0-2: 当 OrderResult.fee_cost 为 None 时尝试通过 fetch_my_trades 补查一次手续费。"""
+        if not order_id:
+            return None, None, None
+        fetch_trades_fn = getattr(self.backend, "fetch_my_trades", None)
+        if not callable(fetch_trades_fn):
+            return None, None, None
+        try:
+            trades = await fetch_trades_fn(symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("telemetry fetch_my_trades fee backfill failed (isolated): %s", exc)
+            return None, None, None
+
+        total_fee = ZERO
+        found_fee = False
+        fee_ccy: Optional[str] = None
+        maker_taker: Optional[str] = None
+        target_oid = str(order_id)
+        for tr in trades or []:
+            if isinstance(tr, Mapping):
+                tr_oid = tr.get("order") or tr.get("order_id")
+            else:
+                tr_oid = getattr(tr, "order", None) or getattr(tr, "order_id", None)
+            if str(tr_oid or "") != target_oid:
+                continue
+
+            if maker_taker is None:
+                raw_mt = (
+                    tr.get("takerOrMaker") or tr.get("maker_taker")
+                    if isinstance(tr, Mapping)
+                    else getattr(tr, "takerOrMaker", None) or getattr(tr, "maker_taker", None)
+                )
+                if raw_mt and str(raw_mt).strip().lower() in {"maker", "taker"}:
+                    maker_taker = str(raw_mt).strip().lower()
+
+            fee_obj = tr.get("fee") if isinstance(tr, Mapping) else getattr(tr, "fee", None)
+            if isinstance(fee_obj, Mapping) and fee_obj.get("cost") is not None:
+                c_dec = to_decimal(fee_obj.get("cost"))
+                if c_dec is not None:
+                    total_fee += c_dec
+                    found_fee = True
+                    if fee_ccy is None and fee_obj.get("currency"):
+                        fee_ccy = str(fee_obj.get("currency"))
+                continue
+
+            fees_list = tr.get("fees") if isinstance(tr, Mapping) else getattr(tr, "fees", None)
+            if isinstance(fees_list, (list, tuple)) and fees_list:
+                for f_item in fees_list:
+                    if isinstance(f_item, Mapping) and f_item.get("cost") is not None:
+                        c_dec = to_decimal(f_item.get("cost"))
+                        if c_dec is not None:
+                            total_fee += c_dec
+                            found_fee = True
+                            if fee_ccy is None and f_item.get("currency"):
+                                fee_ccy = str(f_item.get("currency"))
+                continue
+
+            fc_raw = (
+                tr.get("fee_cost")
+                if isinstance(tr, Mapping)
+                else getattr(tr, "fee_cost", None)
+            )
+            if fc_raw is not None:
+                c_dec = to_decimal(fc_raw)
+                if c_dec is not None:
+                    total_fee += c_dec
+                    found_fee = True
+                    fcur = (
+                        tr.get("fee_currency")
+                        if isinstance(tr, Mapping)
+                        else getattr(tr, "fee_currency", None)
+                    )
+                    if fee_ccy is None and fcur:
+                        fee_ccy = str(fcur)
+
+        if not found_fee:
+            return None, fee_ccy, maker_taker
+        return total_fee, fee_ccy, maker_taker
+
+    async def _record_telemetry_fill(
+        self,
+        rec: IntentRecord,
+        order: OrderResult,
+        *,
+        fill_role: str,
+        ref_price: Optional[Decimal],
+        ts_ms: int,
+        contract_size: Decimal = ONE,
+        realized_pnl_gross: Optional[Decimal] = None,
+        order_latency_ms: Optional[float] = None,
+        chase_attempts: int = 0,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """OBS-P0-2 & OBS-P1-2: 逐笔成交遥测落盘 + 出场滑点上报自审计（严格异常隔离）。"""
+        try:
+            if order is None:
+                return
+            qty = order.filled
+            if qty is None or qty <= ZERO:
+                return
+            fill_price = order.avg_price or order.price
+            if fill_price is None or fill_price <= ZERO:
+                return
+
+            from .telemetry_store import allocate_entry_fee, compute_slippage_bps
+
+            role_norm = str(fill_role or "ENTRY").strip().upper() or "ENTRY"
+            is_exit = role_norm != "ENTRY"
+            account_id = str(
+                getattr(rec, "account_id", None)
+                or getattr(rec.intent, "account_id", None)
+                or self.account_id
+                or "default"
+            )
+            dry_run = bool(getattr(rec, "dry_run", getattr(rec.intent, "dry_run", True)) or self.config.shadow_mode)
+            exchange = self._resolve_exchange_name(rec)
+            symbol = str(order.symbol or rec.intent.symbol)
+            strategy_id = (
+                getattr(rec.intent, "strategy_id", None)
+                or getattr(rec, "strategy_id", None)
+            )
+            order_id = str(
+                order.id or order.client_id or f"{rec.intent_id}:{role_norm}:{int(ts_ms)}"
+            )
+
+            raw_side = getattr(order, "side", None)
+            side_str = (
+                str(raw_side.value if hasattr(raw_side, "value") else raw_side).strip().lower()
+                if raw_side is not None
+                else ""
+            )
+            if side_str not in {"buy", "sell"}:
+                if is_exit:
+                    side_str = "sell" if rec.intent.direction == TradeDirection.LONG else "buy"
+                else:
+                    side_str = "buy" if rec.intent.direction == TradeDirection.LONG else "sell"
+
+            direction_str = str(
+                rec.intent.direction.value
+                if hasattr(rec.intent.direction, "value")
+                else rec.intent.direction
+            ).strip().lower()
+
+            extra_dict: Dict[str, Any] = dict(extra) if extra else {}
+
+            maker_taker = "unknown"
+            if isinstance(order.raw, Mapping):
+                raw_mt = order.raw.get("takerOrMaker") or order.raw.get("maker_taker")
+                if raw_mt and str(raw_mt).strip().lower() in {"maker", "taker"}:
+                    maker_taker = str(raw_mt).strip().lower()
+            if maker_taker == "unknown":
+                tif = str(order.time_in_force or "").strip().upper()
+                otype = str(order.order_type or "").strip().lower()
+                if tif in {"PO", "GTX", "POST_ONLY"}:
+                    maker_taker = "maker"
+                elif otype in {"market", "stop_market"}:
+                    maker_taker = "taker"
+
+            fee_cost: Optional[Decimal] = order.fee_cost
+            fee_currency: Optional[str] = order.fee_currency
+            if fee_cost is None:
+                bf_fee, bf_ccy, bf_mt = await self._backfill_order_fee(symbol, order.id)
+                if bf_fee is not None:
+                    fee_cost = bf_fee
+                    if bf_ccy is not None:
+                        fee_currency = bf_ccy
+                if maker_taker == "unknown" and bf_mt is not None:
+                    maker_taker = bf_mt
+            if fee_cost is None:
+                extra_dict["fee_missing"] = True
+                fee_cost = ZERO
+
+            fee_quote, unconverted_ccy = self._convert_fee_to_quote(
+                fee_cost, fee_currency, symbol, fill_price
+            )
+            if unconverted_ccy is not None:
+                extra_dict["fee_currency_unconverted"] = unconverted_ccy
+
+            slippage_bps = compute_slippage_bps(side_str, ref_price, fill_price)
+
+            realized_pnl_net: Optional[Decimal] = None
+            if is_exit and realized_pnl_gross is not None:
+                allocated_entry_fee = ZERO
+                if self.telemetry_store is not None:
+                    try:
+                        total_entry_fee, total_entry_qty = (
+                            self.telemetry_store.get_intent_entry_fee_summary(
+                                account_id, rec.intent_id, dry_run=dry_run
+                            )
+                        )
+                        if total_entry_qty <= ZERO:
+                            total_entry_qty = to_decimal(rec.filled_qty) or ZERO
+                        allocated_entry_fee = allocate_entry_fee(
+                            total_entry_fee, qty, total_entry_qty
+                        )
+                    except Exception as alloc_exc:  # noqa: BLE001
+                        logger.warning(
+                            "telemetry allocate_entry_fee failed (isolated): %s", alloc_exc
+                        )
+                        allocated_entry_fee = ZERO
+                realized_pnl_net = realized_pnl_gross - fee_quote - allocated_entry_fee
+                extra_dict["allocated_entry_fee_quote"] = str(allocated_entry_fee)
+
+            if self.telemetry_store is not None:
+                try:
+                    self.telemetry_store.record_trade_fill(
+                        ts_ms=int(ts_ms),
+                        account_id=account_id,
+                        dry_run=dry_run,
+                        exchange=exchange,
+                        symbol=symbol,
+                        strategy_id=strategy_id,
+                        intent_id=rec.intent_id,
+                        order_id=order_id,
+                        client_order_id=order.client_id,
+                        fill_role=role_norm,
+                        side=side_str,
+                        direction=direction_str,
+                        order_type=order.order_type,
+                        maker_taker=maker_taker,
+                        qty=qty,
+                        contract_size=contract_size,
+                        ref_price=ref_price,
+                        fill_price=fill_price,
+                        slippage_bps=slippage_bps,
+                        fee_cost=fee_cost,
+                        fee_currency=fee_currency,
+                        fee_quote=fee_quote,
+                        realized_pnl_gross=realized_pnl_gross,
+                        realized_pnl_net=realized_pnl_net,
+                        order_latency_ms=order_latency_ms,
+                        chase_attempts=int(chase_attempts or 0),
+                        extra=extra_dict,
+                    )
+                except Exception as store_exc:  # noqa: BLE001
+                    logger.warning(
+                        "telemetry record_trade_fill failed (isolated, intent=%s role=%s): %s",
+                        rec.intent_id,
+                        role_norm,
+                        store_exc,
+                    )
+
+            if is_exit and self.audit_monitor is not None and ref_price is not None and ref_price > ZERO:
+                try:
+                    from .audit_monitor import normalize_audit_strategy_id, safe_audit_invoke
+
+                    raw_sid = strategy_id or "PORTFOLIO"
+                    sid = normalize_audit_strategy_id(str(raw_sid))
+                    res = await safe_audit_invoke(
+                        self.audit_monitor,
+                        "record_execution_fill",
+                        ts_ms=int(ts_ms),
+                        strategy_id=sid,
+                        ref_price=float(ref_price),
+                        fill_price=float(fill_price),
+                        side=side_str,
+                        chase_filled=True,
+                        intent_id=rec.intent_id,
+                        symbol=symbol,
+                        is_exit=True,
+                        fill_role=role_norm,
+                        order_id=order_id,
+                    )
+                    await self._dispatch_audit_eval_result(res)
+                except Exception as audit_exc:  # noqa: BLE001
+                    logger.warning(
+                        "audit exit_slippage hook isolated (intent=%s role=%s): %s",
+                        rec.intent_id,
+                        role_norm,
+                        audit_exc,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "telemetry _record_telemetry_fill isolated (intent=%s role=%s): %s",
+                getattr(rec, "intent_id", None),
+                fill_role,
+                exc,
+            )
+
     def _record_api_error(self, stage: str, error: str) -> None:
         """记录一次 API 异常；超过阈值时自动暂停并推送告警。"""
         self._consecutive_api_errors += 1
+        self._api_errors_total += 1
+        err_lower = str(error or "").lower()
+        if (
+            "429" in err_lower
+            or "rate limit" in err_lower
+            or "too many requests" in err_lower
+        ):
+            self._rate_limit_429_total += 1
+        if self.health_server is not None:
+            try:
+                registry = getattr(self.health_server, "registry", None)
+                if registry is not None:
+                    registry.inc_api_errors(
+                        self.account_id, self._resolve_exchange_name()
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("health_server inc_api_errors isolated: %s", exc)
         threshold = self.config.api_error_pause_threshold
         if threshold <= 0 or self._consecutive_api_errors < threshold:
             return
@@ -1817,6 +2204,7 @@ class ExecutionRunner:
 
         try:
             for ord_req in plan.entry_orders:
+                _t0_entry = time.perf_counter()
                 outcome = await maker_exec.place_entry_order(
                     ord_req,
                     intent=intent,
@@ -1825,6 +2213,8 @@ class ExecutionRunner:
                     allow_immediate_reprice=True,
                     allow_taker_fallback=allow_taker_on_first,
                 )
+                _entry_latency_ms = (time.perf_counter() - _t0_entry) * 1000.0
+                self._observe_order_latency(_entry_latency_ms)
                 if outcome.status == MakerPlaceStatus.FATAL_ERROR:
                     if outcome.error is not None:
                         raise outcome.error
@@ -1882,6 +2272,22 @@ class ExecutionRunner:
                     rec.activated_ts_ms = now_ms
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
+                if res.filled > ZERO:
+                    await self._record_telemetry_fill(
+                        rec,
+                        res,
+                        fill_role="ENTRY",
+                        ref_price=intent.entry_price or reference_price or ord_req.price,
+                        ts_ms=now_ms,
+                        contract_size=precision.contract_size or ONE,
+                        order_latency_ms=_entry_latency_ms,
+                        chase_attempts=0,
+                        extra={
+                            "path": "submit_intent",
+                            "repriced": bool(outcome.repriced),
+                            "fallback_taker": bool(outcome.fallback_taker),
+                        },
+                    )
                 if rec.status == IntentStatus.ACTIVE:
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
@@ -1949,7 +2355,7 @@ class ExecutionRunner:
                     client_id_prefix=self.client_id_prefix,
                 )
                 if sl_req.qty > ZERO:
-                    sl_res = await self.backend.place_order(sl_req)
+                    sl_res, _ = await self._place_order_timed(sl_req)
                     sl_order_id = sl_res.id
                     rec.stop_order_id = sl_res.id
                     rec.updated_ts_ms = now_ms
@@ -1958,7 +2364,7 @@ class ExecutionRunner:
                 for tp_req in _build_tp_orders(
                     intent, filled_qty, precision, client_id_prefix=self.client_id_prefix
                 ):
-                    tp_res = await self.backend.place_order(tp_req)
+                    tp_res, _ = await self._place_order_timed(tp_req)
                     if tp_res.id:
                         tp_ids.append(tp_res.id)
                         rec.tp_order_ids = list(tp_ids)
@@ -2030,12 +2436,15 @@ class ExecutionRunner:
                 if callable(close_fn):
                     exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
                     try:
+                        _t0_em = time.perf_counter()
                         close_res = await close_fn(
                             intent.symbol,
                             exit_side,
                             filled_qty,
                             client_id=make_client_id("exem", intent.symbol, 0, extra=intent.intent_id[:8]),
                         )
+                        _em_latency_ms = (time.perf_counter() - _t0_em) * 1000.0
+                        self._observe_order_latency(_em_latency_ms)
                         close_res = await self._resolve_exit_fill(close_res, intent.symbol)
                         em_realized = self._calc_realized_pnl(
                             intent.direction,
@@ -2048,6 +2457,21 @@ class ExecutionRunner:
                         rec.closed_qty = str(filled_qty)
                         rec.updated_ts_ms = now_ms
                         self.store.upsert_intent(rec)
+                        await self._record_telemetry_fill(
+                            rec,
+                            close_res,
+                            fill_role="EMERGENCY_CLOSE",
+                            ref_price=(
+                                reference_price
+                                or (Decimal(rec.avg_entry_price) if rec.avg_entry_price else None)
+                                or intent.entry_price
+                            ),
+                            ts_ms=now_ms,
+                            contract_size=precision.contract_size or ONE,
+                            realized_pnl_gross=em_realized,
+                            order_latency_ms=_em_latency_ms,
+                            extra={"path": "submit_interrupted_emergency_close"},
+                        )
                         await self._notify_audit_trade_closed(rec, realized_pnl=em_realized, ts_ms=now_ms)
                         self.store.record_event(
                             intent.intent_id,
@@ -2234,12 +2658,15 @@ class ExecutionRunner:
 
         exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
         try:
+            _t0_em_u = time.perf_counter()
             close_res = await close_fn(
                 rec.intent.symbol,
                 exit_side,
                 qty,
                 client_id=make_client_id("exem", rec.intent.symbol, 0, extra=rec.intent_id[:8]),
             )
+            _em_u_latency_ms = (time.perf_counter() - _t0_em_u) * 1000.0
+            self._observe_order_latency(_em_u_latency_ms)
             close_res = await self._resolve_exit_fill(close_res, rec.intent.symbol)
         except Exception as close_exc:
             self._record_api_error("emergency_close_market", str(close_exc))
@@ -2275,6 +2702,38 @@ class ExecutionRunner:
         )
         rec.realized_pnl = str(em_unprot_realized)
         self._set_status(rec, IntentStatus.CLOSED)
+        for _p_idx, _p_ord in enumerate(prior_exit_orders or ()):
+            if _p_ord.filled > ZERO:
+                await self._record_telemetry_fill(
+                    rec,
+                    _p_ord,
+                    fill_role="TP",
+                    ref_price=self._resolve_tp_ref_price(rec, _p_ord, _p_idx),
+                    ts_ms=now_ms,
+                    contract_size=contract_size,
+                    realized_pnl_gross=self._calc_realized_pnl(
+                        rec.intent.direction, rec.avg_entry_price, [_p_ord], contract_size
+                    ),
+                    extra={"path": "emergency_close_prior_tp"},
+                )
+        _em_leg_gross = self._calc_realized_pnl(
+            rec.intent.direction, rec.avg_entry_price, [close_res], contract_size
+        )
+        await self._record_telemetry_fill(
+            rec,
+            close_res,
+            fill_role="EMERGENCY_CLOSE",
+            ref_price=(
+                close_res.price
+                or self._last_mark_prices.get(rec.intent.symbol)
+                or (Decimal(rec.avg_entry_price) if rec.avg_entry_price else rec.intent.stop_loss)
+            ),
+            ts_ms=now_ms,
+            contract_size=contract_size,
+            realized_pnl_gross=_em_leg_gross,
+            order_latency_ms=_em_u_latency_ms,
+            extra={"path": "emergency_close_unprotected", "reason": reason},
+        )
         await self._notify_audit_trade_closed(rec, realized_pnl=em_unprot_realized, ts_ms=now_ms)
         prev_closed = Decimal(getattr(rec, "closed_qty", "0") or "0")
         total_closed = sum((o.filled for o in (prior_exit_orders or ())), ZERO) + close_res.filled
@@ -2712,6 +3171,18 @@ class ExecutionRunner:
                         entry_price=Decimal(rec.avg_entry_price) if rec.avg_entry_price else rec.intent.entry_price,
                         ts_ms=now_ms,
                     )
+                    for _, _e_ord in entry_ords:
+                        if _e_ord.filled > ZERO:
+                            await self._record_telemetry_fill(
+                                rec,
+                                _e_ord,
+                                fill_role="ENTRY",
+                                ref_price=rec.intent.entry_price or _e_ord.price,
+                                ts_ms=now_ms,
+                                contract_size=precision.contract_size or ONE,
+                                chase_attempts=self._chase_counts.get(intent_id, 0),
+                                extra={"path": "reconcile_entry_filled"},
+                            )
                 elif rec.filled_qty != prev_filled or rec.avg_entry_price != prev_avg:
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent(rec)
@@ -2721,6 +3192,18 @@ class ExecutionRunner:
                         {"filled_qty": rec.filled_qty, "avg_entry_price": rec.avg_entry_price},
                         ts_ms=now_ms,
                     )
+                    for _, _e_ord in entry_ords:
+                        if _e_ord.filled > ZERO:
+                            await self._record_telemetry_fill(
+                                rec,
+                                _e_ord,
+                                fill_role="ENTRY",
+                                ref_price=rec.intent.entry_price or _e_ord.price,
+                                ts_ms=now_ms,
+                                contract_size=precision.contract_size or ONE,
+                                chase_attempts=self._chase_counts.get(intent_id, 0),
+                                extra={"path": "reconcile_entry_progress"},
+                            )
             elif (
                 rec.status == IntentStatus.ENTERING
                 and not entry_fetch_incomplete
@@ -2785,6 +3268,21 @@ class ExecutionRunner:
                     },
                     ts_ms=now_ms,
                 )
+                _cs_tp = precision.contract_size or ONE
+                for _tp_idx, _tp_ord in enumerate(tp_ords):
+                    if _tp_ord.filled > ZERO and _tp_ord.status == OrderStatus.CLOSED:
+                        await self._record_telemetry_fill(
+                            rec,
+                            _tp_ord,
+                            fill_role="TP",
+                            ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                            ts_ms=now_ms,
+                            contract_size=_cs_tp,
+                            realized_pnl_gross=self._calc_realized_pnl(
+                                rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_tp
+                            ),
+                            extra={"path": "partial_exit_synced"},
+                        )
                 if rem_after_tp > ZERO and rec.status == IntentStatus.ACTIVE:
                     self._sync_virtual_ledger_open(
                         rec,
@@ -2990,15 +3488,43 @@ class ExecutionRunner:
                                 {"order_id": oid, "role": "entry", "error": str(exc)},
                                 ts_ms=now_ms,
                             )
+                _cs_sl = precision.contract_size or ONE
                 realized = self._calc_realized_pnl(
                     rec.intent.direction,
                     rec.avg_entry_price,
                     [*tp_ords, sl_ord],
-                    precision.contract_size or ONE,
+                    _cs_sl,
                 )
                 rec.realized_pnl = str(realized)
                 self._set_status(rec, IntentStatus.CLOSED)
                 rec.updated_ts_ms = now_ms
+                for _tp_idx, _tp_ord in enumerate(tp_ords):
+                    if _tp_ord.filled > ZERO:
+                        await self._record_telemetry_fill(
+                            rec,
+                            _tp_ord,
+                            fill_role="TP",
+                            ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                            ts_ms=now_ms,
+                            contract_size=_cs_sl,
+                            realized_pnl_gross=self._calc_realized_pnl(
+                                rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_sl
+                            ),
+                            extra={"path": "stop_loss_filled_prior_tp"},
+                        )
+                _sl_leg_gross = self._calc_realized_pnl(
+                    rec.intent.direction, rec.avg_entry_price, [sl_ord], _cs_sl
+                )
+                await self._record_telemetry_fill(
+                    rec,
+                    sl_ord,
+                    fill_role=self._resolve_sl_fill_role(rec, sl_ord),
+                    ref_price=sl_ord.stop_price or rec.intent.stop_loss,
+                    ts_ms=now_ms,
+                    contract_size=_cs_sl,
+                    realized_pnl_gross=_sl_leg_gross,
+                    extra={"path": "stop_loss_filled"},
+                )
                 await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                 self.store.upsert_intent_with_event(
                     rec,
@@ -3141,15 +3667,46 @@ class ExecutionRunner:
                                             {"order_id": oid, "role": "entry", "error": str(exc)},
                                             ts_ms=now_ms,
                                         )
+                            _cs_sl_fc = precision.contract_size or ONE
                             realized = self._calc_realized_pnl(
                                 rec.intent.direction,
                                 rec.avg_entry_price,
                                 [*tp_ords, sl_filled_during_cancel],
-                                precision.contract_size or ONE,
+                                _cs_sl_fc,
                             )
                             rec.realized_pnl = str(realized)
                             self._set_status(rec, IntentStatus.CLOSED)
                             rec.updated_ts_ms = now_ms
+                            for _tp_idx, _tp_ord in enumerate(tp_ords):
+                                if _tp_ord.filled > ZERO:
+                                    await self._record_telemetry_fill(
+                                        rec,
+                                        _tp_ord,
+                                        fill_role="TP",
+                                        ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                                        ts_ms=now_ms,
+                                        contract_size=_cs_sl_fc,
+                                        realized_pnl_gross=self._calc_realized_pnl(
+                                            rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_sl_fc
+                                        ),
+                                        extra={"path": "stop_loss_filled_failsafe_prior_tp"},
+                                    )
+                            _sl_fc_gross = self._calc_realized_pnl(
+                                rec.intent.direction,
+                                rec.avg_entry_price,
+                                [sl_filled_during_cancel],
+                                _cs_sl_fc,
+                            )
+                            await self._record_telemetry_fill(
+                                rec,
+                                sl_filled_during_cancel,
+                                fill_role=self._resolve_sl_fill_role(rec, sl_filled_during_cancel),
+                                ref_price=sl_filled_during_cancel.stop_price or rec.intent.stop_loss,
+                                ts_ms=now_ms,
+                                contract_size=_cs_sl_fc,
+                                realized_pnl_gross=_sl_fc_gross,
+                                extra={"path": "stop_loss_filled", "verified_during_failsafe": True},
+                            )
                             await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                             self.store.upsert_intent_with_event(
                                 rec,
@@ -3268,6 +3825,7 @@ class ExecutionRunner:
                                 0,
                                 extra=intent_id[:8],
                             )
+                        _t0_fs = time.perf_counter()
                         if callable(close_fn):
                             close_kw: Dict[str, Any] = {"client_id": fs_cid}
                             if pos_side is not None:
@@ -3301,6 +3859,8 @@ class ExecutionRunner:
                                     position_side=pos_side,
                                 )
                             )
+                        _fs_latency_ms = (time.perf_counter() - _t0_fs) * 1000.0
+                        self._observe_order_latency(_fs_latency_ms)
                         rec.close_order_id = fs_ord.id
                         rec.updated_ts_ms = now_ms
                         # P0-4(4): 仅在兜底市价单 CLOSED 且成交量覆盖剩余持仓时置 CLOSED，否则置 CLOSING
@@ -3309,14 +3869,47 @@ class ExecutionRunner:
                             and fs_ord.filled >= max(ZERO, rem_close_qty - precision.amount_step)
                         )
                         if fully_closed:
+                            _cs_fs = precision.contract_size or ONE
                             realized = self._calc_realized_pnl(
                                 rec.intent.direction,
                                 rec.avg_entry_price,
                                 [*tp_ords, fs_ord],
-                                precision.contract_size or ONE,
+                                _cs_fs,
                             )
                             rec.realized_pnl = str(realized)
                             self._set_status(rec, IntentStatus.CLOSED)
+                            for _tp_idx, _tp_ord in enumerate(tp_ords):
+                                if _tp_ord.filled > ZERO:
+                                    await self._record_telemetry_fill(
+                                        rec,
+                                        _tp_ord,
+                                        fill_role="TP",
+                                        ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                                        ts_ms=now_ms,
+                                        contract_size=_cs_fs,
+                                        realized_pnl_gross=self._calc_realized_pnl(
+                                            rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_fs
+                                        ),
+                                        extra={"path": "sl_failsafe_prior_tp"},
+                                    )
+                            _fs_leg_gross = self._calc_realized_pnl(
+                                rec.intent.direction, rec.avg_entry_price, [fs_ord], _cs_fs
+                            )
+                            await self._record_telemetry_fill(
+                                rec,
+                                fs_ord,
+                                fill_role="SL_FAILSAFE",
+                                ref_price=hard_sl_px,
+                                ts_ms=now_ms,
+                                contract_size=_cs_fs,
+                                realized_pnl_gross=_fs_leg_gross,
+                                order_latency_ms=_fs_latency_ms,
+                                extra={
+                                    "path": "sl_failsafe_market_triggered",
+                                    "mark_price": str(cur_mark_px),
+                                    "hard_sl": str(hard_sl_px),
+                                },
+                            )
                             await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                             self.store.upsert_intent_with_event(
                                 rec,
@@ -3422,15 +4015,43 @@ class ExecutionRunner:
                                 {"order_id": oid, "role": "entry", "error": str(exc)},
                                 ts_ms=now_ms,
                             )
+                _cs_fe = precision.contract_size or ONE
                 realized = self._calc_realized_pnl(
                     rec.intent.direction,
                     rec.avg_entry_price,
                     [*tp_ords, close_ord],
-                    precision.contract_size or ONE,
+                    _cs_fe,
                 )
                 rec.realized_pnl = str(realized)
                 self._set_status(rec, IntentStatus.CLOSED)
                 rec.updated_ts_ms = now_ms
+                for _tp_idx, _tp_ord in enumerate(tp_ords):
+                    if _tp_ord.filled > ZERO:
+                        await self._record_telemetry_fill(
+                            rec,
+                            _tp_ord,
+                            fill_role="TP",
+                            ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                            ts_ms=now_ms,
+                            contract_size=_cs_fe,
+                            realized_pnl_gross=self._calc_realized_pnl(
+                                rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_fe
+                            ),
+                            extra={"path": "force_exit_prior_tp"},
+                        )
+                _fe_leg_gross = self._calc_realized_pnl(
+                    rec.intent.direction, rec.avg_entry_price, [close_ord], _cs_fe
+                )
+                await self._record_telemetry_fill(
+                    rec,
+                    close_ord,
+                    fill_role="FORCE_EXIT",
+                    ref_price=close_ord.price or self._last_mark_prices.get(rec.intent.symbol),
+                    ts_ms=now_ms,
+                    contract_size=_cs_fe,
+                    realized_pnl_gross=_fe_leg_gross,
+                    extra={"path": "force_exit_filled", "reason": rec.reject_reason or "force_exit_filled"},
+                )
                 await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                 self.store.upsert_intent_with_event(
                     rec,
@@ -3506,16 +4127,40 @@ class ExecutionRunner:
                                 {"order_id": oid, "role": "entry", "error": str(exc)},
                                 ts_ms=now_ms,
                             )
+                _cs_all_tp = precision.contract_size or ONE
                 realized = self._calc_realized_pnl(
                     rec.intent.direction,
                     rec.avg_entry_price,
                     tp_ords,
-                    precision.contract_size or ONE,
+                    _cs_all_tp,
                 )
                 rec.realized_pnl = str(realized)
                 self._set_status(rec, IntentStatus.CLOSED)
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
+                _all_tp_role = "FORCE_EXIT" if prev_status == IntentStatus.CLOSING else "TP"
+                for _tp_idx, _tp_ord in enumerate(tp_ords):
+                    if _tp_ord.filled > ZERO:
+                        await self._record_telemetry_fill(
+                            rec,
+                            _tp_ord,
+                            fill_role=_all_tp_role,
+                            ref_price=(
+                                _tp_ord.price
+                                if _all_tp_role == "FORCE_EXIT"
+                                else self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx)
+                            ),
+                            ts_ms=now_ms,
+                            contract_size=_cs_all_tp,
+                            realized_pnl_gross=self._calc_realized_pnl(
+                                rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_all_tp
+                            ),
+                            extra={
+                                "path": "force_exit_filled"
+                                if _all_tp_role == "FORCE_EXIT"
+                                else "all_take_profits_filled"
+                            },
+                        )
                 self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
                 await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
                 self._cleanup_terminal_intent_state(intent_id)
@@ -4843,6 +5488,7 @@ class ExecutionRunner:
                     margin=rec.intent.market_type.is_margin,
                     client_id=maker_exec.derive_entry_client_id(rec.intent, chase_seq, "p"),
                 )
+                _t0_ch1 = time.perf_counter()
                 outcome = await maker_exec.place_entry_order(
                     new_ord,
                     intent=rec.intent,
@@ -4851,6 +5497,8 @@ class ExecutionRunner:
                     allow_immediate_reprice=True,
                     allow_taker_fallback=is_taker_fallback,
                 )
+                _ch1_latency_ms = (time.perf_counter() - _t0_ch1) * 1000.0
+                self._observe_order_latency(_ch1_latency_ms)
                 if outcome.status == MakerPlaceStatus.FATAL_ERROR:
                     errors.append(
                         {
@@ -4926,6 +5574,20 @@ class ExecutionRunner:
                     self._set_status(rec, IntentStatus.ACTIVE)
                     if rec.activated_ts_ms is None:
                         rec.activated_ts_ms = now_ms
+                    await self._record_telemetry_fill(
+                        rec,
+                        placed,
+                        fill_role="ENTRY",
+                        ref_price=rec.intent.entry_price or target_px,
+                        ts_ms=now_ms,
+                        contract_size=prec.contract_size or ONE,
+                        order_latency_ms=_ch1_latency_ms,
+                        chase_attempts=chase_seq,
+                        extra={
+                            "path": "chase_empty_entry",
+                            "fallback_taker": bool(outcome.fallback_taker),
+                        },
+                    )
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
                     sl_req = _build_sl_order(
                         rec.intent,
@@ -5131,6 +5793,16 @@ class ExecutionRunner:
                     self._set_status(rec, IntentStatus.ACTIVE)
                     if rec.activated_ts_ms is None:
                         rec.activated_ts_ms = now_ms
+                    await self._record_telemetry_fill(
+                        rec,
+                        cancel_res,
+                        fill_role="ENTRY",
+                        ref_price=rec.intent.entry_price or cur_px,
+                        ts_ms=now_ms,
+                        contract_size=prec.contract_size or ONE,
+                        chase_attempts=chase_seq,
+                        extra={"path": "chase_cancel_filled"},
+                    )
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
                     rec.updated_ts_ms = now_ms
                     if rec.stop_order_id is None:
@@ -5200,6 +5872,7 @@ class ExecutionRunner:
                 )
 
                 # 轨道 3：统一委托 MakerEntryExecutor 执行重挂（P0-2/P0-5/P1-1/P1-2）
+                _t0_ch2 = time.perf_counter()
                 outcome = await maker_exec.place_entry_order(
                     new_ord,
                     intent=rec.intent,
@@ -5208,6 +5881,8 @@ class ExecutionRunner:
                     allow_immediate_reprice=True,
                     allow_taker_fallback=is_taker_fallback,
                 )
+                _ch2_latency_ms = (time.perf_counter() - _t0_ch2) * 1000.0
+                self._observe_order_latency(_ch2_latency_ms)
                 if outcome.status == MakerPlaceStatus.FATAL_ERROR:
                     errors.append(
                         {
@@ -5321,6 +5996,20 @@ class ExecutionRunner:
                     self._set_status(rec, IntentStatus.ACTIVE)
                     if rec.activated_ts_ms is None:
                         rec.activated_ts_ms = now_ms
+                    await self._record_telemetry_fill(
+                        rec,
+                        placed,
+                        fill_role="ENTRY",
+                        ref_price=rec.intent.entry_price or target_px,
+                        ts_ms=now_ms,
+                        contract_size=prec.contract_size or ONE,
+                        order_latency_ms=_ch2_latency_ms,
+                        chase_attempts=chase_seq,
+                        extra={
+                            "path": "chase_reprice",
+                            "fallback_taker": bool(outcome.fallback_taker),
+                        },
+                    )
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
             if chased_any or deferred_any:
@@ -5764,12 +6453,16 @@ class ExecutionRunner:
 
         close_order_id: Optional[str] = None
         close_pending = False
+        close_res: Optional[OrderResult] = None
+        _close_latency_ms: Optional[float] = None
+        _exit_limit_px: Optional[Decimal] = None
         if rem_qty > ZERO and not sl_already_filled:
             exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
             close_cid = make_client_id("exex", rec.intent.symbol, 0, extra=intent_id[:8])
             try:
                 if emergency:
                     close_fn = getattr(self.backend, "close_position_market", None)
+                    _t0_fc = time.perf_counter()
                     if callable(close_fn):
                         close_res = await close_fn(
                             rec.intent.symbol,
@@ -5791,6 +6484,8 @@ class ExecutionRunner:
                                 client_id=close_cid,
                             )
                         )
+                    _close_latency_ms = (time.perf_counter() - _t0_fc) * 1000.0
+                    self._observe_order_latency(_close_latency_ms)
                 else:
                     exit_limit_px = await self._resolve_exit_limit_price(
                         rec,
@@ -5799,6 +6494,8 @@ class ExecutionRunner:
                         limit_price=limit_price,
                         reference_price=reference_price,
                     )
+                    _exit_limit_px = exit_limit_px
+                    _t0_fc = time.perf_counter()
                     close_res = await self.backend.place_order(
                         PlannedOrder(
                             role="force_exit",
@@ -5813,6 +6510,8 @@ class ExecutionRunner:
                             client_id=close_cid,
                         )
                     )
+                    _close_latency_ms = (time.perf_counter() - _t0_fc) * 1000.0
+                    self._observe_order_latency(_close_latency_ms)
                     if close_res.status != OrderStatus.CLOSED and close_res.filled < rem_qty:
                         close_pending = True
                 close_res = await self._resolve_exit_fill(close_res, rec.intent.symbol)
@@ -5900,6 +6599,56 @@ class ExecutionRunner:
         rec.close_order_id = close_order_id
         rec.reject_reason = reason
         self.store.upsert_intent(rec)
+        _cs_fc = prec.contract_size or ONE
+        for _tp_idx, _tp_ord in enumerate(tp_ords):
+            if _tp_ord.filled > ZERO:
+                await self._record_telemetry_fill(
+                    rec,
+                    _tp_ord,
+                    fill_role="TP",
+                    ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                    ts_ms=now_ms,
+                    contract_size=_cs_fc,
+                    realized_pnl_gross=self._calc_realized_pnl(
+                        rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_fc
+                    ),
+                    extra={"path": "force_close_prior_tp"},
+                )
+        if sl_already_filled and sl_ord is not None and sl_ord.filled > ZERO:
+            await self._record_telemetry_fill(
+                rec,
+                sl_ord,
+                fill_role=self._resolve_sl_fill_role(rec, sl_ord),
+                ref_price=sl_ord.stop_price or rec.intent.stop_loss,
+                ts_ms=now_ms,
+                contract_size=_cs_fc,
+                realized_pnl_gross=self._calc_realized_pnl(
+                    rec.intent.direction, rec.avg_entry_price, [sl_ord], _cs_fc
+                ),
+                extra={"path": "force_close_sl_already_filled"},
+            )
+        elif close_res is not None and close_res.filled > ZERO:
+            _fc_role = "EMERGENCY_CLOSE" if emergency else "FORCE_EXIT"
+            _fc_ref = (
+                _exit_limit_px
+                or limit_price
+                or reference_price
+                or close_res.price
+                or self._last_mark_prices.get(rec.intent.symbol)
+            )
+            await self._record_telemetry_fill(
+                rec,
+                close_res,
+                fill_role=_fc_role,
+                ref_price=_fc_ref,
+                ts_ms=now_ms,
+                contract_size=_cs_fc,
+                realized_pnl_gross=self._calc_realized_pnl(
+                    rec.intent.direction, rec.avg_entry_price, [close_res], _cs_fc
+                ),
+                order_latency_ms=_close_latency_ms,
+                extra={"path": event_type, "reason": reason, "emergency": bool(emergency)},
+            )
         self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
         await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
         self._cleanup_terminal_intent_state(intent_id)

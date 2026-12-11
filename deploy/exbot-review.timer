@@ -1,0 +1,35 @@
+# Production systemd timer for weekly exbot live review reports (OBS-P2-3)
+# Install to: /etc/systemd/system/exbot-review.timer
+# Then run:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now exbot-review.timer
+#   systemctl list-timers exbot-review.timer
+#
+# ---------------------------------------------------------------------------
+# Monthly review timer example (/etc/systemd/system/exbot-review-monthly.timer):
+# Pair with a dedicated /etc/systemd/system/exbot-review-monthly.service whose
+# ExecStart uses `--window 30d` (same DB and --out-dir paths).
+#
+#   [Unit]
+#   Description=Run exbot Monthly Live Review Report on the 1st of each month (UTC)
+#
+#   [Timer]
+#   OnCalendar=*-*-01 01:00:00 UTC
+#   Persistent=true
+#   Unit=exbot-review-monthly.service
+#
+#   [Install]
+#   WantedBy=timers.target
+# ---------------------------------------------------------------------------
+
+[Unit]
+Description=Run exbot Weekly Live Review Report (Every Monday 00:30 UTC)
+Documentation=https://github.com/WsDerDerDer/trading_auto
+
+[Timer]
+OnCalendar=Mon *-*-* 00:30:00 UTC
+Persistent=true
+Unit=exbot-review.service
+
+[Install]
+WantedBy=timers.target
