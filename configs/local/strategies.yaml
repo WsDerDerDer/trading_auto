@@ -74,6 +74,12 @@ strategies:
     strategy_name: "Regime_Breakout_OI_Trend"
     symbol: "SOXL/USDT:USDT"
     scan_interval_sec: 60
+    # ---- P0 执行硬化：入场 TTL 与收盘对齐（extra 透传给 StrategyScannerConfig）----
+    entry_ttl_ms: 90000                # 未成交意图 90s 后自动终止，避免长期占用风险预算
+    bar_close_align_enabled: true       # 只在 K 线收盘 +delay 后评估，杜绝半根 bar 误判
+    bar_close_delay_sec: 2.0
+    bar_close_retry_sec: 2.0
+    bar_close_max_retries: 5
 
   - strategy_id: "BMOM_B2"
     enabled: true
@@ -82,6 +88,11 @@ strategies:
     strategy_name: "BMOM_B2_Session_ORB_1h"
     symbol: "SOXL/USDT:USDT"
     scan_interval_sec: 60
+    entry_ttl_ms: 90000
+    bar_close_align_enabled: true
+    bar_close_delay_sec: 2.0
+    bar_close_retry_sec: 2.0
+    bar_close_max_retries: 5
 
   - strategy_id: "BBSS_C1"
     enabled: true
@@ -90,3 +101,8 @@ strategies:
     strategy_name: "BBSS_C1_4hEMA50_Gate"
     symbol: "SOXL/USDT:USDT"
     scan_interval_sec: 60
+    entry_ttl_ms: 90000
+    bar_close_align_enabled: true
+    bar_close_delay_sec: 2.0
+    bar_close_retry_sec: 2.0
+    bar_close_max_retries: 5

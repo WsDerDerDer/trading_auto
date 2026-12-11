@@ -1673,7 +1673,13 @@ class MultiAccountSupervisor:
                         if callable(sync_fn):
                             sync_fn(shared_peak)
 
+            acc_ohlcv_cache = getattr(ctx, "_ohlcv_cache", None)
+            if acc_ohlcv_cache is None:
+                acc_ohlcv_cache = {}
+                setattr(ctx, "_ohlcv_cache", acc_ohlcv_cache)
             for scanner in self._scanners_by_account.get(ctx.account_id, ()):
+                if getattr(scanner, "_ohlcv_cache", None) is None:
+                    scanner._ohlcv_cache = acc_ohlcv_cache
                 if mon is not None and getattr(mon, "draining_active", False) and not ctx.audit_draining:
                     ctx.enter_audit_draining(
                         reason=str(getattr(mon, "draining_reason", None) or "audit_l2_protect")

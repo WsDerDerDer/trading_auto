@@ -304,6 +304,19 @@ def _resolve_order_client_id(
     return make_client_id(prefix, intent.symbol, seq, extra=extra)
 
 
+def _resolve_order_position_side(
+    intent: TradeIntent,
+    *,
+    hedge_mode: bool = False,
+) -> Optional[str]:
+    raw_ps = getattr(intent, "position_side", None)
+    if raw_ps is not None and str(raw_ps).strip():
+        return str(raw_ps).strip().upper()
+    if hedge_mode:
+        return "LONG" if intent.direction == TradeDirection.LONG else "SHORT"
+    return None
+
+
 def _build_sl_order(
     intent: TradeIntent,
     qty: Decimal,
@@ -313,6 +326,7 @@ def _build_sl_order(
     suffix: Optional[str] = None,
     stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
     client_id_prefix: Optional[str] = None,
+    hedge_mode: bool = False,
 ) -> PlannedOrder:
     exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
     q_qty = floor_to_step(qty, precision.amount_step)
@@ -342,6 +356,7 @@ def _build_sl_order(
         reduce_only=True,
         margin=intent.market_type.is_margin,
         client_id=cid,
+        position_side=_resolve_order_position_side(intent, hedge_mode=hedge_mode),
     )
 
 
@@ -352,6 +367,7 @@ def _build_tp_orders(
     *,
     suffix: Optional[str] = None,
     client_id_prefix: Optional[str] = None,
+    hedge_mode: bool = False,
 ) -> Tuple[PlannedOrder, ...]:
     exit_side = Side.SELL if intent.direction == TradeDirection.LONG else Side.BUY
     step = precision.amount_step
@@ -394,6 +410,7 @@ def _build_tp_orders(
                 reduce_only=True,
                 margin=intent.market_type.is_margin,
                 client_id=cid,
+                position_side=_resolve_order_position_side(intent, hedge_mode=hedge_mode),
             )
         )
     return tuple(tp_orders)
@@ -407,6 +424,7 @@ def build_execution_plan(
     slices: int = 3,
     stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT,
     client_id_prefix: Optional[str] = None,
+    hedge_mode: bool = False,
 ) -> ExecutionPlan:
     """根据通过风控预检的 :class:`RiskCheckResult` 构建确定性执行计划。"""
     if stop_limit_slippage_pct < ZERO:
@@ -417,6 +435,7 @@ def build_execution_plan(
     entry_side = Side.BUY if intent.direction == TradeDirection.LONG else Side.SELL
     exit_side = entry_side.opposite
     is_margin = intent.market_type.is_margin
+    eff_position_side = _resolve_order_position_side(intent, hedge_mode=hedge_mode)
     total_qty = risk_res.suggested_qty
     step = precision.amount_step
     tick = precision.price_tick
@@ -440,6 +459,7 @@ def build_execution_plan(
                 reduce_only=False,
                 margin=is_margin,
                 client_id=_resolve_order_client_id("exbot", "entry", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
+                position_side=eff_position_side,
             )
         )
     elif intent.execution_mode == ExecutionMode.IOC:
@@ -456,6 +476,7 @@ def build_execution_plan(
                 margin=is_margin,
                 time_in_force="IOC",
                 client_id=_resolve_order_client_id("exbot", "entry", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
+                position_side=eff_position_side,
             )
         )
     elif intent.execution_mode == ExecutionMode.BRACKET:
@@ -471,6 +492,7 @@ def build_execution_plan(
                 reduce_only=False,
                 margin=is_margin,
                 client_id=_resolve_order_client_id("exbot", "entry", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
+                position_side=eff_position_side,
             )
         )
     elif intent.execution_mode == ExecutionMode.DCA and intent.entry_zone is not None:
@@ -493,6 +515,7 @@ def build_execution_plan(
                     reduce_only=False,
                     margin=is_margin,
                     client_id=_resolve_order_client_id("exbot", "entry", intent, idx, extra=intent.intent_id[:6], client_id_prefix=client_id_prefix),
+                position_side=eff_position_side,
                 )
             )
     else:
@@ -510,6 +533,7 @@ def build_execution_plan(
                     reduce_only=False,
                     margin=is_margin,
                     client_id=_resolve_order_client_id("exbot", "entry", intent, idx, extra=intent.intent_id[:6], client_id_prefix=client_id_prefix),
+                position_side=eff_position_side,
                 )
             )
 
@@ -531,6 +555,7 @@ def build_execution_plan(
         reduce_only=True,
         margin=is_margin,
         client_id=_resolve_order_client_id("exsl", "stop_loss", intent, 0, extra=intent.intent_id[:8], client_id_prefix=client_id_prefix),
+                position_side=eff_position_side,
     )
 
     tp_orders: List[PlannedOrder] = []
@@ -558,6 +583,7 @@ def build_execution_plan(
                 reduce_only=True,
                 margin=is_margin,
                 client_id=_resolve_order_client_id("extp", "take_profit", intent, idx, extra=intent.intent_id[:6], client_id_prefix=client_id_prefix),
+                position_side=eff_position_side,
             )
         )
 

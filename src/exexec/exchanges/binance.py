@@ -117,6 +117,9 @@ class BinanceAdapter(ExchangeAdapter):
         self._allow_position_mode_switch: bool = bool(
             getattr(exchange_cfg, "allow_position_mode_switch", False)
         )
+        self._hedge_mode: bool = bool(
+            getattr(exchange_cfg, "hedge_mode", False)
+        )
         self._strict_precision: bool = bool(
             getattr(exchange_cfg, "strict_precision", True)
         )
@@ -479,6 +482,22 @@ class BinanceAdapter(ExchangeAdapter):
 
     # -- 订单 -------------------------------------------------------------- #
 
+    def _apply_position_mode_params(
+        self,
+        params: Dict[str, Any],
+        *,
+        is_contract: bool,
+        reduce_only: bool,
+        position_side: Optional[str],
+    ) -> None:
+        if not is_contract:
+            return
+        if position_side:
+            # Binance 双向持仓（Hedge Mode）必须传 positionSide 且禁止同时传 reduceOnly（否则报 -1106）
+            params["positionSide"] = str(position_side).strip().upper()
+        elif reduce_only and not self._hedge_mode:
+            params["reduceOnly"] = True
+
     def _order_params(self, req: OrderRequest, *, post_only: bool) -> Dict[str, Any]:
         is_contract = self._is_contract_market(req.symbol)
         if is_contract and not self._margin_mode.is_margin:
@@ -497,9 +516,13 @@ class BinanceAdapter(ExchangeAdapter):
             params["timeInForce"] = req.time_in_force or "GTC"
         if req.client_id:
             params["clientOrderId"] = req.client_id
-        # P0-09: 仅合约市场传递 reduceOnly
-        if req.reduce_only and is_contract:
-            params["reduceOnly"] = True
+        # P0-09: 合约市场按单/双向持仓模式传递 positionSide 或 reduceOnly
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            reduce_only=bool(req.reduce_only),
+            position_side=req.position_side,
+        )
         return params
 
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
@@ -577,6 +600,7 @@ class BinanceAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交 Binance 原生 Stop-Market 条件止损单（仅合约支持 ``STOP_MARKET``，现货抛 ``GridNotSupported``，P0-09）。"""
         is_contract = self._is_contract_market(symbol)
@@ -614,8 +638,12 @@ class BinanceAdapter(ExchangeAdapter):
             )
         params = self._margin_params(symbol=symbol)
         params["stopPrice"] = str(q_stop)
-        if reduce_only and is_contract:
-            params["reduceOnly"] = True
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            reduce_only=bool(reduce_only),
+            position_side=position_side,
+        )
         if client_id:
             params["clientOrderId"] = client_id
         await self._acquire_limit(is_order=True)
@@ -654,6 +682,7 @@ class BinanceAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交 Binance 原生 Stop-Limit 条件止损限价单（合约 ``STOP`` / 现货 ``STOP_LOSS_LIMIT``）。"""
         precision = await self.market_precision(symbol)
@@ -699,9 +728,13 @@ class BinanceAdapter(ExchangeAdapter):
         params = self._margin_params(symbol=symbol)
         params["stopPrice"] = str(q_stop)
         params["timeInForce"] = "GTC"
-        # P0-09: 仅合约市场传递 reduceOnly
-        if reduce_only and is_contract:
-            params["reduceOnly"] = True
+        # P0-09: 合约市场按单/双向持仓模式传递 positionSide 或 reduceOnly
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            reduce_only=bool(reduce_only),
+            position_side=position_side,
+        )
         if client_id:
             params["clientOrderId"] = client_id
         ccxt_type = "STOP" if is_contract else "STOP_LOSS_LIMIT"
@@ -767,10 +800,12 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
-        if position_side and is_contract:
-            params["positionSide"] = str(position_side).strip().upper()
-        elif reduce_only and is_contract:
-            params["reduceOnly"] = True
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            reduce_only=bool(reduce_only),
+            position_side=position_side,
+        )
         if client_id:
             params["clientOrderId"] = client_id
         await self._acquire_limit(is_order=True)
@@ -1426,21 +1461,35 @@ class BinanceAdapter(ExchangeAdapter):
         return None
 
     async def _ensure_net_position_mode(self, symbol: str) -> None:
-        """确保 Binance 合约账户处于单向持仓模式（P0-02：默认只检不切）。"""
+        """校验（或在显式授权下切换）Binance 合约账户持仓模式与 ``self._hedge_mode`` 一致。"""
         self._require_markets("prepare_margin")
+        target_hedged = bool(self._hedge_mode)
         hedged = await self._fetch_position_mode(symbol)
-        if hedged is False:
+        if hedged is target_hedged:
             return
         if hedged is None and not self._allow_position_mode_switch:
             # 底层未提供持仓模式查询接口（如轻量 mock），绝不盲目强切账户级设置
             return
         if not self._allow_position_mode_switch:
+            if target_hedged:
+                msg = (
+                    "账户持仓模式为单向持仓（dualSidePosition=False），但配置要求双向持仓（hedge_mode=True）；"
+                    "请在 Binance 手动切换为双向持仓，或显式配置 allow_position_mode_switch=True"
+                )
+            else:
+                msg = (
+                    "账户持仓模式为双向持仓（dualSidePosition=True），执行层要求单向持仓；"
+                    "请在 Binance 手动切换，或显式配置 allow_position_mode_switch=True"
+                )
             raise GridExchangeError(
                 self.id,
                 "prepare_margin",
-                "账户持仓模式为双向持仓（dualSidePosition=True），执行层要求单向持仓；"
-                "请在 Binance 手动切换，或显式配置 allow_position_mode_switch=True",
-                payload={"dual_side_position": True, "symbol": symbol},
+                msg,
+                payload={
+                    "dual_side_position": bool(hedged),
+                    "expected_hedge_mode": target_hedged,
+                    "symbol": symbol,
+                },
             )
         set_mode = getattr(self._ex, "set_position_mode", None)
         if not callable(set_mode):
@@ -1449,7 +1498,7 @@ class BinanceAdapter(ExchangeAdapter):
             )
         await self._acquire_limit()
         try:
-            await set_mode(False, symbol)
+            await set_mode(target_hedged, symbol)
         except Exception as exc:  # noqa: BLE001
             translated = self._fail("prepare_margin", exc)
             if not self._is_already_set(translated):

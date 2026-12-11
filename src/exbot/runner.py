@@ -167,6 +167,8 @@ class RunnerConfig:
     chase_max_reprices: int = 36
     chase_min_step_ticks: int = 1
     chase_fallback_to_taker: bool = False
+    #: 轨道 3 挂单持续超出 chase_max_slippage_pct 上限的连续容忍轮次（0 表示关闭越界自动撤单）。
+    chase_max_oob_checks: int = 3
     stop_limit_slippage_pct: Decimal = DEFAULT_STOP_LIMIT_SLIPPAGE_PCT
     #: 连续 API 异常达到该阈值时自动暂停并告警（0 表示关闭）。
     api_error_pause_threshold: int = 5
@@ -204,6 +206,8 @@ class RunnerConfig:
             raise ValueError("chase_max_reprices 必须 >= 0")
         if self.chase_min_step_ticks < 1:
             raise ValueError("chase_min_step_ticks 必须 >= 1")
+        if self.chase_max_oob_checks < 0:
+            raise ValueError("chase_max_oob_checks 必须 >= 0")
         if self.stop_limit_slippage_pct < ZERO:
             raise ValueError("stop_limit_slippage_pct 必须 >= 0")
         if self.api_error_pause_threshold < 0:
@@ -409,27 +413,51 @@ class AdapterBackend:
                 raise ValueError(f"stop_limit 订单必须提供有效的 stop_price: {order}")
             if order.price is None or order.price <= ZERO:
                 raise ValueError(f"stop_limit 订单必须提供有效的 price: {order}")
+            sl_kwargs: Dict[str, Any] = {
+                "reduce_only": order.reduce_only,
+                "margin": order.margin,
+                "client_id": order.client_id,
+            }
+            if order.position_side:
+                try:
+                    sig = inspect.signature(self._adapter.create_stop_limit_order)
+                    if "position_side" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        sl_kwargs["position_side"] = order.position_side
+                except (TypeError, ValueError):
+                    sl_kwargs["position_side"] = order.position_side
             return await self._adapter.create_stop_limit_order(
                 order.symbol,
                 order.side,
                 order.qty,
                 order.price,
                 order.stop_price,
-                reduce_only=order.reduce_only,
-                margin=order.margin,
-                client_id=order.client_id,
+                **sl_kwargs,
             )
         if order.order_type == "stop_market":
             if order.stop_price is None or order.stop_price <= ZERO:
                 raise ValueError(f"stop_market 订单必须提供有效的 stop_price: {order}")
+            sm_kwargs: Dict[str, Any] = {
+                "reduce_only": order.reduce_only,
+                "margin": order.margin,
+                "client_id": order.client_id,
+            }
+            if order.position_side:
+                try:
+                    sig = inspect.signature(self._adapter.create_stop_market_order)
+                    if "position_side" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        sm_kwargs["position_side"] = order.position_side
+                except (TypeError, ValueError):
+                    sm_kwargs["position_side"] = order.position_side
             return await self._adapter.create_stop_market_order(
                 order.symbol,
                 order.side,
                 order.qty,
                 order.stop_price,
-                reduce_only=order.reduce_only,
-                margin=order.margin,
-                client_id=order.client_id,
+                **sm_kwargs,
             )
         if order.order_type == "market":
             mkt_kwargs: Dict[str, Any] = {
@@ -464,6 +492,7 @@ class AdapterBackend:
             reduce_only=order.reduce_only,
             fallback="none" if (order.post_only or order.time_in_force == "IOC") else None,
             time_in_force=order.time_in_force,
+            position_side=order.position_side,
         )
         return await self._adapter.create_order(req)
 
@@ -880,6 +909,7 @@ class ExecutionRunner:
         self._inflight_intents: Set[str] = set()
         self._chase_counts: Dict[str, int] = {}
         self._last_chase_ts_ms: Dict[str, int] = {}
+        self._oob_counts: Dict[str, int] = {}
         self._maker_executor: MakerEntryExecutor = MakerEntryExecutor(
             self.backend,
             self.config,
@@ -1589,10 +1619,19 @@ class ExecutionRunner:
     def paused(self) -> bool:
         return self._paused
 
+    def _effective_position_side(self, intent: TradeIntent) -> Optional[str]:
+        raw_ps = getattr(intent, "position_side", None)
+        if raw_ps is not None and str(raw_ps).strip():
+            return str(raw_ps).strip().upper()
+        if self.hedge_mode:
+            return "LONG" if intent.direction == TradeDirection.LONG else "SHORT"
+        return None
+
     def _cleanup_terminal_intent_state(self, intent_id: str) -> None:
         """意图进入终态时清理内存字典，防止 7×24 运行无界泄漏（P1-01）。"""
         self._chase_counts.pop(intent_id, None)
         self._last_chase_ts_ms.pop(intent_id, None)
+        self._oob_counts.pop(intent_id, None)
         prefix = f"{intent_id}:"
         for k in [key for key in self._not_found_counts if key.startswith(prefix)]:
             self._not_found_counts.pop(k, None)
@@ -2144,6 +2183,7 @@ class ExecutionRunner:
             slices=slices,
             stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
             client_id_prefix=self.client_id_prefix,
+            hedge_mode=self.hedge_mode,
         )
 
         planned_cids: Dict[str, Any] = {
@@ -2353,6 +2393,7 @@ class ExecutionRunner:
                     precision,
                     stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                     client_id_prefix=self.client_id_prefix,
+                    hedge_mode=self.hedge_mode,
                 )
                 if sl_req.qty > ZERO:
                     sl_res, _ = await self._place_order_timed(sl_req)
@@ -2362,7 +2403,8 @@ class ExecutionRunner:
                     self.store.upsert_intent(rec)
 
                 for tp_req in _build_tp_orders(
-                    intent, filled_qty, precision, client_id_prefix=self.client_id_prefix
+                    intent, filled_qty, precision, client_id_prefix=self.client_id_prefix,
+                    hedge_mode=self.hedge_mode,
                 ):
                     tp_res, _ = await self._place_order_timed(tp_req)
                     if tp_res.id:
@@ -3301,6 +3343,7 @@ class ExecutionRunner:
                     precision,
                     suffix="a",
                     stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                    hedge_mode=self.hedge_mode,
                 )
                 if sl_req.qty > ZERO:
                     try:
@@ -3349,6 +3392,7 @@ class ExecutionRunner:
                         precision,
                         suffix=f"s{ev_seq}",
                         stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                        hedge_mode=self.hedge_mode,
                     )
                     new_sl = await self.backend.place_order(sl_req)
                     rec.stop_order_id = new_sl.id
@@ -3373,7 +3417,7 @@ class ExecutionRunner:
             if just_activated and not rec.tp_order_ids and rec.intent.take_profits:
                 tp_ids: List[str] = []
                 new_tp_ords: List[OrderResult] = []
-                for tp_req in _build_tp_orders(rec.intent, effective_filled, precision, suffix="a"):
+                for tp_req in _build_tp_orders(rec.intent, effective_filled, precision, suffix="a", hedge_mode=self.hedge_mode):
                     tp_res = await self.backend.place_order(tp_req)
                     if tp_res.id:
                         tp_ids.append(tp_res.id)
@@ -3406,6 +3450,7 @@ class ExecutionRunner:
                     total_filled,
                     precision,
                     suffix=f"r{ev_seq}",
+                    hedge_mode=self.hedge_mode,
                 ):
                     tp_res = await self.backend.place_order(tp_req)
                     if tp_res.id:
@@ -4285,6 +4330,7 @@ class ExecutionRunner:
                             reduce_only=True,
                             margin=rec.intent.market_type.is_margin,
                             client_id=be_client_id,
+                            position_side=self._effective_position_side(rec.intent),
                         )
                     )
                     rec.stop_order_id = new_sl.id
@@ -4434,6 +4480,7 @@ class ExecutionRunner:
                 reduce_only=True,
                 margin=rec.intent.market_type.is_margin,
                 client_id=trail_client_id,
+                position_side=self._effective_position_side(rec.intent),
             )
         )
         rec.stop_order_id = new_sl.id
@@ -4575,6 +4622,7 @@ class ExecutionRunner:
                 reduce_only=True,
                 margin=rec.intent.market_type.is_margin,
                 client_id=trail_client_id,
+                position_side=self._effective_position_side(rec.intent),
             )
         )
         rec.stop_order_id = new_sl.id
@@ -5170,6 +5218,7 @@ class ExecutionRunner:
                 precision,
                 suffix=f"h{len(self.store.list_events(rec.intent_id))}",
                 stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                hedge_mode=self.hedge_mode,
             )
             if sl_req.qty > ZERO:
                 try:
@@ -5486,7 +5535,9 @@ class ExecutionRunner:
                     post_only=use_post_only,
                     reduce_only=False,
                     margin=rec.intent.market_type.is_margin,
+                    time_in_force="IOC" if is_taker_fallback else None,
                     client_id=maker_exec.derive_entry_client_id(rec.intent, chase_seq, "p"),
+                    position_side=self._effective_position_side(rec.intent),
                 )
                 _t0_ch1 = time.perf_counter()
                 outcome = await maker_exec.place_entry_order(
@@ -5597,6 +5648,7 @@ class ExecutionRunner:
                         suffix=f"c{chase_seq}",
                         stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                         client_id_prefix=self.client_id_prefix,
+                        hedge_mode=self.hedge_mode,
                     )
                     if sl_req.qty > ZERO:
                         try:
@@ -5635,6 +5687,7 @@ class ExecutionRunner:
                             prec,
                             suffix=f"c{chase_seq}",
                             client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
                         ):
                             tp_res = await self.backend.place_order(tp_req)
                             if tp_res.id:
@@ -5704,6 +5757,7 @@ class ExecutionRunner:
             ids_changed = False
             chased_any = False
             deferred_any = False
+            any_slippage_oob = False
             last_deferred_reason: Optional[str] = None
 
             for oid, e_ord in fetched:
@@ -5723,8 +5777,16 @@ class ExecutionRunner:
                 base_px = rec.intent.entry_price or cur_px
                 target_px = self._clamp_chase_price(rec.intent, raw_target, base_px, tick)
                 if target_px is None:
+                    any_slippage_oob = True
                     updated_ids.append(oid)
                     continue
+
+                if self.config.chase_max_slippage_pct > ZERO and base_px > ZERO:
+                    if (
+                        (rec.intent.direction == TradeDirection.LONG and raw_target > target_px)
+                        or (rec.intent.direction == TradeDirection.SHORT and raw_target < target_px)
+                    ):
+                        any_slippage_oob = True
 
                 should_chase = (
                     (target_px >= cur_px + min_step)
@@ -5814,6 +5876,7 @@ class ExecutionRunner:
                             suffix=f"c{chase_seq}",
                             stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                             client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
                         )
                         if sl_req.qty > ZERO:
                             try:
@@ -5868,7 +5931,9 @@ class ExecutionRunner:
                     post_only=use_post_only,
                     reduce_only=False,
                     margin=rec.intent.market_type.is_margin,
+                    time_in_force="IOC" if is_taker_fallback else None,
                     client_id=maker_exec.derive_entry_client_id(rec.intent, chase_seq, "p"),
+                    position_side=self._effective_position_side(rec.intent),
                 )
 
                 # 轨道 3：统一委托 MakerEntryExecutor 执行重挂（P0-2/P0-5/P1-1/P1-2）
@@ -6012,6 +6077,81 @@ class ExecutionRunner:
                     )
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
+            if not any_slippage_oob:
+                self._oob_counts.pop(rec.intent_id, None)
+            elif (
+                not chased_any
+                and not deferred_any
+                and already_filled <= ZERO
+                and rec.status == IntentStatus.ENTERING
+                and self.config.chase_max_oob_checks > 0
+            ):
+                oob_seq = self._oob_counts.get(rec.intent_id, 0) + 1
+                self._oob_counts[rec.intent_id] = oob_seq
+                self._last_chase_ts_ms[rec.intent_id] = now_ms
+                self.store.record_event(
+                    rec.intent_id,
+                    "entry_chase_slippage_oob",
+                    {
+                        "oob_seq": oob_seq,
+                        "max_oob_checks": self.config.chase_max_oob_checks,
+                        "raw_target": str(raw_target),
+                        "max_slippage_pct": str(self.config.chase_max_slippage_pct),
+                    },
+                    ts_ms=now_ms,
+                )
+                if oob_seq >= self.config.chase_max_oob_checks:
+                    remaining_ids: List[str] = []
+                    oob_filled = Decimal(rec.filled_qty)
+                    for cancel_oid in list(updated_ids):
+                        try:
+                            c_res = await self.backend.cancel_order(cancel_oid, rec.intent.symbol)
+                            if c_res.filled > ZERO:
+                                oob_filled += c_res.filled
+                                remaining_ids.append(cancel_oid)
+                                c_px = c_res.avg_price or c_res.price or rec.intent.entry_price
+                                if c_px is not None:
+                                    rec.avg_entry_price = str(c_px)
+                        except Exception as c_exc:  # noqa: BLE001
+                            remaining_ids.append(cancel_oid)
+                            errors.append(
+                                {
+                                    "intent_id": rec.intent_id,
+                                    "symbol": rec.intent.symbol,
+                                    "stage": "chase_oob_cancel_order",
+                                    "error": str(c_exc),
+                                }
+                            )
+                    if oob_filled > ZERO:
+                        rec.filled_qty = str(oob_filled)
+                        rec.sync_entry_order_ids(remaining_ids)
+                        self._set_status(rec, IntentStatus.ACTIVE)
+                        if rec.activated_ts_ms is None:
+                            rec.activated_ts_ms = now_ms
+                        rec.updated_ts_ms = now_ms
+                        self.store.upsert_intent(rec)
+                        await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
+                    elif not remaining_ids:
+                        rec.sync_entry_order_ids([])
+                        if isinstance(rec.client_order_ids, dict):
+                            rec.client_order_ids["entry_cids"] = []
+                        self._set_status(rec, IntentStatus.CLOSED)
+                        rec.updated_ts_ms = now_ms
+                        self.store.upsert_intent(rec)
+                        self.store.record_event(
+                            rec.intent_id,
+                            "entries_terminated_unfilled",
+                            {
+                                "entry_order_ids": [],
+                                "reason": "chase_slippage_oob_exceeded",
+                                "oob_seq": oob_seq,
+                            },
+                            ts_ms=now_ms,
+                        )
+                        self._cleanup_terminal_intent_state(rec.intent_id)
+                        await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=False)
+                        continue
+
             if chased_any or deferred_any:
                 self._chase_counts[rec.intent_id] = chase_seq
                 self._last_chase_ts_ms[rec.intent_id] = now_ms
@@ -6062,6 +6202,7 @@ class ExecutionRunner:
                             suffix=f"c{chase_seq}",
                             stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                             client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
                         )
                         if sl_req.qty > ZERO:
                             try:
@@ -6104,6 +6245,7 @@ class ExecutionRunner:
                             suffix=f"s{ev_seq}",
                             stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
                             client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
                         )
                         if sl_req.qty > ZERO:
                             try:
@@ -6163,6 +6305,7 @@ class ExecutionRunner:
                             prec,
                             suffix=f"c{chase_seq}",
                             client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
                         ):
                             tp_res = await self.backend.place_order(tp_req)
                             if tp_res.id:
@@ -6482,6 +6625,7 @@ class ExecutionRunner:
                                 reduce_only=True,
                                 margin=rec.intent.market_type.is_margin,
                                 client_id=close_cid,
+                                position_side=self._effective_position_side(rec.intent),
                             )
                         )
                     _close_latency_ms = (time.perf_counter() - _t0_fc) * 1000.0
@@ -6508,6 +6652,7 @@ class ExecutionRunner:
                             reduce_only=True,
                             margin=rec.intent.market_type.is_margin,
                             client_id=close_cid,
+                            position_side=self._effective_position_side(rec.intent),
                         )
                     )
                     _close_latency_ms = (time.perf_counter() - _t0_fc) * 1000.0

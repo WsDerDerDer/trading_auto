@@ -234,6 +234,7 @@ class OrderRequest:
     time_in_force: Optional[str] = None
     order_type: Optional[str] = None
     stop_price: Optional[Decimal] = None
+    position_side: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.side = Side.from_value(self.side)
@@ -250,6 +251,14 @@ class OrderRequest:
             self.order_type = str(self.order_type).strip().lower()
         if self.stop_price is not None:
             self.stop_price = to_decimal(self.stop_price)
+        if self.position_side is not None:
+            ps = str(self.position_side).strip().upper()
+            if not ps:
+                self.position_side = None
+            elif ps not in ("LONG", "SHORT", "BOTH"):
+                raise ValueError(f"不支持的 position_side: {self.position_side!r}")
+            else:
+                self.position_side = ps
 
     def notional_quote(
         self,

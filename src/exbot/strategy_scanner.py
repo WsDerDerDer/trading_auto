@@ -164,6 +164,11 @@ class StrategyScannerConfig:
     environment: str = "sandbox"
     enable_funding: bool = False
     asset_profile: Optional[Any] = None
+    #: 是否启用 K 线收盘边界对齐与短窗重试（收盘后 +delay_sec 唤醒，最多重试 max_retries 次）。
+    bar_close_align_enabled: bool = False
+    bar_close_delay_sec: float = 2.0
+    bar_close_retry_sec: float = 2.0
+    bar_close_max_retries: int = 5
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -177,6 +182,12 @@ class StrategyScannerConfig:
             raise ValueError("symbol 不能为空")
         if self.scan_interval_sec <= 0:
             raise ValueError("scan_interval_sec 必须 > 0")
+        if self.bar_close_delay_sec < 0:
+            raise ValueError("bar_close_delay_sec 必须 >= 0")
+        if self.bar_close_retry_sec <= 0:
+            raise ValueError("bar_close_retry_sec 必须 > 0")
+        if self.bar_close_max_retries < 1:
+            raise ValueError("bar_close_max_retries 必须 >= 1")
         if self.kline_limit < 60:
             raise ValueError("kline_limit 必须 >= 60")
         if self.equity_fallback <= ZERO:
@@ -261,6 +272,7 @@ class StrategyScanner:
         asset_profile: Optional[Any] = None,
         portfolio_allocator: Optional[Any] = None,
         telemetry_store: Optional[Any] = None,
+        ohlcv_cache: Optional[Dict[Tuple[str, str, int, int, bool], List[List[Any]]]] = None,
     ) -> None:
         self.config = config
         self.enabled: bool = bool(config.enabled)
@@ -277,6 +289,9 @@ class StrategyScanner:
         self.telemetry_store = telemetry_store
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
+        self._bar_close_retry_bucket_ts: Optional[int] = None
+        self._bar_close_retry_count: int = 0
+        self._ohlcv_cache: Optional[Dict[Tuple[str, str, int, int, bool], List[List[Any]]]] = ohlcv_cache
         self._last_exit_bar_ts: Optional[int] = None
         self._last_orb_date: Optional[Any] = None
         self._last_result: Optional[ScanResult] = None
@@ -1513,6 +1528,7 @@ class StrategyScanner:
         *,
         symbol: Optional[str] = None,
         limit: Optional[int] = None,
+        now_ms: Optional[int] = None,
     ) -> List[List[Any]]:
         eff_sym = symbol if symbol is not None else self.config.symbol
         eff_limit = int(
@@ -1520,16 +1536,30 @@ class StrategyScanner:
             if limit is not None
             else max(int(self.config.kline_limit), int(self._min_kline_limit))
         )
+        use_tbv = bool(self._requires_tbv and eff_sym == self.config.symbol)
+        cache_key: Optional[Tuple[str, str, int, int, bool]] = None
+        expected_closed_ts: Optional[int] = None
+        if self._ohlcv_cache is not None and self._ohlcv_fn is None and now_ms is not None:
+            tf_ms = TF_MS.get(tf)
+            if tf_ms:
+                cur_bucket = (int(now_ms) // tf_ms) * tf_ms
+                expected_closed_ts = cur_bucket - tf_ms
+                cache_key = (eff_sym, tf, cur_bucket, eff_limit, use_tbv)
+                cached = self._ohlcv_cache.get(cache_key)
+                if cached is not None:
+                    return list(cached)
+
+        rows: Optional[List[List[Any]]] = None
         if self._ohlcv_fn is not None:
             res = self._ohlcv_fn(eff_sym, tf, eff_limit)
             if inspect.isawaitable(res):
                 res = await res
             return list(res or [])
-        if self._requires_tbv and eff_sym == self.config.symbol:
+        if use_tbv:
             ext_fn = getattr(runner.backend, "fetch_ohlcv_extended", None)
             if callable(ext_fn):
                 try:
-                    return list(
+                    rows = list(
                         await ext_fn(
                             eff_sym,
                             timeframe=tf,
@@ -1543,16 +1573,28 @@ class StrategyScanner:
                         tf,
                         exc,
                     )
-        fetch_fn = getattr(runner.backend, "fetch_ohlcv", None)
-        if not callable(fetch_fn):
-            raise RuntimeError("当前执行后端不支持 fetch_ohlcv，无法运行自动策略扫盘")
-        return list(
-            await fetch_fn(
-                eff_sym,
-                timeframe=tf,
-                limit=eff_limit,
+        if rows is None:
+            fetch_fn = getattr(runner.backend, "fetch_ohlcv", None)
+            if not callable(fetch_fn):
+                raise RuntimeError("当前执行后端不支持 fetch_ohlcv，无法运行自动策略扫盘")
+            rows = list(
+                await fetch_fn(
+                    eff_sym,
+                    timeframe=tf,
+                    limit=eff_limit,
+                )
             )
-        )
+        # 仅当返回数据已包含最新目标收盘 bar 时写入共享缓存，防止交易所落盘延迟导致旧数据污染同账号其他策略
+        if cache_key is not None and self._ohlcv_cache is not None and expected_closed_ts is not None and rows:
+            try:
+                max_row_ts = max(int(r[0]) for r in rows if r)
+            except (TypeError, ValueError, IndexError):
+                max_row_ts = -1
+            if max_row_ts >= expected_closed_ts:
+                if len(self._ohlcv_cache) >= 64:
+                    self._ohlcv_cache.clear()
+                self._ohlcv_cache[cache_key] = list(rows)
+        return rows
 
     async def _resolve_equity(self, runner: Any) -> Decimal:
         """解析扫盘可用权益，并按 ``max_capital_quote`` 做资金隔离封顶（审计 P2-1）。"""
@@ -2233,7 +2275,35 @@ class StrategyScanner:
                     )
                 )
 
-        if (
+        if self.config.bar_close_align_enabled:
+            exec_tf_ms = TF_MS.get(self.exec_timeframe, 3_600_000)
+            cur_bucket_ts = (now_ms // exec_tf_ms) * exec_tf_ms
+            expected_closed_bar_ts = cur_bucket_ts - exec_tf_ms
+            elapsed_since_close_ms = now_ms - cur_bucket_ts
+            if self._last_eval_bar_ts is not None:
+                if self._last_eval_bar_ts >= expected_closed_bar_ts:
+                    return ScanResult(status="throttled", **base_kw)
+                if self._bar_close_retry_bucket_ts != cur_bucket_ts:
+                    self._bar_close_retry_bucket_ts = cur_bucket_ts
+                    self._bar_close_retry_count = 0
+                delay_ms = int(self.config.bar_close_delay_sec * 1000)
+                if elapsed_since_close_ms < delay_ms:
+                    return ScanResult(status="throttled", **base_kw)
+                if self._bar_close_retry_count < self.config.bar_close_max_retries:
+                    retry_ms = int(self.config.bar_close_retry_sec * 1000)
+                    if (
+                        self._last_scan_ts_ms is not None
+                        and self._bar_close_retry_count > 0
+                        and (now_ms - self._last_scan_ts_ms) < retry_ms
+                    ):
+                        return ScanResult(status="throttled", **base_kw)
+                    self._bar_close_retry_count += 1
+                elif (
+                    self._last_scan_ts_ms is not None
+                    and (now_ms - self._last_scan_ts_ms) < int(self.config.scan_interval_sec * 1000)
+                ):
+                    return ScanResult(status="throttled", **base_kw)
+        elif (
             self._last_scan_ts_ms is not None
             and (now_ms - self._last_scan_ts_ms) < int(self.config.scan_interval_sec * 1000)
         ):
@@ -2297,8 +2367,10 @@ class StrategyScanner:
 
         bars_by_tf: Dict[str, List[Bar]] = {}
         try:
-            for tf in self._timeframes:
-                raw_rows = await self._fetch_ohlcv(runner, tf)
+            fetched_lists = await asyncio.gather(
+                *(self._fetch_ohlcv(runner, tf, now_ms=now_ms) for tf in self._timeframes)
+            )
+            for tf, raw_rows in zip(self._timeframes, fetched_lists):
                 bars_by_tf[tf] = bars_from_ohlcv_rows(
                     raw_rows,
                     symbol=self.config.symbol,

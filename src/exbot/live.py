@@ -95,6 +95,7 @@ def build_live_binance_backend(
     sandbox: bool = False,
     secrets: Optional[Secrets] = None,
     env_path: Optional[Path] = None,
+    hedge_mode: bool = False,
 ) -> AdapterBackend:
     """构造连接 Binance 实盘/测试网的 :class:`AdapterBackend`。"""
     resolved_secrets = secrets if secrets is not None else load_binance_secrets(
@@ -106,6 +107,7 @@ def build_live_binance_backend(
         symbol=symbol,
         margin_mode=margin_mode,
         leverage=max(1, int(leverage)),
+        hedge_mode=bool(hedge_mode),
     )
     adapter = BinanceAdapter(cfg, resolved_secrets, sandbox=sandbox)  # type: ignore[arg-type]
     return AdapterBackend(adapter)
@@ -174,6 +176,7 @@ def build_live_backend(
     sandbox: bool = False,
     secrets: Optional[Secrets] = None,
     env_path: Optional[Path] = None,
+    hedge_mode: bool = False,
 ) -> AdapterBackend:
     """按交易所 id 路由到对应实盘后端工厂（审计 P0-4）。"""
     ex = str(exchange or "binance").strip().lower()
@@ -185,6 +188,7 @@ def build_live_backend(
             sandbox=sandbox,
             secrets=secrets,
             env_path=env_path,
+            hedge_mode=hedge_mode,
         )
     if ex == "okx":
         return build_live_okx_backend(
@@ -481,9 +485,15 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
     extra = merged
     out: Dict[str, Any] = {}
     decimal_fields = ("trailing_atr_mult", "trailing_activation_atr_mult", "atr_sl_mult", "equity_fallback")
-    float_fields = ("max_leverage", "max_risk_per_trade")
-    int_fields = ("entry_ttl_ms", "max_hold_ms", "cooldown_bars", "kline_limit")
-    bool_fields = ("enable_derivatives", "enable_enhanced_factors", "smooth_leverage", "enable_funding")
+    float_fields = ("max_leverage", "max_risk_per_trade", "bar_close_delay_sec", "bar_close_retry_sec")
+    int_fields = ("entry_ttl_ms", "max_hold_ms", "cooldown_bars", "kline_limit", "bar_close_max_retries")
+    bool_fields = (
+        "enable_derivatives",
+        "enable_enhanced_factors",
+        "smooth_leverage",
+        "enable_funding",
+        "bar_close_align_enabled",
+    )
     for k in decimal_fields:
         if k in extra and extra[k] is not None:
             out[k] = Decimal(str(extra[k]))
@@ -599,6 +609,7 @@ async def run_live_daemon(
         leverage=eff_lev,
         sandbox=sandbox,
         env_path=env_path,
+        hedge_mode=bool(hedge_mode),
     )
     store = IntentStore(state_db)
     telemetry_store = _open_optional_telemetry_store(telemetry_db)
@@ -859,6 +870,8 @@ def runner_config_from_profile(
         kw["chase_min_step_ticks"] = int(raw["chase_min_step_ticks"])
     if raw.get("chase_fallback_to_taker") is not None:
         kw["chase_fallback_to_taker"] = _parse_bool_extra(raw["chase_fallback_to_taker"])
+    if raw.get("chase_max_oob_checks") is not None:
+        kw["chase_max_oob_checks"] = int(raw["chase_max_oob_checks"])
     return RunnerConfig(**kw)
 
 

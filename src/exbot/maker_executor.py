@@ -252,6 +252,7 @@ class MakerEntryExecutor:
                 retry_req,
                 price=fb_price,
                 post_only=False,
+                time_in_force="IOC",
                 client_id=fb_cid,
             )
             attempts += 1
