@@ -172,6 +172,7 @@ class MultiAccountSupervisor:
         audit_journal: Optional[Any] = None,
         health_server: Optional[Any] = None,
         telemetry_store: Optional[Any] = None,
+        paper_digest_interval_sec: float = 0.0,
     ) -> None:
         if not contexts:
             raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
@@ -217,6 +218,8 @@ class MultiAccountSupervisor:
         self._health_last_ws_reconnects: Dict[str, int] = {}
         self._last_daily_maintenance_ts_ms: int = 0
         self._daily_maintenance_interval_ms: int = 86_400_000
+        self._paper_digest_interval_sec: float = max(0.0, float(paper_digest_interval_sec or 0.0))
+        self._last_paper_digest_ts: float = 0.0
 
         for acc_id, ctx in self._contexts.items():
             if acc_id in self.audit_monitors and ctx.audit_monitor is None:
@@ -1388,6 +1391,90 @@ class MultiAccountSupervisor:
         except Exception as exc:  # noqa: BLE001
             logger.warning("系统健康遥测采样异常（已隔离）: %s", exc)
 
+
+    async def _maybe_emit_paper_digest(self, now_sec: Optional[float] = None) -> bool:
+        """定期向 Telegram 发送模拟盘净值与持仓摘要（严格异常隔离，绝不影响交易主循环）。"""
+        if self._paper_digest_interval_sec <= 0.0 or not callable(self.notify_fn):
+            return False
+
+        paper_summaries: List[Dict[str, Any]] = []
+        for aid, ctx in self._contexts.items():
+            backend = getattr(ctx.runner, "backend", None)
+            if not getattr(backend, "is_paper_backend", False):
+                continue
+            summary_fn = getattr(backend, "status_summary", None)
+            if not callable(summary_fn):
+                continue
+            try:
+                raw_sum = summary_fn()
+                if isinstance(raw_sum, Mapping):
+                    item = dict(raw_sum)
+                    item.setdefault("account_id", aid)
+                    paper_summaries.append(item)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("采集模拟盘账号 %s 摘要失败（已隔离）: %s", aid, exc)
+
+        if not paper_summaries:
+            return False
+
+        ts_now = float(now_sec) if now_sec is not None else time.time()
+        if (
+            self._last_paper_digest_ts > 0.0
+            and (ts_now - self._last_paper_digest_ts) < self._paper_digest_interval_sec
+        ):
+            return False
+
+        def _safe_int(val: Any) -> int:
+            try:
+                return int(val or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        try:
+            details: Dict[str, Any] = {}
+            account_lines: List[str] = []
+            for s in paper_summaries:
+                aid = str(s.get("account_id") or "default")
+                quote = str(s.get("quote_currency") or "USDT")
+                eq = str(s.get("equity") or "0")
+                ret = str(s.get("return_pct") or "0")
+                dd = str(s.get("max_drawdown_pct") or "0")
+                rpnl = str(s.get("realized_pnl") or "0")
+                upnl = str(s.get("unrealized_pnl") or "0")
+                pos_cnt = _safe_int(s.get("open_positions_count"))
+                ord_cnt = _safe_int(s.get("open_orders_count"))
+                account_lines.append(
+                    f"{aid}: equity={eq} {quote}, ret={ret}%, max_dd={dd}%, "
+                    f"rPnL={rpnl}, uPnL={upnl}, pos={pos_cnt}, orders={ord_cnt}"
+                )
+
+            if len(paper_summaries) == 1:
+                s0 = paper_summaries[0]
+                details.update(
+                    {
+                        "account_id": str(s0.get("account_id") or "default"),
+                        "equity": str(s0.get("equity") or "0"),
+                        "return_pct": str(s0.get("return_pct") or "0"),
+                        "max_drawdown_pct": str(s0.get("max_drawdown_pct") or "0"),
+                        "realized_pnl": str(s0.get("realized_pnl") or "0"),
+                        "unrealized_pnl": str(s0.get("unrealized_pnl") or "0"),
+                        "open_positions_count": _safe_int(s0.get("open_positions_count")),
+                        "open_orders_count": _safe_int(s0.get("open_orders_count")),
+                    }
+                )
+            else:
+                details["accounts"] = "; ".join(account_lines)
+                details["account_count"] = len(paper_summaries)
+
+            self._last_paper_digest_ts = ts_now
+            res = self.notify_fn("paper_digest", "模拟盘定时播报", details)
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                await res
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("paper_digest 定时播报构造或发送异常（已隔离）: %s", exc)
+            return False
+
     async def _run_maintenance_cycle(self, now_ms: Optional[int] = None) -> None:
         """OBS-P2-2: 执行每 5 分钟 WAL checkpoint 与每 24 小时归档/清理维护（严格隔离）。"""
         ts_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
@@ -1442,6 +1529,8 @@ class MultiAccountSupervisor:
                     await asyncio.to_thread(self.telemetry_store.prune_old_records, now_ms=ts_ms)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("遥测数据库过期数据清理失败（已隔离）: %s", exc)
+
+        await self._maybe_emit_paper_digest(now_sec=ts_ms / 1000.0)
 
     async def panic_account(
         self,
@@ -1771,6 +1860,7 @@ class MultiAccountSupervisor:
                     self._sync_health_audit_state(ctx)
                     break
             self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
+            await self._maybe_emit_paper_digest(now_sec=ts / 1000.0)
             return summary
 
     async def run(

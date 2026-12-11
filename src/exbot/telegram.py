@@ -16,12 +16,13 @@ import json
 import logging
 import os
 import time
+import urllib.parse
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
 
 import requests
 
@@ -34,6 +35,7 @@ __all__ = [
     "TelegramConfig",
     "ExecutionNotifier",
     "TelegramNotifier",
+    "PaperTaggedNotifier",
     "TelegramBotController",
     "build_notification_reply_markup",
     "format_notification_message",
@@ -46,6 +48,7 @@ DEFAULT_BOT_COMMANDS: Tuple[Dict[str, str], ...] = (
     {"command": "menu", "description": "打开主控菜单与快捷按钮"},
     {"command": "livepos", "description": "查看实时持仓、浮动损益与目标损益"},
     {"command": "status", "description": "查看运行状态与止盈止损点位"},
+    {"command": "paper", "description": "查看模拟盘状态与持仓"},
     {"command": "strategies", "description": "查看与独立开关多策略扫盘"},
     {"command": "positions", "description": "查看并管理在途/持仓意图"},
     {"command": "pnl", "description": "查看已实现与浮动盈亏及风控配额"},
@@ -78,6 +81,7 @@ DEFAULT_NOTIFY_DEDUP_WINDOWS_SEC: Dict[str, float] = {
     "stop_loss_updated": 60.0,
     "intent_closed": 60.0,
     "intent_canceled": 60.0,
+    "paper_digest": 0.0,
 }
 
 
@@ -107,14 +111,23 @@ def _redact_token(text: str, token: str) -> str:
     return out
 
 
-def _read_env_map(env_path: Optional[Path] = None) -> Dict[str, str]:
-    path = env_path if env_path is not None else Path(".env")
+def _read_env_map(
+    env_path: Optional[Union[str, Path]] = None,
+    *,
+    strict: bool = False,
+) -> Dict[str, str]:
+    path = Path(env_path) if env_path is not None else Path(".env")
+    if env_path is not None and not path.is_file():
+        logger.warning("指定的 Telegram 环境文件不存在: %s", path)
+        return {}
     merged: Dict[str, str] = {}
-    if path.exists():
+    if path.is_file():
         raw = dotenv_values(path)
         for k, v in raw.items():
             if v is not None:
                 merged[str(k)] = str(v)
+    if strict:
+        return merged
     for k in (
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
@@ -123,7 +136,8 @@ def _read_env_map(env_path: Optional[Path] = None) -> Dict[str, str]:
     ):
         val = os.environ.get(k)
         if val is not None and val != "":
-            merged[k] = val
+            if env_path is None or k not in merged or not merged[k].strip():
+                merged[k] = val
     return merged
 
 
@@ -188,9 +202,13 @@ class TelegramConfig:
         return True
 
 
-def load_telegram_config(env_path: Optional[Path] = None) -> Optional[TelegramConfig]:
+def load_telegram_config(
+    env_path: Optional[Union[str, Path]] = None,
+    *,
+    strict: bool = False,
+) -> Optional[TelegramConfig]:
     """从环境或 ``.env`` 加载 Telegram 配置；未配置时返回 ``None``。"""
-    env = _read_env_map(env_path)
+    env = _read_env_map(env_path, strict=strict)
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
@@ -397,6 +415,7 @@ _EVENT_TITLE_CN: Dict[str, str] = {
     "soft_halt": "触发回撤软熔断",
     "v32_signal": "动态路由信号",
     "v32_signal_blocked": "路由信号拦截",
+    "paper_digest": "模拟盘定时播报",
 }
 
 _FIELD_LABEL_CN: Dict[str, str] = {
@@ -665,6 +684,7 @@ def format_notification_message(event_type: str, title: str, details: Mapping[st
         "soft_halt": "🛑",
         "v32_signal": "⚡",
         "v32_signal_blocked": "🛡️",
+        "paper_digest": "🧪",
     }
     icon = icon_map.get(event_type, "ℹ️")
     ev_cn = _EVENT_TITLE_CN.get(event_type, event_type)
@@ -856,6 +876,15 @@ def build_notification_reply_markup(
                     {"text": "📊 账号状态", "callback_data": "menu:status"},
                 ],
                 [{"text": "📱 主菜单", "callback_data": "menu:home"}],
+            ]
+        }
+    if event_type == "paper_digest":
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "🧪 查看模拟盘", "callback_data": "menu:paper"},
+                    {"text": "📊 实盘状态", "callback_data": "menu:status"},
+                ]
             ]
         }
     return None
@@ -1205,6 +1234,52 @@ class TelegramNotifier:
         await self.send_text(text, reply_markup=reply_markup)
 
 
+
+class PaperTaggedNotifier:
+    """轻量包装器：为模拟盘通知的标题统一加上标签前缀（如 ``[PAPER]``）。"""
+
+    def __init__(self, inner: Any, tag: str = "[PAPER]") -> None:
+        self._inner = inner
+        self._tag = str(tag or "[PAPER]").strip() or "[PAPER]"
+
+    async def notify(
+        self,
+        event_type: str,
+        title: str,
+        details: Mapping[str, Any],
+        *,
+        now_sec: Optional[float] = None,
+    ) -> None:
+        raw_title = str(title or "").strip()
+        if raw_title.startswith(self._tag):
+            tagged_title = raw_title
+        elif raw_title:
+            tagged_title = f"{self._tag} {raw_title}"
+        else:
+            tagged_title = self._tag
+        try:
+            sig = inspect.signature(self._inner.notify)
+            accepts_now_sec = "now_sec" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_now_sec = True
+        if now_sec is not None and accepts_now_sec:
+            res = self._inner.notify(
+                event_type, tagged_title, details, now_sec=now_sec
+            )
+        else:
+            res = self._inner.notify(event_type, tagged_title, details)
+        if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+            await res
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("_inner", "_tag"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+
 class TelegramBotController:
     """Telegram Bot 交互式菜单、内联键盘与指令轮询控制器。"""
 
@@ -1221,6 +1296,9 @@ class TelegramBotController:
         answer_cb_fn: Optional[Callable[[str, Optional[str], bool], Any]] = None,
         poll_fn: Optional[Callable[[Optional[int], int], Any]] = None,
         menu_sync_fn: Optional[Callable[[Sequence[Mapping[str, str]]], Any]] = None,
+        paper_state_dir: Optional[Union[str, Path]] = None,
+        paper_health_url: Optional[str] = None,
+        health_fetch_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.config = config
         self.supervisor: Optional[Any] = supervisor
@@ -1236,6 +1314,21 @@ class TelegramBotController:
         )
         self._poll_fn = poll_fn
         self._menu_sync_fn = menu_sync_fn
+        raw_paper_dir = (
+            paper_state_dir
+            if paper_state_dir is not None and str(paper_state_dir).strip()
+            else (os.environ.get("EXBOT_PAPER_STATE_DIR") or "state")
+        )
+        self.paper_state_dir: Path = Path(raw_paper_dir)
+        raw_paper_health = (
+            paper_health_url
+            if paper_health_url is not None
+            else os.environ.get("EXBOT_PAPER_HEALTH_URL")
+        )
+        self.paper_health_url: Optional[str] = (
+            str(raw_paper_health).strip() if raw_paper_health and str(raw_paper_health).strip() else None
+        )
+        self._health_fetch_fn = health_fetch_fn
         self._offset: Optional[int] = None
         self.last_error: Optional[str] = None
         self._max_intent_tokens: int = 2_000
@@ -1843,6 +1936,10 @@ class TelegramBotController:
                     [
                         {"text": "📡 信号状态", "callback_data": "menu:signal"},
                         {"text": "🔍 全部对账", "callback_data": "menu:reconcile"},
+                    ],
+                    [
+                        {"text": "🧪 模拟盘状态", "callback_data": "menu:paper"},
+                        {"text": "📱 主菜单", "callback_data": "menu:home"},
                     ],
                     [
                         {"text": "⏸️ 全部暂停", "callback_data": "action:pause"},
@@ -2483,6 +2580,9 @@ class TelegramBotController:
                     {"text": "📦 在途订单", "callback_data": "menu:positions"},
                     {"text": "💰 盈亏统计", "callback_data": "menu:pnl"},
                 ],
+                [
+                    {"text": "🧪 模拟盘状态", "callback_data": "menu:paper"},
+                ],
             ]
             if v32_banner:
                 rows.append(
@@ -2574,6 +2674,7 @@ class TelegramBotController:
                 toggle_btn,
             ],
             [
+                {"text": "🧪 模拟盘状态", "callback_data": "menu:paper"},
                 {"text": "❓ 指令帮助", "callback_data": "menu:help"},
             ],
         ]
@@ -2824,12 +2925,342 @@ class TelegramBotController:
                     {"text": "📦 意图管理", "callback_data": "menu:positions"},
                 ],
                 [
+                    {"text": "🧪 模拟盘状态", "callback_data": "menu:paper"},
                     toggle_btn,
+                ],
+                [
                     {"text": "📱 主菜单", "callback_data": "menu:home"},
                 ],
             ]
         }
         return self._format_status(runner), markup
+
+    @staticmethod
+    def _format_paper_age(updated_ts_ms: Any, now_ms: Optional[int] = None) -> str:
+        if updated_ts_ms is None:
+            return "-"
+        try:
+            ts = int(updated_ts_ms)
+        except (TypeError, ValueError):
+            return "-"
+        if ts <= 0:
+            return "-"
+        ref_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        age_sec = max(0, (ref_ms - ts) // 1000)
+        if age_sec < 60:
+            return f"{age_sec}s前"
+        if age_sec < 3600:
+            return f"{age_sec // 60}m{age_sec % 60}s前"
+        hours = age_sec // 3600
+        mins = (age_sec % 3600) // 60
+        if hours < 24:
+            return f"{hours}h{mins}m前"
+        days = hours // 24
+        return f"{days}d{hours % 24}h前"
+
+    @staticmethod
+    def _fmt_paper_num(raw: Any, decimals: int = 2, *, signed: bool = False) -> str:
+        try:
+            val = Decimal(str(raw if raw not in (None, "") else "0"))
+        except (InvalidOperation, ValueError, TypeError):
+            return "-"
+        # 显式指定舍入：f-string 的 Decimal 格式化沿用进程级 decimal context，
+        # 任何测试或调用方改动 context.rounding 都会让同一数值渲染出不同结果
+        # （例：3.505 在 HALF_EVEN 下是 3.50、HALF_UP 下是 3.51）。这里锁定行为。
+        quantum = Decimal(1).scaleb(-decimals)
+        try:
+            rounded = val.quantize(quantum, rounding=ROUND_HALF_EVEN)
+        except (InvalidOperation, ValueError):
+            return "-"
+        if signed:
+            return f"{rounded:+,.{decimals}f}"
+        return f"{rounded:,.{decimals}f}"
+
+    def _collect_paper_summaries(
+        self,
+        runner: Any,
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[str, str]]]:
+        """纯只读采集模拟盘汇总：先读进程内 PaperBackend，再扫描 paper_state_dir（按 account_id 去重）。"""
+        from .paper_backend import load_paper_state_summary
+
+        summaries: List[Dict[str, Any]] = []
+        errors: List[Tuple[str, str]] = []
+        seen_accounts: set[str] = set()
+
+        def _try_collect_runner(acct_runner: Any, fallback_aid: Optional[str] = None) -> None:
+            if acct_runner is None:
+                return
+            backend = getattr(acct_runner, "backend", None)
+            if not getattr(backend, "is_paper_backend", False):
+                return
+            summary_fn = getattr(backend, "status_summary", None)
+            if not callable(summary_fn):
+                return
+            try:
+                raw_sum = summary_fn()
+            except Exception as exc:  # noqa: BLE001
+                errors.append((str(fallback_aid or "in_process"), str(exc)))
+                return
+            if not isinstance(raw_sum, Mapping):
+                return
+            item = dict(raw_sum)
+            aid = str(item.get("account_id") or fallback_aid or "default").strip()
+            if aid in seen_accounts:
+                return
+            item["account_id"] = aid
+            item["_source"] = "in_process"
+            seen_accounts.add(aid)
+            summaries.append(item)
+
+        sup = self._resolve_supervisor(runner)
+        if sup is not None and callable(getattr(sup, "list_account_ids", None)):
+            for aid in sup.list_account_ids():
+                ctx = sup.get_context(aid) if callable(getattr(sup, "get_context", None)) else None
+                _try_collect_runner(getattr(ctx, "runner", None) if ctx is not None else None, aid)
+
+        if self.runners_by_account:
+            for aid, acct_runner in self.runners_by_account.items():
+                _try_collect_runner(acct_runner, aid)
+
+        _try_collect_runner(runner, getattr(runner, "account_id", None))
+
+        state_dir = self.paper_state_dir
+        if state_dir.is_dir():
+            for fp in sorted(state_dir.glob("paper_exchange_*.json")):
+                try:
+                    loaded = load_paper_state_summary(fp)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append((fp.name, str(exc)))
+                    continue
+                if not isinstance(loaded, Mapping) or not loaded.get("exists"):
+                    continue
+                stem_aid = fp.stem[len("paper_exchange_"):] if fp.stem.startswith("paper_exchange_") else fp.stem
+                aid = str(loaded.get("account_id") or stem_aid or "default").strip()
+                if aid in seen_accounts:
+                    continue
+                item = dict(loaded)
+                item["account_id"] = aid
+                item["_source"] = "disk"
+                seen_accounts.add(aid)
+                summaries.append(item)
+
+        return summaries, errors
+
+    async def _probe_paper_health(self) -> Optional[Dict[str, Any]]:
+        """非阻塞只读探测模拟盘服务健康端点（超时 2.0s，异常全隔离）。"""
+        url = self.paper_health_url
+        if not url:
+            return None
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            logger.warning("模拟盘健康检查 URL 协议不受支持（仅允许 http/https）: %s", parsed.scheme)
+            return {"online": False, "payload": {}, "error": f"unsupported scheme: {parsed.scheme}"}
+        try:
+            if self._health_fetch_fn is not None:
+                try:
+                    sig = inspect.signature(self._health_fetch_fn)
+                    positional = [
+                        p
+                        for p in sig.parameters.values()
+                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    ]
+                    has_varargs = any(
+                        p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+                    )
+                    if has_varargs or len(positional) >= 2:
+                        res = self._health_fetch_fn(url, 2.0)
+                    else:
+                        res = self._health_fetch_fn(url)
+                except (TypeError, ValueError):
+                    res = self._health_fetch_fn(url, 2.0)
+                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                    res = await res
+                if isinstance(res, Mapping):
+                    return {"online": True, "payload": dict(res), "error": None}
+                return {"online": bool(res), "payload": {}, "error": None}
+
+            def _sync_get() -> Dict[str, Any]:
+                resp = _ORIG_REQUESTS_GET(url, timeout=2.0, allow_redirects=False)
+                resp.raise_for_status()
+                try:
+                    body = resp.json()
+                except Exception:  # noqa: BLE001
+                    body = {}
+                return body if isinstance(body, dict) else {}
+
+            payload = await asyncio.to_thread(_sync_get)
+            return {"online": True, "payload": payload, "error": None}
+        except Exception as exc:  # noqa: BLE001
+            return {"online": False, "payload": {}, "error": str(exc)}
+
+    @staticmethod
+    def _extract_health_paper_equity(
+        health: Optional[Mapping[str, Any]],
+        account_id: str,
+    ) -> Optional[str]:
+        if not health or not health.get("online"):
+            return None
+        payload = health.get("payload")
+        if not isinstance(payload, Mapping):
+            return None
+        if payload.get("paper_equity") not in (None, ""):
+            return str(payload["paper_equity"])
+        accounts = payload.get("accounts")
+        if isinstance(accounts, Mapping):
+            entry = accounts.get(account_id)
+            if isinstance(entry, Mapping) and entry.get("paper_equity") not in (None, ""):
+                return str(entry["paper_equity"])
+        return None
+
+    async def _build_paper_view_async(
+        self,
+        runner: Any,
+        account_filter: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        summaries, errors = self._collect_paper_summaries(runner)
+        health = await self._probe_paper_health()
+
+        target_filter = str(account_filter or "").strip() or None
+        if target_filter:
+            cand_cb = f"menu:paper:{target_filter}"
+            cb_refresh = cand_cb if len(cand_cb.encode("utf-8")) <= 64 else "menu:paper"
+        else:
+            cb_refresh = "menu:paper" 
+        markup: Dict[str, Any] = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 刷新模拟盘", "callback_data": cb_refresh},
+                    {"text": "📊 实盘状态", "callback_data": "menu:status"},
+                ],
+                [
+                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                ],
+            ]
+        }
+
+        if target_filter:
+            filtered = [
+                s for s in summaries
+                if str(s.get("account_id") or "").strip().lower() == target_filter.lower()
+            ]
+            if not filtered:
+                avail = ", ".join(str(s.get("account_id") or "") for s in summaries) or "无"
+                lines = [
+                    f"🧪 模拟盘状态：未找到账号 `{target_filter}`",
+                    f"- 扫描目录: {self.paper_state_dir}",
+                    f"- 当前可用模拟盘账号: {avail}",
+                ]
+                if errors:
+                    lines.append("\n⚠️ 读取异常文件:")
+                    for fname, err in errors[:5]:
+                        lines.append(f"  • {fname}: {err}")
+                return _truncate_telegram_text("\n".join(lines)), markup
+            summaries = filtered
+
+        if not summaries:
+            lines = [
+                "🧪 模拟盘状态：当前未发现运行中或已持久化的模拟盘账号",
+                f"- 扫描目录: {self.paper_state_dir}",
+            ]
+            if health is not None:
+                h_badge = "🟢 在线" if health.get("online") else "🔴 离线"
+                lines.append(f"- 服务探测: {h_badge}")
+            lines.append(
+                "- 启用方式: 在 configs/accounts.yaml 对应账号中配置 shadow_execution: paper 并启动守护进程。"
+            )
+            if errors:
+                lines.append("\n⚠️ 读取异常文件（已跳过）:")
+                for fname, err in errors[:5]:
+                    lines.append(f"  • {fname}: {err}")
+            return _truncate_telegram_text("\n".join(lines)), markup
+
+        lines = [
+            f"🧪 模拟盘状态 ({len(summaries)} 个账号)"
+            if not target_filter
+            else f"🧪 模拟盘状态 · {target_filter}"
+        ]
+        if health is not None:
+            h_badge = "🟢 在线" if health.get("online") else "🔴 离线"
+            top_eq = self._extract_health_paper_equity(health, str(summaries[0].get("account_id") or ""))
+            eq_hint = f" (paper_equity={top_eq})" if top_eq is not None and len(summaries) == 1 else ""
+            lines.append(f"- 服务状态: {h_badge}{eq_hint}")
+
+        now_ms = int(time.time() * 1000)
+        for s in summaries:
+            aid = str(s.get("account_id") or "default")
+            exchange = str(s.get("exchange") or "binance")
+            mode_str = "Hedge" if bool(s.get("hedge_mode", False)) else "One-Way"
+            quote = str(s.get("quote_currency") or "USDT")
+            age_str = self._format_paper_age(s.get("updated_ts_ms"), now_ms=now_ms)
+
+            header_parts = [f"🔹 {aid} ({exchange} · {mode_str})"]
+            if health is not None:
+                acct_h_badge = "🟢 在线" if health.get("online") else "🔴 离线"
+                acct_eq = self._extract_health_paper_equity(health, aid)
+                if acct_eq is not None and len(summaries) > 1:
+                    header_parts.append(f"{acct_h_badge} eq={acct_eq}")
+                else:
+                    header_parts.append(acct_h_badge)
+            header_parts.append(f"更新: {age_str}")
+            lines.append("\n" + " | ".join(header_parts))
+
+            init_eq_txt = self._fmt_paper_num(s.get("initial_equity"), 2)
+            curr_eq_txt = self._fmt_paper_num(s.get("equity"), 2)
+            ret_txt = self._fmt_paper_num(s.get("return_pct"), 2, signed=True)
+            dd_txt = self._fmt_paper_num(s.get("max_drawdown_pct"), 2)
+            lines.append(
+                f"  • 净值: {init_eq_txt} → {curr_eq_txt} {quote} | 净收益: {ret_txt}% | 最大回撤: {dd_txt}%"
+            )
+
+            rpnl_txt = self._fmt_paper_num(s.get("realized_pnl"), 2, signed=True)
+            upnl_txt = self._fmt_paper_num(s.get("unrealized_pnl"), 2, signed=True)
+            fees_txt = self._fmt_paper_num(s.get("total_fees"), 4)
+            funding_txt = self._fmt_paper_num(s.get("total_funding"), 4, signed=True)
+            lines.append(
+                f"  • 已实现盈亏: {rpnl_txt} | 浮动盈亏: {upnl_txt} | 手续费: {fees_txt} | 资金费: {funding_txt}"
+            )
+
+            positions = s.get("positions") or []
+            if positions:
+                lines.append(f"  • 持仓 ({len(positions)}):")
+                for pos in positions[:10]:
+                    if not isinstance(pos, Mapping):
+                        continue
+                    sym = str(pos.get("symbol") or "-")
+                    raw_qty = _safe_decimal(pos.get("qty"))
+                    side = str(
+                        pos.get("side")
+                        or ("long" if raw_qty > 0 else ("short" if raw_qty < 0 else "-"))
+                    ).upper()
+                    qty_disp = abs(raw_qty)
+                    entry_px = pos.get("entry_price")
+                    mark_px = pos.get("mark_price")
+                    p_upnl = pos.get("unrealized_pnl")
+                    entry_str = str(entry_px) if entry_px not in (None, "") else "-"
+                    mark_str = str(mark_px) if mark_px not in (None, "") else "-"
+                    upnl_str = (
+                        self._fmt_paper_num(p_upnl, 2, signed=True)
+                        if p_upnl not in (None, "")
+                        else "-"
+                    )
+                    lines.append(
+                        f"    - {sym} {side} qty={qty_disp} | entry={entry_str} | mark={mark_str} | uPnL={upnl_str}"
+                    )
+            else:
+                lines.append("  • 持仓: 空仓 (0)")
+
+            open_orders_cnt = int(s.get("open_orders_count") or 0)
+            total_trades_cnt = int(s.get("total_trades") or 0)
+            lines.append(
+                f"  • 挂单数: {open_orders_cnt} | 累计成交: {total_trades_cnt} 笔"
+            )
+
+        if errors:
+            lines.append("\n⚠️ 部分状态文件读取异常（已跳过）:")
+            for fname, err in errors[:5]:
+                lines.append(f"  • {fname}: {err}")
+
+        return _truncate_telegram_text("\n".join(lines)), markup
 
     @staticmethod
     def _format_signal_snapshot(snap: Mapping[str, Any], *, s_info: Optional[Mapping[str, Any]] = None) -> str:
@@ -3925,6 +4356,7 @@ class TelegramBotController:
             "• /menu — 打开主控菜单\n"
             "• /livepos — 查看实时持仓、浮盈亏与余额\n"
             "• /status [账号] — 查看各账号状态与止盈止损\n"
+            "• /paper [账号] — 查看模拟盘状态、净值与持仓\n"
             "• /pnl — 查看累计盈亏与风控配额\n"
             "• /positions [账号] — 查看与管理在途订单\n\n"
             "【动态路由与策略控制】\n"
@@ -4576,6 +5008,10 @@ class TelegramBotController:
             }
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
+        if cmd == "/paper":
+            reply, markup = await self._build_paper_view_async(runner, account_filter=arg or None)
+            await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
+            return reply
         if cmd == "/help":
             reply, markup = self._build_help_view()
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
@@ -4696,6 +5132,13 @@ class TelegramBotController:
                 else:
                     reply, markup = self._build_status_view(runner)
                 cb_notice = "状态已刷新"
+            elif data == "menu:paper":
+                reply, markup = await self._build_paper_view_async(runner)
+                cb_notice = "模拟盘状态已刷新"
+            elif data.startswith("menu:paper:"):
+                acct_filter = data.split(":", 2)[2].strip() or None
+                reply, markup = await self._build_paper_view_async(runner, account_filter=acct_filter)
+                cb_notice = "模拟盘状态已刷新"
             elif data.startswith("menu:status:") and is_multi:
                 acct_filter = data.split(":", 2)[2].strip() or None
                 reply, markup = await self._build_multi_status_view_async(runner, account_filter=acct_filter)

@@ -18,6 +18,7 @@ import dataclasses
 import inspect
 import json
 import math
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -59,7 +60,7 @@ from .runner import (
 )
 from .store import IntentStore
 from .strategy_scanner import StrategyScanner, StrategyScannerConfig
-from .telegram import TelegramBotController, TelegramNotifier, load_telegram_config
+from .telegram import PaperTaggedNotifier, TelegramBotController, TelegramNotifier, load_telegram_config
 
 __version__ = "0.1.0"
 
@@ -212,14 +213,30 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _build_telegram_wiring(no_telegram: bool) -> tuple[Optional[TelegramNotifier], Optional[TelegramBotController]]:
+def _build_telegram_wiring(
+    no_telegram: bool,
+    *,
+    notify_only: bool = False,
+    tag: Optional[str] = None,
+    env_path: Optional[Union[str, Path]] = None,
+    paper_state_dir: Optional[Union[str, Path]] = None,
+    paper_health_url: Optional[str] = None,
+) -> tuple[Optional[Union[TelegramNotifier, PaperTaggedNotifier]], Optional[TelegramBotController]]:
     if no_telegram:
         return None, None
-    cfg = load_telegram_config()
+    resolved_env = Path(env_path) if env_path is not None and str(env_path).strip() else None
+    cfg = load_telegram_config(resolved_env, strict=resolved_env is not None)
     if cfg is None:
         return None, None
     notifier = TelegramNotifier(cfg)
-    controller = TelegramBotController(cfg, notifier=notifier)
+    if notify_only:
+        return PaperTaggedNotifier(notifier, tag or "[PAPER]"), None
+    controller = TelegramBotController(
+        cfg,
+        notifier=notifier,
+        paper_state_dir=paper_state_dir,
+        paper_health_url=paper_health_url,
+    )
     return notifier, controller
 
 
@@ -559,7 +576,26 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         from .telemetry_store import TelemetryStore
 
         telemetry_store = TelemetryStore(str(raw_watch_tdb).strip())
-    notifier, tg_ctrl = _build_telegram_wiring(getattr(args, "no_telegram", False))
+    tg_notify_only = bool(getattr(args, "tg_notify_only", False))
+    watch_no_tg = bool(getattr(args, "no_telegram", False)) and not tg_notify_only
+    watch_tg_env = getattr(args, "tg_env_file", None)
+    watch_paper_dir = (
+        getattr(args, "paper_state_dir", None)
+        or os.environ.get("EXBOT_PAPER_STATE_DIR")
+        or "state"
+    )
+    watch_paper_health = (
+        getattr(args, "paper_health_url", None)
+        or os.environ.get("EXBOT_PAPER_HEALTH_URL")
+        or None
+    )
+    notifier, tg_ctrl = _build_telegram_wiring(
+        watch_no_tg,
+        notify_only=tg_notify_only,
+        env_path=watch_tg_env,
+        paper_state_dir=watch_paper_dir,
+        paper_health_url=watch_paper_health,
+    )
     archive_store: Optional[Any] = None
     data_collector: Optional[Any] = None
     raw_collect_interval = getattr(args, "collect_interval", None)
@@ -1005,10 +1041,33 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
     if run_daemon_fn is None:
         raise RuntimeError("多账号守护入口 run_multi_account_daemon 不可用")
 
-    no_tg = bool(getattr(args, "no_telegram", False)) and not bool(
-        getattr(args, "tg_enable", False)
+    tg_notify_only = bool(getattr(args, "tg_notify_only", False))
+    no_tg = (
+        bool(getattr(args, "no_telegram", False))
+        and not bool(getattr(args, "tg_enable", False))
+        and not tg_notify_only
     )
-    notifier, tg_ctrl = _build_telegram_wiring(no_tg)
+    tg_env_file = getattr(args, "tg_env_file", None)
+    paper_state_dir = (
+        getattr(args, "paper_state_dir", None)
+        or os.environ.get("EXBOT_PAPER_STATE_DIR")
+        or "state"
+    )
+    paper_health_url = (
+        getattr(args, "paper_health_url", None)
+        or os.environ.get("EXBOT_PAPER_HEALTH_URL")
+        or None
+    )
+    paper_digest_hours = float(getattr(args, "paper_digest_hours", 0.0) or 0.0)
+    if not math.isfinite(paper_digest_hours) or paper_digest_hours < 0:
+        raise ValueError(f"--paper-digest-hours 必须为有限非负数，当前 {paper_digest_hours}")
+    notifier, tg_ctrl = _build_telegram_wiring(
+        no_tg,
+        notify_only=tg_notify_only,
+        env_path=tg_env_file,
+        paper_state_dir=paper_state_dir,
+        paper_health_url=paper_health_url,
+    )
 
     raw_tdb = getattr(args, "telemetry_db", None)
     if bool(getattr(args, "no_telemetry", False)) or raw_tdb is None or not str(raw_tdb).strip():
@@ -1036,6 +1095,7 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
                     "notifier": notifier,
                     "install_signals": True,
                     "telemetry_db": effective_telemetry_db,
+                    "paper_digest_interval_sec": paper_digest_hours * 3600.0,
                 },
             )
             if asyncio.iscoroutine(res):
@@ -1580,6 +1640,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop-Limit 止损单相对触发价的限价滑点比例（默认 0.002 即 0.2%%）",
     )
     sp_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令轮询")
+    sp_watch.add_argument("--tg-notify-only", action="store_true", help="仅发送带 [PAPER] 标签的 Telegram 通知（不启动 getUpdates 轮询，优先级高于 --no-telegram）")
+    sp_watch.add_argument("--tg-env-file", default=None, help="可选：独立 Telegram Bot 的 .env 文件路径（如 .secrets/tg_shadow.env）")
+    sp_watch.add_argument("--paper-state-dir", default=None, help="跨进程 /paper 只读查询目录（默认 state，支持环境变量 EXBOT_PAPER_STATE_DIR）")
+    sp_watch.add_argument("--paper-health-url", default=None, help="可选：模拟盘服务健康检查 URL（如 http://127.0.0.1:9109/healthz，支持环境变量 EXBOT_PAPER_HEALTH_URL）")
     sp_watch.add_argument("--no-collect", action="store_true", help="禁用核心运行时的 SOXL 后台定时数据归集")
     sp_watch.add_argument("--collect", action="store_true", help="即使指定 --max-iterations 也强制开启 SOXL 后台归集")
     sp_watch.add_argument("--collect-daily-time", default="06:30", help="SOXL 每日定时归集北京时间 HH:MM（默认 06:30；设为空串改用间隔模式）")
@@ -1647,6 +1711,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_multi_watch.add_argument("--tg-enable", action="store_true", help="显式启用 Telegram 通知与指令控制")
     sp_multi_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令控制")
+    sp_multi_watch.add_argument("--tg-notify-only", action="store_true", help="仅发送带 [PAPER] 标签的 Telegram 通知（不启动 getUpdates 轮询，优先级高于 --no-telegram）")
+    sp_multi_watch.add_argument("--tg-env-file", default=None, help="可选：独立 Telegram Bot 的 .env 文件路径（如 .secrets/tg_shadow.env）")
+    sp_multi_watch.add_argument("--paper-state-dir", default=None, help="跨进程 /paper 只读查询目录（默认 state，支持环境变量 EXBOT_PAPER_STATE_DIR）")
+    sp_multi_watch.add_argument("--paper-health-url", default=None, help="可选：模拟盘服务健康检查 URL（如 http://127.0.0.1:9109/healthz，支持环境变量 EXBOT_PAPER_HEALTH_URL）")
+    sp_multi_watch.add_argument("--paper-digest-hours", type=float, default=0.0, help="模拟盘定时播报间隔小时数（默认 0.0 关闭；>0 时定期发送 [PAPER] 净值与持仓摘要）")
     sp_multi_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_multi_watch.set_defaults(func=_cmd_multi_watch)
 

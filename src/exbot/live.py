@@ -1352,6 +1352,7 @@ async def run_multi_account_daemon(
     audit_state_dir: Optional[Union[str, Path]] = None,
     audit_config: Optional[Any] = None,
     telemetry_db: Optional[Union[str, Path]] = None,
+    paper_digest_interval_sec: float = 0.0,
 ) -> Dict[str, List[ReconcileSummary]]:
     """多账号多策略并发守护入口（P2-04 / P2-05 / P2-06 / P2-09）。"""
     resolved_accounts = accounts_source if accounts_source is not None else accounts_config
@@ -1869,6 +1870,7 @@ async def run_multi_account_daemon(
             audit_journal=audit_journal,
             health_server=health_server,
             telemetry_store=telemetry_store,
+            paper_digest_interval_sec=paper_digest_interval_sec,
         )
 
         if telegram_controller is not None:
