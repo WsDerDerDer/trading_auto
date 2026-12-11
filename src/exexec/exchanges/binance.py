@@ -1398,7 +1398,12 @@ class BinanceAdapter(ExchangeAdapter):
 
         用 ``positionRisk`` 的 ``marginType`` 字段，避免为幂等判断多打一个端点。
         """
-        raw = getattr(self._ex, "fapiPrivateGetPositionRisk", None)
+        # V2 端点显式优先：ccxt 4.5.x 的 fapiPrivateGetPositionRisk 可能映射到别的
+        # 版本前缀，实测会返回 404 页面，导致 marginType 读不到而回退去调
+        # set_margin_mode（进而 -4067）。
+        raw = getattr(self._ex, "fapiPrivateV2GetPositionRisk", None) or getattr(
+            self._ex, "fapiPrivateGetPositionRisk", None
+        )
         if not callable(raw):
             return None
         try:
