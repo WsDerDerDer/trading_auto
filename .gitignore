@@ -4,13 +4,13 @@
 !.env.example
 .secrets/
 
-# 本地运行配置：纳入版本控制便于审查，仅排除密钥类文件（.env / .secrets 已在上方拦截）
+# 本地运行配置：一律不入库。
+# 这些文件是服务器实盘运行态配置（账号结构、环境变量名、风控限额、影子实例参数），
+# 入库会导致两个问题：① 泄露运维拓扑；② 每次 pull 覆盖服务器上的实盘配置。
+# 配置模板见 configs/examples/btc_eth_joint_single_account_v45.yaml。
 configs/local/*
-!configs/local/*.yaml
-!configs/local/*.yml
-!configs/local/*.json
-configs/local/*.bak*
-configs/local/*.local.*
+!configs/local/*.example.yaml
+!configs/local/*.example.yml
 
 # Virtual environments & caches
 .venv/
