@@ -53,6 +53,8 @@ __all__ = [
     "install_graceful_shutdown_handlers",
     "runner_config_from_profile",
     "build_routing_v32_components",
+    "HedgeModeConfigError",
+    "validate_account_hedge_mode_bindings",
     "run_live_daemon",
     "run_multi_account_daemon",
 ]
@@ -234,7 +236,7 @@ class AccountBackendRouter:
         )
         self._public_client_factory = public_client_factory
         self._backends: Dict[Tuple[str, str], AdapterBackend] = {}
-        self._public_clients: Dict[str, Any] = {}
+        self._public_clients: Dict[Tuple[str, bool], Any] = {}
 
     @property
     def registry(self) -> AccountRegistry:
@@ -274,28 +276,66 @@ class AccountBackendRouter:
             setattr(backend, "exchange", profile.exchange)
             setattr(backend, "environment", profile.environment)
             self._backends[key] = backend
-        if profile.exchange not in self._public_clients and self._public_client_factory is None:
-            self._public_clients[profile.exchange] = backend
+        pub_key = (str(profile.exchange or "").strip().lower(), bool(profile.sandbox))
+        if pub_key not in self._public_clients and self._public_client_factory is None:
+            self._public_clients[pub_key] = backend
         return backend
 
-    def get_public_market_client(self, exchange: str) -> Any:
-        """返回按 ``exchange`` 共享的公共行情客户端。"""
+    def _invoke_public_factory(self, exchange: str, sandbox: bool) -> Any:
+        factory = self._public_client_factory
+        assert factory is not None
+        try:
+            sig = inspect.signature(factory)
+            params = list(sig.parameters.values())
+            has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            if "sandbox" in sig.parameters or has_kw:
+                return factory(exchange, sandbox=sandbox)
+            if len(params) >= 2:
+                return factory(exchange, sandbox)
+        except (TypeError, ValueError):
+            pass
+        return factory(exchange)
+
+    def get_public_market_client(
+        self, exchange: str, *, sandbox: Optional[bool] = None
+    ) -> Any:
+        """返回按 ``(exchange, sandbox)`` 隔离的公共行情客户端（AUD-SR-P0-04）。"""
         ex = str(exchange or "").strip().lower()
         if not ex:
             raise ValueError("exchange 不能为空")
-        client = self._public_clients.get(ex)
-        if client is not None:
-            return client
+        if sandbox is not None:
+            pub_key = (ex, bool(sandbox))
+            client = self._public_clients.get(pub_key)
+            if client is not None:
+                return client
+            if self._public_client_factory is not None:
+                client = self._invoke_public_factory(ex, bool(sandbox))
+                self._public_clients[pub_key] = client
+                return client
+            for acc_id in self._registry.list_ids():
+                prof = self._registry.get(acc_id)
+                if prof.exchange == ex and bool(prof.sandbox) == bool(sandbox):
+                    client = self.get_backend(acc_id, expect_sandbox=prof.sandbox)
+                    self._public_clients[pub_key] = client
+                    return client
+            raise KeyError(
+                f"未找到交易所 {ex!r} (sandbox={bool(sandbox)}) 的可用公共行情客户端"
+            )
+
+        # 未显式指定 sandbox 时向后兼容：优先命中已缓存的环境，否则回退首个注册账号
+        for env_flag in (False, True):
+            client = self._public_clients.get((ex, env_flag))
+            if client is not None:
+                return client
         if self._public_client_factory is not None:
-            client = self._public_client_factory(ex)
-            self._public_clients[ex] = client
+            client = self._invoke_public_factory(ex, False)
+            self._public_clients[(ex, False)] = client
             return client
-        # 回退到该交易所下已注册的首个账号后端（只读公共行情）
         for acc_id in self._registry.list_ids():
             prof = self._registry.get(acc_id)
             if prof.exchange == ex:
                 client = self.get_backend(acc_id, expect_sandbox=prof.sandbox)
-                self._public_clients[ex] = client
+                self._public_clients[(ex, bool(prof.sandbox))] = client
                 return client
         raise KeyError(f"未找到交易所 {ex!r} 的可用公共行情客户端")
 
@@ -831,31 +871,196 @@ async def run_live_daemon(
         store.close()
 
 
-def _policy_from_profile(profile: AccountProfile) -> AccountRiskPolicy:
+def _policy_from_profile(
+    profile: AccountProfile,
+    default_policy: Optional[AccountRiskPolicy] = None,
+) -> AccountRiskPolicy:
     raw = profile.policy or {}
+    dp = default_policy
+
+    def _dec(key: str, fallback: Decimal) -> Decimal:
+        val = raw.get(key)
+        return Decimal(str(val)) if val is not None else fallback
+
+    def _opt_dec(key: str, fallback: Optional[Decimal]) -> Optional[Decimal]:
+        val = raw.get(key)
+        return Decimal(str(val)) if val is not None else fallback
+
     return AccountRiskPolicy(
-        max_single_risk_quote=Decimal(str(raw.get("max_single_risk_quote", "100"))),
-        max_daily_loss_quote=Decimal(str(raw.get("max_daily_loss_quote", "100"))),
-        max_open_positions=int(raw.get("max_open_positions", 1)),
-        max_leverage=Decimal(str(raw.get("max_leverage", "2"))),
-        allow_live=bool(raw.get("allow_live", False)),
-        kill_switch=bool(raw.get("kill_switch", False)),
-        max_single_risk_pct=Decimal(str(raw["max_single_risk_pct"]))
-        if raw.get("max_single_risk_pct") is not None
-        else None,
-        max_daily_loss_pct=Decimal(str(raw["max_daily_loss_pct"]))
-        if raw.get("max_daily_loss_pct") is not None
-        else None,
-        max_account_gross_leverage=Decimal(str(raw["max_account_gross_leverage"]))
-        if raw.get("max_account_gross_leverage") is not None
-        else None,
-        max_symbol_gross_leverage=Decimal(str(raw["max_symbol_gross_leverage"]))
-        if raw.get("max_symbol_gross_leverage") is not None
-        else None,
-        correlated_group_max_leverage=Decimal(str(raw["correlated_group_max_leverage"]))
-        if raw.get("correlated_group_max_leverage") is not None
-        else None,
+        max_single_risk_quote=_dec(
+            "max_single_risk_quote",
+            dp.max_single_risk_quote if dp is not None else Decimal("100"),
+        ),
+        max_daily_loss_quote=_dec(
+            "max_daily_loss_quote",
+            dp.max_daily_loss_quote if dp is not None else Decimal("100"),
+        ),
+        max_open_positions=(
+            int(raw["max_open_positions"])
+            if raw.get("max_open_positions") is not None
+            else (dp.max_open_positions if dp is not None else 1)
+        ),
+        max_leverage=_dec(
+            "max_leverage",
+            dp.max_leverage if dp is not None else Decimal("2"),
+        ),
+        allow_live=(
+            bool(raw["allow_live"])
+            if raw.get("allow_live") is not None
+            else (dp.allow_live if dp is not None else False)
+        ),
+        kill_switch=(
+            bool(raw["kill_switch"])
+            if raw.get("kill_switch") is not None
+            else (dp.kill_switch if dp is not None else False)
+        ),
+        max_single_risk_pct=_opt_dec(
+            "max_single_risk_pct",
+            dp.max_single_risk_pct if dp is not None else None,
+        ),
+        max_daily_loss_pct=_opt_dec(
+            "max_daily_loss_pct",
+            dp.max_daily_loss_pct if dp is not None else None,
+        ),
+        max_account_gross_leverage=_opt_dec(
+            "max_account_gross_leverage",
+            dp.max_account_gross_leverage if dp is not None else None,
+        ),
+        max_symbol_gross_leverage=_opt_dec(
+            "max_symbol_gross_leverage",
+            dp.max_symbol_gross_leverage if dp is not None else None,
+        ),
+        correlated_group_max_leverage=_opt_dec(
+            "correlated_group_max_leverage",
+            dp.correlated_group_max_leverage if dp is not None else None,
+        ),
     )
+
+
+class HedgeModeConfigError(ValueError):
+    """实盘账号在 hedge_mode=False 下同标的并发多策略时抛出的 Fail-Safe 配置错误（AUD-SR-P0-06）。"""
+
+
+def validate_account_hedge_mode_bindings(
+    profile: AccountProfile,
+    bindings: Sequence[Any],
+    *,
+    shadow_mode: bool = False,
+) -> List[str]:
+    """校验单账号同标的多策略并发时的 hedge_mode 安全约束（AUD-SR-P0-06）。
+
+    * ``hedge_mode=True``：直接放行；
+    * ``hedge_mode=False`` 且同一标的绑定 >= 2 个启用策略：
+      - 实盘非影子账号（``not profile.sandbox and not shadow_mode``）：抛出 :class:`HedgeModeConfigError` 阻断启动；
+      - 沙盒或影子账号（``profile.sandbox or shadow_mode``）：记录 WARNING 日志并返回告警列表。
+    """
+    if bool(getattr(profile, "hedge_mode", False)):
+        return []
+    acc_id = str(getattr(profile, "account_id", "") or "").strip()
+    by_sym: Dict[str, List[str]] = {}
+    for b in bindings:
+        if not bool(getattr(b, "enabled", True)):
+            continue
+        b_acc = str(getattr(b, "account_id", "") or "").strip()
+        if acc_id and b_acc and b_acc != acc_id:
+            continue
+        sym = str(getattr(b, "symbol", "") or "").strip()
+        if not sym:
+            continue
+        sid = str(getattr(b, "strategy_id", "") or getattr(b, "strategy_name", "") or "unknown")
+        by_sym.setdefault(sym, []).append(sid)
+
+    warnings: List[str] = []
+    for sym, sids in sorted(by_sym.items()):
+        if len(sids) >= 2:
+            msg = (
+                f"账号 {acc_id!r} 在标的 {sym} 上并发绑定了 {len(sids)} 个启用策略 "
+                f"({', '.join(sids)})，但 hedge_mode=False（单向持仓模式）；"
+                f"同标的多策略并发存在仓位互抵与 reduceOnly 冲突风险，请将账号配置为 hedge_mode: true"
+            )
+            warnings.append(msg)
+
+    if not warnings:
+        return []
+
+    is_live_non_shadow = (not bool(getattr(profile, "sandbox", False))) and (not bool(shadow_mode))
+    if is_live_non_shadow:
+        raise HedgeModeConfigError("; ".join(warnings))
+    for msg in warnings:
+        logger.warning("%s", msg)
+    return warnings
+
+
+async def _supervise_telegram_polling(
+    run_polling_fn: Callable[..., Any],
+    *,
+    supervisor: Any,
+    stop_event: asyncio.Event,
+    notifier: Optional[Any] = None,
+    restart_base_sec: float = 1.0,
+    restart_max_sec: float = 60.0,
+) -> None:
+    """外层守护协程：捕获 Telegram 轮询未处理异常并按指数退避自动重启（AUD-SR-P1-06）。"""
+    attempt = 0
+    base_delay = max(0.01, float(restart_base_sec))
+    max_delay = max(base_delay, float(restart_max_sec))
+    while not stop_event.is_set():
+        try:
+            try:
+                sig = inspect.signature(run_polling_fn)
+                params = list(sig.parameters.values())
+                has_var_pos = any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+                )
+                if "runner" in sig.parameters or has_var_pos or len(params) >= 2:
+                    tg_coro = run_polling_fn(supervisor, stop_event)
+                else:
+                    tg_coro = run_polling_fn(stop_event=stop_event)
+            except (TypeError, ValueError):
+                tg_coro = run_polling_fn(supervisor, stop_event)
+            await tg_coro
+            if stop_event.is_set():
+                break
+            attempt += 1
+            delay = min(max_delay, base_delay * (2 ** min(attempt - 1, 6)))
+            logger.warning(
+                "Telegram 轮询协程意外退出（stop_event 未置位），%.2fs 后重启 (attempt=%d)",
+                delay,
+                attempt,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            attempt += 1
+            delay = min(max_delay, base_delay * (2 ** min(attempt - 1, 6)))
+            logger.error(
+                "Telegram 轮询协程发生未捕获异常，%.2fs 后重启 (attempt=%d): %s",
+                delay,
+                attempt,
+                exc,
+                exc_info=True,
+            )
+            if notifier is not None and callable(getattr(notifier, "notify", None)):
+                try:
+                    res = notifier.notify(
+                        "error",
+                        "Telegram 远程控制轮询异常，正在自动重启",
+                        {
+                            "attempt": attempt,
+                            "restart_delay_sec": round(delay, 2),
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            break
+        except asyncio.TimeoutError:
+            continue
 
 
 def runner_config_from_profile(
@@ -1353,6 +1558,7 @@ async def run_multi_account_daemon(
     audit_config: Optional[Any] = None,
     telemetry_db: Optional[Union[str, Path]] = None,
     paper_digest_interval_sec: float = 0.0,
+    default_policy: Optional[AccountRiskPolicy] = None,
 ) -> Dict[str, List[ReconcileSummary]]:
     """多账号多策略并发守护入口（P2-04 / P2-05 / P2-06 / P2-09）。"""
     resolved_accounts = accounts_source if accounts_source is not None else accounts_config
@@ -1449,7 +1655,7 @@ async def run_multi_account_daemon(
             profile: Optional[Any] = None
             try:
                 profile = registry.get(acc_id)
-                acc_policy = _policy_from_profile(profile)
+                acc_policy = _policy_from_profile(profile, default_policy=default_policy)
                 acc_runner_cfg = runner_config_from_profile(
                     profile,
                     live=live,
@@ -1470,6 +1676,11 @@ async def run_multi_account_daemon(
                         f"账号 {acc_id!r} 配置为 live，必须同时满足 live=True、confirm_live=True 且 policy.allow_live=True"
                     )
                 acc_bindings = [b for b in bindings if b.account_id == acc_id]
+                validate_account_hedge_mode_bindings(
+                    profile,
+                    acc_bindings,
+                    shadow_mode=shadow_only,
+                )
                 acc_is_paper = bool(
                     acc_runner_cfg.shadow_mode and acc_runner_cfg.shadow_execution == "paper"
                 )
@@ -1573,9 +1784,16 @@ async def run_multi_account_daemon(
                     )
                 )
                 if public_ws_pool is not None:
-                    public_ws_pool.register_backend(profile.exchange, backend)
+                    public_ws_pool.register_backend(
+                        profile.exchange, backend, sandbox=profile.sandbox
+                    )
                     for sym in acc_symbols:
-                        public_ws_pool.subscribe(profile.exchange, sym, backend=backend)
+                        public_ws_pool.subscribe(
+                            profile.exchange,
+                            sym,
+                            backend=backend,
+                            sandbox=profile.sandbox,
+                        )
                 acc_target_symbols = (
                     list(acc_symbols)
                     if acc_symbols
@@ -1671,31 +1889,6 @@ async def run_multi_account_daemon(
                 acc_audit_monitor.load_state()
                 audit_monitors[acc_id] = acc_audit_monitor
 
-                if not profile.hedge_mode:
-                    from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
-                    from strategies.eth_perp_strategies import ETH_STRATEGY_REGISTRY
-
-                    perp_counts_by_sym: Dict[str, int] = {}
-                    for _sc in raw_strategies_dict.get("strategies", []) or []:
-                        _sname = str(_sc.get("strategy_name") or "") if isinstance(_sc, Mapping) else ""
-                        if (
-                            isinstance(_sc, Mapping)
-                            and str(_sc.get("account_id") or "") == acc_id
-                            and bool(_sc.get("enabled", True))
-                            and (_sname in BTC_STRATEGY_REGISTRY or _sname in ETH_STRATEGY_REGISTRY)
-                        ):
-                            _s = str(_sc.get("symbol") or "")
-                            perp_counts_by_sym[_s] = perp_counts_by_sym.get(_s, 0) + 1
-                    for _s, _cnt in perp_counts_by_sym.items():
-                        if _cnt >= 2:
-                            logger.warning(
-                                "账号 %s 标的 %s 绑定了 %d 个永续双向/多空策略但 hedge_mode=False，"
-                                "反向开仓将被单向持仓拦截，建议开启 hedge_mode: true",
-                                acc_id,
-                                _s,
-                                _cnt,
-                            )
-
                 acc_portfolio_allocator = build_portfolio_allocator(
                     resolved_strategies,
                     account_id=acc_id,
@@ -1740,6 +1933,7 @@ async def run_multi_account_daemon(
                     telemetry_store=telemetry_store,
                     health_server=health_server,
                 )
+                runner._public_ws_sandbox = bool(profile.sandbox)
                 contexts[acc_id] = AccountContext(
                     account_id=acc_id,
                     exchange=profile.exchange,
@@ -1786,7 +1980,7 @@ async def run_multi_account_daemon(
                         except Exception:  # noqa: BLE001
                             pass
                     health_server.set_account_status(acc_id, "ok", **_hs_kwargs)
-            except PermissionError:
+            except (PermissionError, HedgeModeConfigError):
                 raise
             except Exception as exc:  # noqa: BLE001
                 err_reason = f"{type(exc).__name__}: {exc}"
@@ -1931,19 +2125,14 @@ async def run_multi_account_daemon(
                 telegram_controller.supervisor = supervisor
             run_polling_fn = getattr(telegram_controller, "run_polling", None)
             if callable(run_polling_fn):
-                try:
-                    sig = inspect.signature(run_polling_fn)
-                    params = list(sig.parameters.values())
-                    has_var_pos = any(
-                        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+                tg_task = asyncio.create_task(
+                    _supervise_telegram_polling(
+                        run_polling_fn,
+                        supervisor=supervisor,
+                        stop_event=tg_stop_event,
+                        notifier=notifier,
                     )
-                    if "runner" in sig.parameters or has_var_pos or len(params) >= 2:
-                        tg_coro = run_polling_fn(supervisor, tg_stop_event)
-                    else:
-                        tg_coro = run_polling_fn(stop_event=tg_stop_event)
-                except (TypeError, ValueError):
-                    tg_coro = run_polling_fn(supervisor, tg_stop_event)
-                tg_task = asyncio.create_task(tg_coro)
+                )
 
         if notifier is not None and callable(getattr(notifier, "notify", None)):
             try:

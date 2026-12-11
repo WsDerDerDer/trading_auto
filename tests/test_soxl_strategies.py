@@ -654,12 +654,15 @@ def test_enable_derivatives_false_disables_ls_and_oi_keeps_price_and_funding(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.perf
 def test_w4_30m_causal_feed_traversal_performance_bound(snapshot: SOXLSnapshot) -> None:
-    """Constructing CausalMarketFeed and traversing all W4 30m bars stays well under 5.0s."""
+    """Constructing CausalMarketFeed and traversing all W4 30m bars stays well under 5.0s (CPU time)."""
     _, eval_30m = W4.filter_bars(snapshot.bars_by_tf["30m"], "30m")
     assert len(eval_30m) == 7400
 
-    t0 = time.perf_counter()
+    # CPU time, not wall clock: wall clock drifts under pytest-xdist / CI contention,
+    # which produced false failures. process_time() measures actual compute consumed.
+    t0 = time.process_time()
     feed = CausalMarketFeed.from_snapshot(snapshot)
     for bar in eval_30m:
         snap = feed.snapshot_for_bar(bar, "30m")
@@ -671,9 +674,9 @@ def test_w4_30m_causal_feed_traversal_performance_bound(snapshot: SOXLSnapshot) 
         _ = snap.taker_buy_sell_stats("1h")
         _ = snap.top_position_ratio_stats("1h")
         assert t30 is not None and t1h is not None and t4h is not None
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
 
-    assert elapsed < 5.0, f"W4 30m CausalMarketFeed traversal took {elapsed:.3f}s (>= 5.0s)"
+    assert elapsed < 5.0, f"W4 30m CausalMarketFeed traversal took {elapsed:.3f}s CPU (>= 5.0s)"
 
 
 # ---------------------------------------------------------------------------

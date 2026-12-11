@@ -202,6 +202,9 @@ class RunnerConfig:
     #: 启动后等待首个 ticker 推送的宽限期（毫秒）。宽限期内不做健康判定，
     #: 统一走 REST，避免"刚启动还没数据"被误判为降级并把桥停掉。
     ws_warmup_ms: int = 3_000
+    #: AUD-RN-P1-07: 紧急市价平仓前是否先撤保护性止损并核验终态，防止 SL + 市价平仓双成交竞态；
+    #: None 时实盘（shadow_mode=False）默认 True，影子/模拟模式默认 False（保留 AUD-RN-P0-05 兼容）。
+    cancel_sl_before_emergency_close: Optional[bool] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow_mode", bool(self.shadow_mode))
@@ -242,6 +245,12 @@ class RunnerConfig:
                 self,
                 "missing_stop_loss_policy",
                 "replace" if not self.shadow_mode else "none",
+            )
+        if self.cancel_sl_before_emergency_close is None:
+            object.__setattr__(
+                self,
+                "cancel_sl_before_emergency_close",
+                not self.shadow_mode,
             )
         if self.missing_stop_loss_policy not in ("none", "replace", "close"):
             raise ValueError(
@@ -1081,6 +1090,7 @@ class ExecutionRunner:
         self._chase_counts: Dict[str, int] = {}
         self._last_chase_ts_ms: Dict[str, int] = {}
         self._oob_counts: Dict[str, int] = {}
+        self._close_cid_seq: Dict[str, int] = {}
         self._maker_executor: MakerEntryExecutor = MakerEntryExecutor(
             self.backend,
             self.config,
@@ -1141,13 +1151,124 @@ class ExecutionRunner:
         bridge = self._ws_bridge
         return bool(bridge is not None and bridge.healthy(now_ms))
 
+    def _resolve_public_ws_target(self, symbol: str) -> Tuple[Optional[str], bool]:
+        """Resolve ``(exchange, sandbox)`` used in ``self._public_ws_pool`` for ``symbol``."""
+        pool = self._public_ws_pool
+        if pool is None:
+            return (None, False)
+        ws_sandbox_attr = getattr(self, "_public_ws_sandbox", None)
+        if ws_sandbox_attr is not None:
+            sandbox = bool(ws_sandbox_attr)
+        else:
+            sandbox = bool(
+                getattr(self.backend, "sandbox", False)
+                or getattr(getattr(self.backend, "_adapter", None), "sandbox", False)
+                or (str(getattr(self.backend, "environment", "") or "").lower() == "sandbox")
+            )
+        ex = self._resolve_exchange_name()
+        if ex and ex not in ("unknown", "dry_run"):
+            return (ex, sandbox)
+        # Fallback: if pool has a unique subscription for this symbol, use its (exchange, sandbox)
+        subs = getattr(pool, "_subscriptions", None)
+        if subs:
+            matches: List[Tuple[str, bool]] = []
+            for entry in subs:
+                if isinstance(entry, tuple) and len(entry) == 3 and entry[2] == symbol:
+                    matches.append((str(entry[0]), bool(entry[1])))
+                elif isinstance(entry, tuple) and len(entry) == 2 and entry[1] == symbol:
+                    matches.append((str(entry[0]), False))
+            if len(matches) == 1:
+                return matches[0]
+        return (ex if ex else None, sandbox)
+
+    @staticmethod
+    def _pool_call_with_sandbox(fn: Callable[..., Any], *args: Any, sandbox: bool = False) -> Any:
+        try:
+            sig = inspect.signature(fn)
+            if "sandbox" in sig.parameters:
+                return fn(*args, sandbox=sandbox)
+        except (TypeError, ValueError):
+            pass
+        return fn(*args)
+
+    def _public_ws_ticker(
+        self, symbol: str, now_ms: Optional[int] = None
+    ) -> Optional[Ticker]:
+        """AUD-SR-P1-01: Return fresh cached Ticker from ``self._public_ws_pool`` if healthy."""
+        pool = self._public_ws_pool
+        if pool is None:
+            return None
+        try:
+            ex, sandbox = self._resolve_public_ws_target(symbol)
+            if not ex:
+                return None
+            if not self._pool_call_with_sandbox(pool.symbol_healthy, ex, symbol, now_ms, sandbox=sandbox):
+                return None
+            return self._pool_call_with_sandbox(pool.latest_ticker, ex, symbol, sandbox=sandbox)
+        except Exception:  # noqa: BLE001 - WS 缓存读取异常直接回退 REST
+            return None
+
+    async def _fetch_ticker_prefer_ws(
+        self, symbol: str, *, now_ms: Optional[int] = None
+    ) -> Optional[Ticker]:
+        """AUD-SR-P1-01: Prefer healthy fresh ``self._public_ws_pool`` ticker before REST."""
+        ws_tk = self._public_ws_ticker(symbol, now_ms=now_ms)
+        if ws_tk is not None:
+            return ws_tk
+        fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
+        if callable(fetch_ticker_fn):
+            return await fetch_ticker_fn(symbol)
+        return None
+
+    def _private_ws_cached_order(
+        self, order_id: str, now_ms: Optional[int] = None
+    ) -> Optional[OrderResult]:
+        """AUD-SR-P1-01: Return fresh cached OrderResult from ``self._private_ws_bridge`` if healthy."""
+        bridge = self._private_ws_bridge
+        if bridge is None:
+            return None
+        try:
+            if not bridge.healthy(now_ms):
+                return None
+            return bridge.cached_order(order_id, now_ms)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _private_ws_position_hint(
+        self, symbol: Optional[str] = None, now_ms: Optional[int] = None
+    ) -> Optional[List[Position]]:
+        """AUD-SR-P1-01: Optional fresh position hint from ``self._private_ws_bridge`` (falls back to REST)."""
+        bridge = self._private_ws_bridge
+        if bridge is None:
+            return None
+        try:
+            if not bridge.healthy(now_ms):
+                return None
+            cached_pos_fn = getattr(bridge, "cached_positions", None)
+            if callable(cached_pos_fn):
+                res = cached_pos_fn(symbol=symbol, now_ms=now_ms)
+                if res is not None:
+                    return list(res)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
     def _ws_price(self, symbol: str, now_ms: Optional[int] = None) -> Optional[Decimal]:
         """从 WS 缓存读最新价；未启用/本轮未启用/过期时返回 ``None``（回退 REST）。
 
-        读取受 :attr:`_ws_price_gate` 控制：该标志在每轮 ``run_loop`` 开始时
-        统一判定一次，保证同一轮内所有标的用同一价源（要么全 WS、要么全 REST），
-        避免退出判定与追踪止损参考价基准不一致。
+        优先检查共享 ``self._public_ws_pool``（健康且未过期），否则回退受
+        :attr:`_ws_price_gate` 控制的单账号 :attr:`_ws_bridge`。
         """
+        pool = self._public_ws_pool
+        if pool is not None:
+            try:
+                ex, sandbox = self._resolve_public_ws_target(symbol)
+                if ex and self._pool_call_with_sandbox(pool.symbol_healthy, ex, symbol, now_ms, sandbox=sandbox):
+                    px = self._pool_call_with_sandbox(pool.latest_price, ex, symbol, now_ms, sandbox=sandbox)
+                    if px is not None and px > ZERO:
+                        return px
+            except Exception:  # noqa: BLE001
+                pass
         if not self._ws_price_gate:
             return None
         bridge = self._ws_bridge
@@ -1163,9 +1284,11 @@ class ExecutionRunner:
     ) -> Optional[OrderResult]:
         """从 WS 私有订单流缓存读订单快照；未命中/过期返回 ``None``（回退 REST）。
 
-        缓存时间戳是墙钟时间，因此过期判定也用墙钟，不受调用方传入的
-        逻辑时间戳影响。
+        优先读取按账号隔离的 ``self._private_ws_bridge``，未命中时回退单账号 ``self._ws_bridge``。
         """
+        priv_ord = self._private_ws_cached_order(order_id, now_ms=now_ms)
+        if priv_ord is not None:
+            return priv_ord
         if not self._ws_price_gate:
             return None
         bridge = self._ws_bridge
@@ -1838,6 +1961,7 @@ class ExecutionRunner:
         self._chase_counts.pop(intent_id, None)
         self._last_chase_ts_ms.pop(intent_id, None)
         self._oob_counts.pop(intent_id, None)
+        self._close_cid_seq.pop(intent_id, None)
         prefix = f"{intent_id}:"
         for k in [key for key in self._not_found_counts if key.startswith(prefix)]:
             self._not_found_counts.pop(k, None)
@@ -2461,9 +2585,9 @@ class ExecutionRunner:
                     else ()
                 )
                 for asym in vl_active_syms:
-                    if asym not in mark_map and hasattr(self.backend, "fetch_ticker"):
+                    if asym not in mark_map and (self._public_ws_pool is not None or hasattr(self.backend, "fetch_ticker")):
                         try:
-                            tk = await self.backend.fetch_ticker(asym)
+                            tk = await self._fetch_ticker_prefer_ws(asym)
                             px = getattr(tk, "last", None) or getattr(tk, "mark_price", None)
                             if px is not None and Decimal(str(px)) > ZERO:
                                 mark_map[asym] = Decimal(str(px))
@@ -2670,6 +2794,7 @@ class ExecutionRunner:
             self.config.chase_fallback_to_taker and not can_defer_to_chase
         )
         maker_exec = self._get_maker_executor()
+        entry_reconcile_required = False
 
         try:
             for ord_req in plan.entry_orders:
@@ -2684,6 +2809,15 @@ class ExecutionRunner:
                 )
                 _entry_latency_ms = (time.perf_counter() - _t0_entry) * 1000.0
                 self._observe_order_latency(_entry_latency_ms)
+                if outcome.status == MakerPlaceStatus.RECONCILIATION_REQUIRED:
+                    self._set_status(rec, IntentStatus.ACTIVE if filled_qty > ZERO else IntentStatus.ENTERING)
+                    if rec.status == IntentStatus.ACTIVE and rec.activated_ts_ms is None:
+                        rec.activated_ts_ms = now_ms
+                    self._record_entry_reconciliation_required(
+                        rec, outcome, now_ms=now_ms, stage="submit_intent"
+                    )
+                    entry_reconcile_required = True
+                    break
                 if outcome.status == MakerPlaceStatus.FATAL_ERROR:
                     if outcome.error is not None:
                         raise outcome.error
@@ -2760,6 +2894,8 @@ class ExecutionRunner:
                 if rec.status == IntentStatus.ACTIVE:
                     await self._notify_audit_entry_outcome(rec, ts_ms=now_ms, chase_filled=True)
 
+            if entry_reconcile_required:
+                return rec
             if deferred_reasons and not entry_ids and filled_qty <= ZERO:
                 rec.sync_entry_order_ids([])
                 if isinstance(rec.client_order_ids, dict):
@@ -3675,9 +3811,62 @@ class ExecutionRunner:
             self._cached_precision_by_symbol[rec.intent.symbol] = precision
         now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
 
-        # 0. 崩溃/超时恢复：若 entry_order_id 为空但已持久化 client_id，优先凭 client_id 反查认领（P0-07）
+        # 0. 崩溃/超时恢复：优先反查并消费 pending_reconcile_cids（不受 entry_order_ids 是否为空限制，AUD-EX-P0-07）
         fetch_by_cid_fn = getattr(self.backend, "fetch_order_by_client_id", None)
         if callable(fetch_by_cid_fn):
+            pending_cids_raw = (
+                list(rec.client_order_ids.get("pending_reconcile_cids") or [])
+                if isinstance(rec.client_order_ids, dict)
+                else []
+            )
+            if pending_cids_raw:
+                existing_eids = list(rec.get_entry_order_ids())
+                newly_claimed_eids: List[str] = []
+                remaining_pending: List[str] = []
+                resolved_dead_cids: Set[str] = set()
+                for cid in pending_cids_raw:
+                    if not cid:
+                        continue
+                    cid_str = str(cid)
+                    try:
+                        found = await fetch_by_cid_fn(cid_str, rec.intent.symbol)
+                    except Exception:  # noqa: BLE001
+                        remaining_pending.append(cid_str)
+                        continue
+                    if found is not None and found.id and (not found.is_terminal or found.filled > ZERO):
+                        if found.id not in existing_eids:
+                            existing_eids.append(found.id)
+                            newly_claimed_eids.append(found.id)
+                    else:
+                        resolved_dead_cids.add(cid_str)
+
+                pending_changed = remaining_pending != pending_cids_raw
+                if pending_changed or newly_claimed_eids:
+                    if newly_claimed_eids:
+                        rec.sync_entry_order_ids(existing_eids)
+                    if isinstance(rec.client_order_ids, dict):
+                        if remaining_pending:
+                            rec.client_order_ids["pending_reconcile_cids"] = remaining_pending
+                        else:
+                            rec.client_order_ids.pop("pending_reconcile_cids", None)
+                        if resolved_dead_cids:
+                            cur_ecids = list(rec.client_order_ids.get("entry_cids") or [])
+                            rec.client_order_ids["entry_cids"] = [
+                                c for c in cur_ecids if str(c) not in resolved_dead_cids
+                            ]
+                            if rec.client_order_ids.get("entry_cid") in resolved_dead_cids:
+                                rec.client_order_ids.pop("entry_cid", None)
+                    rec.updated_ts_ms = now_ms
+                    if newly_claimed_eids:
+                        self.store.upsert_intent_with_event(
+                            rec,
+                            "order_claimed_by_client_id",
+                            {"role": "entry", "entry_order_ids": newly_claimed_eids},
+                            ts_ms=now_ms,
+                        )
+                    else:
+                        self.store.upsert_intent(rec)
+
             if not rec.get_entry_order_ids() and rec.client_order_ids.get("entry_cids"):
                 claimed_eids: List[str] = []
                 for cid in rec.client_order_ids.get("entry_cids") or []:
@@ -4298,15 +4487,13 @@ class ExecutionRunner:
         ):
             cur_mark_px: Optional[Decimal] = self._ws_price(rec.intent.symbol, now_ms)
             if cur_mark_px is None:
-                fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
-                if callable(fetch_ticker_fn):
-                    try:
-                        tkr = await fetch_ticker_fn(rec.intent.symbol)
-                        t_last = getattr(tkr, "last", None)
-                        if t_last is not None and t_last > ZERO:
-                            cur_mark_px = t_last
-                    except Exception:  # noqa: BLE001
-                        cur_mark_px = None
+                try:
+                    tkr = await self._fetch_ticker_prefer_ws(rec.intent.symbol)
+                    t_last = getattr(tkr, "last", None) if tkr is not None else None
+                    if t_last is not None and t_last > ZERO:
+                        cur_mark_px = t_last
+                except Exception:  # noqa: BLE001
+                    cur_mark_px = None
             if cur_mark_px is not None and cur_mark_px > ZERO:
                 hard_sl_px = rec.intent.stop_loss
                 fs_pct = self.config.stop_limit_failsafe_pct
@@ -6203,6 +6390,42 @@ class ExecutionRunner:
             )
         return self._maker_executor
 
+    def _record_entry_reconciliation_required(
+        self,
+        rec: IntentRecord,
+        outcome: MakerPlaceOutcome,
+        *,
+        now_ms: int,
+        stage: str,
+    ) -> None:
+        """AUD-EX-P0-07: Persist ambiguous entry client_id and record reconciliation event."""
+        cid = outcome.used_client_id
+        if not isinstance(rec.client_order_ids, dict):
+            rec.client_order_ids = {}
+        if cid:
+            pending = list(rec.client_order_ids.get("pending_reconcile_cids") or [])
+            if cid not in pending:
+                pending.append(cid)
+            rec.client_order_ids["pending_reconcile_cids"] = pending
+            entry_cids = list(rec.client_order_ids.get("entry_cids") or [])
+            if cid not in entry_cids:
+                entry_cids.append(cid)
+            rec.client_order_ids["entry_cids"] = entry_cids
+            rec.client_order_ids["entry_cid"] = cid
+        rec.updated_ts_ms = now_ms
+        self.store.upsert_intent(rec)
+        self.store.record_event(
+            rec.intent_id,
+            "entry_reconciliation_required",
+            {
+                "client_id": cid,
+                "stage": stage,
+                "reason": outcome.reason or outcome.status.value,
+                "error": str(outcome.error) if outcome.error is not None else None,
+            },
+            ts_ms=now_ms,
+        )
+
     async def _place_entry_with_post_only_retry(
         self,
         ord_req: PlannedOrder,
@@ -6247,6 +6470,27 @@ class ExecutionRunner:
                     ts_ms=now_ms,
                 )
             return outcome.order
+        if outcome.status == MakerPlaceStatus.RECONCILIATION_REQUIRED:
+            rec_existing = self.store.get_intent(intent.intent_id)
+            if rec_existing is not None:
+                self._record_entry_reconciliation_required(
+                    rec_existing,
+                    outcome,
+                    now_ms=now_ms,
+                    stage="place_entry_with_post_only_retry",
+                )
+            else:
+                self.store.record_event(
+                    intent.intent_id,
+                    "entry_reconciliation_required",
+                    {
+                        "client_id": outcome.used_client_id,
+                        "stage": "place_entry_with_post_only_retry",
+                        "reason": outcome.reason or outcome.status.value,
+                        "error": str(outcome.error) if outcome.error is not None else None,
+                    },
+                    ts_ms=now_ms,
+                )
         if outcome.error is not None:
             raise outcome.error
         raise RuntimeError(outcome.reason or outcome.status.value)
@@ -6265,7 +6509,7 @@ class ExecutionRunner:
         if not self.config.chase_enabled:
             return errors
         fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
-        if not callable(fetch_ticker_fn):
+        if self._public_ws_pool is None and not callable(fetch_ticker_fn):
             return errors
 
         maker_exec = self._get_maker_executor()
@@ -6274,6 +6518,9 @@ class ExecutionRunner:
             if rec.intent_id in self._inflight_intents:
                 continue
             if rec.status != IntentStatus.ENTERING:
+                continue
+            # AUD-EX-P0-07: Never chase / place duplicate attempt_seq while ambiguous entry awaits reconcile
+            if isinstance(rec.client_order_ids, Mapping) and rec.client_order_ids.get("pending_reconcile_cids"):
                 continue
             if rec.intent.execution_mode not in (ExecutionMode.BRACKET, ExecutionMode.TWAP_CHASE):
                 continue
@@ -6325,7 +6572,9 @@ class ExecutionRunner:
             min_step = tick * Decimal(self.config.chase_min_step_ticks)
 
             try:
-                ticker = await fetch_ticker_fn(rec.intent.symbol)
+                ticker = await self._fetch_ticker_prefer_ws(rec.intent.symbol)
+                if ticker is None:
+                    continue
             except (KeyError, NotImplementedError, GridNotSupported):
                 continue
             except Exception as exc:
@@ -6447,6 +6696,20 @@ class ExecutionRunner:
                 )
                 _ch1_latency_ms = (time.perf_counter() - _t0_ch1) * 1000.0
                 self._observe_order_latency(_ch1_latency_ms)
+                if outcome.status == MakerPlaceStatus.RECONCILIATION_REQUIRED:
+                    self._record_entry_reconciliation_required(
+                        rec, outcome, now_ms=now_ms, stage="chase_empty_entry"
+                    )
+                    errors.append(
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "stage": "chase_reconciliation_required",
+                            "client_id": outcome.used_client_id,
+                            "error": str(outcome.error or outcome.reason or "reconciliation_required"),
+                        }
+                    )
+                    continue
                 if outcome.status == MakerPlaceStatus.FATAL_ERROR:
                     errors.append(
                         {
@@ -6857,6 +7120,22 @@ class ExecutionRunner:
                 )
                 _ch2_latency_ms = (time.perf_counter() - _t0_ch2) * 1000.0
                 self._observe_order_latency(_ch2_latency_ms)
+                if outcome.status == MakerPlaceStatus.RECONCILIATION_REQUIRED:
+                    self._record_entry_reconciliation_required(
+                        rec, outcome, now_ms=now_ms, stage="chase_replace_entry"
+                    )
+                    if outcome.used_client_id and outcome.used_client_id not in updated_cids:
+                        updated_cids.append(outcome.used_client_id)
+                    errors.append(
+                        {
+                            "intent_id": rec.intent_id,
+                            "symbol": rec.intent.symbol,
+                            "stage": "chase_reconciliation_required",
+                            "client_id": outcome.used_client_id,
+                            "error": str(outcome.error or outcome.reason or "reconciliation_required"),
+                        }
+                    )
+                    break
                 if outcome.status == MakerPlaceStatus.FATAL_ERROR:
                     errors.append(
                         {
@@ -7068,7 +7347,16 @@ class ExecutionRunner:
             if ids_changed or chased_any or deferred_any:
                 rec.sync_entry_order_ids(updated_ids)
                 if isinstance(rec.client_order_ids, dict):
-                    if not updated_ids:
+                    pending_cids = list(rec.client_order_ids.get("pending_reconcile_cids") or [])
+                    if pending_cids:
+                        merged_cids: List[str] = []
+                        for _c in list(updated_cids) + pending_cids:
+                            if _c and _c not in merged_cids:
+                                merged_cids.append(_c)
+                        rec.client_order_ids["entry_cids"] = merged_cids
+                        if not rec.client_order_ids.get("entry_cid"):
+                            rec.client_order_ids["entry_cid"] = pending_cids[-1]
+                    elif not updated_ids:
                         rec.client_order_ids["entry_cids"] = []
                     elif updated_cids:
                         rec.client_order_ids["entry_cids"] = list(updated_cids)
@@ -7078,6 +7366,7 @@ class ExecutionRunner:
             if (
                 deferred_any
                 and not updated_ids
+                and not (isinstance(rec.client_order_ids, Mapping) and rec.client_order_ids.get("pending_reconcile_cids"))
                 and Decimal(rec.filled_qty) <= ZERO
                 and rec.status == IntentStatus.ENTERING
                 and chase_seq >= self.config.chase_max_reprices
@@ -7368,18 +7657,17 @@ class ExecutionRunner:
             if q_px > ZERO:
                 return q_px
 
-        fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
-        if callable(fetch_ticker_fn):
-            try:
-                ticker = await fetch_ticker_fn(rec.intent.symbol)
+        try:
+            ticker = await self._fetch_ticker_prefer_ws(rec.intent.symbol)
+            if ticker is not None:
                 close_dir = (
                     TradeDirection.SHORT if exit_side == Side.SELL else TradeDirection.LONG
                 )
                 target = self._taker_chase_target_price(close_dir, ticker, tick)
                 if target is not None and target > ZERO:
                     return target
-            except Exception:
-                pass
+        except Exception:
+            pass
 
         for cand in (
             reference_price,
@@ -7405,6 +7693,7 @@ class ExecutionRunner:
         emergency: bool = False,
         limit_price: Optional[Decimal] = None,
         reference_price: Optional[Decimal] = None,
+        cancel_sl_first: Optional[bool] = None,
     ) -> IntentRecord:
         """退出意图：撤销活动入场/止盈挂单；紧急平仓用市价，非紧急退出用限价单。"""
         async with self._exclusive():
@@ -7418,6 +7707,7 @@ class ExecutionRunner:
                 emergency=emergency,
                 limit_price=limit_price,
                 reference_price=reference_price,
+                cancel_sl_first=cancel_sl_first,
             )
 
     async def _force_exit_intent_impl(
@@ -7432,6 +7722,7 @@ class ExecutionRunner:
         emergency: bool = False,
         limit_price: Optional[Decimal] = None,
         reference_price: Optional[Decimal] = None,
+        cancel_sl_first: Optional[bool] = None,
     ) -> IntentRecord:
         rec = self.store.get_intent(intent_id)
         if rec is None:
@@ -7500,13 +7791,18 @@ class ExecutionRunner:
                         ts_ms=now_ms,
                     )
 
+        # AUD-RN-P1-07: Bound remaining qty conservatively using max(closed_qty, total_tp_filled)
+        # so TP order fetch failures never overestimate close qty.
         total_tp_filled = sum((o.filled for o in tp_ords), ZERO)
-        rem_qty = floor_to_step(max(ZERO, effective_filled - total_tp_filled), prec.amount_step)
+        prev_closed_qty = Decimal(getattr(rec, "closed_qty", "0") or "0")
+        effective_already_closed = max(prev_closed_qty, total_tp_filled)
+        rem_qty = floor_to_step(max(ZERO, effective_filled - effective_already_closed), prec.amount_step)
 
         # 3. 若止损单已在交易所触发成交，则直接归集盈亏并关闭；
         #    否则紧急平仓用市价、非紧急退出用限价（限价未立即成交时保留止损单并将状态置为 CLOSING）。
         exit_orders: List[OrderResult] = list(tp_ords)
         sl_already_filled = False
+        sl_ord: Optional[OrderResult] = None
         if rec.stop_order_id:
             try:
                 sl_ord = await self.backend.fetch_order(rec.stop_order_id, rec.intent.symbol)
@@ -7516,14 +7812,103 @@ class ExecutionRunner:
             except Exception:
                 pass
 
+        eff_cancel_sl_first = (
+            bool(cancel_sl_first)
+            if cancel_sl_first is not None
+            else bool(self.config.cancel_sl_before_emergency_close)
+        )
+        sl_canceled_before_close = False
+        sl_pre_cancel_failed = False
+
+        # AUD-RN-P1-07: For emergency=True (when cancel_sl_first is active), cancel protective SL first
+        # and verify terminal state before placing the emergency market close to prevent SL + market close
+        # double-fill race, while preserving AUD-RN-P0-05 (if cancel fails or market close is partial,
+        # remain CLOSING and handle safely).
+        if (
+            emergency
+            and eff_cancel_sl_first
+            and rem_qty > ZERO
+            and rec.stop_order_id
+            and not sl_already_filled
+            and not entry_cancel_failed
+        ):
+            try:
+                sl_cancel_res = await self.backend.cancel_order(rec.stop_order_id, rec.intent.symbol)
+                if sl_cancel_res is None or not sl_cancel_res.is_terminal:
+                    sl_cancel_res = await self.backend.fetch_order(rec.stop_order_id, rec.intent.symbol)
+                if sl_cancel_res is not None and sl_cancel_res.status == OrderStatus.CLOSED:
+                    sl_already_filled = True
+                    sl_ord = sl_cancel_res
+                    exit_orders.append(sl_cancel_res)
+                elif sl_cancel_res is not None and sl_cancel_res.is_terminal:
+                    sl_canceled_before_close = True
+                    if sl_cancel_res.filled > ZERO:
+                        exit_orders.append(sl_cancel_res)
+                        effective_already_closed = max(
+                            effective_already_closed,
+                            total_tp_filled + sl_cancel_res.filled,
+                        )
+                        rem_qty = floor_to_step(
+                            max(ZERO, effective_filled - effective_already_closed),
+                            prec.amount_step,
+                        )
+                else:
+                    sl_pre_cancel_failed = True
+                    self.store.record_event(
+                        intent_id,
+                        "auto_exit_cancel_failed",
+                        {
+                            "order_id": rec.stop_order_id,
+                            "role": "stop_loss",
+                            "error": "stop_loss_not_terminal_after_cancel",
+                        },
+                        ts_ms=now_ms,
+                    )
+            except Exception as cancel_exc:
+                sl_pre_cancel_failed = True
+                self.store.record_event(
+                    intent_id,
+                    "auto_exit_cancel_failed",
+                    {"order_id": rec.stop_order_id, "role": "stop_loss", "error": str(cancel_exc)},
+                    ts_ms=now_ms,
+                )
+
+        if sl_pre_cancel_failed:
+            # AUD-RN-P1-07: Do NOT transition to CLOSING with close_order_id=None (which strands the intent);
+            # keep current status (e.g. ACTIVE) and return cleanly so the next tick or caller can retry.
+            rec.updated_ts_ms = now_ms
+            self.store.upsert_intent(rec)
+            return rec
+
         close_order_id: Optional[str] = None
         close_pending = False
         close_res: Optional[OrderResult] = None
+        close_cid: Optional[str] = None
         _close_latency_ms: Optional[float] = None
         _exit_limit_px: Optional[Decimal] = None
         if rem_qty > ZERO and not sl_already_filled:
             exit_side = Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
-            close_cid = make_client_id("exex", rec.intent.symbol, 0, extra=intent_id[:8])
+            # AUD-RN-P1-07: Scoped prefix + monotonic sequence counter so retries never collide on client_id
+            prev_seq = self._close_cid_seq.get(intent_id, 0)
+            if prev_seq == 0:
+                try:
+                    prev_seq = sum(
+                        1
+                        for ev in self.store.list_events(intent_id)
+                        if ev.get("event_type") in ("auto_exit_executed", "auto_exit_close_failed", event_type)
+                    )
+                except Exception:  # noqa: BLE001
+                    prev_seq = 0
+                if isinstance(rec.client_order_ids, Mapping) and rec.client_order_ids.get("close_cid"):
+                    prev_seq = max(prev_seq, 1)
+            close_seq = prev_seq + 1
+            self._close_cid_seq[intent_id] = close_seq
+            close_cid = make_client_id(
+                _scoped_prefix("exex", self.client_id_prefix),
+                rec.intent.symbol,
+                close_seq,
+                extra=intent_id[:8],
+            )
             try:
                 if emergency:
                     close_fn = getattr(self.backend, "close_position_market", None)
@@ -7582,24 +7967,37 @@ class ExecutionRunner:
                     self._observe_order_latency(_close_latency_ms)
                 close_res = await self._resolve_exit_fill(close_res, rec.intent.symbol)
                 if emergency:
-                    # AUD-RN-P0-05: 紧急市价平仓必须核验完全成交，否则转 CLOSING 且不撤原止损单
+                    # AUD-RN-P0-05: 紧急市价平仓必须核验完全成交，否则转 CLOSING
                     if close_res.status != OrderStatus.CLOSED or close_res.filled < rem_qty - prec.amount_step:
                         close_pending = True
+                        if sl_canceled_before_close:
+                            rec.stop_order_id = None
                 else:
                     if close_res.status != OrderStatus.CLOSED and close_res.filled < rem_qty:
                         close_pending = True
                 close_order_id = close_res.id
                 exit_orders.append(close_res)
                 if close_res.filled > ZERO:
-                    prev_closed_qty = Decimal(getattr(rec, "closed_qty", "0") or "0")
                     synced_qty = max(
                         prev_closed_qty,
-                        total_tp_filled + close_res.filled,
+                        effective_already_closed + close_res.filled,
                     )
                     if effective_filled > ZERO:
                         synced_qty = min(effective_filled, synced_qty)
                     rec.closed_qty = str(synced_qty)
             except Exception as close_exc:
+                if sl_canceled_before_close:
+                    # AUD-RN-P1-07: Persist cleared stop_order_id and any partial SL fill before re-raising
+                    rec.stop_order_id = None
+                    if effective_already_closed > prev_closed_qty:
+                        synced_sl_qty = (
+                            min(effective_filled, effective_already_closed)
+                            if effective_filled > ZERO
+                            else effective_already_closed
+                        )
+                        rec.closed_qty = str(synced_sl_qty)
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
                 self.store.record_event(
                     intent_id,
                     "auto_exit_close_failed",
@@ -7616,6 +8014,7 @@ class ExecutionRunner:
         if (
             rec.stop_order_id
             and not sl_already_filled
+            and not sl_canceled_before_close
             and not entry_cancel_failed
             and not close_pending
         ):
@@ -7648,7 +8047,7 @@ class ExecutionRunner:
             self._set_status(rec, IntentStatus.CLOSING)
             rec.tp_order_ids = closed_tp_ids
             rec.close_order_id = close_order_id
-            if close_order_id:
+            if close_order_id and close_cid:
                 rec.client_order_ids["close_cid"] = close_cid
             rec.reject_reason = reason
             self.store.upsert_intent_with_event(
@@ -7847,16 +8246,15 @@ class ExecutionRunner:
             except Exception as exc:
                 err = str(exc)
         else:
-            fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
-            if callable(fetch_ticker_fn):
-                try:
-                    ticker = await fetch_ticker_fn(symbol)
+            try:
+                ticker = await self._fetch_ticker_prefer_ws(symbol)
+                if ticker is not None:
                     px = ticker.last or ticker.bid or ticker.ask
-                except KeyError as exc:
-                    if not isinstance(self.backend, DryRunBackend):
-                        err = str(exc)
-                except Exception as exc:
+            except KeyError as exc:
+                if not isinstance(self.backend, DryRunBackend):
                     err = str(exc)
+            except Exception as exc:
+                err = str(exc)
         cache[symbol] = (px, err)
         return px, err
 

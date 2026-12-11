@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from exexec.exchanges.common import floor_to_step, quantize_to_step
 from exexec.models import ZERO, MarketPrecision, to_decimal
@@ -28,15 +28,21 @@ __all__ = [
 ONE = Decimal("1")
 
 
+def _ticker_field(ticker: Any, name: str) -> Any:
+    if isinstance(ticker, Mapping):
+        return ticker.get(name)
+    return getattr(ticker, name, None)
+
+
 def maker_chase_target_price(
     direction: TradeDirection,
     ticker: Any,
     tick: Decimal,
 ) -> Optional[Decimal]:
     """根据最新盘口计算贴近盘口、且满足 Post-Only 的 Maker 追价目标价。"""
-    bid_raw = getattr(ticker, "bid", None)
-    ask_raw = getattr(ticker, "ask", None)
-    last_raw = getattr(ticker, "last", None)
+    bid_raw = _ticker_field(ticker, "bid")
+    ask_raw = _ticker_field(ticker, "ask")
+    last_raw = _ticker_field(ticker, "last")
     bid = to_decimal(bid_raw) if bid_raw is not None else None
     ask = to_decimal(ask_raw) if ask_raw is not None else None
     last = to_decimal(last_raw) if last_raw is not None else None
@@ -73,9 +79,9 @@ def taker_chase_target_price(
     tick: Decimal,
 ) -> Optional[Decimal]:
     """根据最新盘口计算退化 Taker（跨盘口普通限价）目标价。"""
-    bid_raw = getattr(ticker, "bid", None)
-    ask_raw = getattr(ticker, "ask", None)
-    last_raw = getattr(ticker, "last", None)
+    bid_raw = _ticker_field(ticker, "bid")
+    ask_raw = _ticker_field(ticker, "ask")
+    last_raw = _ticker_field(ticker, "last")
     bid = to_decimal(bid_raw) if bid_raw is not None else None
     ask = to_decimal(ask_raw) if ask_raw is not None else None
     last = to_decimal(last_raw) if last_raw is not None else None
@@ -109,15 +115,23 @@ def clamp_chase_price(
     tick: Decimal,
     *,
     max_slippage_pct: Decimal,
+    reject_on_slippage_exceeded: bool = False,
 ) -> Optional[Decimal]:
-    """将追价目标限制在最大滑点、止损与止盈几何安全边界内。"""
+    """将追价目标限制在最大滑点、止损与止盈几何安全边界内。
+
+    当 ``reject_on_slippage_exceeded=True``（AUD-EX-P1-03）且目标价突破
+    ``max_slippage_pct`` 允许范围时，直接返回 ``None`` 拒绝下单而非截断挂远离盘口的无效单。
+    """
     px = target_px
     if max_slippage_pct > ZERO and base_px > ZERO:
         if intent.direction == TradeDirection.LONG:
             ceil_px = floor_to_step(base_px * (ONE + max_slippage_pct), tick)
             if ceil_px <= ZERO:
                 return None
-            px = min(px, ceil_px)
+            if px > ceil_px:
+                if reject_on_slippage_exceeded:
+                    return None
+                px = ceil_px
         else:
             raw_floor = base_px * (ONE - max_slippage_pct)
             floor_px = quantize_to_step(raw_floor, tick)
@@ -125,7 +139,10 @@ def clamp_chase_price(
                 floor_px = floor_px + tick
             if floor_px <= ZERO:
                 return None
-            px = max(px, floor_px)
+            if px < floor_px:
+                if reject_on_slippage_exceeded:
+                    return None
+                px = floor_px
 
     if intent.direction == TradeDirection.LONG:
         if px <= intent.stop_loss:

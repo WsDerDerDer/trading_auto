@@ -194,6 +194,7 @@ def test_sandbox_post_only_recheck_failure_returns_result():
 # --------------------------------------------------------------------------- #
 
 def test_live_post_only_no_recheck():
+    """AUD-EX-P1-04: 实盘 OKX post-only 同样执行异步撤单复查并在被撤时回退普通限价。"""
     adapter = _adapter(sandbox=False)
     calls: List[Dict[str, Any]] = []
     adapter._ex.privatePostTradeBatchOrders = _batch(
@@ -201,7 +202,7 @@ def test_live_post_only_no_recheck():
     )
     polled: List[str] = []
 
-    async def fake_fetch_order(order_id, symbol=None, params=None):  # pragma: no cover
+    async def fake_fetch_order(order_id, symbol=None, params=None):
         polled.append(str(order_id))
         return _order_payload("903", "canceled")
 
@@ -211,8 +212,8 @@ def test_live_post_only_no_recheck():
     finally:
         _run(adapter.close())
 
-    assert polled == [], "实盘不该为 post-only 追加复查查询"
-    assert len(calls) == 1
+    assert polled == ["903"], "AUD-EX-P1-04: 实盘 OKX post-only 必须复查异步撤单状态"
+    assert len(calls) == 2
 
 
 def test_sandbox_normal_limit_no_recheck():

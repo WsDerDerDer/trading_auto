@@ -23,7 +23,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -178,6 +178,8 @@ class StrategyScannerConfig:
     shadow: bool = False
     #: 影子执行策略："intercept"（默认，静态 shadow_equity）| "paper"（从 PaperBackend 读取动态权益）。
     shadow_execution: str = "intercept"
+    #: AUD-SC-P1-05: 主周期 OHLCV 最大允许陈旧秒数（None 时默认为 2.5 * bar_sec）。
+    max_ohlcv_staleness_sec: Optional[float] = None
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -199,6 +201,11 @@ class StrategyScannerConfig:
             raise ValueError("bar_close_max_retries 必须 >= 1")
         if self.kline_limit < 60:
             raise ValueError("kline_limit 必须 >= 60")
+        if self.max_ohlcv_staleness_sec is not None:
+            ms_sec = float(self.max_ohlcv_staleness_sec)
+            if ms_sec <= 0.0:
+                raise ValueError("max_ohlcv_staleness_sec 必须 > 0")
+            object.__setattr__(self, "max_ohlcv_staleness_sec", ms_sec)
         if self.equity_fallback <= ZERO:
             raise ValueError("equity_fallback 必须 > 0")
         norm_shadow_exec = (
@@ -1585,6 +1592,7 @@ class StrategyScanner:
             if inspect.isawaitable(res):
                 res = await res
             return list(res or [])
+        tbv_degraded = False
         if use_tbv:
             ext_fn = getattr(runner.backend, "fetch_ohlcv_extended", None)
             if callable(ext_fn):
@@ -1597,13 +1605,18 @@ class StrategyScanner:
                         )
                     )
                 except Exception as exc:  # noqa: BLE001 - 回退标准 fetch_ohlcv
+                    tbv_degraded = True
                     logger.warning(
                         "fetch_ohlcv_extended(%s, %s) 失败，回退标准 fetch_ohlcv: %s",
                         eff_sym,
                         tf,
                         exc,
                     )
+            else:
+                tbv_degraded = True
         if rows is None:
+            if use_tbv:
+                tbv_degraded = True
             fetch_fn = getattr(runner.backend, "fetch_ohlcv", None)
             if not callable(fetch_fn):
                 raise RuntimeError("当前执行后端不支持 fetch_ohlcv，无法运行自动策略扫盘")
@@ -1614,8 +1627,18 @@ class StrategyScanner:
                     limit=eff_limit,
                 )
             )
-        # 仅当返回数据已包含最新目标收盘 bar 时写入共享缓存，防止交易所落盘延迟导致旧数据污染同账号其他策略
-        if cache_key is not None and self._ohlcv_cache is not None and expected_closed_ts is not None and rows:
+        # AUD-SC-P1-06: When use_tbv=True falls back to standard fetch_ohlcv or returns < 7 columns,
+        # never write the degraded frame into self._ohlcv_cache.
+        if use_tbv and rows and any((not isinstance(r, (list, tuple)) or len(r) < 7) for r in rows if r):
+            tbv_degraded = True
+        # 仅当返回数据已包含最新目标收盘 bar 且未发生 TBV 降级时写入共享缓存，防止交易所落盘延迟或缺列数据污染同账号其他策略
+        if (
+            cache_key is not None
+            and self._ohlcv_cache is not None
+            and expected_closed_ts is not None
+            and rows
+            and not tbv_degraded
+        ):
             try:
                 max_row_ts = max(int(r[0]) for r in rows if r)
             except (TypeError, ValueError, IndexError):
@@ -1791,9 +1814,16 @@ class StrategyScanner:
             plan_lev = leverage_override
         notional_lev = min(plan_lev, runner.policy.max_leverage)
         eff_lev = min(max(plan_lev, Decimal("1")), runner.policy.max_leverage)
-        max_notional = quantize_to_step(equity * notional_lev, Decimal("0.01"))
+        policy_max_notional = quantize_to_step(equity * runner.policy.max_leverage, Decimal("0.01"))
         if notional_override is not None and notional_override > ZERO:
-            max_notional = min(max_notional, quantize_to_step(notional_override, Decimal("0.01")))
+            # AUD-SC-P1-08: Use explicit notional_override directly (quantized) capped only by
+            # hard policy max_leverage (not equity * 4-decimal-truncated effective_leverage).
+            max_notional = min(
+                quantize_to_step(notional_override, Decimal("0.01")),
+                policy_max_notional,
+            )
+        else:
+            max_notional = quantize_to_step(equity * notional_lev, Decimal("0.01"))
         if max_notional <= ZERO:
             max_notional = Decimal("30.00")
 
@@ -2546,6 +2576,49 @@ class StrategyScanner:
 
         latest_bar = exec_bars[-1]
         prev_bar = exec_bars[-2]
+
+        # AUD-SC-P1-05: Primary OHLCV staleness guard against now_ms
+        _bar_ms = TF_MS.get(self.exec_timeframe, int(self._timeframe_to_sec(self.exec_timeframe) * 1000))
+        _max_stale_ms = (
+            int(float(self.config.max_ohlcv_staleness_sec) * 1000)
+            if self.config.max_ohlcv_staleness_sec is not None
+            else int(_bar_ms * 2.5)
+        )
+        _ohlcv_age_ms = int(now_ms) - int(latest_bar.ts)
+        if _ohlcv_age_ms > _max_stale_ms:
+            await self._emit_audit_scanner_heartbeat(
+                runner,
+                now_ms=now_ms,
+                bar_ts_ms=latest_bar.ts,
+                is_strategy_active=True,
+                signal_generated=False,
+                feed_ok=False,
+            )
+            await self._emit_v32_notify(
+                runner,
+                "data_degraded_skip",
+                f"{self._mode_badge(runner)} {strat_key} 主周期 OHLCV 陈旧 ({_ohlcv_age_ms // 1000}s > {_max_stale_ms // 1000}s)，触发 Fail-Closed 降级",
+                {
+                    "strategy_id": strat_key,
+                    "symbol": self.config.symbol,
+                    "timeframe": self.exec_timeframe,
+                    "bar_ts": latest_bar.ts,
+                    "now_ms": now_ms,
+                    "age_ms": _ohlcv_age_ms,
+                    "max_staleness_ms": _max_stale_ms,
+                    "reason": "stale_primary_ohlcv",
+                },
+            )
+            if open_pos is None:
+                return _finish(
+                    ScanResult(
+                        status="data_degraded_skip",
+                        bar_ts=latest_bar.ts,
+                        detail="stale_primary_ohlcv",
+                        **base_kw,
+                    )
+                )
+
         if self._last_eval_bar_ts == latest_bar.ts:
             await self._emit_audit_scanner_heartbeat(
                 runner,
@@ -2860,11 +2933,13 @@ class StrategyScanner:
                         if not ref_bars:
                             ref_ok = False
                         else:
-                            primary_tf_bars = bars_by_tf.get(ref_tf, [])
-                            if primary_tf_bars:
-                                lag_ms = int(primary_tf_bars[-1].ts) - int(ref_bars[-1].ts)
-                                if lag_ms > self._ref_bars_stale_max_hours * 3_600_000:
-                                    ref_ok = False
+                            # AUD-SC-P1-05: Compare reference_bars lag directly against now_ms
+                            # so lag enforcement does not depend on subscribing to ref_tf (e.g. 1d)
+                            # on the primary symbol.
+                            _ref_tf_ms = TF_MS.get(ref_tf, int(self._timeframe_to_sec(ref_tf) * 1000))
+                            lag_ms = int(now_ms) - (int(ref_bars[-1].ts) + _ref_tf_ms)
+                            if lag_ms > self._ref_bars_stale_max_hours * 3_600_000:
+                                ref_ok = False
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("拉取参考标的 %s %s K线失败，隔离降级: %s", ref_sym, ref_tf, exc)
                         ref_ok = False
@@ -3288,6 +3363,51 @@ class StrategyScanner:
                             **base_kw,
                         )
                     )
+                # AUD-SC-P1-07: Re-query equity after REVERSE flat exit is confirmed CLOSED
+                # and recompute avail_eq / alloc_equity before sizing the reverse entry order.
+                try:
+                    equity = await self._resolve_equity(runner)
+                except Exception as exc:  # noqa: BLE001 - 实盘余额失败 fail-closed 拒单
+                    return _finish(
+                        ScanResult(
+                            status="balance_error",
+                            bar_ts=latest_bar.ts,
+                            detail=str(exc),
+                            **base_kw,
+                        )
+                    )
+                avail_eq = equity
+                alloc_equity = equity
+                if self.virtual_ledger is not None:
+                    avail_eq = self.virtual_ledger.available_equity_for_active(equity, mark_prices_map)
+                    _rev_w = (
+                        Decimal(str(self.regime_bridge.weight_for_strategy(strat_key)))
+                        if self.regime_bridge is not None
+                        else Decimal("1")
+                    )
+                    alloc_equity = avail_eq * sym_cap_w * overlay_mult_dec * _rev_w
+                    eval_weight = float(sym_cap_w * overlay_mult_dec * _rev_w)
+                    if alloc_equity <= ZERO:
+                        return _finish(
+                            ScanResult(
+                                status="zero_allocated_equity",
+                                bar_ts=latest_bar.ts,
+                                detail="available_equity_for_active_exhausted",
+                                **base_kw,
+                            )
+                        )
+                elif eff_portfolio_allocator is not None:
+                    alloc_equity = equity * sym_cap_w * overlay_mult_dec
+                    eval_weight = float(sym_cap_w * overlay_mult_dec)
+                    if alloc_equity <= ZERO:
+                        return _finish(
+                            ScanResult(
+                                status="zero_allocated_equity",
+                                bar_ts=latest_bar.ts,
+                                detail="portfolio_allocator_equity_exhausted",
+                                **base_kw,
+                            )
+                        )
 
         if plan is None:
             await self._emit_audit_scanner_heartbeat(
@@ -3496,7 +3616,11 @@ class StrategyScanner:
                         **base_kw,
                     )
                 )
-            lev_override = Decimal(f"{adj.effective_leverage:.4f}")
+            _raw_eff_lev = Decimal(str(adj.effective_leverage))
+            lev_override = _raw_eff_lev.quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
+            _pol_max_lev = getattr(getattr(runner, "policy", None), "max_leverage", None)
+            if _pol_max_lev is not None and lev_override > _pol_max_lev:
+                lev_override = _pol_max_lev
             notional_override = adj.notional
             collapse_tp_override = adj.collapse_tp_to_single_leg
 

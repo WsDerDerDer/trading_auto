@@ -431,8 +431,10 @@ async def test_run_loop_only_throttles_reconcile_when_ws_healthy() -> None:
         now_ms_fn=lambda: now[0],
     )
     assert len(summaries) == 4
-    # 对账只在首轮执行（后续轮次未到 30s 间隔），但退出/追价每轮都跑
-    assert len(reconcile_calls) == 1
+    # 对账只在首轮执行（后续轮次未到 30s 间隔），但退出/追价每轮都跑。
+    # 预热期内（首帧 ticker 尚未落地，warming_up() 仍为 True）不做健康判定、每轮都
+    # 走 REST 对账——首帧到达需要 1~2 个 event-loop tick，故允许 1~2 次属正常。
+    assert 1 <= len(reconcile_calls) <= 2
     assert len(exit_calls) == 4
     assert len(chase_calls) == 4
 

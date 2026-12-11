@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "pytest-asyncio>=0.21"]
+dev = ["pytest>=7", "pytest-asyncio>=0.21", "pytest-xdist>=3"]
 
 [project.scripts]
 exbot = "exbot.cli:main"
@@ -39,3 +39,9 @@ testpaths = ["tests"]
 pythonpath = [".", "src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# 默认排除 heavy replay（6 年 30m 主钟回放，单条约 2 分钟）。完整门禁用 `-m slow` 或 `-m ""`。
+addopts = "-m 'not slow'"
+markers = [
+    "slow: heavy deterministic replay (>30s); excluded by default, run with `-m slow`",
+    "perf: timing-bound assertion; uses CPU time so it is safe under pytest-xdist",
+]

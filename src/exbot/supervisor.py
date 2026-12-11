@@ -655,6 +655,10 @@ class MultiAccountSupervisor:
             if self.public_ws_pool is not None and callable(getattr(self.public_ws_pool, "status", None)):
                 pub_stat = self.public_ws_pool.status(ts_ms) or {}
                 age_map = pub_stat.get("ticker_age_ms") or {}
+                env_tag = "sandbox" if ctx.sandbox else "live"
+                other_env_tag = "live" if ctx.sandbox else "sandbox"
+                env_prefix = f"{ctx.exchange}:{env_tag}:"
+                other_env_prefix = f"{ctx.exchange}:{other_env_tag}:"
                 ex_prefix = f"{ctx.exchange}:"
                 sym_set = set(ctx.symbols or ())
                 ages: List[float] = []
@@ -662,9 +666,14 @@ class MultiAccountSupervisor:
                     if raw_ms is None:
                         continue
                     k_str = str(k)
-                    if not k_str.startswith(ex_prefix):
+                    if k_str.startswith(env_prefix):
+                        sym_name = k_str[len(env_prefix):]
+                    elif k_str.startswith(other_env_prefix):
                         continue
-                    sym_name = k_str[len(ex_prefix):]
+                    elif k_str.startswith(ex_prefix):
+                        sym_name = k_str[len(ex_prefix):]
+                    else:
+                        continue
                     if sym_set and sym_name not in sym_set:
                         continue
                     age_s = max(0.0, float(raw_ms) / 1000.0)
@@ -717,16 +726,41 @@ class MultiAccountSupervisor:
             return acc
 
         try:
-            if self.public_ws_pool is not None and callable(getattr(self.public_ws_pool, "status", None)):
-                pub_stat = self.public_ws_pool.status(ts_ms) or {}
-                total += _sum_reconnect_fields(pub_stat, filter_exchange=ctx.exchange)
+            if self.public_ws_pool is not None:
+                get_rc = getattr(self.public_ws_pool, "get_reconnect_count", None)
+                if callable(get_rc):
+                    if ctx.symbols:
+                        for sym in ctx.symbols:
+                            total += max(
+                                0,
+                                int(
+                                    get_rc(
+                                        ctx.exchange,
+                                        sandbox=ctx.sandbox,
+                                        symbol=sym,
+                                    )
+                                    or 0
+                                ),
+                            )
+                    else:
+                        total += max(
+                            0,
+                            int(get_rc(ctx.exchange, sandbox=ctx.sandbox) or 0),
+                        )
+                elif callable(getattr(self.public_ws_pool, "status", None)):
+                    pub_stat = self.public_ws_pool.status(ts_ms) or {}
+                    total += _sum_reconnect_fields(pub_stat, filter_exchange=ctx.exchange)
         except Exception:  # noqa: BLE001
             pass
 
         try:
-            if ctx.private_ws is not None and callable(getattr(ctx.private_ws, "status", None)):
-                priv_stat = ctx.private_ws.status(ts_ms) or {}
-                total += _sum_reconnect_fields(priv_stat)
+            if ctx.private_ws is not None:
+                get_priv_rc = getattr(ctx.private_ws, "get_reconnect_count", None)
+                if callable(get_priv_rc):
+                    total += max(0, int(get_priv_rc() or 0))
+                elif callable(getattr(ctx.private_ws, "status", None)):
+                    priv_stat = ctx.private_ws.status(ts_ms) or {}
+                    total += _sum_reconnect_fields(priv_stat)
         except Exception:  # noqa: BLE001
             pass
 
@@ -849,7 +883,7 @@ class MultiAccountSupervisor:
             return
 
         active_cnt = ctx.runner.store.active_count(
-            dry_run=ctx.sandbox,
+            dry_run=self._ctx_is_dry_run(ctx),
             account_id=ctx.account_id,
         )
         if active_cnt <= 0:

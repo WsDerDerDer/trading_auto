@@ -843,6 +843,23 @@ def parse_order_result(order: Mapping[str, Any], *,
     else:
         reduce_only = str(reduce_only_raw).strip().lower() in ("true", "1", "yes")
 
+    # AUD-EX-P0-06: 显式保留 closePosition=True 语义，避免调用方把 amount==0 误判为零数量
+    close_pos_raw = order.get("closePosition")
+    if close_pos_raw is None and info:
+        close_pos_raw = info.get("closePosition")
+    close_position: Optional[bool]
+    if close_pos_raw is None:
+        close_position = None
+    elif isinstance(close_pos_raw, bool):
+        close_position = close_pos_raw
+    else:
+        close_position = str(close_pos_raw).strip().lower() in ("true", "1", "yes")
+
+    raw_payload = dict(order)
+    if close_position is True:
+        raw_payload["closePosition"] = True
+        raw_payload["close_position"] = True
+
     return OrderResult(
         id=str(order_id) if order_id is not None else None,
         client_id=str(client_id) if client_id is not None else None,
@@ -861,7 +878,7 @@ def parse_order_result(order: Mapping[str, Any], *,
         order_type=str(order_type_raw).strip().lower() if order_type_raw is not None else None,
         time_in_force=str(tif_raw).strip().upper() if tif_raw is not None else None,
         reduce_only=reduce_only,
-        raw=dict(order),
+        raw=raw_payload,
     )
 
 

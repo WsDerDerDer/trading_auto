@@ -532,6 +532,9 @@ async def test_partial_fill_tp_and_binance_reduce_only_min_notional_exempt(tmp_p
     await adapter.close()
     adapter._markets_loaded = True
     adapter._ex = MagicMock()
+    adapter._ex.fapiPrivateV2GetPositionRisk = None
+    adapter._ex.fapiPrivateGetPositionRisk = None
+    adapter._ex.dapiPrivateGetPositionRisk = None
     adapter._ex.close = AsyncMock()
     adapter._ex.precisionMode = 4
     adapter._ex.market = MagicMock(
@@ -716,6 +719,9 @@ async def test_run_loop_trailing_stop_error_aggregation_and_adapter_partial_fill
     await adapter.close()
     adapter._markets_loaded = True
     adapter._ex = MagicMock()
+    adapter._ex.fapiPrivateV2GetPositionRisk = None
+    adapter._ex.fapiPrivateGetPositionRisk = None
+    adapter._ex.dapiPrivateGetPositionRisk = None
     adapter._ex.close = AsyncMock()
     adapter._ex.precisionMode = 4
     adapter._ex.market = MagicMock(

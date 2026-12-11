@@ -4,13 +4,18 @@
 将 ``ExecutionRunner`` 中分散的三套入场下单轨道（首次提交、无挂单恢复、撤旧重挂）
 收敛为单一执行内核，统一处理：
 
-* **P0-2**：Binance 异常态（``-5022`` / ``is_post_only_rejection``）与 OKX 受理后
-  0 成交即刻撤单态（``post_only=True and status == CANCELED and filled <= 0``）等价判定；
-* **P0-5**：通过 ``planner._resolve_order_client_id(..., suffix=f"a{attempt_seq}{tag}")``
-  派生确定性且任意追单轮次零碰撞、严格 ``<= 32`` ASCII 字符的 ``client_id``；
-* **P1-1**：``chase_fallback_to_taker=False`` 双重硬锁绝对禁止 ``post_only=False``；
-  即使 ``chase_fallback_to_taker=True`` 且 ``allow_taker_fallback=True``，若盘口越过
-  ``clamp_chase_price`` 滑点或 SL/TP 边界也绝不越界吃单，返回 ``SKIPPED_OUT_OF_BOUNDS``。
+* **P0-2 / AUD-EX-P1-04**：Binance 异常态（``-5022`` / ``is_post_only_rejection``）、
+  Binance GTX 过期态（``post_only=True and status == EXPIRED and filled <= 0``）与
+  OKX 受理后 0 成交即刻撤单态（``post_only=True and status == CANCELED and filled <= 0``）等价判定；
+* **P0-5 / AUD-EX-P1-05**：通过 ``planner._resolve_order_client_id(..., suffix=f"a{attempt_seq}{tag}")``
+  派生确定性且任意追单轮次零碰撞、严格 ``<= 32`` 纯字母数字 ASCII 的 ``client_id``；
+* **AUD-EX-P0-07**：在 ``GridNetworkTimeoutError`` / ``GridTemporaryNetworkError`` 时，
+  先调用 ``backend.fetch_order_by_client_id`` 核查交易所状态防止重复下单；找回有效单直接返回
+  ``PLACED``，未找到或查询失败返回 ``RECONCILIATION_REQUIRED`` 并保留 ``used_client_id``；
+* **P1-1 / AUD-EX-P1-02 / AUD-EX-P1-03**：``chase_fallback_to_taker=False`` 双重硬锁绝对禁止
+  ``post_only=False``；Step 3 Taker 兜底始终刷新盘口、使用 ``taker_chase_target_price`` +
+  ``clamp_chase_price(..., reject_on_slippage_exceeded=True)``、``fetch_ticker`` 异常 Fail-Closed，
+  且 IOC 0 成交撤单/过期绝不返回 ``PLACED``。
 """
 
 from __future__ import annotations
@@ -18,12 +23,15 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import Enum
+import hashlib
+import re
 from typing import Any, Optional
 
+from exexec.exchanges.base import GridNetworkTimeoutError, GridTemporaryNetworkError
 from exexec.exchanges.common import is_post_only_rejection
 from exexec.models import ZERO, MarketPrecision, OrderResult, OrderStatus
 
-from .chaser import clamp_chase_price, maker_chase_target_price
+from .chaser import clamp_chase_price, maker_chase_target_price, taker_chase_target_price
 from .intent import TradeIntent
 from .planner import PlannedOrder, _resolve_order_client_id
 
@@ -40,6 +48,7 @@ class MakerPlaceStatus(str, Enum):
     PLACED = "placed"
     POST_ONLY_REJECTED = "post_only_rejected"
     SKIPPED_OUT_OF_BOUNDS = "skipped_bounds"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
     FATAL_ERROR = "fatal_error"
 
 
@@ -74,11 +83,97 @@ class MakerEntryExecutor:
 
     @staticmethod
     def is_silent_post_only_cancel(ord_req: PlannedOrder, res: OrderResult) -> bool:
-        """P0-2：识别 OKX 等交易所 post_only 穿盘后受理但 0 成交即刻撤单的非异常形态。"""
+        """P0-2 / AUD-EX-P1-04：识别 OKX / Binance GTX 等交易所 post_only 穿盘后受理但 0 成交即刻撤单或过期的非异常形态。"""
         return bool(
             ord_req.post_only
-            and res.status == OrderStatus.CANCELED
+            and res.status in (OrderStatus.CANCELED, OrderStatus.EXPIRED)
             and res.filled <= ZERO
+        )
+
+    @staticmethod
+    def _is_transient_network_error(exc: BaseException) -> bool:
+        return isinstance(exc, (GridNetworkTimeoutError, GridTemporaryNetworkError))
+
+    @staticmethod
+    def _is_recovered_order_valid(res: OrderResult) -> bool:
+        if res.status == OrderStatus.REJECTED:
+            return False
+        if res.status in (OrderStatus.CANCELED, OrderStatus.EXPIRED) and res.filled <= ZERO:
+            return False
+        return True
+
+    async def _recover_after_network_error(
+        self,
+        ord_req: PlannedOrder,
+        exc: Exception,
+        *,
+        repriced: bool,
+        fallback_taker: bool,
+        attempts: int,
+    ) -> MakerPlaceOutcome:
+        """AUD-EX-P0-07：超时/断连后按 client_id 查单幂等恢复；无法确认则返回 RECONCILIATION_REQUIRED。"""
+        cid = ord_req.client_id
+        fetch_by_cid = getattr(self.backend, "fetch_order_by_client_id", None)
+        if cid and callable(fetch_by_cid):
+            try:
+                recovered = await fetch_by_cid(cid, ord_req.symbol)
+            except Exception as lookup_exc:  # noqa: BLE001
+                return MakerPlaceOutcome(
+                    status=MakerPlaceStatus.RECONCILIATION_REQUIRED,
+                    order=None,
+                    used_price=ord_req.price,
+                    used_client_id=cid,
+                    repriced=repriced,
+                    fallback_taker=fallback_taker,
+                    attempts_used=attempts,
+                    reason=f"reconciliation_required:lookup_failed:{lookup_exc}",
+                    error=exc,
+                )
+            if recovered is not None:
+                if self._is_recovered_order_valid(recovered):
+                    return MakerPlaceOutcome(
+                        status=MakerPlaceStatus.PLACED,
+                        order=recovered,
+                        used_price=ord_req.price,
+                        used_client_id=cid,
+                        repriced=repriced,
+                        fallback_taker=fallback_taker,
+                        attempts_used=attempts,
+                        reason="recovered_by_client_id",
+                    )
+                return MakerPlaceOutcome(
+                    status=MakerPlaceStatus.RECONCILIATION_REQUIRED,
+                    order=None,
+                    used_price=ord_req.price,
+                    used_client_id=cid,
+                    repriced=repriced,
+                    fallback_taker=fallback_taker,
+                    attempts_used=attempts,
+                    reason=f"reconciliation_required:recovered_unusable_{recovered.status.value}",
+                    error=exc,
+                )
+            return MakerPlaceOutcome(
+                status=MakerPlaceStatus.RECONCILIATION_REQUIRED,
+                order=None,
+                used_price=ord_req.price,
+                used_client_id=cid,
+                repriced=repriced,
+                fallback_taker=fallback_taker,
+                attempts_used=attempts,
+                reason=f"reconciliation_required:not_found_after_network_error:{exc}",
+                error=exc,
+            )
+
+        return MakerPlaceOutcome(
+            status=MakerPlaceStatus.RECONCILIATION_REQUIRED,
+            order=None,
+            used_price=ord_req.price,
+            used_client_id=cid,
+            repriced=repriced,
+            fallback_taker=fallback_taker,
+            attempts_used=attempts,
+            reason=f"reconciliation_required:lookup_unsupported:{exc}",
+            error=exc,
         )
 
     def derive_entry_client_id(
@@ -87,16 +182,18 @@ class MakerEntryExecutor:
         attempt_seq: int,
         tag: str,
     ) -> str:
-        """P0-5：统一派生入场单 client_id（兼容 strategy_id 为空与任意大 attempt_seq，严格 <= 32 字符）。"""
+        """P0-5 / AUD-EX-P1-05：统一派生入场单 client_id（兼容 strategy_id 为空与任意大 attempt_seq，严格 <= 32 字符）。"""
         safe_seq = max(0, int(attempt_seq))
-        safe_tag = str(tag or "p")[:2]
+        safe_tag = re.sub(r"[^A-Za-z0-9]", "", str(tag or "p"))[:2] or "p"
+        suffix = f"a{safe_seq}{safe_tag}"
+        short_digest = hashlib.sha1(f"{intent.intent_id}:{suffix}".encode("utf-8")).hexdigest()[:8]
         return _resolve_order_client_id(
             "exbot",
             "entry",
             intent,
             safe_seq,
-            extra=f"{intent.intent_id[:4]}{safe_tag}",
-            suffix=f"a{safe_seq}{safe_tag}",
+            extra=short_digest,
+            suffix=suffix,
             client_id_prefix=self.client_id_prefix,
         )
 
@@ -129,6 +226,14 @@ class MakerEntryExecutor:
                 )
             last_reason = "post_only_silent_cancel"
         except Exception as exc:  # noqa: BLE001
+            if self._is_transient_network_error(exc):
+                return await self._recover_after_network_error(
+                    ord_req,
+                    exc,
+                    repriced=False,
+                    fallback_taker=False,
+                    attempts=attempts,
+                )
             if not (ord_req.post_only and is_post_only_rejection(exc)):
                 return MakerPlaceOutcome(
                     status=MakerPlaceStatus.FATAL_ERROR,
@@ -162,9 +267,10 @@ class MakerEntryExecutor:
                             base_px,
                             precision.price_tick,
                             max_slippage_pct=self.config.chase_max_slippage_pct,
+                            reject_on_slippage_exceeded=True,
                         )
                         if clamped_px is None:
-                            # P1-1：盘口已越过滑点或 SL/TP 安全边界，绝不强行挂单或越界吃单
+                            # P1-1 / AUD-EX-P1-03：盘口已越过滑点或 SL/TP 安全边界，绝不强行挂单或越界吃单
                             return MakerPlaceOutcome(
                                 status=MakerPlaceStatus.SKIPPED_OUT_OF_BOUNDS,
                                 used_price=None,
@@ -196,6 +302,14 @@ class MakerEntryExecutor:
                     )
                 last_reason = "post_only_silent_cancel"
             except Exception as retry_exc:  # noqa: BLE001
+                if self._is_transient_network_error(retry_exc):
+                    return await self._recover_after_network_error(
+                        retry_req,
+                        retry_exc,
+                        repriced=True,
+                        fallback_taker=False,
+                        attempts=attempts,
+                    )
                 if not is_post_only_rejection(retry_exc):
                     return MakerPlaceOutcome(
                         status=MakerPlaceStatus.FATAL_ERROR,
@@ -209,43 +323,62 @@ class MakerEntryExecutor:
                     )
                 last_reason = str(retry_exc)
 
-        # 步骤 3：P1-1 双重硬锁 —— 仅当 config.chase_fallback_to_taker 与 allow_taker_fallback 同时为 True 时才允许受控限价兜底
+        # 步骤 3：P1-1 / AUD-EX-P1-02 双重硬锁 —— 仅当 config.chase_fallback_to_taker 与 allow_taker_fallback 同时为 True 时才允许受控限价兜底
         if bool(getattr(self.config, "chase_fallback_to_taker", False)) and bool(
             allow_taker_fallback
         ):
             fb_price = retry_req.price
-            if not allow_immediate_reprice:
-                fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
-                if callable(fetch_ticker_fn):
-                    try:
-                        ticker = await fetch_ticker_fn(intent.symbol)
-                        target_px = maker_chase_target_price(
-                            intent.direction,
-                            ticker,
-                            precision.price_tick,
-                        )
-                        if target_px is not None:
-                            base_px = intent.entry_price or ord_req.price or target_px
-                            clamped_px = clamp_chase_price(
-                                intent,
-                                target_px,
-                                base_px,
-                                precision.price_tick,
-                                max_slippage_pct=self.config.chase_max_slippage_pct,
-                            )
-                            if clamped_px is None:
-                                return MakerPlaceOutcome(
-                                    status=MakerPlaceStatus.SKIPPED_OUT_OF_BOUNDS,
-                                    used_price=None,
-                                    used_client_id=None,
-                                    repriced=did_reprice_attempt,
-                                    fallback_taker=False,
-                                    attempts_used=attempts,
-                                    reason="taker_fallback_out_of_bounds",
-                                )
-                            fb_price = clamped_px
-                    except Exception:  # noqa: BLE001
-                        pass
+            fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
+            if callable(fetch_ticker_fn):
+                try:
+                    ticker = await fetch_ticker_fn(intent.symbol)
+                except Exception as ticker_exc:  # noqa: BLE001
+                    # AUD-EX-P1-02: Fail-Closed —— 行情刷新异常绝不静默吞错或下发无保护 Taker 单
+                    return MakerPlaceOutcome(
+                        status=MakerPlaceStatus.FATAL_ERROR,
+                        used_price=None,
+                        used_client_id=None,
+                        repriced=did_reprice_attempt,
+                        fallback_taker=False,
+                        attempts_used=attempts,
+                        reason=f"taker_fallback_ticker_fetch_failed:{ticker_exc}",
+                        error=ticker_exc,
+                    )
+                target_px = taker_chase_target_price(
+                    intent.direction,
+                    ticker,
+                    precision.price_tick,
+                )
+                if target_px is None:
+                    return MakerPlaceOutcome(
+                        status=MakerPlaceStatus.SKIPPED_OUT_OF_BOUNDS,
+                        used_price=None,
+                        used_client_id=None,
+                        repriced=did_reprice_attempt,
+                        fallback_taker=False,
+                        attempts_used=attempts,
+                        reason="taker_fallback_no_valid_ticker_price",
+                    )
+                base_px = intent.entry_price or ord_req.price or target_px
+                clamped_px = clamp_chase_price(
+                    intent,
+                    target_px,
+                    base_px,
+                    precision.price_tick,
+                    max_slippage_pct=self.config.chase_max_slippage_pct,
+                    reject_on_slippage_exceeded=True,
+                )
+                if clamped_px is None:
+                    return MakerPlaceOutcome(
+                        status=MakerPlaceStatus.SKIPPED_OUT_OF_BOUNDS,
+                        used_price=None,
+                        used_client_id=None,
+                        repriced=did_reprice_attempt,
+                        fallback_taker=False,
+                        attempts_used=attempts,
+                        reason="taker_fallback_out_of_bounds",
+                    )
+                fb_price = clamped_px
 
             fb_cid = self.derive_entry_client_id(intent, attempt_seq, "t")
             fb_req = replace(
@@ -258,6 +391,21 @@ class MakerEntryExecutor:
             attempts += 1
             try:
                 fb_res = await self.backend.place_order(fb_req)
+                # AUD-EX-P1-02: IOC Taker 单若 0 成交撤单或过期，绝不返回 PLACED
+                if (
+                    fb_res.status in (OrderStatus.CANCELED, OrderStatus.EXPIRED)
+                    and fb_res.filled <= ZERO
+                ):
+                    return MakerPlaceOutcome(
+                        status=MakerPlaceStatus.SKIPPED_OUT_OF_BOUNDS,
+                        order=None,
+                        used_price=fb_req.price,
+                        used_client_id=fb_req.client_id,
+                        repriced=did_reprice_attempt,
+                        fallback_taker=True,
+                        attempts_used=attempts,
+                        reason="taker_ioc_unfilled",
+                    )
                 return MakerPlaceOutcome(
                     status=MakerPlaceStatus.PLACED,
                     order=fb_res,
@@ -268,6 +416,14 @@ class MakerEntryExecutor:
                     attempts_used=attempts,
                 )
             except Exception as fb_exc:  # noqa: BLE001
+                if self._is_transient_network_error(fb_exc):
+                    return await self._recover_after_network_error(
+                        fb_req,
+                        fb_exc,
+                        repriced=did_reprice_attempt,
+                        fallback_taker=True,
+                        attempts=attempts,
+                    )
                 return MakerPlaceOutcome(
                     status=MakerPlaceStatus.FATAL_ERROR,
                     used_price=fb_req.price,

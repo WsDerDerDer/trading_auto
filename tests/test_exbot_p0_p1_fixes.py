@@ -677,6 +677,10 @@ def test_p0_10_p1_09_cli_okx_routing_flags_and_logging(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows Proactor loop 不支持 asyncio.add_signal_handler，SIGTERM 优雅停机只能在 POSIX 验证",
+)
 async def test_p0_10_graceful_shutdown_sigterm(tmp_path: Path) -> None:
     # 优雅停机：SIGTERM 置位 stop_event，等待当前轮次完成并关闭 backend/store
     closed_flag = {"backend": False}
@@ -694,9 +698,14 @@ async def test_p0_10_graceful_shutdown_sigterm(tmp_path: Path) -> None:
         async def fetch_ohlcv(self, *_a: Any, **_kw: Any) -> List[List[Any]]:
             return [[1_700_000_000_000 + i * 3600_000, 30, 31, 29, 30, 10] for i in range(25)]
 
+        async def fetch_open_orders(self, symbol: Optional[str] = None) -> List[Any]:
+            first_iter_ev.set()
+            return []
+
         async def close(self) -> None:
             closed_flag["backend"] = True
 
+    first_iter_ev = asyncio.Event()
     stop_ev = asyncio.Event()
     daemon_task = asyncio.create_task(
         run_live_daemon(
@@ -712,7 +721,8 @@ async def test_p0_10_graceful_shutdown_sigterm(tmp_path: Path) -> None:
             install_signals=True,
         )
     )
-    await asyncio.sleep(0.3)
+    await asyncio.wait_for(first_iter_ev.wait(), timeout=3.0)
+    await asyncio.sleep(0.1)
     signal.raise_signal(signal.SIGTERM)
     summaries = await asyncio.wait_for(daemon_task, timeout=3.0)
     assert stop_ev.is_set()

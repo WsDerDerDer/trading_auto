@@ -1219,6 +1219,9 @@ async def test_adapter_backend_lifecycle_no_fallback_and_stop_price_parsing(tmp_
     bn = BinanceAdapter(bn_cfg, Secrets("k", "s"), sandbox=True)
     bn._margin_mode = MarginMode.CROSS
     bn._ex = MagicMock()
+    bn._ex.fapiPrivateV2GetPositionRisk = None
+    bn._ex.fapiPrivateGetPositionRisk = None
+    bn._ex.dapiPrivateGetPositionRisk = None
     bn._ex.load_markets = AsyncMock(return_value={})
     bn._ex.fetch_position_mode = AsyncMock(return_value={"hedged": False})
     bn._ex.market = MagicMock(

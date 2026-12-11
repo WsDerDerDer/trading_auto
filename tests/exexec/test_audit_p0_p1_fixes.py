@@ -1042,15 +1042,14 @@ def test_r1_major_1_fetch_order_quiet_fail_closed_binance_and_okx(monkeypatch):
         with pytest.raises(expected_err):
             _run(bn.cancel_order("ORD-TIMEOUT", "BTC/USDT:USDT"))
 
-    # 仅当 fetch_order 明确返回 OrderNotFound 时，_fetch_order_quiet 才返回 None 并允许合成 CANCELED
+    # AUD-EX-P0-02: cancel_order 与 fetch_order 均返回 OrderNotFound 时，严禁伪造 CANCELED，必须上抛 GridOrderNotFoundError
     async def fetch_not_found(order_id, symbol, params):
         raise _FakeCcxtOrderNotFound("-2013 Order does not exist")
 
     monkeypatch.setattr(asyncio, "sleep", lambda *_a, **_kw: _noop_coro())
     bn_cli.fetch_order_fn = fetch_not_found
-    res_nf = _run(bn.cancel_order("ORD-GONE", "BTC/USDT:USDT"))
-    assert res_nf.status is OrderStatus.CANCELED
-    assert res_nf.raw.get("not_found") is True
+    with pytest.raises(GridOrderNotFoundError):
+        _run(bn.cancel_order("ORD-GONE", "BTC/USDT:USDT"))
 
     # OKX: 同样 fail-closed，且 trigger 回退遇非 NotFound 异常必须保留原异常上抛
     okx, okx_cli = _make_okx(monkeypatch)
@@ -1079,14 +1078,13 @@ def test_r1_major_1_fetch_order_quiet_fail_closed_binance_and_okx(monkeypatch):
     with pytest.raises(GridNetworkTimeoutError):
         _run(okx.cancel_order("OKX-TRIG-TO", "BTC/USDT:USDT"))
 
-    # OKX 两次均报 OrderNotFound 时才允许返回合成 CANCELED
+    # AUD-EX-P0-02: OKX cancel_order 与 fetch_order 均报 OrderNotFound 时，严禁伪造 CANCELED，必须上抛 GridOrderNotFoundError
     async def okx_both_nf(order_id, symbol, params):
         raise _FakeCcxtOrderNotFound("51603 order does not exist")
 
     okx_cli.fetch_order_fn = okx_both_nf
-    okx_res_nf = _run(okx.cancel_order("OKX-GONE", "BTC/USDT:USDT"))
-    assert okx_res_nf.status is OrderStatus.CANCELED
-    assert okx_res_nf.raw.get("not_found") is True
+    with pytest.raises(GridOrderNotFoundError):
+        _run(okx.cancel_order("OKX-GONE", "BTC/USDT:USDT"))
 
 
 async def _noop_coro():
@@ -1158,7 +1156,8 @@ def test_r1_major_2_dual_layer_rate_limiter_wired_into_binance_and_okx(monkeypat
     _run(okx.create_stop_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("58000")))
     _run(okx.create_stop_limit_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("57900"), Decimal("58000")))
     _run(okx.create_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1")))
-    assert okx_ip.available_tokens == pytest.approx(95.0)
+    # AUD-EX-P1-04: 实盘 OKX post-only 下单后执行异步撤单复查（fetch_order 普通+条件各扣 1 IP 权重），95 - 2 = 93
+    assert okx_ip.available_tokens == pytest.approx(93.0)
     assert okx_acc.available_tokens == pytest.approx(16.0)
 
 

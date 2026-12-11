@@ -731,7 +731,8 @@ class TestDataPipelineRegistryAndTemplates(unittest.TestCase):
         ):
             client_id = make_strategy_client_id("btc1", cid, "entry", f"auto-btc1-{cid}-12345", seq=0)
             self.assertLessEqual(len(client_id), 32)
-            self.assertIn(f"_{expected_tag}_", client_id)
+            self.assertRegex(client_id, r"^[A-Za-z0-9]{1,32}$")
+            self.assertIn(f"S{expected_tag}R", client_id)
             parsed = parse_strategy_from_client_id(client_id)
             self.assertEqual(parsed, cid)
 

@@ -10,8 +10,11 @@ import os
 import sys
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+
+mcp = pytest.importorskip("mcp")
+ClientSession = mcp.ClientSession
+StdioServerParameters = mcp.StdioServerParameters
+stdio_client = pytest.importorskip("mcp.client.stdio").stdio_client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = os.path.join(ROOT, "src", "exdata", "server.py")

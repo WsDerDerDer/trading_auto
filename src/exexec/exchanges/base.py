@@ -222,6 +222,7 @@ class ExchangeAdapter(abc.ABC):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交交易所原生 Stop-Market 条件止损单（触发后按市价成交）。"""
         raise GridNotSupported(
@@ -241,6 +242,7 @@ class ExchangeAdapter(abc.ABC):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交交易所原生 Stop-Limit 条件止损限价单（触发后按限价委托）。"""
         raise GridNotSupported(

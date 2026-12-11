@@ -1069,6 +1069,9 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
         paper_health_url=paper_health_url,
     )
 
+    raw_policy_path = getattr(args, "policy", None)
+    default_policy = _load_policy(raw_policy_path) if raw_policy_path else None
+
     raw_tdb = getattr(args, "telemetry_db", None)
     if bool(getattr(args, "no_telemetry", False)) or raw_tdb is None or not str(raw_tdb).strip():
         effective_telemetry_db: Optional[str] = None
@@ -1096,6 +1099,7 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
                     "install_signals": True,
                     "telemetry_db": effective_telemetry_db,
                     "paper_digest_interval_sec": paper_digest_hours * 3600.0,
+                    "default_policy": default_policy,
                 },
             )
             if asyncio.iscoroutine(res):

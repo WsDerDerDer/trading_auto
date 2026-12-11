@@ -34,6 +34,8 @@ from types import SimpleNamespace
 import unittest
 from typing import Any, Dict, List, Optional
 
+import pytest
+
 from exbot.asset_profile import (
     AssetClass,
     AssetProfileRegistry,
@@ -298,6 +300,8 @@ class TestMultiAssetFrameworkV40(unittest.TestCase):
             asyncio.run(tg.handle_command(sup, "1001", "/auto_route", user_id=42))
             self.assertEqual(rb_soxl.manual_override, ManualRoutingOverride.AUTO)
             self.assertEqual(rb_btc.manual_override, ManualRoutingOverride.AUTO)
+            # Windows: release the journal SQLite handle before tempdir cleanup.
+            mon.close()
 
     # ------------------------------------------------------------------ #
     # Scenario 2: Multi-account isolation & v3.2 -> v3.3 state migration
@@ -724,6 +728,7 @@ class TestMultiAssetFrameworkV40(unittest.TestCase):
     # ------------------------------------------------------------------ #
     # Scenario 8: 6-Year SOXL Continuous Perp Plan A Zero-Regression
     # ------------------------------------------------------------------ #
+    @pytest.mark.slow
     def test_08_soxl_6y_plan_a_zero_regression(self) -> None:
         soxl_snapshot = _resolve_soxl_6y_snapshot()
         if soxl_snapshot is None or not soxl_snapshot.is_file():
@@ -868,6 +873,8 @@ class TestMultiAssetFrameworkV40(unittest.TestCase):
 
             self.assertEqual(l2_count, 0)
             self.assertFalse(mon.draining_active)
+            # Windows: release the journal SQLite handle before tempdir cleanup.
+            mon.close()
 
 
     # ------------------------------------------------------------------ #
@@ -1362,6 +1369,8 @@ class TestMultiAssetFrameworkV40(unittest.TestCase):
             self.assertNotIn("SOXL/USDT:USDT", mon.draining_scopes)
             self.assertIn("BTC/USDT:USDT", mon.draining_scopes)
             self.assertTrue(mon.draining_active)
+            # Windows: release the journal SQLite handle before tempdir cleanup.
+            mon.close()
 
     # ------------------------------------------------------------------ #
     # Scenario 15 (P1-NEW-2 / ATK-5a2): Unknown symbol/account rejected

@@ -3,10 +3,10 @@
 
 提供三类组件：
 1. :class:`WsStateBridge`：向后兼容的单账号联合桥（同时订阅 ``watch_ticker`` 与 ``watch_orders``）；
-2. :class:`PublicMarketWsPool`（P2-06）：按 ``(exchange, symbol)`` 共享公开行情流，
-   同一交易所下所有账号复用同一份行情缓存，单标的独立退避重连不连坐；
-3. :class:`PrivateAccountWsBridge`（P2-06）：按 ``account_id`` 严格隔离的私有订单流，
-   缓存键 ``(account_id, order_id)`` 带 LRU 上限，单账号 WS 故障仅降级该账号回退 REST。
+2. :class:`PublicMarketWsPool`（P2-06 / AUD-SR-P0-04）：按 ``(exchange, sandbox, symbol)`` 共享公开行情流，
+   同交易所同环境下多账号复用同一份行情缓存，实盘与沙盒严格隔离，单标的独立退避重连不连坐；
+3. :class:`PrivateAccountWsBridge`（P2-06 / AUD-SR-P1-02）：按 ``account_id`` 严格隔离的私有订单流，
+   缓存键 ``(account_id, order_id)`` 带 LRU 上限，单账号 WS 故障或心跳超时仅降级该账号回退 REST。
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ from exexec.models import OrderResult, Ticker
 
 __all__ = [
     "DEFAULT_MAX_CACHED_ORDERS",
+    "DEFAULT_WS_RECEIVE_TIMEOUT_SEC",
+    "DEFAULT_PRIVATE_WS_RECEIVE_TIMEOUT_SEC",
     "WsStateBridge",
     "PublicMarketWsPool",
     "PrivateAccountWsBridge",
@@ -34,6 +36,10 @@ logger = logging.getLogger(__name__)
 _MIN_YIELD_SEC = 0.001
 #: 默认有界订单 LRU 容量上限（P1-01）。
 DEFAULT_MAX_CACHED_ORDERS = 2_000
+#: 默认公开行情 WS 单次接收超时（秒），防止半开连接永久挂起（AUD-SR-P1-02）。
+DEFAULT_WS_RECEIVE_TIMEOUT_SEC = 30.0
+#: 默认私有订单流 WS 单次接收超时（秒），空闲账号避免 30s 误触发超时重连风暴。
+DEFAULT_PRIVATE_WS_RECEIVE_TIMEOUT_SEC = 120.0
 
 
 def _compute_backoff(attempt: int, base_sec: float, max_sec: float) -> float:
@@ -66,6 +72,8 @@ class WsStateBridge:
         max_orders: int = DEFAULT_MAX_CACHED_ORDERS,
         reconnect_base_sec: float = 0.5,
         reconnect_max_sec: float = 30.0,
+        receive_timeout_sec: float = DEFAULT_WS_RECEIVE_TIMEOUT_SEC,
+        orders_receive_timeout_sec: float = DEFAULT_PRIVATE_WS_RECEIVE_TIMEOUT_SEC,
         now_ms_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self._backend = backend
@@ -75,6 +83,8 @@ class WsStateBridge:
         self._max_orders = max(1, int(max_orders))
         self._reconnect_base_sec = max(0.01, float(reconnect_base_sec))
         self._reconnect_max_sec = max(self._reconnect_base_sec, float(reconnect_max_sec))
+        self._receive_timeout_sec = max(0.05, float(receive_timeout_sec))
+        self._orders_receive_timeout_sec = max(0.05, float(orders_receive_timeout_sec))
         self._now_ms_fn = now_ms_fn
         self._tickers: Dict[str, Ticker] = {}
         self._ticker_ts_ms: Dict[str, int] = {}
@@ -82,6 +92,7 @@ class WsStateBridge:
         self._order_ts_ms: "OrderedDict[str, int]" = OrderedDict()
         self._order_events: int = 0
         self._last_order_ts_ms: Optional[int] = None
+        self._reconnect_count: int = 0
         self._ticker_tasks: Dict[str, asyncio.Task[Any]] = {}
         self._orders_tasks: Dict[str, asyncio.Task[Any]] = {}
         self._errors: Dict[str, str] = {}
@@ -118,6 +129,13 @@ class WsStateBridge:
     @property
     def order_events(self) -> int:
         return self._order_events
+
+    @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count
+
+    def get_reconnect_count(self) -> int:
+        return self._reconnect_count
 
     @property
     def errors(self) -> Dict[str, str]:
@@ -214,11 +232,15 @@ class WsStateBridge:
         while self._running and symbol in self._symbols:
             started = time.monotonic()
             try:
-                ticker = await self._backend.watch_ticker(symbol)
+                ticker = await asyncio.wait_for(
+                    self._backend.watch_ticker(symbol),
+                    timeout=self._receive_timeout_sec,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._errors[key] = f"{type(exc).__name__}: {exc}"
+                self._reconnect_count += 1
                 delay = self._backoff_delay(attempt)
                 attempt += 1
                 logger.warning(
@@ -244,11 +266,15 @@ class WsStateBridge:
         while self._running and symbol in self._symbols:
             started = time.monotonic()
             try:
-                orders = await self._backend.watch_orders(symbol)
+                orders = await asyncio.wait_for(
+                    self._backend.watch_orders(symbol),
+                    timeout=self._orders_receive_timeout_sec,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._errors[key] = f"{type(exc).__name__}: {exc}"
+                self._reconnect_count += 1
                 delay = self._backoff_delay(attempt)
                 attempt += 1
                 logger.warning(
@@ -337,6 +363,7 @@ class WsStateBridge:
             "order_events": self._order_events,
             "cached_orders": len(self._orders),
             "last_order_ts_ms": self._last_order_ts_ms,
+            "reconnect_count": self._reconnect_count,
             "ticker_age_ms": {
                 sym: self.ticker_age_ms(sym, now_ms) for sym in self._symbols
             },
@@ -350,10 +377,10 @@ class WsStateBridge:
 
 
 class PublicMarketWsPool:
-    """按 ``(exchange, symbol)`` 共享的公开行情 WS 连接池（P2-06）。
+    """按 ``(exchange, sandbox, symbol)`` 共享的公开行情 WS 连接池（P2-06 / AUD-SR-P0-04）。
 
-    同一交易所下的多个账号共享同一套公开 ticker 缓存与订阅协程，
-    单标的异常按指数退避带抖动独立重连，绝不连坐其它标的或交易所。
+    同一交易所且同一环境（live / sandbox）下的多个账号共享同一套公开 ticker 缓存与订阅协程，
+    实盘与沙盒行情严格隔离，单标的异常按指数退避带抖动独立重连，绝不连坐其它标的或交易所。
     """
 
     def __init__(
@@ -363,19 +390,23 @@ class PublicMarketWsPool:
         stop_timeout_sec: float = 5.0,
         reconnect_base_sec: float = 0.5,
         reconnect_max_sec: float = 30.0,
+        receive_timeout_sec: float = DEFAULT_WS_RECEIVE_TIMEOUT_SEC,
         now_ms_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self._stale_ms = max(1, int(stale_ms))
         self._stop_timeout_sec = max(0.1, float(stop_timeout_sec))
         self._reconnect_base_sec = max(0.01, float(reconnect_base_sec))
         self._reconnect_max_sec = max(self._reconnect_base_sec, float(reconnect_max_sec))
+        self._receive_timeout_sec = max(0.05, float(receive_timeout_sec))
         self._now_ms_fn = now_ms_fn
-        self._backends: Dict[str, Any] = {}
-        self._subscriptions: set[Tuple[str, str]] = set()
-        self._tickers: Dict[Tuple[str, str], Ticker] = {}
-        self._ticker_ts_ms: Dict[Tuple[str, str], int] = {}
-        self._tasks: Dict[Tuple[str, str], asyncio.Task[Any]] = {}
-        self._errors: Dict[Tuple[str, str], str] = {}
+        self._backends: Dict[Tuple[str, bool], Any] = {}
+        self._subscriptions: set[Tuple[str, bool, str]] = set()
+        self._tickers: Dict[Tuple[str, bool, str], Ticker] = {}
+        self._ticker_ts_ms: Dict[Tuple[str, bool, str], int] = {}
+        self._tasks: Dict[Tuple[str, bool, str], asyncio.Task[Any]] = {}
+        self._errors: Dict[Tuple[str, bool, str], str] = {}
+        self._reconnect_count: int = 0
+        self._reconnect_counts: Dict[Tuple[str, bool, str], int] = {}
         self._running = False
 
     def _now_ms(self, now_ms: Optional[int] = None) -> int:
@@ -386,49 +417,95 @@ class PublicMarketWsPool:
         return int(time.time() * 1000)
 
     @staticmethod
-    def _norm_key(exchange: str, symbol: str) -> Tuple[str, str]:
-        return (str(exchange or "").strip().lower(), str(symbol or "").strip())
+    def _backend_key(exchange: str, sandbox: bool = False) -> Tuple[str, bool]:
+        return (str(exchange or "").strip().lower(), bool(sandbox))
+
+    @staticmethod
+    def _norm_key(exchange: str, symbol: str, sandbox: bool = False) -> Tuple[str, bool, str]:
+        return (str(exchange or "").strip().lower(), bool(sandbox), str(symbol or "").strip())
+
+    @staticmethod
+    def _format_sub_key(key: Tuple[str, bool, str]) -> str:
+        ex, sbx, sym = key
+        env = "sandbox" if sbx else "live"
+        return f"{ex}:{env}:{sym}"
 
     @property
     def running(self) -> bool:
         return self._running
 
     @property
-    def errors(self) -> Dict[Tuple[str, str], str]:
+    def errors(self) -> Dict[Tuple[str, bool, str], str]:
         return dict(self._errors)
 
-    def register_backend(self, exchange: str, backend: Any) -> None:
-        """为指定交易所注册公共行情 WS 后端（同一交易所多账号复用首个可用后端）。"""
-        ex = str(exchange or "").strip().lower()
-        if not ex:
-            raise ValueError("exchange 不能为空")
-        self._backends[ex] = backend
+    @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count
 
-    def _spawn_task(self, key: Tuple[str, str]) -> None:
-        ex, sym = key
-        backend = self._backends.get(ex)
+    def get_reconnect_count(
+        self,
+        exchange: Optional[str] = None,
+        *,
+        sandbox: Optional[bool] = None,
+        symbol: Optional[str] = None,
+    ) -> int:
+        """返回累计重连次数，支持按 ``exchange`` / ``sandbox`` / ``symbol`` 过滤。"""
+        if exchange is None and sandbox is None and symbol is None:
+            return self._reconnect_count
+        norm_ex = str(exchange).strip().lower() if exchange is not None else None
+        norm_sbx = bool(sandbox) if sandbox is not None else None
+        norm_sym = str(symbol).strip() if symbol is not None else None
+        total = 0
+        for (ex, sbx, sym), cnt in self._reconnect_counts.items():
+            if norm_ex is not None and ex != norm_ex:
+                continue
+            if norm_sbx is not None and sbx != norm_sbx:
+                continue
+            if norm_sym is not None and sym != norm_sym:
+                continue
+            total += cnt
+        return total
+
+    def register_backend(self, exchange: str, backend: Any, *, sandbox: bool = False) -> None:
+        """为指定 ``(exchange, sandbox)`` 注册公共行情 WS 后端（同环境多账号复用，实盘/沙盒隔离）。"""
+        bkey = self._backend_key(exchange, sandbox=sandbox)
+        if not bkey[0]:
+            raise ValueError("exchange 不能为空")
+        self._backends[bkey] = backend
+
+    def _spawn_task(self, key: Tuple[str, bool, str]) -> None:
+        ex, sbx, sym = key
+        backend = self._backends.get((ex, sbx))
         if backend is None or not _backend_supports_ws(backend):
             return
         task = self._tasks.get(key)
         if task is None or task.done():
-            self._tasks[key] = asyncio.create_task(self._ticker_loop(ex, sym, backend))
+            self._tasks[key] = asyncio.create_task(self._ticker_loop(ex, sbx, sym, backend))
 
-    def subscribe(self, exchange: str, symbol: str, *, backend: Optional[Any] = None) -> bool:
-        """订阅 ``(exchange, symbol)`` 公开行情；若已在运行则立即启动独立协程。"""
-        key = self._norm_key(exchange, symbol)
-        if not key[0] or not key[1]:
+    def subscribe(
+        self,
+        exchange: str,
+        symbol: str,
+        *,
+        backend: Optional[Any] = None,
+        sandbox: bool = False,
+    ) -> bool:
+        """订阅 ``(exchange, sandbox, symbol)`` 公开行情；若已在运行则立即启动独立协程。"""
+        key = self._norm_key(exchange, symbol, sandbox=sandbox)
+        if not key[0] or not key[2]:
             return False
-        if backend is not None and key[0] not in self._backends:
-            self._backends[key[0]] = backend
+        bkey = (key[0], key[1])
+        if backend is not None and bkey not in self._backends:
+            self._backends[bkey] = backend
         is_new = key not in self._subscriptions
         self._subscriptions.add(key)
         if self._running:
             self._spawn_task(key)
         return is_new
 
-    async def unsubscribe(self, exchange: str, symbol: str) -> bool:
-        """取消 ``(exchange, symbol)`` 公开行情订阅并停止其独立协程。"""
-        key = self._norm_key(exchange, symbol)
+    async def unsubscribe(self, exchange: str, symbol: str, *, sandbox: bool = False) -> bool:
+        """取消 ``(exchange, sandbox, symbol)`` 公开行情订阅并停止其独立协程。"""
+        key = self._norm_key(exchange, symbol, sandbox=sandbox)
         if key not in self._subscriptions:
             return False
         self._subscriptions.discard(key)
@@ -478,24 +555,33 @@ class PublicMarketWsPool:
             except Exception:  # noqa: BLE001
                 pass
 
-    async def _ticker_loop(self, exchange: str, symbol: str, backend: Any) -> None:
-        key = (exchange, symbol)
+    async def _ticker_loop(
+        self, exchange: str, sandbox: bool, symbol: str, backend: Any
+    ) -> None:
+        key = (exchange, sandbox, symbol)
+        env = "sandbox" if sandbox else "live"
         attempt = 0
         while self._running and key in self._subscriptions:
             started = time.monotonic()
             try:
-                ticker = await backend.watch_ticker(symbol)
+                ticker = await asyncio.wait_for(
+                    backend.watch_ticker(symbol),
+                    timeout=self._receive_timeout_sec,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._errors[key] = f"{type(exc).__name__}: {exc}"
+                self._reconnect_count += 1
+                self._reconnect_counts[key] = self._reconnect_counts.get(key, 0) + 1
                 delay = _compute_backoff(
                     attempt, self._reconnect_base_sec, self._reconnect_max_sec
                 )
                 attempt += 1
                 logger.warning(
-                    "PublicMarketWsPool (%s:%s) 异常，%.2fs 后重连 (attempt=%d): %s",
+                    "PublicMarketWsPool (%s:%s:%s) 异常，%.2fs 后重连 (attempt=%d): %s",
                     exchange,
+                    env,
                     symbol,
                     delay,
                     attempt,
@@ -511,25 +597,37 @@ class PublicMarketWsPool:
             if time.monotonic() - started < _MIN_YIELD_SEC:
                 await asyncio.sleep(_MIN_YIELD_SEC)
 
-    def latest_ticker(self, exchange: str, symbol: str) -> Optional[Ticker]:
-        return self._tickers.get(self._norm_key(exchange, symbol))
+    def latest_ticker(
+        self, exchange: str, symbol: str, *, sandbox: bool = False
+    ) -> Optional[Ticker]:
+        return self._tickers.get(self._norm_key(exchange, symbol, sandbox=sandbox))
 
     def ticker_age_ms(
-        self, exchange: str, symbol: str, now_ms: Optional[int] = None
+        self,
+        exchange: str,
+        symbol: str,
+        now_ms: Optional[int] = None,
+        *,
+        sandbox: bool = False,
     ) -> Optional[int]:
-        ts = self._ticker_ts_ms.get(self._norm_key(exchange, symbol))
+        ts = self._ticker_ts_ms.get(self._norm_key(exchange, symbol, sandbox=sandbox))
         if ts is None:
             return None
         return max(0, self._now_ms(now_ms) - ts)
 
     def latest_price(
-        self, exchange: str, symbol: str, now_ms: Optional[int] = None
+        self,
+        exchange: str,
+        symbol: str,
+        now_ms: Optional[int] = None,
+        *,
+        sandbox: bool = False,
     ) -> Optional[Decimal]:
-        key = self._norm_key(exchange, symbol)
+        key = self._norm_key(exchange, symbol, sandbox=sandbox)
         ticker = self._tickers.get(key)
         if ticker is None:
             return None
-        age = self.ticker_age_ms(key[0], key[1], now_ms)
+        age = self.ticker_age_ms(key[0], key[2], now_ms, sandbox=key[1])
         if age is None or age > self._stale_ms:
             return None
         px = ticker.last if ticker.last is not None else (ticker.bid or ticker.ask)
@@ -538,9 +636,14 @@ class PublicMarketWsPool:
         return px
 
     def symbol_healthy(
-        self, exchange: str, symbol: str, now_ms: Optional[int] = None
+        self,
+        exchange: str,
+        symbol: str,
+        now_ms: Optional[int] = None,
+        *,
+        sandbox: bool = False,
     ) -> bool:
-        key = self._norm_key(exchange, symbol)
+        key = self._norm_key(exchange, symbol, sandbox=sandbox)
         if not self._running or key not in self._subscriptions:
             return False
         task = self._tasks.get(key)
@@ -548,30 +651,42 @@ class PublicMarketWsPool:
             return False
         if key in self._errors:
             return False
-        return self.latest_price(key[0], key[1], now_ms) is not None
+        return self.latest_price(key[0], key[2], now_ms, sandbox=key[1]) is not None
 
     def healthy(self, now_ms: Optional[int] = None) -> bool:
         if not self._running or not self._subscriptions:
             return False
-        return all(self.symbol_healthy(ex, sym, now_ms) for ex, sym in self._subscriptions)
+        return all(
+            self.symbol_healthy(ex, sym, now_ms, sandbox=sbx)
+            for ex, sbx, sym in self._subscriptions
+        )
 
     def status(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
         return {
             "running": self._running,
             "healthy": self.healthy(now_ms),
-            "subscriptions": [f"{ex}:{sym}" for ex, sym in sorted(self._subscriptions)],
+            "reconnect_count": self._reconnect_count,
+            "subscriptions": [
+                self._format_sub_key(key) for key in sorted(self._subscriptions)
+            ],
             "ticker_age_ms": {
-                f"{ex}:{sym}": self.ticker_age_ms(ex, sym, now_ms)
-                for ex, sym in sorted(self._subscriptions)
+                self._format_sub_key(key): self.ticker_age_ms(
+                    key[0], key[2], now_ms, sandbox=key[1]
+                )
+                for key in sorted(self._subscriptions)
             },
-            "errors": {f"{ex}:{sym}": err for (ex, sym), err in self._errors.items()},
+            "errors": {
+                self._format_sub_key(key): err for key, err in self._errors.items()
+            },
         }
 
 
 class PrivateAccountWsBridge:
-    """按 ``account_id`` 严格隔离的私有订单流 WS 桥（P2-06）。
+    """按 ``account_id`` 严格隔离的私有订单流 WS 桥（P2-06 / AUD-SR-P1-02）。
 
     * 缓存键为 ``(account_id, order_id)``，带 LRU 容量上限；
+    * ``watch_orders`` 强制带 ``asyncio.wait_for`` 接收超时防止半开连接永久挂起；
+    * ``healthy()`` 校验事件/心跳新鲜度，超时即报不健康触发重连与 REST 回退；
     * 单账号私有 WS 异常仅影响该账号自身，不影响同进程其它账号。
     """
 
@@ -582,16 +697,24 @@ class PrivateAccountWsBridge:
         symbols: Sequence[str],
         *,
         stale_ms: int = 5_000,
+        heartbeat_stale_ms: Optional[int] = None,
         stop_timeout_sec: float = 5.0,
         max_orders: int = DEFAULT_MAX_CACHED_ORDERS,
         reconnect_base_sec: float = 0.5,
         reconnect_max_sec: float = 30.0,
+        receive_timeout_sec: float = DEFAULT_PRIVATE_WS_RECEIVE_TIMEOUT_SEC,
         now_ms_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self.account_id = str(account_id or "default").strip() or "default"
         self._backend = backend
         self._symbols: List[str] = sorted({str(s) for s in symbols if s})
         self._stale_ms = max(1, int(stale_ms))
+        self._receive_timeout_sec = max(0.05, float(receive_timeout_sec))
+        self._heartbeat_stale_ms = (
+            max(1, int(heartbeat_stale_ms))
+            if heartbeat_stale_ms is not None
+            else max(self._stale_ms, int(self._receive_timeout_sec * 1000 * 1.5))
+        )
         self._stop_timeout_sec = max(0.1, float(stop_timeout_sec))
         self._max_orders = max(1, int(max_orders))
         self._reconnect_base_sec = max(0.01, float(reconnect_base_sec))
@@ -601,6 +724,10 @@ class PrivateAccountWsBridge:
         self._order_ts_ms: "OrderedDict[Tuple[str, str], int]" = OrderedDict()
         self._order_events: int = 0
         self._last_order_ts_ms: Optional[int] = None
+        self._last_event_ts_ms: Optional[int] = None
+        self._last_heartbeat_ts_ms: Optional[int] = None
+        self._reconnect_count: int = 0
+        self._reconnect_counts_by_symbol: Dict[str, int] = {}
         self._orders_tasks: Dict[str, asyncio.Task[Any]] = {}
         self._errors: Dict[str, str] = {}
         self._running = False
@@ -640,6 +767,29 @@ class PrivateAccountWsBridge:
         return self._order_events
 
     @property
+    def last_event_ts_ms(self) -> Optional[int]:
+        return self._last_event_ts_ms
+
+    @property
+    def last_heartbeat_ts_ms(self) -> Optional[int]:
+        return self._last_heartbeat_ts_ms
+
+    @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count
+
+    def get_reconnect_count(self, symbol: Optional[str] = None) -> int:
+        if symbol is None:
+            return self._reconnect_count
+        return self._reconnect_counts_by_symbol.get(str(symbol).strip(), 0)
+
+    def record_heartbeat(self, now_ms: Optional[int] = None) -> int:
+        """记录私有流心跳时间戳并返回记录值。"""
+        ts = self._now_ms(now_ms)
+        self._last_heartbeat_ts_ms = ts
+        return ts
+
+    @property
     def errors(self) -> Dict[str, str]:
         return dict(self._errors)
 
@@ -657,6 +807,7 @@ class PrivateAccountWsBridge:
         if not self._symbols or not self.supported():
             return False
         self._running = True
+        self._last_heartbeat_ts_ms = self._now_ms()
         for sym in self._symbols:
             self._spawn_symbol_task(sym)
         return True
@@ -707,13 +858,22 @@ class PrivateAccountWsBridge:
         err_key = f"orders:{symbol}"
         attempt = 0
         while self._running and symbol in self._symbols:
+            if self._last_heartbeat_ts_ms is None or attempt > 0:
+                self._last_heartbeat_ts_ms = self._now_ms()
             started = time.monotonic()
             try:
-                orders = await self._backend.watch_orders(symbol)
+                orders = await asyncio.wait_for(
+                    self._backend.watch_orders(symbol),
+                    timeout=self._receive_timeout_sec,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._errors[err_key] = f"{type(exc).__name__}: {exc}"
+                self._reconnect_count += 1
+                self._reconnect_counts_by_symbol[symbol] = (
+                    self._reconnect_counts_by_symbol.get(symbol, 0) + 1
+                )
                 delay = _compute_backoff(
                     attempt, self._reconnect_base_sec, self._reconnect_max_sec
                 )
@@ -736,6 +896,8 @@ class PrivateAccountWsBridge:
                     self._put_order(oid, order, now_ms)
             self._order_events += len(orders or [])
             self._last_order_ts_ms = now_ms
+            self._last_event_ts_ms = now_ms
+            self._last_heartbeat_ts_ms = now_ms
             self._errors.pop(err_key, None)
             await asyncio.sleep(0)
             if time.monotonic() - started < _MIN_YIELD_SEC:
@@ -757,13 +919,27 @@ class PrivateAccountWsBridge:
         return order
 
     def healthy(self, now_ms: Optional[int] = None) -> bool:
-        del now_ms
         if not self._running or not self._symbols:
             return False
         for sym in self._symbols:
             t = self._orders_tasks.get(sym)
             if t is None or t.done() or f"orders:{sym}" in self._errors:
                 return False
+        candidates = [
+            ts
+            for ts in (
+                self._last_event_ts_ms,
+                self._last_heartbeat_ts_ms,
+                self._last_order_ts_ms,
+            )
+            if ts is not None
+        ]
+        if not candidates:
+            return False
+        latest_ts = max(candidates)
+        eff_stale_ms = self._heartbeat_stale_ms
+        if max(0, self._now_ms(now_ms) - latest_ts) > eff_stale_ms:
+            return False
         return True
 
     def status(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -775,5 +951,8 @@ class PrivateAccountWsBridge:
             "order_events": self._order_events,
             "cached_orders": len(self._orders),
             "last_order_ts_ms": self._last_order_ts_ms,
+            "last_event_ts_ms": self._last_event_ts_ms,
+            "last_heartbeat_ts_ms": self._last_heartbeat_ts_ms,
+            "reconnect_count": self._reconnect_count,
             "errors": dict(self._errors),
         }

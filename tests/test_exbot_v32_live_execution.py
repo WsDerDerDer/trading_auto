@@ -512,7 +512,7 @@ async def test_supervisor_and_telegram_v32_commands(tmp_path: Path) -> None:
     ledger.record_fill("RBOT", signed_qty=Decimal("8"), price=Decimal("40"), hard_sl=Decimal("37"))
 
     lev_ctrl = DynamicLeverageController(_sample_daily_bars(), initial_peak_equity=1000.0)
-    lev_ctrl.evaluate(now_ms, total_equity=840.0)  # CAUTION 16% DD
+    lev_ctrl.evaluate(now_ms, total_equity=700.0)  # CAUTION 30% DD (>= default 28% dd_caution_enter_pct)
 
     runner = ExecutionRunner(
         policy=_make_policy(allow_live=False),
@@ -1310,7 +1310,7 @@ async def test_v321_telegram_notifications_regime_switch_soft_halt_drift_and_fai
             [d2 - 7_200_000, 39.0, 40.5, 38.5, 40.0, 1000.0],
             [d2 - 3_600_000, 40.0, 41.0, 39.5, 40.2, 1100.0],
         ],
-        balance_fn=lambda asset: Decimal("600"),  # 40% DD from 1000 peak -> SOFT_HALT!
+        balance_fn=lambda asset: Decimal("550"),  # 45% DD from 1000 peak (>= default 42% dd_soft_halt_enter_pct) -> SOFT_HALT!
         regime_bridge=bridge,
         virtual_ledger=ledger,
         leverage_controller=lev_ctrl,

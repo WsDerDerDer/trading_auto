@@ -5545,7 +5545,14 @@ class TelegramBotController:
         eff_runner = runner if runner is not None else self.supervisor
         eff_stop = stop_event if stop_event is not None else asyncio.Event()
         if self.config.auto_sync_menu and self._poll_fn is None:
-            await self.sync_menu()
+            try:
+                await self.sync_menu()
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = _redact_token(str(exc), self.config.bot_token)
+                logger.warning(
+                    "Telegram 启动同步菜单 sync_menu 失败（已隔离，继续轮询）: %s",
+                    self.last_error,
+                )
         if self._poll_fn is None:
             await self.drain_stale_updates()
         try:

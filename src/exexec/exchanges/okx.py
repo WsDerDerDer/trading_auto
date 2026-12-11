@@ -75,16 +75,47 @@ _DEFAULT_PRICE_TICK = Decimal("0.00000001")
 _POST_ONLY_RECHECK_ATTEMPTS = 3
 _POST_ONLY_RECHECK_DELAY = 0.12
 
-#: ``prepare_margin`` 判定"已经处于目标状态"的消息片段（大小写不敏感）。
+#: AUD-EX-P0-02: OKX 异步撤单终态确认短退避轮询间隔（秒）。
+_CANCEL_CONFIRM_DELAYS: Tuple[float, ...] = (0.1, 0.2, 0.3)
+
+#: ``prepare_margin`` 判定"已经处于目标状态"的精确消息片段（AUD-EX-P1-06：移除过宽的 "already"/"same"）。
 _ALREADY_SET_HINTS = (
-    "no need",
     "no need to change",
-    "already",
+    "no need to modify",
     "not modified",
-    "same",
-    "重复",
+    "already set",
+    "already in",
+    "same leverage",
+    "same margin",
+    "same position mode",
+    "same posmode",
     "已设置",
-    "无需",
+    "无需修改",
+    "无需更改",
+    "无需调整",
+)
+
+#: AUD-EX-P1-06: 明确禁止被 ``_is_already_set`` 吞掉的持仓/挂单/参数冲突错误码与短语。
+_CONFLICT_ERROR_CODES = (
+    "59000",
+    "59001",
+    "59100",
+    "51023",
+    "51000",
+    "51020",
+    "51016",
+)
+_CONFLICT_ERROR_PHRASES = (
+    "open order",
+    "existing position",
+    "have position",
+    "have open",
+    "cannot be changed",
+    "position exists",
+    "doesn't exist",
+    "does not exist",
+    "posside",
+    "parameter",
 )
 
 #: OKX 订单不存在错误码（ccxt 映射到 ``OrderNotFound``，这里再用文本兜底）。
@@ -157,6 +188,10 @@ class OkxAdapter(ExchangeAdapter):
         # P2-03: 废弃全局 OKX_ALLOW_POSITION_MODE_SWITCH，统一读取实例配置/AccountProfile
         self._allow_position_mode_switch: bool = bool(
             getattr(exchange_cfg, "allow_position_mode_switch", False)
+        )
+        # AUD-EX-P0-04: 跟踪 OKX 持仓模式（False=net_mode，True=long_short_mode）
+        self._hedge_mode: bool = bool(
+            getattr(exchange_cfg, "hedge_mode", False)
         )
         self._strict_precision: bool = bool(
             getattr(exchange_cfg, "strict_precision", True)
@@ -542,6 +577,66 @@ class OkxAdapter(ExchangeAdapter):
     def _effective_fallback(self, req: OrderRequest) -> str:
         return req.fallback if req.fallback in ("limit", "none") else self._fallback
 
+    def _apply_position_mode_params(
+        self,
+        params: Dict[str, Any],
+        *,
+        is_contract: bool,
+        side: Optional[Any],
+        reduce_only: bool,
+        position_side: Optional[str],
+        operation: str = "create_order",
+    ) -> None:
+        """AUD-EX-P0-04: 统一处理 OKX ``net_mode`` 与 ``long_short_mode`` 的 ``posSide`` / ``reduceOnly`` 契约。"""
+        if not is_contract:
+            params.pop("posSide", None)
+            params.pop("reduceOnly", None)
+            return
+        if not self._hedge_mode:
+            # net_mode：严禁透传 posSide；仅在 reduce_only=True 时保留 reduceOnly=True
+            params.pop("posSide", None)
+            if reduce_only:
+                params["reduceOnly"] = True
+            else:
+                params.pop("reduceOnly", None)
+            return
+        # long_short_mode：OKX 双向持仓通过 posSide 表达方向，严禁同时传 reduceOnly
+        params.pop("reduceOnly", None)
+        ps = str(position_side).strip().lower() if position_side is not None else ""
+        if ps in ("long", "short"):
+            params["posSide"] = ps
+            return
+        if ps not in ("", "both", "net"):
+            raise GridOrderRejected(
+                self.id,
+                operation,
+                f"long_short_mode 不支持的 position_side: {position_side!r}（仅支持 long/short）",
+                payload={"position_side": position_side, "reduce_only": reduce_only},
+            )
+        norm_side: Optional[Side] = None
+        if isinstance(side, Side):
+            norm_side = side
+        elif side is not None:
+            try:
+                norm_side = Side.from_value(side)
+            except ValueError:
+                norm_side = None
+        if norm_side is None:
+            raise GridOrderRejected(
+                self.id,
+                operation,
+                f"long_short_mode 缺少有效 posSide 且无法从 side={side!r} 推导持仓方向",
+                payload={
+                    "position_side": position_side,
+                    "side": str(side) if side is not None else None,
+                    "reduce_only": reduce_only,
+                },
+            )
+        if reduce_only:
+            params["posSide"] = "long" if norm_side is Side.SELL else "short"
+        else:
+            params["posSide"] = "long" if norm_side is Side.BUY else "short"
+
     def _order_params(self, req: OrderRequest, *, post_only: bool) -> Dict[str, Any]:
         is_contract = self._is_contract_market(req.symbol)
         if is_contract:
@@ -576,9 +671,15 @@ class OkxAdapter(ExchangeAdapter):
                 params["ordType"] = "post_only"
         if req.client_id:
             params["clientOrderId"] = req.client_id
-        # P0-09: 仅合约市场传递 reduceOnly
-        if req.reduce_only and is_contract:
-            params["reduceOnly"] = True
+        # AUD-EX-P0-04: 合约市场统一按 net_mode / long_short_mode 处理 posSide 与 reduceOnly
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            side=req.side,
+            reduce_only=bool(req.reduce_only),
+            position_side=req.position_side,
+            operation="create_order",
+        )
         return params
 
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
@@ -666,6 +767,7 @@ class OkxAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交 OKX 原生 Stop-Market 条件止损单；仅合约市场传递 ``reduceOnly``（P0-09）。"""
         precision = await self.market_precision(symbol)
@@ -712,9 +814,16 @@ class OkxAdapter(ExchangeAdapter):
             # 合约止损平仓必须走 ordType='conditional'（stopLossPrice + slOrdPx='-1'）
             params["stopLossPrice"] = str(q_stop)
             params["slOrdPx"] = "-1"
-            params["reduceOnly"] = True
         else:
             params["triggerPrice"] = str(q_stop)
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            side=side,
+            reduce_only=bool(reduce_only),
+            position_side=position_side,
+            operation="create_stop_market_order",
+        )
         if client_id:
             params["algoClOrdId"] = client_id
             params["clientOrderId"] = client_id
@@ -754,6 +863,7 @@ class OkxAdapter(ExchangeAdapter):
         reduce_only: bool = True,
         margin: bool = False,
         client_id: Optional[str] = None,
+        position_side: Optional[str] = None,
     ) -> OrderResult:
         """提交 OKX 原生 Stop-Limit 条件止损限价单；仅合约市场传递 ``reduceOnly``（P0-09）。"""
         precision = await self.market_precision(symbol)
@@ -808,9 +918,16 @@ class OkxAdapter(ExchangeAdapter):
             # 合约止损限价单走 ordType='conditional'（stopLossPrice + slOrdPx）
             params["stopLossPrice"] = str(q_stop)
             params["slOrdPx"] = str(q_price)
-            params["reduceOnly"] = True
         else:
             params["triggerPrice"] = str(q_stop)
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            side=side,
+            reduce_only=bool(reduce_only),
+            position_side=position_side,
+            operation="create_stop_limit_order",
+        )
         if client_id:
             params["algoClOrdId"] = client_id
             params["clientOrderId"] = client_id
@@ -842,7 +959,7 @@ class OkxAdapter(ExchangeAdapter):
     async def _confirm_post_only_canceled(self, req: OrderRequest,
                                           result: OrderResult) -> OrderResult:
         effective_fallback = self._effective_fallback(req)
-        if not self.sandbox or not req.post_only or effective_fallback == "none" or not result.id:
+        if not req.post_only or effective_fallback == "none" or not result.id:
             return result
         if result.status not in (OrderStatus.OPEN, OrderStatus.UNKNOWN):
             return result
@@ -924,10 +1041,14 @@ class OkxAdapter(ExchangeAdapter):
             else:
                 td_mode = "cash"
         params: Dict[str, Any] = {"tdMode": td_mode}
-        if position_side and is_contract:
-            params["posSide"] = str(position_side).strip().lower()
-        if reduce_only and is_contract:
-            params["reduceOnly"] = True
+        self._apply_position_mode_params(
+            params,
+            is_contract=is_contract,
+            side=side,
+            reduce_only=bool(reduce_only),
+            position_side=position_side,
+            operation="create_market_order",
+        )
         if client_id:
             params["clientOrderId"] = client_id
         await self._acquire_limit(is_order=True)
@@ -990,15 +1111,19 @@ class OkxAdapter(ExchangeAdapter):
 
         cached = self._order_cache.get(str(order_id))
         if not_found:
-            # P0-05: 遇 OrderNotFound 必须先查 fetch_order 核实真实终态（防止撤单前全成被改写为 CANCELED(filled=0)）
+            # P0-05 / AUD-EX-P0-02: 遇 OrderNotFound 必须先查 fetch_order 核实真实终态；
+            # 反查无结果且本地无终态快照时严禁伪造 CANCELED(filled=0)，上抛 GridOrderNotFoundError 由调用方按持仓对账。
             snapshot = await self._fetch_order_quiet(order_id, symbol)
             if snapshot is not None:
                 return self._cache_order(snapshot)
-            if cached is not None:
-                if cached.is_terminal:
-                    return cached
-                return self._cancelled_from(cached, order_id=cached.id or order_id)
-            return self._synthesized_cancelled(order_id, symbol=symbol)
+            if cached is not None and cached.is_terminal:
+                return cached
+            raise GridOrderNotFoundError(
+                self.id,
+                "cancel_order",
+                f"撤单遇 OrderNotFound 且反查未找到订单 {order_id}，无法确认终态，请按持仓对账",
+                payload={"order_id": str(order_id), "symbol": symbol, "reason": "order_not_found"},
+            )
 
         if isinstance(payload, Mapping):
             candidate: Optional[OrderResult] = None
@@ -1017,17 +1142,42 @@ class OkxAdapter(ExchangeAdapter):
             if candidate is not None and candidate.status is not OrderStatus.UNKNOWN:
                 if candidate.is_terminal or candidate.filled > ZERO:
                     return self._cache_order(candidate)
-        # OKX 撤单响应常仅含 ordId/clOrdId/sCode，查一次最新快照核实真实终态与成交量
+        # AUD-EX-P0-02: OKX 撤单响应常仅含 ordId/clOrdId/sCode，查最新快照并在仍为 OPEN 时短退避轮询确认终态；
+        # 轮询后仍未进入终态时抛出 GridExchangeError，绝不伪造 CANCELED。
         snapshot = await self._fetch_order_quiet(order_id, symbol)
         if snapshot is not None:
             if snapshot.is_terminal:
                 return self._cache_order(snapshot)
-            return self._cache_order(
-                self._cancelled_from(snapshot, order_id=snapshot.id or order_id)
-            )
-        if cached is not None:
-            return cached if cached.is_terminal else self._cancelled_from(cached, order_id=cached.id or order_id)
-        return self._synthesized_cancelled(order_id, symbol=symbol)
+            for delay in _CANCEL_CONFIRM_DELAYS:
+                await asyncio.sleep(delay)
+                polled = await self._fetch_order_quiet(order_id, symbol)
+                if polled is None:
+                    snapshot = None
+                    break
+                snapshot = polled
+                if snapshot.is_terminal:
+                    return self._cache_order(snapshot)
+            if snapshot is not None and not snapshot.is_terminal:
+                raise GridExchangeError(
+                    self.id,
+                    "cancel_order",
+                    f"撤单后短退避轮询 {len(_CANCEL_CONFIRM_DELAYS)} 次订单 {order_id} 仍处于非终态 ({snapshot.status})，无法确认已撤单",
+                    payload={
+                        "order_id": str(order_id),
+                        "symbol": symbol,
+                        "status": str(snapshot.status),
+                        "filled": str(snapshot.filled),
+                        "reason": "cancel_non_terminal",
+                    },
+                )
+        if cached is not None and cached.is_terminal:
+            return cached
+        raise GridOrderNotFoundError(
+            self.id,
+            "cancel_order",
+            f"撤单后反查未找到订单 {order_id}，无法确认终态，请按持仓对账",
+            payload={"order_id": str(order_id), "symbol": symbol, "reason": "order_not_found"},
+        )
 
     @staticmethod
     def _cancelled_from(order: OrderResult, *, order_id: Optional[str]) -> OrderResult:
@@ -1086,7 +1236,12 @@ class OkxAdapter(ExchangeAdapter):
                 return True
         except Exception:  # pragma: no cover
             pass
-        text = f"{translated.payload.get('detail', '')} {translated.message}".lower()
+        text = (
+            f"{translated.payload.get('code', '')} "
+            f"{translated.payload.get('sCode', '')} "
+            f"{translated.payload.get('detail', '')} "
+            f"{translated.message}"
+        ).lower()
         return any(code in text for code in _ORDER_NOT_FOUND_CODES) or (
             "does not exist" in text or "order not found" in text
         )
@@ -1144,7 +1299,12 @@ class OkxAdapter(ExchangeAdapter):
                 raw_algo_fn = getattr(self._ex, "privateGetTradeOrderAlgo", None)
                 if callable(raw_algo_fn):
                     raw_resp = await raw_algo_fn({"algoClOrdId": cid})
-                    data_rows = (raw_resp or {}).get("data") if isinstance(raw_resp, Mapping) else None
+                    ensure_okx_response_ok(
+                        scrub_secrets(raw_resp, self._secrets) if isinstance(raw_resp, Mapping) else raw_resp,
+                        operation="fetch_order_by_client_id",
+                        symbol=symbol,
+                    )
+                    data_rows = raw_resp.get("data") if isinstance(raw_resp, Mapping) else None
                     if isinstance(data_rows, list) and data_rows:
                         parse_fn = getattr(self._ex, "parse_order", None)
                         market = (getattr(self._ex, "markets", None) or {}).get(symbol)
@@ -1155,6 +1315,10 @@ class OkxAdapter(ExchangeAdapter):
                     payload = await self._ex.fetch_order(
                         None, symbol, {"trigger": True, "algoClOrdId": cid, "clientOrderId": cid}
                     )
+            except GridExchangeError as trigger_err:
+                if self._is_order_not_found(trigger_err, trigger_err):
+                    return None
+                raise
             except Exception as trigger_exc:  # noqa: BLE001
                 trigger_translated = self._fail("fetch_order_by_client_id", trigger_exc)
                 if self._is_order_not_found(trigger_exc, trigger_translated):
@@ -1613,18 +1777,20 @@ class OkxAdapter(ExchangeAdapter):
             self._report_rate_headers()
 
     async def _ensure_net_position_mode(self, symbol: str) -> None:
-        """确保合约账户处于单向（net_mode）持仓模式；由实例配置 ``allow_position_mode_switch`` 控制（P2-03）。"""
+        """确保合约账户持仓模式与 ``self._hedge_mode`` 一致（AUD-EX-P0-04 / P2-03）。"""
         self._require_markets("prepare_margin")
+        target_hedged = bool(self._hedge_mode)
+        target_mode = "long_short_mode" if target_hedged else "net_mode"
         current = await self._fetch_position_mode()
-        if current == "net_mode":
+        if current == target_mode:
             return
         if not self._allow_position_mode_switch:
             raise GridExchangeError(
                 self.id,
                 "prepare_margin",
-                f"账户持仓模式为 {current!r}，执行层要求 net_mode；"
+                f"账户持仓模式为 {current!r}，执行层要求 {target_mode}；"
                 "请在 OKX 手动切换，或显式配置 allow_position_mode_switch=True 允许自动切换",
-                payload={"pos_mode": current},
+                payload={"pos_mode": current, "expected_pos_mode": target_mode},
             )
         set_mode = getattr(self._ex, "set_position_mode", None)
         if not callable(set_mode):
@@ -1633,7 +1799,7 @@ class OkxAdapter(ExchangeAdapter):
             )
         await self._acquire_limit()
         try:
-            await set_mode(False, symbol)
+            await set_mode(target_hedged, symbol)
         except Exception as exc:  # noqa: BLE001
             translated = self._fail("prepare_margin", exc)
             if not self._is_already_set(translated):
@@ -1663,7 +1829,14 @@ class OkxAdapter(ExchangeAdapter):
 
     @staticmethod
     def _is_already_set(exc: GridExchangeError) -> bool:
-        text = f"{exc.message} {exc.payload.get('detail', '')}".lower()
+        code = str(exc.payload.get("code") or "")
+        scode = str(exc.payload.get("sCode") or "")
+        text = f"{code} {scode} {exc.message} {exc.payload.get('detail', '')}".lower()
+        # AUD-EX-P1-06: 明确排除持仓/挂单/参数冲突错误码与短语，严禁吞掉真实冲突
+        if any(c in text for c in _CONFLICT_ERROR_CODES):
+            return False
+        if any(phrase in text for phrase in _CONFLICT_ERROR_PHRASES):
+            return False
         return any(hint in text for hint in _ALREADY_SET_HINTS)
 
     # -- 合约扩展（永续 / 交割）-------------------------------------------- #

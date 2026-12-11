@@ -343,7 +343,19 @@ class RiskGuard:
         risk_qty = effective_risk_budget / (stop_distance * contract_size)
         effective_max_notional = intent.max_notional_quote
         if eff_allocated_equity is not None:
-            equity_notional_cap = max(ZERO, eff_allocated_equity) * eff_leverage
+            pos_alloc_eq = max(ZERO, eff_allocated_equity)
+            equity_notional_cap = pos_alloc_eq * eff_leverage
+            # AUD-SC-P1-08: Do not let 4-decimal truncation of effective_leverage
+            # shave off a sub-0.0001*equity sliver from an explicit max_notional_quote
+            # that is already within the hard policy max_leverage cap.
+            policy_notional_cap = pos_alloc_eq * self.policy.max_leverage
+            rounding_tol = pos_alloc_eq * Decimal("0.0001")
+            if (
+                effective_max_notional > equity_notional_cap
+                and (effective_max_notional - equity_notional_cap) <= rounding_tol
+                and effective_max_notional <= policy_notional_cap
+            ):
+                equity_notional_cap = effective_max_notional
             effective_max_notional = min(effective_max_notional, equity_notional_cap)
         if ctx.available_margin_quote is not None:
             margin_notional_cap = max(ZERO, ctx.available_margin_quote) * eff_leverage

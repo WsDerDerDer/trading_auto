@@ -1096,6 +1096,25 @@ class SelfAuditMonitor:
 
             return True
 
+    def close(self) -> None:
+        """Release the underlying journal's SQLite handle.
+
+        ``SelfAuditJournal`` keeps a persistent connection for WAL throughput. On
+        Windows that handle keeps the DB file locked, so callers that own a
+        throwaway journal (tests, one-off replays) must close it before deleting
+        the containing directory.
+        """
+        try:
+            self.journal.close()
+        except Exception:  # noqa: BLE001 - closing must never raise
+            pass
+
+    def __enter__(self) -> "SelfAuditMonitor":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
     def acknowledge_and_reset_protection(
         self,
         *,

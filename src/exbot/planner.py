@@ -331,13 +331,21 @@ def _resolve_order_client_id(
     suffix: Optional[str] = None,
     client_id_prefix: Optional[str] = None,
 ) -> str:
-    """当 intent.strategy_id 非空时统一派生策略级 client_id（<= 32 ASCII 字符）。"""
+    """当 intent.strategy_id 非空时统一派生策略级 client_id（<= 32 纯字母数字 ASCII 字符）。"""
     sid = str(getattr(intent, "strategy_id", None) or "").strip()
     if sid:
         iid_key = f"{intent.intent_id}:{suffix}" if suffix else intent.intent_id
         return make_strategy_client_id(client_id_prefix, sid, role, iid_key, seq=seq)
     prefix = _scoped_prefix(default_prefix, client_id_prefix)
-    return make_client_id(prefix, intent.symbol, seq, extra=extra)
+    # AUD-EX-P1-05: strategy_id 缺省时将 intent_id:suffix 哈希入短摘要，避免丢弃 suffix 或按 intent_id[:4] 截断碰撞
+    if suffix:
+        hash_input = f"{intent.intent_id}:{suffix}"
+    elif extra:
+        hash_input = f"{intent.intent_id}:{extra}"
+    else:
+        hash_input = str(intent.intent_id or "")
+    short_digest = _hashlib.sha1(hash_input.encode("utf-8")).hexdigest()[:8]
+    return make_client_id(prefix, intent.symbol, seq, extra=short_digest)
 
 
 def resolve_order_position_side(
@@ -675,6 +683,27 @@ def _clean_ascii(text: str) -> str:
     return _re.sub(r"[^A-Za-z0-9]", "", str(text or ""))
 
 
+_BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+_ALNUM_STRATEGY_CID_RE = _re.compile(
+    r"^[a-z0-9]{1,4}S([a-z0-9]{1,8})R[a-z0-9]{2}H[0-9a-f]{8}Q[a-z0-9]{1,6}$"
+)
+
+
+def _encode_base36(n: int, *, max_len: int = 4) -> str:
+    """将非负整数编码为定界 base36（避免 str(seq)[:3] 在 seq=100 vs 1000 时碰撞）。"""
+    val = max(0, int(n))
+    limit = 36 ** max_len
+    if val >= limit:
+        val = val % limit
+    if val == 0:
+        return "0"
+    chars: List[str] = []
+    while val > 0:
+        val, rem = divmod(val, 36)
+        chars.append(_BASE36_ALPHABET[rem])
+    return "".join(reversed(chars))
+
+
 def make_strategy_client_id(
     account_prefix: Optional[str],
     strategy_id: str,
@@ -684,10 +713,13 @@ def make_strategy_client_id(
     *,
     registry: Optional[StrategyRegistry] = None,
 ) -> str:
-    """Build a deterministic strategy-scoped ASCII client_id (strictly <= 32 chars).
+    """Build a deterministic OKX-safe alphanumeric strategy client_id (strictly ``^[A-Za-z0-9]{1,32}$``).
 
-    Format: ``<acc4>_<strat<=8>_<role2>_<hash8>_<seq>`` (max 29 chars <= 32).
-    Resolves strategy tag via StrategyRegistry so custom strategies round-trip cleanly.
+    Format (AUD-EX-P0-03 / AUD-EX-P1-05):
+    ``<acc1..4>S<strat1..8>R<role2>H<hash8>Q<seq_b36>`` (max 30 chars <= 32).
+    All payload segments are lowercase ``[a-z0-9]`` while uppercase ``S/R/H/Q`` serve as
+    unambiguous pure-alphanumeric delimiters so :func:`parse_strategy_from_client_id`
+    round-trips custom strategies cleanly without underscores.
     """
     reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY
     acc = (_clean_ascii(account_prefix or "ex").lower() or "ex")[:4]
@@ -698,10 +730,12 @@ def make_strategy_client_id(
     rtag = _ROLE_TAG_MAP.get(str(role or "").strip().lower())
     if not rtag:
         rtag = (_clean_ascii(role).lower() or "od")[:2]
+    if len(rtag) < 2:
+        rtag = rtag.ljust(2, "x")
 
     iid_digest = _hashlib.sha1(str(intent_id or "").encode("utf-8")).hexdigest()[:8]
-    seq_s = str(max(0, int(seq)))[:3]
-    cid = f"{acc}_{strat}_{rtag}_{iid_digest}_{seq_s}"
+    seq_s = _encode_base36(seq, max_len=4)
+    cid = f"{acc}S{strat}R{rtag}H{iid_digest}Q{seq_s}"
     return cid[:32]
 
 
@@ -710,13 +744,27 @@ def parse_strategy_from_client_id(
     *,
     registry: Optional[StrategyRegistry] = None,
 ) -> Optional[str]:
-    """Extract canonical strategy ID via StrategyRegistry from a strategy client_id."""
+    """Extract canonical strategy ID via StrategyRegistry from a strategy client_id.
+
+    Supports both the OKX-safe pure-alphanumeric format (``<acc>S<strat>R<role>H<hash>Q<seq>``)
+    and legacy underscore-delimited IDs (``<acc>_<strat>_<role>_<hash>_<seq>``).
+    """
     if not client_id:
         return None
-    parts = str(client_id).strip().split("_")
-    if len(parts) < 5:
+    raw = str(client_id).strip()
+    if not raw:
         return None
-    strat_tag = parts[1].lower()
+
+    strat_tag: Optional[str] = None
+    if "_" in raw:
+        parts = raw.split("_")
+        if len(parts) >= 5 and parts[1]:
+            strat_tag = parts[1].lower()
+    else:
+        m = _ALNUM_STRATEGY_CID_RE.match(raw)
+        if m:
+            strat_tag = m.group(1).lower()
+
     if not strat_tag:
         return None
     reg = registry if registry is not None else DEFAULT_STRATEGY_REGISTRY

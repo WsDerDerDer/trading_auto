@@ -272,6 +272,9 @@ class TestJointYamlAssembly(unittest.TestCase):
             self.assertEqual(r2.highest_level, AuditLevel.L2_PROTECT)
             self.assertTrue(any(e.level == AuditLevel.L2_PROTECT for e in r2.emitted_events))
             self.assertTrue(r2.should_enter_draining)
+            # Windows: the journal's SQLite handle must be released before the
+            # TemporaryDirectory is removed, otherwise cleanup raises WinError 32.
+            mon.close()
 
         # Verify single-symbol fallback (no explicit account.audit_profile -> uses symbol's SelfAuditConfig)
         single_sym_cfg = resolve_account_audit_config(

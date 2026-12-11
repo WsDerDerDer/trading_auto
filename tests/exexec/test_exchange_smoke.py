@@ -1217,6 +1217,7 @@ def test_okx_fetch_my_trades_requires_stable_trade_id():
 
 def test_cancel_order_is_idempotent_when_order_missing():
     import ccxt
+    from exexec.exchanges.base import GridOrderNotFoundError
 
     for name, market in (("okx", OKX_MARKET), ("binance", BINANCE_MARKET)):
         adapter = build_adapter(_exchange_cfg(name, MarginMode.ISOLATED), market and FAKE_SECRETS)
@@ -1228,12 +1229,11 @@ def test_cancel_order_is_idempotent_when_order_missing():
         adapter._ex.cancel_order = missing
         adapter._ex.fetch_order = missing
         try:
-            result = _run(adapter.cancel_order("12345", "BTC/USDT"))
+            # AUD-EX-P0-02: 双重 OrderNotFound 无法确认终态，严禁伪造 CANCELED，必须上抛 GridOrderNotFoundError
+            with pytest.raises(GridOrderNotFoundError):
+                _run(adapter.cancel_order("12345", "BTC/USDT"))
         finally:
             _close_all(adapter)
-
-        assert result.status is OrderStatus.CANCELED
-        assert result.id == "12345"
 
 
 def test_okx_cancel_order_reuses_cached_snapshot():

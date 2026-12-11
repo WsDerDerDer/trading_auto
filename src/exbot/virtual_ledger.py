@@ -712,7 +712,13 @@ class PersistentVirtualLedger:
             raise
 
     def load(self) -> None:
-        """Load persisted ledger JSON (v3.2 or v3.3) from ``self.state_path``."""
+        """Load persisted ledger JSON (v3.2 or v3.3) from ``self.state_path``.
+
+        AUD-RN-P1-08: Normalize both legacy bare keys (``strategy_id``) and
+        composite keys (``symbol::strategy_id``) through ``_storage_key(...)``
+        and deduplicate deterministically so a ``(symbol, strategy_id)`` pair
+        can never exist twice in ``self.positions`` and double-count exposure.
+        """
         if self.state_path is None or not self.state_path.exists():
             return
         raw = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -722,10 +728,48 @@ class PersistentVirtualLedger:
             self.last_known_equity = _dec(raw.get("last_known_equity"), ZERO)
         raw_pos = raw.get("positions") or {}
         if isinstance(raw_pos, Mapping):
-            for key, item in raw_pos.items():
-                if isinstance(item, Mapping):
-                    pos = VirtualStrategyPosition.from_dict(item)
-                    self.positions[str(key)] = pos
+            # Deduplicate entries from disk by canonical (symbol, strategy_id)
+            merged: Dict[Tuple[str, str], Tuple[VirtualStrategyPosition, bool]] = {}
+            for raw_key, item in sorted(raw_pos.items(), key=lambda kv: str(kv[0])):
+                if not isinstance(item, Mapping):
+                    continue
+                key_str = str(raw_key).strip()
+                is_composite = "::" in key_str
+                key_sym, key_sid = split_ledger_key(key_str, default_symbol=self.symbol)
+                item_dict = dict(item)
+                if not item_dict.get("strategy_id"):
+                    item_dict["strategy_id"] = key_sid or key_str
+                if not item_dict.get("symbol"):
+                    item_dict["symbol"] = key_sym
+                pos = VirtualStrategyPosition.from_dict(item_dict)
+                eff_sym = str(pos.symbol or key_sym or self.symbol).strip() or self.symbol
+                eff_sid = str(pos.strategy_id or key_sid or key_str).strip()
+                pos.symbol = eff_sym
+                pos.strategy_id = eff_sid
+                pair = (eff_sym, eff_sid)
+                prev = merged.get(pair)
+                if prev is None:
+                    merged[pair] = (pos, is_composite)
+                else:
+                    prev_pos, prev_comp = prev
+                    # Deterministic winner: open > flat, then higher updated_ts_ms, then composite > bare
+                    prev_rank = (1 if prev_pos.is_open else 0, int(prev_pos.updated_ts_ms), 1 if prev_comp else 0)
+                    curr_rank = (1 if pos.is_open else 0, int(pos.updated_ts_ms), 1 if is_composite else 0)
+                    if curr_rank > prev_rank:
+                        merged[pair] = (pos, is_composite)
+
+            for (eff_sym, eff_sid), (pos, _is_comp) in merged.items():
+                norm_key, res_sym, res_sid = self._storage_key(eff_sid, symbol=eff_sym)
+                pos.symbol = res_sym
+                pos.strategy_id = res_sid
+                # Remove any duplicate alias key (bare vs composite) for the same (symbol, strategy_id)
+                comp_key = make_ledger_key(res_sym, res_sid)
+                for alias_key in (res_sid, comp_key):
+                    if alias_key != norm_key and alias_key in self.positions:
+                        existing_alias = self.positions[alias_key]
+                        if existing_alias.symbol == res_sym and existing_alias.strategy_id == res_sid:
+                            del self.positions[alias_key]
+                self.positions[norm_key] = pos
 
     def summary(
         self,

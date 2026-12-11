@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -39,6 +40,7 @@ from .common import (
     _attach_secret_log_guard,
     coerce_int_ts,
     decimal_str,
+    derive_fallback_client_id,
     first_present,
     floor_to_step,
     is_contract_symbol,
@@ -619,6 +621,12 @@ class BinanceAdapter(ExchangeAdapter):
         )
         return self._cache_order(result)
 
+    @staticmethod
+    def _fallback_request(req: OrderRequest) -> OrderRequest:
+        """构造 Post-Only 回退普通限价单请求，派生不重复的新 ``client_id``（AUD-EX-P1-05）。"""
+        new_cid = derive_fallback_client_id(req.client_id)
+        return replace(req, post_only=False, client_id=new_cid)
+
     async def create_order(self, req: OrderRequest) -> OrderResult:
         if not isinstance(req, OrderRequest):  # pragma: no cover - 防御性
             raise TypeError(f"create_order 需要 OrderRequest，收到 {type(req).__name__}")
@@ -630,7 +638,7 @@ class BinanceAdapter(ExchangeAdapter):
             effective_fallback = req.fallback if req.fallback in ("limit", "none") else self._fallback
             if effective_fallback == "none":
                 raise
-            return await self._place(req, post_only=False)
+            return await self._place(self._fallback_request(req), post_only=False)
 
     async def create_stop_market_order(
         self,
@@ -928,15 +936,19 @@ class BinanceAdapter(ExchangeAdapter):
 
         cached = self._order_cache.get(str(order_id))
         if not_found:
-            # P0-05: 撤单遇 OrderNotFound 时，必须先查 fetch_order 核实真实终态
+            # P0-05 / AUD-EX-P0-02: 撤单遇 OrderNotFound 时，必须先查 fetch_order 核实真实终态；
+            # 反查无结果且本地无终态快照时严禁伪造 CANCELED(filled=0)，上抛 GridOrderNotFoundError 由调用方按持仓对账。
             snapshot = await self._fetch_order_quiet(order_id, symbol)
             if snapshot is not None:
                 return self._cache_order(snapshot)
-            if cached is not None:
-                if cached.is_terminal:
-                    return cached
-                return self._cancelled_from(cached)
-            return self._synthesized_cancelled(order_id, symbol=symbol)
+            if cached is not None and cached.is_terminal:
+                return cached
+            raise GridOrderNotFoundError(
+                self.id,
+                "cancel_order",
+                f"撤单遇 OrderNotFound 且反查未找到订单 {order_id}，无法确认终态，请按持仓对账",
+                payload={"order_id": str(order_id), "symbol": symbol, "reason": "order_not_found"},
+            )
 
         if not isinstance(payload, Mapping):
             raise GridExchangeError(self.id, "cancel_order", "撤单响应不是对象")
@@ -951,18 +963,21 @@ class BinanceAdapter(ExchangeAdapter):
             )
         except GridExchangeError:
             candidate = None
-        if candidate is not None:
+        if candidate is not None and candidate.status is not OrderStatus.UNKNOWN:
             # 保留交易所返回的真实终态（例如 CLOSED / CANCELED）与真实 filled；
-            # 仅当交易所撤单响应未携带状态（UNKNOWN）时才标记为 CANCELED。
-            if candidate.status is OrderStatus.UNKNOWN:
-                candidate = self._cancelled_from(candidate)
+            # 若撤单响应状态为 UNKNOWN，绝不伪造 CANCELED，回落到 _fetch_order_quiet 核实终态（AUD-EX-P0-02）。
             return self._cache_order(candidate)
         snapshot = await self._fetch_order_quiet(order_id, symbol)
         if snapshot is not None:
             return self._cache_order(snapshot)
-        if cached is not None:
-            return cached if cached.is_terminal else self._cancelled_from(cached)
-        return self._synthesized_cancelled(order_id, symbol=symbol)
+        if cached is not None and cached.is_terminal:
+            return cached
+        raise GridOrderNotFoundError(
+            self.id,
+            "cancel_order",
+            f"撤单响应未确认终态且反查未找到订单 {order_id}，无法确认终态，请按持仓对账",
+            payload={"order_id": str(order_id), "symbol": symbol, "reason": "order_not_found"},
+        )
 
     @staticmethod
     def _cancelled_from(order: OrderResult) -> OrderResult:
@@ -1024,7 +1039,13 @@ class BinanceAdapter(ExchangeAdapter):
             or "order not found" in text
         )
 
-    async def fetch_order(self, order_id: str, symbol: str) -> OrderResult:
+    async def fetch_order(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        _visited: frozenset[str] = frozenset(),
+    ) -> OrderResult:
         self._require_markets("fetch_order")
         is_contract = self._is_contract_market(symbol)
         params = self._margin_params(symbol=symbol)
@@ -1064,10 +1085,62 @@ class BinanceAdapter(ExchangeAdapter):
             self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(self.id, "fetch_order", "订单查询响应不是对象")
-        return self._cache_order(
+        result = self._cache_order(
             self._order_from_payload(payload, operation="fetch_order",
                                      fallback_symbol=symbol)
         )
+        return await self._maybe_penetrate_algo_order(result, symbol, _visited=_visited)
+
+    async def _maybe_penetrate_algo_order(
+        self,
+        result: OrderResult,
+        symbol: str,
+        *,
+        _visited: frozenset[str] = frozenset(),
+    ) -> OrderResult:
+        """AUD-EX-P0-06: Binance Algo 条件单触发后自动穿透查询真实子单（actualOrderId）。"""
+        if result.filled > ZERO:
+            return result
+        raw = result.raw if isinstance(result.raw, Mapping) else {}
+        info = raw.get("info") if isinstance(raw.get("info"), Mapping) else {}
+        algo_status = str(
+            first_present(info, "algoStatus")
+            or first_present(raw, "algoStatus")
+            or ""
+        ).strip().upper()
+        if algo_status not in ("TRIGGERED", "FINISHED"):
+            return result
+        actual_order_id = (
+            first_present(info, "actualOrderId")
+            or first_present(raw, "actualOrderId")
+        )
+        if actual_order_id is None:
+            return result
+        child_id = str(actual_order_id).strip()
+        parent_id = str(result.id or "").strip()
+        if not child_id or child_id == "0" or child_id == parent_id:
+            return result
+        if child_id in _visited:
+            return result
+        next_visited = _visited | ({parent_id, child_id} if parent_id else {child_id})
+        try:
+            child = await self.fetch_order(child_id, symbol, _visited=next_visited)
+        except GridOrderNotFoundError:
+            _LOG.warning(
+                "binance.fetch_order(%s): Algo 条件单(%s)已触发但子单 actualOrderId=%s 暂未查到，保留原结果",
+                result.id,
+                algo_status,
+                child_id,
+            )
+            return result
+        child_raw = dict(child.raw) if isinstance(child.raw, Mapping) else {}
+        child_raw.setdefault("parent_algo_id", result.id)
+        child_raw.setdefault("algoStatus", algo_status)
+        if raw.get("closePosition") is True or raw.get("close_position") is True:
+            child_raw["closePosition"] = True
+            child_raw["close_position"] = True
+        child.raw = child_raw
+        return self._cache_order(child)
 
     async def fetch_order_by_client_id(
         self,
@@ -1113,10 +1186,11 @@ class BinanceAdapter(ExchangeAdapter):
             self._report_rate_headers()
         if not isinstance(payload, Mapping):
             raise GridExchangeError(self.id, "fetch_order_by_client_id", "订单查询响应不是对象")
-        return self._cache_order(
+        result = self._cache_order(
             self._order_from_payload(payload, operation="fetch_order_by_client_id",
                                      fallback_symbol=symbol)
         )
+        return await self._maybe_penetrate_algo_order(result, symbol)
 
     async def fetch_open_orders(self, symbol: str) -> List[OrderResult]:
         self._require_markets("fetch_open_orders")
@@ -1476,37 +1550,79 @@ class BinanceAdapter(ExchangeAdapter):
                 return val if isinstance(val, bool) else str(val).strip().lower() == "true"
         return None
 
-    async def _fetch_margin_type(self, symbol: str) -> Optional[str]:
-        """读取标的当前保证金模式（``cross`` / ``isolated``）；读不到返回 ``None``。
+    async def _fetch_position_risk_margin_leverage(
+        self, symbol: str
+    ) -> Tuple[Optional[str], Optional[int]]:
+        """读取标的当前保证金模式与杠杆 ``(margin_type, leverage)``（AUD-EX-P1-01）。
 
-        用 ``positionRisk`` 的 ``marginType`` 字段，避免为幂等判断多打一个端点。
+        * 币本位（COIN-M / inverse）走 ``dapiPrivateGetPositionRisk``；
+        * USDT 本位走 ``fapiPrivateV2GetPositionRisk`` / ``fapiPrivateGetPositionRisk``；
+        * 归一化 ``"crossed"`` -> ``"cross"``；
+        * 查询异常干净上抛，绝不静默吞错为 ``None`` 后盲目调用 ``set_margin_mode``。
         """
-        # V2 端点显式优先：ccxt 4.5.x 的 fapiPrivateGetPositionRisk 可能映射到别的
-        # 版本前缀，实测会返回 404 页面，导致 marginType 读不到而回退去调
-        # set_margin_mode（进而 -4067）。
-        raw = getattr(self._ex, "fapiPrivateV2GetPositionRisk", None) or getattr(
-            self._ex, "fapiPrivateGetPositionRisk", None
-        )
+        is_inverse = self._is_inverse_market(symbol)
+        if is_inverse:
+            raw = getattr(self._ex, "dapiPrivateGetPositionRisk", None) or getattr(
+                self._ex, "dapiPrivateV2GetPositionRisk", None
+            )
+        else:
+            # V2 端点显式优先：ccxt 4.5.x 的 fapiPrivateGetPositionRisk 可能映射到别的
+            # 版本前缀，实测会返回 404 页面。
+            raw = getattr(self._ex, "fapiPrivateV2GetPositionRisk", None) or getattr(
+                self._ex, "fapiPrivateGetPositionRisk", None
+            )
         if not callable(raw):
-            return None
+            return None, None
         try:
             market = self._ex.market(symbol)
             native = market.get("id") or symbol
         except Exception:  # noqa: BLE001
             native = symbol
+        if is_inverse:
+            pair = str(native).split("_", 1)[0]
+            if "/" in pair:
+                base_ccy, quote_ccy = split_symbol(symbol)
+                pair = f"{base_ccy}{quote_ccy}".upper()
+            req_params: Dict[str, Any] = {"pair": pair}
+        else:
+            req_params = {"symbol": native}
         await self._acquire_limit()
         try:
-            rows = await raw({"symbol": native})
-        except Exception:  # noqa: BLE001
-            return None
+            rows = await raw(req_params)
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail("prepare_margin", exc) from exc
         finally:
             self._report_rate_headers()
+        matched_row: Optional[Mapping[str, Any]] = None
+        fallback_row: Optional[Mapping[str, Any]] = None
+        native_upper = str(native).strip().upper()
         for row in rows or []:
-            if isinstance(row, Mapping):
-                mt = row.get("marginType")
-                if mt:
-                    return str(mt).strip().lower()
-        return None
+            if not isinstance(row, Mapping):
+                continue
+            if fallback_row is None:
+                fallback_row = row
+            row_sym = str(row.get("symbol") or "").strip().upper()
+            if row_sym and row_sym == native_upper:
+                matched_row = row
+                break
+        target_row = matched_row or fallback_row
+        if target_row is None:
+            return None, None
+        margin_type: Optional[str] = None
+        mt = target_row.get("marginType")
+        if mt:
+            norm_mt = str(mt).strip().lower()
+            margin_type = "cross" if norm_mt == "crossed" else norm_mt
+        current_leverage: Optional[int] = None
+        lev_dec = decimal_str(target_row.get("leverage"))
+        if lev_dec is not None and lev_dec > ZERO:
+            current_leverage = int(lev_dec)
+        return margin_type, current_leverage
+
+    async def _fetch_margin_type(self, symbol: str) -> Optional[str]:
+        """读取标的当前保证金模式（``cross`` / ``isolated``），已归一化 ``crossed`` -> ``cross``。"""
+        margin_type, _ = await self._fetch_position_risk_margin_leverage(symbol)
+        return margin_type
 
     async def _ensure_net_position_mode(self, symbol: str) -> None:
         """校验（或在显式授权下切换）Binance 合约账户持仓模式与 ``self._hedge_mode`` 一致。"""
@@ -1566,13 +1682,14 @@ class BinanceAdapter(ExchangeAdapter):
             self._require_markets("prepare_margin")
             await self._ensure_net_position_mode(symbol)
             calls = []
-            current_margin = await self._fetch_margin_type(symbol)
+            current_margin, current_leverage = await self._fetch_position_risk_margin_leverage(symbol)
             if current_margin != str(resolved).strip().lower():
                 # 只在确实需要时改保证金模式。Binance 在「已有挂单」时对
                 # set_margin_mode 返回 -4067（position side cannot be changed），
                 # 即使目标模式与当前一致也会被拒 —— 先读后写消除这条噪声与漏扫。
                 calls.append(lambda: self._ex.set_margin_mode(str(resolved), symbol))
-            calls.append(lambda: self._ex.set_leverage(int(leverage), symbol))
+            if current_leverage != int(leverage):
+                calls.append(lambda: self._ex.set_leverage(int(leverage), symbol))
             for call in calls:
                 await self._acquire_limit()
                 try:
