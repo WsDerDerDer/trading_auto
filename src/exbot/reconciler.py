@@ -96,8 +96,9 @@ def detect_position_drifts(
     precision_by_symbol: Optional[Mapping[str, MarketPrecision]] = None,
     default_precision: Optional[MarketPrecision] = None,
 ) -> List[Dict[str, Any]]:
-    """对比交易所实际持仓与本地预期持仓，返回孤儿仓位与数量漂移明细列表。"""
+    """对比交易所实际持仓与本地预期持仓（双向并集），返回孤儿仓位、数量漂移及缺失仓位明细列表。"""
     drifts: List[Dict[str, Any]] = []
+    seen_keys: Set[Tuple[str, str]] = set()
     for pos in positions:
         actual_qty = abs(pos.contracts)
         if actual_qty <= ZERO:
@@ -105,7 +106,9 @@ def detect_position_drifts(
         pos_side = str(pos.side or "").lower().strip()
         if not pos_side:
             pos_side = "long" if pos.contracts > ZERO else "short"
-        expected_qty = expected_qty_by_key.get((pos.symbol, pos_side), ZERO)
+        key = (pos.symbol, pos_side)
+        seen_keys.add(key)
+        expected_qty = expected_qty_by_key.get(key, ZERO)
         prec_for_sym = (
             (precision_by_symbol or {}).get(pos.symbol)
             or default_precision
@@ -128,6 +131,30 @@ def detect_position_drifts(
                     "entry_price": str(pos.entry_price)
                     if pos.entry_price is not None
                     else None,
+                }
+            )
+    # AUD-RN-P1-02: 检查本地预期有持仓但交易所实际持仓为 0 的缺失仓位漂移
+    for (sym, exp_side), expected_qty in expected_qty_by_key.items():
+        if (sym, exp_side) in seen_keys:
+            continue
+        if expected_qty <= ZERO:
+            continue
+        prec_for_sym = (
+            (precision_by_symbol or {}).get(sym)
+            or default_precision
+            or default_precision_for_symbol(sym)
+        )
+        qty_tol = prec_for_sym.amount_step if prec_for_sym is not None else Decimal("0.0001")
+        if expected_qty > qty_tol:
+            drifts.append(
+                {
+                    "symbol": sym,
+                    "side": exp_side,
+                    "contracts": "0",
+                    "expected_contracts": str(expected_qty),
+                    "drift": str(-expected_qty),
+                    "reason": "missing_exchange_position",
+                    "entry_price": None,
                 }
             )
     return drifts

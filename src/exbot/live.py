@@ -1444,345 +1444,390 @@ async def run_multi_account_daemon(
             if b.account_id in symbols_by_acc and b.symbol not in symbols_by_acc[b.account_id]:
                 symbols_by_acc[b.account_id].append(b.symbol)
 
+        failed_accounts: Dict[str, str] = {}
         for acc_id in target_account_ids:
-            profile = registry.get(acc_id)
-            acc_policy = _policy_from_profile(profile)
-            acc_runner_cfg = runner_config_from_profile(
-                profile,
-                live=live,
-                confirm_live=confirm_live,
-                ws_enabled=ws_enabled,
-                missing_stop_loss_policy=missing_stop_loss_policy,
-                api_error_pause_threshold=api_error_pause_threshold,
-            )
-            # 影子/纸面账号（runner.shadow_mode=true）允许使用 mainnet 行情但不实盘下单，
-            # 因此不受 live/confirm_live/allow_live 三重门控限制；下单仍被 shadow 门绝对拦截。
-            shadow_only = bool(acc_runner_cfg.shadow_mode)
-            if (
-                not profile.sandbox
-                and not shadow_only
-                and (not live or not confirm_live or not acc_policy.allow_live)
-            ):
-                raise PermissionError(
-                    f"账号 {acc_id!r} 配置为 live，必须同时满足 live=True、confirm_live=True 且 policy.allow_live=True"
+            profile: Optional[Any] = None
+            try:
+                profile = registry.get(acc_id)
+                acc_policy = _policy_from_profile(profile)
+                acc_runner_cfg = runner_config_from_profile(
+                    profile,
+                    live=live,
+                    confirm_live=confirm_live,
+                    ws_enabled=ws_enabled,
+                    missing_stop_loss_policy=missing_stop_loss_policy,
+                    api_error_pause_threshold=api_error_pause_threshold,
                 )
-            acc_bindings = [b for b in bindings if b.account_id == acc_id]
-            acc_is_paper = bool(
-                acc_runner_cfg.shadow_mode and acc_runner_cfg.shadow_execution == "paper"
-            )
-            raw_backend = router.get_backend(acc_id, expect_sandbox=profile.sandbox)
-            if acc_is_paper and not bool(getattr(raw_backend, "is_paper_backend", False)):
-                from .paper_backend import PaperBackend, PaperConfig, ReadOnlyMarketDataProxy
+                # 影子/纸面账号（runner.shadow_mode=true）允许使用 mainnet 行情但不实盘下单，
+                # 因此不受 live/confirm_live/allow_live 三重门控限制；下单仍被 shadow 门绝对拦截。
+                shadow_only = bool(acc_runner_cfg.shadow_mode)
+                if (
+                    not profile.sandbox
+                    and not shadow_only
+                    and (not live or not confirm_live or not acc_policy.allow_live)
+                ):
+                    raise PermissionError(
+                        f"账号 {acc_id!r} 配置为 live，必须同时满足 live=True、confirm_live=True 且 policy.allow_live=True"
+                    )
+                acc_bindings = [b for b in bindings if b.account_id == acc_id]
+                acc_is_paper = bool(
+                    acc_runner_cfg.shadow_mode and acc_runner_cfg.shadow_execution == "paper"
+                )
+                raw_backend = router.get_backend(acc_id, expect_sandbox=profile.sandbox)
+                if acc_is_paper and not bool(getattr(raw_backend, "is_paper_backend", False)):
+                    from .paper_backend import PaperBackend, PaperConfig, ReadOnlyMarketDataProxy
 
-                fallback_shadow_eq: Optional[Any] = None
-                for _b in acc_bindings:
-                    _se = (_b.extra or {}).get("shadow_equity")
-                    if _se is not None:
-                        fallback_shadow_eq = _se
-                        break
-                paper_cfg = PaperConfig.from_mapping(
-                    (profile.runner or {}).get("paper"),
-                    fallback_equity=fallback_shadow_eq,
-                    default_state_path=str(state_dir / f"paper_exchange_{acc_id}.json"),
-                    default_audit_path=acc_runner_cfg.shadow_audit_path,
-                    default_leverage=profile.leverage,
-                )
-                backend = PaperBackend(
-                    ReadOnlyMarketDataProxy(raw_backend),
-                    account_id=acc_id,
-                    exchange=profile.exchange,
-                    hedge_mode=bool(profile.hedge_mode),
-                    config=paper_cfg,
-                )
-            else:
-                backend = raw_backend
-            if hasattr(backend, "load_markets") and callable(backend.load_markets):
-                await backend.load_markets()
+                    fallback_shadow_eq: Optional[Any] = None
+                    for _b in acc_bindings:
+                        _se = (_b.extra or {}).get("shadow_equity")
+                        if _se is not None:
+                            fallback_shadow_eq = _se
+                            break
+                    paper_cfg = PaperConfig.from_mapping(
+                        (profile.runner or {}).get("paper"),
+                        fallback_equity=fallback_shadow_eq,
+                        default_state_path=str(state_dir / f"paper_exchange_{acc_id}.json"),
+                        default_audit_path=acc_runner_cfg.shadow_audit_path,
+                        default_leverage=profile.leverage,
+                    )
+                    backend = PaperBackend(
+                        ReadOnlyMarketDataProxy(raw_backend),
+                        account_id=acc_id,
+                        exchange=profile.exchange,
+                        hedge_mode=bool(profile.hedge_mode),
+                        config=paper_cfg,
+                    )
+                else:
+                    backend = raw_backend
+                if hasattr(backend, "load_markets") and callable(backend.load_markets):
+                    await backend.load_markets()
 
-            acc_symbols = list(symbols_by_acc.get(acc_id, ()))
-            acc_precision_by_symbol: Dict[str, MarketPrecision] = {}
-            if hasattr(backend, "market_precision") and callable(backend.market_precision):
-                for sym in acc_symbols:
-                    try:
-                        acc_precision_by_symbol[sym] = await backend.market_precision(sym)
-                    except Exception:  # noqa: BLE001
-                        pass
-            atr_fn_by_strategy: Dict[str, Callable[[str], Any]] = {}
-            atr_fn_by_symbol: Dict[str, Callable[[str], Any]] = {}
-            # P1-5: active bindings first so atr_fn_by_symbol prefers active strategy,
-            # while disabled bindings still register their dedicated atr_fn_by_strategy entry.
-            ordered_bindings = [b for b in acc_bindings if b.enabled] + [
-                b for b in acc_bindings if not b.enabled
-            ]
-            for b in ordered_bindings:
-                b_tf, b_floor_tf, b_floor_mult = _resolve_atr_params(
-                    b.strategy_name,
-                    atr_timeframe=b.extra.get("atr_timeframe"),
-                    atr_floor_timeframe=b.extra.get("atr_floor_timeframe"),
-                    atr_floor_mult=(
-                        Decimal(str(b.extra["atr_floor_mult"]))
-                        if b.extra.get("atr_floor_mult") is not None
-                        else Decimal("0.65")
-                    ),
-                )
-                fn_for_binding = make_live_atr_fn(
-                    backend,
-                    timeframe=b_tf,
-                    floor_timeframe=b_floor_tf,
-                    floor_mult=b_floor_mult,
-                )
-                if b.strategy_id:
-                    atr_fn_by_strategy[b.strategy_id] = fn_for_binding
-                if b.symbol not in atr_fn_by_symbol:
-                    atr_fn_by_symbol[b.symbol] = fn_for_binding
-            default_atr_fn = (
-                next(iter(atr_fn_by_symbol.values()))
-                if atr_fn_by_symbol
-                else make_live_atr_fn(backend, timeframe="4h")
-            )
-
-            async def _dispatch_atr_fn(
-                sym: str,
-                strategy_id: Optional[str] = None,
-                _strat_map: Dict[str, Callable[[str], Any]] = atr_fn_by_strategy,
-                _sym_map: Dict[str, Callable[[str], Any]] = atr_fn_by_symbol,
-                _default: Callable[[str], Any] = default_atr_fn,
-            ) -> Decimal:
-                fn = (
-                    _strat_map.get(strategy_id)
-                    if strategy_id and strategy_id in _strat_map
-                    else _sym_map.get(sym, _default)
-                )
-                res = fn(sym)
-                if inspect.isawaitable(res):
-                    res = await res
-                return res
-
-            acc_price_fn = make_live_price_fn(backend)
-            acc_atr_fn = _dispatch_atr_fn
-            private_ws = (
-                None
-                if acc_is_paper
-                else (
-                    PrivateAccountWsBridge(acc_id, backend, acc_symbols)
-                    if ws_enabled and acc_symbols
-                    else None
-                )
-            )
-            if public_ws_pool is not None:
-                public_ws_pool.register_backend(profile.exchange, backend)
-                for sym in acc_symbols:
-                    public_ws_pool.subscribe(profile.exchange, sym, backend=backend)
-            acc_target_symbols = (
-                list(acc_symbols)
-                if acc_symbols
-                else [profile.default_symbol or "SOXL/USDT:USDT"]
-            )
-            mig_dirs: List[Path] = [state_dir]
-            if str(state_db).strip() and str(state_db).strip() != ":memory:":
-                db_parent = Path(state_db).parent
-                if db_parent != state_dir:
-                    mig_dirs.append(db_parent)
-            for mig_dir in mig_dirs:
-                if mig_dir.exists():
-                    for sym in acc_target_symbols:
+                acc_symbols = list(symbols_by_acc.get(acc_id, ()))
+                acc_precision_by_symbol: Dict[str, MarketPrecision] = {}
+                if hasattr(backend, "market_precision") and callable(backend.market_precision):
+                    for sym in acc_symbols:
                         try:
-                            migrate_legacy_v32_state_if_needed(mig_dir, acc_id, sym)
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning("多账号状态迁移检查失败 (%s/%s): %s", acc_id, sym, exc)
+                            acc_precision_by_symbol[sym] = await backend.market_precision(sym)
+                        except Exception:  # noqa: BLE001
+                            pass
+                atr_fn_by_strategy: Dict[str, Callable[[str], Any]] = {}
+                atr_fn_by_symbol: Dict[str, Callable[[str], Any]] = {}
+                # P1-5: active bindings first so atr_fn_by_symbol prefers active strategy,
+                # while disabled bindings still register their dedicated atr_fn_by_strategy entry.
+                ordered_bindings = [b for b in acc_bindings if b.enabled] + [
+                    b for b in acc_bindings if not b.enabled
+                ]
+                for b in ordered_bindings:
+                    b_tf, b_floor_tf, b_floor_mult = _resolve_atr_params(
+                        b.strategy_name,
+                        atr_timeframe=b.extra.get("atr_timeframe"),
+                        atr_floor_timeframe=b.extra.get("atr_floor_timeframe"),
+                        atr_floor_mult=(
+                            Decimal(str(b.extra["atr_floor_mult"]))
+                            if b.extra.get("atr_floor_mult") is not None
+                            else Decimal("0.65")
+                        ),
+                    )
+                    fn_for_binding = make_live_atr_fn(
+                        backend,
+                        timeframe=b_tf,
+                        floor_timeframe=b_floor_tf,
+                        floor_mult=b_floor_mult,
+                    )
+                    if b.strategy_id:
+                        atr_fn_by_strategy[b.strategy_id] = fn_for_binding
+                    if b.symbol not in atr_fn_by_symbol:
+                        atr_fn_by_symbol[b.symbol] = fn_for_binding
+                default_atr_fn = (
+                    next(iter(atr_fn_by_symbol.values()))
+                    if atr_fn_by_symbol
+                    else make_live_atr_fn(backend, timeframe="4h")
+                )
 
-            acc_asset_profiles: Dict[str, Any] = {}
-            acc_symbol_audit_configs: Dict[str, SelfAuditConfig] = {}
-            acc_regime_bridges: Dict[str, Any] = {}
-            acc_leverage_controllers: Dict[str, Any] = {}
-            acc_rb: Optional[Any] = None
-            acc_vl: Optional[Any] = None
-            acc_lc: Optional[Any] = None
-            acc_is_dry = bool(acc_runner_cfg.shadow_mode or profile.sandbox)
-            acc_regime_cb = _make_regime_allocation_callback(
-                telemetry_store,
-                account_id=acc_id,
-                dry_run=acc_is_dry,
-            )
-            is_multi_sym_acc = len(acc_target_symbols) > 1
-            for sym in acc_target_symbols:
-                sym_prof = asset_profile_registry.resolve(sym)
-                acc_asset_profiles[sym] = sym_prof
-                acc_symbol_audit_configs[sym] = build_audit_config(sym_prof, eff_audit_cfg)
-                sym_rb, sym_vl, sym_lc = build_routing_v32_components(
+                async def _dispatch_atr_fn(
+                    sym: str,
+                    strategy_id: Optional[str] = None,
+                    _strat_map: Dict[str, Callable[[str], Any]] = atr_fn_by_strategy,
+                    _sym_map: Dict[str, Callable[[str], Any]] = atr_fn_by_symbol,
+                    _default: Callable[[str], Any] = default_atr_fn,
+                ) -> Decimal:
+                    fn = (
+                        _strat_map.get(strategy_id)
+                        if strategy_id and strategy_id in _strat_map
+                        else _sym_map.get(sym, _default)
+                    )
+                    res = fn(sym)
+                    if inspect.isawaitable(res):
+                        res = await res
+                    return res
+
+                acc_price_fn = make_live_price_fn(backend)
+                acc_atr_fn = _dispatch_atr_fn
+                private_ws = (
+                    None
+                    if acc_is_paper
+                    else (
+                        PrivateAccountWsBridge(acc_id, backend, acc_symbols)
+                        if ws_enabled and acc_symbols
+                        else None
+                    )
+                )
+                if public_ws_pool is not None:
+                    public_ws_pool.register_backend(profile.exchange, backend)
+                    for sym in acc_symbols:
+                        public_ws_pool.subscribe(profile.exchange, sym, backend=backend)
+                acc_target_symbols = (
+                    list(acc_symbols)
+                    if acc_symbols
+                    else [profile.default_symbol or "SOXL/USDT:USDT"]
+                )
+                mig_dirs: List[Path] = [state_dir]
+                if str(state_db).strip() and str(state_db).strip() != ":memory:":
+                    db_parent = Path(state_db).parent
+                    if db_parent != state_dir:
+                        mig_dirs.append(db_parent)
+                for mig_dir in mig_dirs:
+                    if mig_dir.exists():
+                        for sym in acc_target_symbols:
+                            try:
+                                migrate_legacy_v32_state_if_needed(mig_dir, acc_id, sym)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("多账号状态迁移检查失败 (%s/%s): %s", acc_id, sym, exc)
+
+                acc_asset_profiles: Dict[str, Any] = {}
+                acc_symbol_audit_configs: Dict[str, SelfAuditConfig] = {}
+                acc_regime_bridges: Dict[str, Any] = {}
+                acc_leverage_controllers: Dict[str, Any] = {}
+                acc_rb: Optional[Any] = None
+                acc_vl: Optional[Any] = None
+                acc_lc: Optional[Any] = None
+                acc_is_dry = bool(acc_runner_cfg.shadow_mode or profile.sandbox)
+                acc_regime_cb = _make_regime_allocation_callback(
+                    telemetry_store,
+                    account_id=acc_id,
+                    dry_run=acc_is_dry,
+                )
+                is_multi_sym_acc = len(acc_target_symbols) > 1
+                for sym in acc_target_symbols:
+                    sym_prof = asset_profile_registry.resolve(sym)
+                    acc_asset_profiles[sym] = sym_prof
+                    acc_symbol_audit_configs[sym] = build_audit_config(sym_prof, eff_audit_cfg)
+                    sym_rb, sym_vl, sym_lc = build_routing_v32_components(
+                        resolved_strategies,
+                        account_id=acc_id,
+                        symbol=sym,
+                        multi_symbol_scoped=is_multi_sym_acc,
+                        on_snapshot_recorded=acc_regime_cb,
+                    )
+                    if sym_rb is not None:
+                        if acc_regime_cb is not None and getattr(sym_rb, "_on_snapshot_recorded", None) is None:
+                            sym_rb._on_snapshot_recorded = acc_regime_cb
+                        if getattr(sym_rb, "_router", None) is None:
+                            await _bootstrap_regime_bridge_on_startup(
+                                sym_rb,
+                                backend,
+                                sym,
+                                notifier=notifier,
+                                shadow_mode=bool(acc_runner_cfg.shadow_mode),
+                            )
+                        acc_regime_bridges[sym] = sym_rb
+                        if acc_rb is None:
+                            acc_rb = sym_rb
+                    if sym_vl is not None:
+                        if acc_vl is None:
+                            acc_vl = sym_vl
+                        else:
+                            sym_sids = (
+                                sym_rb.routing_policy.strategy_ids
+                                if (sym_rb is not None and getattr(sym_rb, "routing_policy", None) is not None)
+                                else ()
+                            )
+                            for _sid in sym_sids:
+                                acc_vl.get_position(_sid, symbol=sym)
+                            if sym_sids:
+                                acc_vl.save()
+                    if sym_lc is not None:
+                        if sym_rb is not None:
+                            _hist_bars = getattr(sym_rb, "_history_bars", ())
+                            if _hist_bars and callable(getattr(sym_lc, "update_daily_bars", None)):
+                                sym_lc.update_daily_bars(_hist_bars)
+                        acc_leverage_controllers[sym] = sym_lc
+                        if acc_lc is None:
+                            acc_lc = sym_lc
+
+                acc_audit_cfg = resolve_account_audit_config(
+                    account_id=acc_id,
+                    account_profile=profile,
+                    raw_strategies_dict=raw_strategies_dict,
+                    symbol_audit_configs=acc_symbol_audit_configs,
+                    base_audit_cfg=eff_audit_cfg,
+                )
+                acc_audit_monitor = SelfAuditMonitor(
+                    account_id=acc_id,
+                    config=acc_audit_cfg,
+                    journal=audit_journal,
+                    symbol_configs=acc_symbol_audit_configs or None,
+                )
+                acc_audit_monitor.load_state()
+                audit_monitors[acc_id] = acc_audit_monitor
+
+                if not profile.hedge_mode:
+                    from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
+                    from strategies.eth_perp_strategies import ETH_STRATEGY_REGISTRY
+
+                    perp_counts_by_sym: Dict[str, int] = {}
+                    for _sc in raw_strategies_dict.get("strategies", []) or []:
+                        _sname = str(_sc.get("strategy_name") or "") if isinstance(_sc, Mapping) else ""
+                        if (
+                            isinstance(_sc, Mapping)
+                            and str(_sc.get("account_id") or "") == acc_id
+                            and bool(_sc.get("enabled", True))
+                            and (_sname in BTC_STRATEGY_REGISTRY or _sname in ETH_STRATEGY_REGISTRY)
+                        ):
+                            _s = str(_sc.get("symbol") or "")
+                            perp_counts_by_sym[_s] = perp_counts_by_sym.get(_s, 0) + 1
+                    for _s, _cnt in perp_counts_by_sym.items():
+                        if _cnt >= 2:
+                            logger.warning(
+                                "账号 %s 标的 %s 绑定了 %d 个永续双向/多空策略但 hedge_mode=False，"
+                                "反向开仓将被单向持仓拦截，建议开启 hedge_mode: true",
+                                acc_id,
+                                _s,
+                                _cnt,
+                            )
+
+                acc_portfolio_allocator = build_portfolio_allocator(
                     resolved_strategies,
                     account_id=acc_id,
-                    symbol=sym,
-                    multi_symbol_scoped=is_multi_sym_acc,
                     on_snapshot_recorded=acc_regime_cb,
                 )
-                if sym_rb is not None:
-                    if acc_regime_cb is not None and getattr(sym_rb, "_on_snapshot_recorded", None) is None:
-                        sym_rb._on_snapshot_recorded = acc_regime_cb
-                    if getattr(sym_rb, "_router", None) is None:
-                        await _bootstrap_regime_bridge_on_startup(
-                            sym_rb,
-                            backend,
-                            sym,
-                            notifier=notifier,
-                            shadow_mode=bool(acc_runner_cfg.shadow_mode),
-                        )
-                    acc_regime_bridges[sym] = sym_rb
-                    if acc_rb is None:
-                        acc_rb = sym_rb
-                if sym_vl is not None:
-                    if acc_vl is None:
-                        acc_vl = sym_vl
-                    else:
-                        sym_sids = (
-                            sym_rb.routing_policy.strategy_ids
-                            if (sym_rb is not None and getattr(sym_rb, "routing_policy", None) is not None)
-                            else ()
-                        )
-                        for _sid in sym_sids:
-                            acc_vl.get_position(_sid, symbol=sym)
-                        if sym_sids:
-                            acc_vl.save()
-                if sym_lc is not None:
-                    if sym_rb is not None:
-                        _hist_bars = getattr(sym_rb, "_history_bars", ())
-                        if _hist_bars and callable(getattr(sym_lc, "update_daily_bars", None)):
-                            sym_lc.update_daily_bars(_hist_bars)
-                    acc_leverage_controllers[sym] = sym_lc
-                    if acc_lc is None:
-                        acc_lc = sym_lc
-
-            acc_audit_cfg = resolve_account_audit_config(
-                account_id=acc_id,
-                account_profile=profile,
-                raw_strategies_dict=raw_strategies_dict,
-                symbol_audit_configs=acc_symbol_audit_configs,
-                base_audit_cfg=eff_audit_cfg,
-            )
-            acc_audit_monitor = SelfAuditMonitor(
-                account_id=acc_id,
-                config=acc_audit_cfg,
-                journal=audit_journal,
-                symbol_configs=acc_symbol_audit_configs or None,
-            )
-            acc_audit_monitor.load_state()
-            audit_monitors[acc_id] = acc_audit_monitor
-
-            if not profile.hedge_mode:
-                from strategies.btc_perp_strategies import BTC_STRATEGY_REGISTRY
-                from strategies.eth_perp_strategies import ETH_STRATEGY_REGISTRY
-
-                perp_counts_by_sym: Dict[str, int] = {}
-                for _sc in raw_strategies_dict.get("strategies", []) or []:
-                    _sname = str(_sc.get("strategy_name") or "") if isinstance(_sc, Mapping) else ""
+                if acc_portfolio_allocator is not None:
                     if (
-                        isinstance(_sc, Mapping)
-                        and str(_sc.get("account_id") or "") == acc_id
-                        and bool(_sc.get("enabled", True))
-                        and (_sname in BTC_STRATEGY_REGISTRY or _sname in ETH_STRATEGY_REGISTRY)
+                        acc_regime_cb is not None
+                        and getattr(acc_portfolio_allocator, "_on_snapshot_recorded", None) is None
                     ):
-                        _s = str(_sc.get("symbol") or "")
-                        perp_counts_by_sym[_s] = perp_counts_by_sym.get(_s, 0) + 1
-                for _s, _cnt in perp_counts_by_sym.items():
-                    if _cnt >= 2:
-                        logger.warning(
-                            "账号 %s 标的 %s 绑定了 %d 个永续双向/多空策略但 hedge_mode=False，"
-                            "反向开仓将被单向持仓拦截，建议开启 hedge_mode: true",
-                            acc_id,
-                            _s,
-                            _cnt,
-                        )
-
-            acc_portfolio_allocator = build_portfolio_allocator(
-                resolved_strategies,
-                account_id=acc_id,
-                on_snapshot_recorded=acc_regime_cb,
-            )
-            if acc_portfolio_allocator is not None:
-                if (
-                    acc_regime_cb is not None
-                    and getattr(acc_portfolio_allocator, "_on_snapshot_recorded", None) is None
-                ):
-                    acc_portfolio_allocator._on_snapshot_recorded = acc_regime_cb
-                try:
-                    acc_portfolio_allocator.refresh_if_due(int(time.time() * 1000))
-                except Exception as _pa_exc:  # noqa: BLE001
-                    logger.warning("账号 %s PortfolioRiskAllocator 启动刷新异常（已隔离）: %s", acc_id, _pa_exc)
-
-            runner = ExecutionRunner(
-                policy=acc_policy,
-                store=store,
-                backend=backend,
-                execution_guard=ExecutionGuard(
-                    ExecutionGuardConfig(dynamic_refresh_enabled=bool(macro_events_dynamic))
-                ),
-                config=acc_runner_cfg,
-                notifier=notifier,
-                account_id=acc_id,
-                client_id_prefix=profile.client_id_prefix or None,
-                portfolio_risk_guard=portfolio_guard,
-                hedge_mode=profile.hedge_mode,
-                allow_virtual_subledger_concurrency=profile.allow_virtual_subledger_concurrency,
-                public_ws_pool=public_ws_pool,
-                private_ws_bridge=private_ws,
-                regime_bridge=acc_rb,
-                regime_bridges=acc_regime_bridges or None,
-                virtual_ledger=acc_vl,
-                leverage_controller=acc_lc,
-                leverage_controllers=acc_leverage_controllers or None,
-                audit_monitor=acc_audit_monitor,
-                asset_profiles=acc_asset_profiles or None,
-                asset_profile_registry=asset_profile_registry,
-                portfolio_allocator=acc_portfolio_allocator,
-                telemetry_store=telemetry_store,
-                health_server=health_server,
-            )
-            contexts[acc_id] = AccountContext(
-                account_id=acc_id,
-                exchange=profile.exchange,
-                environment=profile.environment,
-                runner=runner,
-                risk_guard=runner.risk_guard,
-                private_ws=private_ws,
-                audit_draining=bool(acc_audit_monitor.draining_active),
-                audit_draining_reason=acc_audit_monitor.draining_reason,
-                audit_monitor=acc_audit_monitor,
-                api_error_breaker=ApiErrorBreaker(threshold=int(api_error_pause_threshold)),
-                client_id_prefix=profile.client_id_prefix,
-                symbols=acc_symbols,
-                price_fn=acc_price_fn,
-                atr_fn=acc_atr_fn,
-                precision_by_symbol=acc_precision_by_symbol or None,
-            )
-            if health_server is not None:
-                _exec_mode = (
-                    "paper"
-                    if acc_is_paper
-                    else ("shadow" if acc_runner_cfg.shadow_mode else "live")
-                )
-                _hs_kwargs: Dict[str, Any] = {
-                    "exchange": profile.exchange,
-                    "execution_mode": _exec_mode,
-                }
-                if bool(getattr(backend, "is_paper_backend", False)) and callable(
-                    getattr(backend, "status_summary", None)
-                ):
+                        acc_portfolio_allocator._on_snapshot_recorded = acc_regime_cb
                     try:
-                        _p_sum = backend.status_summary()
-                        if isinstance(_p_sum, Mapping):
-                            if _p_sum.get("equity") is not None:
-                                _hs_kwargs["paper_equity"] = _p_sum.get("equity")
-                            if "open_positions_count" in _p_sum:
-                                _hs_kwargs["paper_open_positions"] = int(_p_sum["open_positions_count"])
-                            elif isinstance(_p_sum.get("open_positions"), (list, tuple, dict)):
-                                _hs_kwargs["paper_open_positions"] = len(_p_sum["open_positions"])
-                            if "open_orders_count" in _p_sum:
-                                _hs_kwargs["paper_open_orders"] = int(_p_sum["open_orders_count"])
-                            elif isinstance(_p_sum.get("open_orders"), (list, tuple, dict)):
-                                _hs_kwargs["paper_open_orders"] = len(_p_sum["open_orders"])
+                        acc_portfolio_allocator.refresh_if_due(int(time.time() * 1000))
+                    except Exception as _pa_exc:  # noqa: BLE001
+                        logger.warning("账号 %s PortfolioRiskAllocator 启动刷新异常（已隔离）: %s", acc_id, _pa_exc)
+
+                runner = ExecutionRunner(
+                    policy=acc_policy,
+                    store=store,
+                    backend=backend,
+                    execution_guard=ExecutionGuard(
+                        ExecutionGuardConfig(dynamic_refresh_enabled=bool(macro_events_dynamic))
+                    ),
+                    config=acc_runner_cfg,
+                    notifier=notifier,
+                    account_id=acc_id,
+                    client_id_prefix=profile.client_id_prefix or None,
+                    portfolio_risk_guard=portfolio_guard,
+                    hedge_mode=profile.hedge_mode,
+                    allow_virtual_subledger_concurrency=profile.allow_virtual_subledger_concurrency,
+                    public_ws_pool=public_ws_pool,
+                    private_ws_bridge=private_ws,
+                    regime_bridge=acc_rb,
+                    regime_bridges=acc_regime_bridges or None,
+                    virtual_ledger=acc_vl,
+                    leverage_controller=acc_lc,
+                    leverage_controllers=acc_leverage_controllers or None,
+                    audit_monitor=acc_audit_monitor,
+                    asset_profiles=acc_asset_profiles or None,
+                    asset_profile_registry=asset_profile_registry,
+                    portfolio_allocator=acc_portfolio_allocator,
+                    telemetry_store=telemetry_store,
+                    health_server=health_server,
+                )
+                contexts[acc_id] = AccountContext(
+                    account_id=acc_id,
+                    exchange=profile.exchange,
+                    environment=profile.environment,
+                    runner=runner,
+                    risk_guard=runner.risk_guard,
+                    private_ws=private_ws,
+                    audit_draining=bool(acc_audit_monitor.draining_active),
+                    audit_draining_reason=acc_audit_monitor.draining_reason,
+                    audit_monitor=acc_audit_monitor,
+                    api_error_breaker=ApiErrorBreaker(threshold=int(api_error_pause_threshold)),
+                    client_id_prefix=profile.client_id_prefix,
+                    symbols=acc_symbols,
+                    price_fn=acc_price_fn,
+                    atr_fn=acc_atr_fn,
+                    precision_by_symbol=acc_precision_by_symbol or None,
+                )
+                if health_server is not None:
+                    _exec_mode = (
+                        "paper"
+                        if acc_is_paper
+                        else ("shadow" if acc_runner_cfg.shadow_mode else "live")
+                    )
+                    _hs_kwargs: Dict[str, Any] = {
+                        "exchange": profile.exchange,
+                        "execution_mode": _exec_mode,
+                    }
+                    if bool(getattr(backend, "is_paper_backend", False)) and callable(
+                        getattr(backend, "status_summary", None)
+                    ):
+                        try:
+                            _p_sum = backend.status_summary()
+                            if isinstance(_p_sum, Mapping):
+                                if _p_sum.get("equity") is not None:
+                                    _hs_kwargs["paper_equity"] = _p_sum.get("equity")
+                                if "open_positions_count" in _p_sum:
+                                    _hs_kwargs["paper_open_positions"] = int(_p_sum["open_positions_count"])
+                                elif isinstance(_p_sum.get("open_positions"), (list, tuple, dict)):
+                                    _hs_kwargs["paper_open_positions"] = len(_p_sum["open_positions"])
+                                if "open_orders_count" in _p_sum:
+                                    _hs_kwargs["paper_open_orders"] = int(_p_sum["open_orders_count"])
+                                elif isinstance(_p_sum.get("open_orders"), (list, tuple, dict)):
+                                    _hs_kwargs["paper_open_orders"] = len(_p_sum["open_orders"])
+                        except Exception:  # noqa: BLE001
+                            pass
+                    health_server.set_account_status(acc_id, "ok", **_hs_kwargs)
+            except PermissionError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err_reason = f"{type(exc).__name__}: {exc}"
+                failed_accounts[acc_id] = err_reason
+                logger.warning(
+                    "账号 %s 启动初始化失败（已标记 unhealthy 并隔离，其余健康账号继续启动）: %s",
+                    acc_id,
+                    err_reason,
+                )
+                if health_server is not None and hasattr(health_server, "set_account_status"):
+                    try:
+                        health_server.set_account_status(
+                            acc_id,
+                            "unhealthy",
+                            exchange=getattr(profile, "exchange", None) if profile is not None else None,
+                            detail=f"startup_failed: {err_reason}",
+                        )
                     except Exception:  # noqa: BLE001
                         pass
-                health_server.set_account_status(acc_id, "ok", **_hs_kwargs)
+                if notifier is not None and callable(getattr(notifier, "notify", None)):
+                    try:
+                        res = notifier.notify(
+                            "account_startup_failed",
+                            f"账号 {acc_id} 启动初始化失败（已标记 unhealthy）",
+                            {
+                                "account_id": acc_id,
+                                "status": "unhealthy",
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            },
+                        )
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:  # noqa: BLE001
+                        pass
+                continue
+
+        if not contexts:
+            raise RuntimeError(
+                f"所有目标账号初始化均失败，无法启动 multi-watch: {failed_accounts}"
+            )
 
         scanners: List[StrategyScanner] = []
         sup_rb: Optional[Any] = None
@@ -1797,6 +1842,13 @@ async def run_multi_account_daemon(
                 sup_lc = ctx.runner.leverage_controller
 
         for b in bindings:
+            if b.account_id not in contexts:
+                logger.warning(
+                    "跳过策略 %s：所属账号 %s 启动初始化失败（unhealthy）",
+                    b.strategy_id,
+                    b.account_id,
+                )
+                continue
             profile = registry.get(b.account_id)
             ctx_for_b = contexts.get(b.account_id)
             b_runner = ctx_for_b.runner if ctx_for_b is not None else None
@@ -1871,6 +1923,7 @@ async def run_multi_account_daemon(
             health_server=health_server,
             telemetry_store=telemetry_store,
             paper_digest_interval_sec=paper_digest_interval_sec,
+            unhealthy_accounts=failed_accounts,
         )
 
         if telegram_controller is not None:

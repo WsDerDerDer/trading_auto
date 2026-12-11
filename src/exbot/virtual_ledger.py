@@ -81,6 +81,7 @@ class VirtualStrategyPosition:
     entry_order_ids: List[str] = field(default_factory=list)
     stop_order_id: Optional[str] = None
     tp_order_ids: List[str] = field(default_factory=list)
+    contract_size: Decimal = Decimal("1")
     updated_ts_ms: int = 0
     opened_ts_ms: int = 0
 
@@ -115,6 +116,7 @@ class VirtualStrategyPosition:
             "entry_order_ids": list(self.entry_order_ids),
             "stop_order_id": self.stop_order_id,
             "tp_order_ids": list(self.tp_order_ids),
+            "contract_size": str(self.contract_size),
             "updated_ts_ms": int(self.updated_ts_ms),
             "opened_ts_ms": int(self.opened_ts_ms),
         }
@@ -148,6 +150,11 @@ class VirtualStrategyPosition:
             entry_order_ids=[str(x) for x in (raw.get("entry_order_ids") or ())],
             stop_order_id=str(raw["stop_order_id"]) if raw.get("stop_order_id") else None,
             tp_order_ids=[str(x) for x in (raw.get("tp_order_ids") or ())],
+            contract_size=(
+                _dec(raw.get("contract_size"), Decimal("1"))
+                if _dec(raw.get("contract_size"), Decimal("1")) > ZERO
+                else Decimal("1")
+            ),
             updated_ts_ms=updated_ts,
             opened_ts_ms=opened_ts,
         )
@@ -334,6 +341,7 @@ class PersistentVirtualLedger:
         entry_order_ids: Optional[Sequence[str]] = None,
         stop_order_id: Optional[str] = None,
         tp_order_ids: Optional[Sequence[str]] = None,
+        contract_size: Optional[Union[Decimal, float, str]] = None,
         ts_ms: Optional[int] = None,
         persist: bool = True,
     ) -> VirtualStrategyPosition:
@@ -393,6 +401,10 @@ class PersistentVirtualLedger:
                 pos.stop_order_id = stop_order_id
             if tp_order_ids is not None:
                 pos.tp_order_ids = [str(x) for x in tp_order_ids]
+            if contract_size is not None:
+                cs_val = _dec(contract_size, Decimal("1"))
+                if cs_val > ZERO:
+                    pos.contract_size = cs_val
 
         pos.updated_ts_ms = now
         if persist:
@@ -454,8 +466,9 @@ class PersistentVirtualLedger:
             if p <= ZERO:
                 continue
             lev = pos.leverage if pos.leverage > ZERO else self.default_leverage
-            u = pos.qty * (p - pos.entry_price)
-            im = abs(pos.qty) * p / lev
+            cs = pos.contract_size if (pos.contract_size is not None and pos.contract_size > ZERO) else Decimal("1")
+            u = pos.qty * cs * (p - pos.entry_price)
+            im = abs(pos.qty) * cs * p / lev
             loss_buf = max(ZERO, -u)
             e_drain += im + loss_buf
         return e_drain
@@ -498,7 +511,8 @@ class PersistentVirtualLedger:
                 if strict:
                     return None
                 continue
-            total += abs(pos.qty) * p
+            cs = pos.contract_size if (pos.contract_size is not None and pos.contract_size > ZERO) else Decimal("1")
+            total += abs(pos.qty) * cs * p
         return total
 
     def same_direction_notional(
@@ -530,7 +544,8 @@ class PersistentVirtualLedger:
                 if strict:
                     return None
                 continue
-            total += abs(pos.qty) * p
+            cs = pos.contract_size if (pos.contract_size is not None and pos.contract_size > ZERO) else Decimal("1")
+            total += abs(pos.qty) * cs * p
         return total
 
     def gross_notional_by_symbol(
@@ -549,7 +564,8 @@ class PersistentVirtualLedger:
                 if strict:
                     return None
                 continue
-            out[pos.symbol] = out.get(pos.symbol, ZERO) + abs(pos.qty) * p
+            cs = pos.contract_size if (pos.contract_size is not None and pos.contract_size > ZERO) else Decimal("1")
+            out[pos.symbol] = out.get(pos.symbol, ZERO) + abs(pos.qty) * cs * p
         return out
 
     def has_opposite_direction_position(

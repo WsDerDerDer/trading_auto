@@ -130,8 +130,12 @@ class RiskCheckContext:
     reference_price: Decimal
     ts_ms: Optional[int] = None
     available_margin_quote: Optional[Decimal] = None
-    #: 账户实时权益（计价币）。用于 ``max_single_risk_pct`` 复利定损。
+    #: 账户实时权益（计价币）。保留兼容：当未显式区分全仓/分配权益时回退使用。
     equity_quote: Optional[Decimal] = None
+    #: 账户级总实时权益（计价币）。用于全仓杠杆上限、单标的/分组杠杆上限与日内亏损比例熔断。
+    account_equity_quote: Optional[Decimal] = None
+    #: 策略/单笔分配权益（计价币）。用于单笔风险比例上限与单笔仓位名义额封顶。
+    allocated_equity_quote: Optional[Decimal] = None
     #: 同账号当前已有活跃意图的标的集合（P2-04 同账号同标的互斥校验）。
     active_symbols_for_account: FrozenSet[str] = frozenset()
     #: 账号是否启用双向持仓模式（Hedge Mode）；仅开启且提供 ``position_side`` 时放行同标的并发。
@@ -194,11 +198,35 @@ class RiskGuard:
         if not intent.dry_run and not self.policy.allow_live:
             reasons.append("账户策略未开启 allow_live，拒绝实盘意图")
 
-        eff_daily_loss_cap = self.policy.effective_daily_loss_quote(ctx.equity_quote)
-        if ctx.daily_realized_pnl <= -eff_daily_loss_cap:
-            reasons.append(
-                f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{eff_daily_loss_cap}"
-            )
+        eff_account_equity = (
+            ctx.account_equity_quote
+            if ctx.account_equity_quote is not None
+            else ctx.equity_quote
+        )
+        eff_allocated_equity = (
+            ctx.allocated_equity_quote
+            if ctx.allocated_equity_quote is not None
+            else ctx.equity_quote
+        )
+
+        if self.policy.max_daily_loss_pct is not None:
+            if eff_account_equity is None or eff_account_equity <= ZERO:
+                reasons.append(
+                    f"Fail-Closed: 启用了日内亏损比例熔断 (max_daily_loss_pct={self.policy.max_daily_loss_pct}) "
+                    f"但缺少有效账户权益 ({eff_account_equity})"
+                )
+            else:
+                eff_daily_loss_cap = self.policy.effective_daily_loss_quote(eff_account_equity)
+                if ctx.daily_realized_pnl <= -eff_daily_loss_cap:
+                    reasons.append(
+                        f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{eff_daily_loss_cap}"
+                    )
+        else:
+            eff_daily_loss_cap = self.policy.max_daily_loss_quote
+            if ctx.daily_realized_pnl <= -eff_daily_loss_cap:
+                reasons.append(
+                    f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{eff_daily_loss_cap}"
+                )
 
         if ctx.open_positions_count >= self.policy.max_open_positions:
             reasons.append(
@@ -221,33 +249,39 @@ class RiskGuard:
                 f"单笔风险预算超限: {intent.risk_budget_quote} > {self.policy.max_single_risk_quote}"
             )
         if self.policy.max_single_risk_pct is not None:
-            if ctx.equity_quote is not None and ctx.equity_quote <= ZERO:
-                reasons.append(f"账户权益无效 ({ctx.equity_quote})，禁止开仓")
-            elif ctx.equity_quote is not None:
-                pct_cap = self.policy.effective_single_risk_quote(ctx.equity_quote)
+            if eff_allocated_equity is None or eff_allocated_equity <= ZERO:
+                reasons.append(
+                    f"Fail-Closed: 启用了单笔风险比例上限 (max_single_risk_pct={self.policy.max_single_risk_pct}) "
+                    f"但缺少有效分配权益 ({eff_allocated_equity})"
+                )
+            else:
+                pct_cap = self.policy.effective_single_risk_quote(eff_allocated_equity)
                 if intent.risk_budget_quote > pct_cap:
                     reasons.append(
                         f"单笔风险预算超过权益百分比上限: {intent.risk_budget_quote} > {pct_cap} "
-                        f"(权益 {ctx.equity_quote} × {self.policy.max_single_risk_pct})"
+                        f"(权益 {eff_allocated_equity} × {self.policy.max_single_risk_pct})"
                     )
 
         eff_leverage = intent.leverage if intent.leverage is not None else Decimal("1")
         us_open_capped = False
         macro_regime_capped = False
         macro_event: Optional[str] = None
-        if self.execution_guard is not None and ctx.ts_ms is not None:
-            g_eval = self.execution_guard.evaluate(
-                ctx.ts_ms,
-                requested_leverage=eff_leverage,
-                symbol=intent.symbol,
-                asset_profile=ctx.asset_profile,
-            )
-            if not g_eval.allow_entry:
-                macro_event = g_eval.macro_event
-                reasons.append(f"执行护栏拦截: {g_eval.block_reason}")
-            elif g_eval.leverage_cap is not None and eff_leverage > g_eval.leverage_cap:
-                eff_leverage = g_eval.leverage_cap
-                us_open_capped = True
+        if self.execution_guard is not None:
+            if ctx.ts_ms is None:
+                reasons.append("Fail-Closed: 启用了执行护栏 (execution_guard) 但缺少时间戳 (ts_ms=None)")
+            else:
+                g_eval = self.execution_guard.evaluate(
+                    ctx.ts_ms,
+                    requested_leverage=eff_leverage,
+                    symbol=intent.symbol,
+                    asset_profile=ctx.asset_profile,
+                )
+                if not g_eval.allow_entry:
+                    macro_event = g_eval.macro_event
+                    reasons.append(f"执行护栏拦截: {g_eval.block_reason}")
+                elif g_eval.leverage_cap is not None and eff_leverage > g_eval.leverage_cap:
+                    eff_leverage = g_eval.leverage_cap
+                    us_open_capped = True
 
         # Agent 宏观状态机杠杆约束（与 ex_macro_regime 标签对齐）
         if intent.macro_regime:
@@ -297,15 +331,19 @@ class RiskGuard:
             )
 
         effective_risk_budget = intent.risk_budget_quote
-        if self.policy.max_single_risk_pct is not None and ctx.equity_quote is not None:
+        if (
+            self.policy.max_single_risk_pct is not None
+            and eff_allocated_equity is not None
+            and eff_allocated_equity > ZERO
+        ):
             effective_risk_budget = min(
                 effective_risk_budget,
-                self.policy.effective_single_risk_quote(ctx.equity_quote),
+                self.policy.effective_single_risk_quote(eff_allocated_equity),
             )
         risk_qty = effective_risk_budget / (stop_distance * contract_size)
         effective_max_notional = intent.max_notional_quote
-        if ctx.equity_quote is not None:
-            equity_notional_cap = max(ZERO, ctx.equity_quote) * eff_leverage
+        if eff_allocated_equity is not None:
+            equity_notional_cap = max(ZERO, eff_allocated_equity) * eff_leverage
             effective_max_notional = min(effective_max_notional, equity_notional_cap)
         if ctx.available_margin_quote is not None:
             margin_notional_cap = max(ZERO, ctx.available_margin_quote) * eff_leverage
@@ -328,10 +366,10 @@ class RiskGuard:
                     f"{ctx.market_precision.min_notional}"
                 )
 
-            # v4.0 P0-2: 全仓/单标的/相关性分组组合总名义敞口上限校验（严格 Fail-Closed）
+            # v4.0 P0-2 / AUD-SC-P0-01 / AUD-SC-P0-04: 全仓/单标的/相关性分组组合总名义敞口上限校验（严格 Fail-Closed）
             new_notional = q_entry * q_qty * contract_size
             if self.policy.max_account_gross_leverage is not None:
-                if ctx.equity_quote is None or ctx.equity_quote <= ZERO:
+                if eff_account_equity is None or eff_account_equity <= ZERO:
                     reasons.append("Fail-Closed: 启用了全仓总杠杆上限但缺少有效账户权益")
                 elif ctx.open_positions_count > 0 and ctx.account_gross_notional_quote is None:
                     reasons.append(
@@ -343,7 +381,7 @@ class RiskGuard:
                         if ctx.account_gross_notional_quote is not None
                         else ZERO
                     )
-                    max_acct_notional = ctx.equity_quote * self.policy.max_account_gross_leverage
+                    max_acct_notional = eff_account_equity * self.policy.max_account_gross_leverage
                     if existing_acct + new_notional > max_acct_notional:
                         reasons.append(
                             f"超过全仓总名义杠杆上限: 已有 {existing_acct} + 新增 {new_notional} "
@@ -351,8 +389,17 @@ class RiskGuard:
                         )
 
             if self.policy.max_symbol_gross_leverage is not None:
-                if ctx.equity_quote is None or ctx.equity_quote <= ZERO:
+                if eff_account_equity is None or eff_account_equity <= ZERO:
                     reasons.append("Fail-Closed: 启用了单标的杠杆上限但缺少有效账户权益")
+                elif (
+                    ctx.open_positions_count > 0
+                    and not ctx.active_symbols_for_account
+                    and ctx.symbol_gross_notional_quote is None
+                ):
+                    reasons.append(
+                        f"Fail-Closed: 存在持仓 (open_positions_count={ctx.open_positions_count}) "
+                        f"但缺少活跃标的集合 (active_symbols_for_account) 与单标的名义敞口数据"
+                    )
                 elif (
                     ctx.open_positions_count > 0
                     and intent.symbol in ctx.active_symbols_for_account
@@ -367,7 +414,7 @@ class RiskGuard:
                         if ctx.symbol_gross_notional_quote is not None
                         else ZERO
                     )
-                    max_sym_notional = ctx.equity_quote * self.policy.max_symbol_gross_leverage
+                    max_sym_notional = eff_account_equity * self.policy.max_symbol_gross_leverage
                     if existing_sym + new_notional > max_sym_notional:
                         reasons.append(
                             f"超过单标的 {intent.symbol} 名义杠杆上限: 已有 {existing_sym} + 新增 {new_notional} "
@@ -379,8 +426,13 @@ class RiskGuard:
                 if ctx.asset_profile is not None
                 else None
             )
-            if self.policy.correlated_group_max_leverage is not None and corr_group:
-                if ctx.equity_quote is None or ctx.equity_quote <= ZERO:
+            if self.policy.correlated_group_max_leverage is not None:
+                if ctx.asset_profile is None or not corr_group:
+                    reasons.append(
+                        "Fail-Closed: 启用了相关性分组杠杆上限 (correlated_group_max_leverage) "
+                        "但缺少 asset_profile 或 correlation_group"
+                    )
+                elif eff_account_equity is None or eff_account_equity <= ZERO:
                     reasons.append(f"Fail-Closed: 启用了分组 {corr_group} 杠杆上限但缺少有效账户权益")
                 elif ctx.open_positions_count > 0 and ctx.group_gross_notional_quote is None:
                     reasons.append(
@@ -392,7 +444,7 @@ class RiskGuard:
                         if ctx.group_gross_notional_quote is not None
                         else ZERO
                     )
-                    max_grp_notional = ctx.equity_quote * self.policy.correlated_group_max_leverage
+                    max_grp_notional = eff_account_equity * self.policy.correlated_group_max_leverage
                     if existing_grp + new_notional > max_grp_notional:
                         reasons.append(
                             f"超过相关性分组 {corr_group} 名义杠杆上限: 已有 {existing_grp} + 新增 {new_notional} "

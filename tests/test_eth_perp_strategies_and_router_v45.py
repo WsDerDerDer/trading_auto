@@ -560,6 +560,12 @@ class TestTakerBuyVolumeAndFundingFailClosed(unittest.IsolatedAsyncioTestCase):
             # Open position MUST penetrate to evaluate_open_position() under D1
             scanner._last_eval_bar_ts = None
             scanner._last_scan_ts_ms = None
+            from exbot.intent import IntentStatus
+
+            async def _stub_force_exit(*_a, **_kw):
+                return SimpleNamespace(status=IntentStatus.CLOSED)
+
+            runner.force_exit_intent = _stub_force_exit
             vl.record_fill(
                 "ETH_TRACK_C_CRASH_SHORT",
                 signed_qty=Decimal("-1.0"),
@@ -567,6 +573,7 @@ class TestTakerBuyVolumeAndFundingFailClosed(unittest.IsolatedAsyncioTestCase):
                 symbol="ETH/USDT:USDT",
                 leverage=Decimal("1.35"),
                 hard_sl=Decimal("2800"),
+                intent_id="eth_tbv_open_1",
                 ts_ms=eth_rows_no_tbv[-1][0] - 168 * 3_600_000,
             )
             res_open = await scanner.scan_and_submit(runner, now_ms=now_ms)

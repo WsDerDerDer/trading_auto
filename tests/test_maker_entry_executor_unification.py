@@ -168,6 +168,7 @@ def _make_intent(
     strategy_id: Optional[str] = "eth_trend_a1",
     expires_at_ms: Optional[int] = None,
     entry_zone: Optional[tuple] = None,
+    account_id: str = "default",
 ) -> TradeIntent:
     tps = (
         take_profits
@@ -190,6 +191,7 @@ def _make_intent(
         dry_run=False,
         strategy_id=strategy_id,
         expires_at_ms=expires_at_ms,
+        account_id=account_id,
     )
 
 
@@ -200,6 +202,7 @@ def _make_runner(
     config: Optional[RunnerConfig] = None,
     client_id_prefix: Optional[str] = "sub1",
     notifications: Optional[List[Dict[str, Any]]] = None,
+    account_id: str = "default",
 ) -> ExecutionRunner:
     store = IntentStore(Path(tmp_dir) / "intents.db")
     policy = AccountRiskPolicy(
@@ -229,6 +232,7 @@ def _make_runner(
         store=store,
         policy=policy,
         config=cfg,
+        account_id=account_id,
         client_id_prefix=client_id_prefix,
         notifier=_notifier if notifications is not None else None,
     )
@@ -338,8 +342,8 @@ class TestMakerEntryExecutorUnification(unittest.TestCase):
         backend = _StubBackend(place_handler=handler)
         notifs: List[Dict[str, Any]] = []
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            runner = _make_runner(tmp, backend, client_id_prefix="acc7", notifications=notifs)
-            intent = _make_intent("intent_sup_chase_1", strategy_id="eth_trend_a1")
+            runner = _make_runner(tmp, backend, client_id_prefix="acc7", notifications=notifs, account_id="acc_joint")
+            intent = _make_intent("intent_sup_chase_1", strategy_id="eth_trend_a1", account_id="acc_joint")
             t0 = 1_700_000_000_000
             rec = asyncio.run(runner.submit_intent(intent, precision=_eth_precision(), reference_price=Decimal("2000.0"), ts_ms=t0))
 
@@ -869,10 +873,10 @@ class TestMakerEntryExecutorUnification(unittest.TestCase):
                 raise ConnectionError("network reset by peer")
 
             backend2 = _StubBackend(place_handler=delayed_fatal)
-            runner2 = _make_runner(tmp + "_fatal2", backend2)
+            runner2 = _make_runner(tmp + "_fatal2", backend2, account_id="acc_err")
             t0 = 1_700_000_000_000
             rec2 = asyncio.run(
-                runner2.submit_intent(_make_intent("intent_fatal_2"), precision=_eth_precision(), reference_price=Decimal("2000.0"), ts_ms=t0)
+                runner2.submit_intent(_make_intent("intent_fatal_2", account_id="acc_err"), precision=_eth_precision(), reference_price=Decimal("2000.0"), ts_ms=t0)
             )
             self.assertEqual(rec2.status, IntentStatus.ENTERING)
 

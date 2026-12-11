@@ -173,6 +173,7 @@ class MultiAccountSupervisor:
         health_server: Optional[Any] = None,
         telemetry_store: Optional[Any] = None,
         paper_digest_interval_sec: float = 0.0,
+        unhealthy_accounts: Optional[Mapping[str, str]] = None,
     ) -> None:
         if not contexts:
             raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
@@ -220,6 +221,8 @@ class MultiAccountSupervisor:
         self._daily_maintenance_interval_ms: int = 86_400_000
         self._paper_digest_interval_sec: float = max(0.0, float(paper_digest_interval_sec or 0.0))
         self._last_paper_digest_ts: float = 0.0
+        self.unhealthy_accounts: Dict[str, str] = dict(unhealthy_accounts or {})
+        self._account_errors: Dict[str, Dict[str, Any]] = {}
 
         for acc_id, ctx in self._contexts.items():
             if acc_id in self.audit_monitors and ctx.audit_monitor is None:
@@ -307,6 +310,12 @@ class MultiAccountSupervisor:
                 }
                 for s in self._scanners_by_account.get(acc_id, ())
             ]
+            err_info = self._account_errors.get(acc_id)
+            if err_info is not None:
+                snap["error_state"] = dict(err_info)
+                snap["healthy"] = False
+            else:
+                snap["healthy"] = True
             accounts_snap[acc_id] = snap
             total_active += int(snap["active_positions"])
 
@@ -346,6 +355,7 @@ class MultiAccountSupervisor:
             "regime": regime_snap,
             "dynamic_leverage": lev_snap,
             "virtual_ledger": vledger_snap,
+            "unhealthy_accounts": dict(self.unhealthy_accounts),
         }
 
     def status(self, now_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -1574,6 +1584,7 @@ class MultiAccountSupervisor:
                                 rec.intent_id,
                                 reason=reason,
                                 ts_ms=ts,
+                                emergency=True,
                             )
                             acc_exited += 1
                         else:
@@ -1892,18 +1903,103 @@ class MultiAccountSupervisor:
             if ctx.private_ws is not None:
                 await ctx.private_ws.start()
 
+        async def _notify_account_loop_error(
+            acc_id: str,
+            exc: Exception,
+            consecutive_errors: int,
+            backoff_sec: float,
+        ) -> None:
+            ctx = self._contexts[acc_id]
+            fn = self.notify_fn
+            if not callable(fn):
+                fn = getattr(ctx.runner, "_notify", None)
+            if not callable(fn):
+                notifier = getattr(ctx.runner, "notifier", None)
+                fn = getattr(notifier, "notify", None) if notifier is not None else None
+            if not callable(fn):
+                return
+            try:
+                res = fn(
+                    "account_loop_error",
+                    f"账号 {acc_id} 守护循环异常（已隔离重试）",
+                    {
+                        "account_id": acc_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "consecutive_errors": consecutive_errors,
+                        "backoff_sec": round(backoff_sec, 3),
+                    },
+                )
+                if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                    await res
+            except Exception as notify_exc:  # noqa: BLE001
+                logger.warning("账号 %s 循环异常告警发送失败（已隔离）: %s", acc_id, notify_exc)
+
         async def _account_loop(acc_id: str) -> None:
             iters = 0
+            consecutive_errors = 0
+            base_backoff_sec = min(float(poll_interval_sec), 2.0)
+            max_backoff_sec = max(float(poll_interval_sec) * 4.0, 60.0)
             while not eff_stop.is_set():
                 iters += 1
                 ts = now_ms_fn() if now_ms_fn is not None else int(time.time() * 1000)
-                summary = await self.step_account(
-                    acc_id,
-                    now_ms=ts,
-                    precision_by_symbol=precision_by_symbol,
-                    default_precision=default_precision,
-                )
-                results[acc_id].append(summary)
+                try:
+                    summary = await self.step_account(
+                        acc_id,
+                        now_ms=ts,
+                        precision_by_symbol=precision_by_symbol,
+                        default_precision=default_precision,
+                    )
+                    results[acc_id].append(summary)
+                    consecutive_errors = 0
+                    if acc_id in self._account_errors:
+                        self._account_errors.pop(acc_id, None)
+                        self._sync_health_audit_state(self._contexts[acc_id])
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    consecutive_errors += 1
+                    backoff_sec = min(
+                        max_backoff_sec,
+                        base_backoff_sec * (2 ** (consecutive_errors - 1)),
+                    )
+                    ctx = self._contexts[acc_id]
+                    self._account_errors[acc_id] = {
+                        "status": "error",
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "consecutive_errors": consecutive_errors,
+                        "last_error_ts_ms": ts,
+                    }
+                    logger.exception(
+                        "账号 %s 守护循环未捕获异常（已隔离，第 %d 次，%.2fs 后退避重试）: %s",
+                        acc_id,
+                        consecutive_errors,
+                        backoff_sec,
+                        exc,
+                    )
+                    if self.health_server is not None and hasattr(
+                        self.health_server, "set_account_status"
+                    ):
+                        try:
+                            self.health_server.set_account_status(
+                                acc_id,
+                                "error",
+                                exchange=ctx.exchange,
+                                detail=f"{type(exc).__name__}: {exc}",
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    await _notify_account_loop_error(
+                        acc_id, exc, consecutive_errors, backoff_sec
+                    )
+                    if max_iterations is not None and iters >= max_iterations:
+                        break
+                    try:
+                        await asyncio.wait_for(eff_stop.wait(), timeout=backoff_sec)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
                 if max_iterations is not None and iters >= max_iterations:
                     break
                 try:
@@ -1926,8 +2022,13 @@ class MultiAccountSupervisor:
         tasks = [asyncio.create_task(_account_loop(acc_id)) for acc_id in self.list_account_ids()]
         wal_task = asyncio.create_task(_maintenance_loop())
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
         finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             wal_task.cancel()
             await asyncio.gather(wal_task, return_exceptions=True)
             for ctx in self._contexts.values():

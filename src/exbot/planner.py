@@ -198,16 +198,52 @@ def infer_precision_from_price(reference_price: Optional[Decimal]) -> MarketPrec
         return _FALLBACK_GENERIC_PRECISION
     px = Decimal(str(reference_price))
     if px >= Decimal("1000"):
-        return MarketPrecision(Decimal("0.001"), Decimal("0.1"), Decimal("5"), Decimal("0.001"))
+        return MarketPrecision(
+            amount_step=Decimal("0.001"),
+            price_tick=Decimal("0.1"),
+            min_notional=Decimal("5"),
+            contract_size=Decimal("1"),
+            min_amount=Decimal("0.001"),
+        )
     if px >= Decimal("10"):
-        return MarketPrecision(Decimal("0.01"), Decimal("0.01"), Decimal("5"), Decimal("0.01"))
+        return MarketPrecision(
+            amount_step=Decimal("0.01"),
+            price_tick=Decimal("0.01"),
+            min_notional=Decimal("5"),
+            contract_size=Decimal("1"),
+            min_amount=Decimal("0.01"),
+        )
     if px >= Decimal("1"):
-        return MarketPrecision(Decimal("0.1"), Decimal("0.001"), Decimal("5"), Decimal("0.1"))
+        return MarketPrecision(
+            amount_step=Decimal("0.1"),
+            price_tick=Decimal("0.001"),
+            min_notional=Decimal("5"),
+            contract_size=Decimal("1"),
+            min_amount=Decimal("0.1"),
+        )
     if px >= Decimal("0.05"):
-        return MarketPrecision(Decimal("1"), Decimal("0.0001"), Decimal("5"), Decimal("1"))
+        return MarketPrecision(
+            amount_step=Decimal("1"),
+            price_tick=Decimal("0.0001"),
+            min_notional=Decimal("5"),
+            contract_size=Decimal("1"),
+            min_amount=Decimal("1"),
+        )
     if px >= Decimal("0.001"):
-        return MarketPrecision(Decimal("10"), Decimal("0.00001"), Decimal("5"), Decimal("10"))
-    return MarketPrecision(Decimal("100"), Decimal("0.0000001"), Decimal("5"), Decimal("100"))
+        return MarketPrecision(
+            amount_step=Decimal("10"),
+            price_tick=Decimal("0.00001"),
+            min_notional=Decimal("5"),
+            contract_size=Decimal("1"),
+            min_amount=Decimal("10"),
+        )
+    return MarketPrecision(
+        amount_step=Decimal("100"),
+        price_tick=Decimal("0.0000001"),
+        min_notional=Decimal("5"),
+        contract_size=Decimal("1"),
+        min_amount=Decimal("100"),
+    )
 
 
 def default_precision_for_symbol(

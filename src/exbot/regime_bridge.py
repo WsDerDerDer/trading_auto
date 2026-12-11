@@ -456,6 +456,9 @@ class LiveRegimeRouterBridge:
             self._router = self._build_router(daily_bars)
         self._manual_override: ManualRoutingOverride = ManualRoutingOverride.AUTO
         self._snapshot: Optional[RegimeSnapshot] = None
+        self._base_active: Optional[Tuple[str, ...]] = None
+        self._base_weights: Optional[Dict[str, float]] = None
+        self._base_gross_budget_multiplier: float = 1.0
         self.last_error: Optional[str] = None
         self.last_refresh_triggered: bool = False
         self.last_regime_switched: bool = False
@@ -640,13 +643,18 @@ class LiveRegimeRouterBridge:
         if self._router is None:
             regime = RegimeState.NORMAL
             alpha_probs = {RegimeState.NORMAL.value: 0.0, RegimeState.BEAR_CRASH.value: 0.0}
-            if (
-                self.cold_start_policy == ColdStartPolicy.FALLBACK_FIXED_WEIGHTS
-                and self._manual_override == ManualRoutingOverride.AUTO
-            ):
-                weights = self._resolve_cold_start_fallback_weights(sids)
-                active = tuple(sid for sid, w in weights.items() if float(w) > 0.0)
+            if self.cold_start_policy == ColdStartPolicy.FALLBACK_FIXED_WEIGHTS:
+                fb_weights = self._resolve_cold_start_fallback_weights(sids)
+                fb_active = tuple(sid for sid, w in fb_weights.items() if float(w) > 0.0)
+                self._base_active = fb_active
+                self._base_weights = dict(fb_weights)
                 reason = "cold_start_fallback_fixed_weights"
+                if self._manual_override == ManualRoutingOverride.AUTO:
+                    weights = fb_weights
+                    active = fb_active
+                else:
+                    active = ()
+                    weights = {sid: 0.0 for sid in sids}
             else:
                 reason = "fail_closed_no_router"
                 active = ()
@@ -684,6 +692,8 @@ class LiveRegimeRouterBridge:
                 elif self._manual_override == ManualRoutingOverride.AUTO:
                     weights = self._resolve_cold_start_fallback_weights(sids)
                     active = tuple(sid for sid, w in weights.items() if float(w) > 0.0)
+                    self._base_active = active
+                    self._base_weights = dict(weights)
                     reason = "cold_start_unfitted_fallback_weights"
                 else:
                     active, weights = _active_and_weights_for_regime(
@@ -693,20 +703,41 @@ class LiveRegimeRouterBridge:
                     )
             elif (
                 self.router_type in ("eth_causal_4state", "eth_causal")
-                and self._manual_override == ManualRoutingOverride.AUTO
                 and getattr(dec, "weights", None)
             ):
-                weights = {str(k): float(v) for k, v in dec.weights.items()}
-                active = tuple(
+                dyn_weights = {str(k): float(v) for k, v in dec.weights.items()}
+                dyn_active = tuple(
                     str(sid) for sid in (dec.active_strategies or ())
-                    if float(weights.get(str(sid), 0.0)) > 0.0
+                    if float(dyn_weights.get(str(sid), 0.0)) > 0.0
                 )
+                self._base_active = dyn_active
+                self._base_weights = dict(dyn_weights)
+                if self._manual_override == ManualRoutingOverride.AUTO:
+                    active, weights = dyn_active, dyn_weights
+                else:
+                    active = ()
+                    weights = {sid: 0.0 for sid in dyn_weights}
             else:
+                auto_active, auto_weights = _active_and_weights_for_regime(
+                    regime,
+                    ManualRoutingOverride.AUTO,
+                    routing_policy=self.routing_policy,
+                )
+                self._base_active = auto_active
+                self._base_weights = dict(auto_weights)
                 active, weights = _active_and_weights_for_regime(
                     regime,
                     self._manual_override,
                     routing_policy=self.routing_policy,
                 )
+        if (
+            (self._router is None and self.cold_start_policy != ColdStartPolicy.FALLBACK_FIXED_WEIGHTS)
+            or str(reason).startswith("fail_closed")
+            or str(reason).startswith("cold_start_unfitted_period")
+        ):
+            self._base_active = None
+            self._base_weights = None
+        self._base_gross_budget_multiplier = gross_budget_mult
         if self._degraded_strategies and self._manual_override == ManualRoutingOverride.AUTO:
             active, weights = self._apply_degraded_overlay(active, weights)
             deg_str = ",".join(sorted(self._degraded_strategies))
@@ -748,6 +779,48 @@ class LiveRegimeRouterBridge:
         self._emit_history_callback(snap, source="regime_bridge")
         return snap
 
+    def _is_fail_closed_state(self) -> bool:
+        if self._router is None and self.cold_start_policy != ColdStartPolicy.FALLBACK_FIXED_WEIGHTS:
+            return True
+        if self._snapshot is not None:
+            rsn = str(self._snapshot.reason or "")
+            if (
+                rsn.startswith("fail_closed")
+                or rsn.startswith("cold_start_unfitted_period")
+                or "|fail_closed" in rsn
+                or "|cold_start_unfitted_period" in rsn
+            ):
+                return True
+        return False
+
+    def _resolve_base_active_and_weights(
+        self,
+        regime: RegimeState,
+    ) -> Tuple[Tuple[str, ...], Dict[str, float]]:
+        if self._base_active is not None and self._base_weights is not None:
+            return tuple(self._base_active), dict(self._base_weights)
+        if (
+            self._snapshot is not None
+            and self._snapshot.manual_override == ManualRoutingOverride.AUTO
+            and not self._degraded_strategies
+            and any(float(v) > 0.0 for v in (self._snapshot.weights or {}).values())
+        ):
+            self._base_active = tuple(self._snapshot.active_strategies)
+            self._base_weights = {str(k): float(v) for k, v in self._snapshot.weights.items()}
+            return tuple(self._base_active), dict(self._base_weights)
+        if self._router is None and self.cold_start_policy == ColdStartPolicy.FALLBACK_FIXED_WEIGHTS:
+            sids = self.routing_policy.strategy_ids if self.routing_policy is not None else ALL_STRATEGY_IDS
+            fb_weights = self._resolve_cold_start_fallback_weights(sids)
+            fb_active = tuple(sid for sid, w in fb_weights.items() if float(w) > 0.0)
+            self._base_active = fb_active
+            self._base_weights = dict(fb_weights)
+            return fb_active, fb_weights
+        return _active_and_weights_for_regime(
+            regime,
+            ManualRoutingOverride.AUTO,
+            routing_policy=self.routing_policy,
+        )
+
     def set_manual_override(
         self,
         override: ManualRoutingOverride,
@@ -756,6 +829,18 @@ class LiveRegimeRouterBridge:
         as_of_ts: Optional[int] = None,
     ) -> RegimeSnapshot:
         """Set manual override (AUTO / FORCE_DRAINING / FORCE_OFF) and persist atomically."""
+        # Capture existing dynamic weights before override zeroes them if not yet cached
+        if (
+            self._base_weights is None
+            and self._snapshot is not None
+            and not self._is_fail_closed_state()
+            and self._snapshot.manual_override == ManualRoutingOverride.AUTO
+            and not self._degraded_strategies
+            and any(float(v) > 0.0 for v in (self._snapshot.weights or {}).values())
+        ):
+            self._base_active = tuple(self._snapshot.active_strategies)
+            self._base_weights = {str(k): float(v) for k, v in self._snapshot.weights.items()}
+
         self._manual_override = override
         ts = int(as_of_ts) if as_of_ts is not None else int(time.time() * 1000)
         base_regime = self._snapshot.regime if self._snapshot is not None else RegimeState.NORMAL
@@ -765,9 +850,37 @@ class LiveRegimeRouterBridge:
             else {RegimeState.NORMAL.value: 1.0, RegimeState.BEAR_CRASH.value: 0.0}
         )
         utc_day = self._snapshot.utc_date if self._snapshot is not None else _utc_date_str(ts)
-        active, weights = _active_and_weights_for_regime(
-            base_regime, override, routing_policy=self.routing_policy
+        sids = self.routing_policy.strategy_ids if self.routing_policy is not None else ALL_STRATEGY_IDS
+        inherited_gbm = (
+            float(self._snapshot.gross_budget_multiplier)
+            if self._snapshot is not None
+            else float(self._base_gross_budget_multiplier)
         )
+
+        is_fc = self._is_fail_closed_state()
+        if is_fc or override != ManualRoutingOverride.AUTO:
+            active: Tuple[str, ...] = ()
+            weight_keys = (
+                list(self._base_weights.keys())
+                if self._base_weights
+                else (list(self._snapshot.weights.keys()) if (self._snapshot is not None and self._snapshot.weights) else list(sids))
+            )
+            weights: Dict[str, float] = {sid: 0.0 for sid in weight_keys}
+            snap_reason = (
+                f"fail_closed_override:{override.value}:{reason}"
+                if is_fc
+                else f"override:{override.value}:{reason}"
+            )
+        else:
+            base_active, base_weights = self._resolve_base_active_and_weights(base_regime)
+            if self._degraded_strategies:
+                active, weights = self._apply_degraded_overlay(base_active, base_weights)
+                deg_str = ",".join(sorted(self._degraded_strategies))
+                snap_reason = f"override:{override.value}:{reason}|degraded:{deg_str}"
+            else:
+                active, weights = base_active, base_weights
+                snap_reason = f"override:{override.value}:{reason}"
+
         snap = RegimeSnapshot(
             utc_date=utc_day,
             as_of_ts=ts,
@@ -776,10 +889,11 @@ class LiveRegimeRouterBridge:
             active_strategies=active,
             weights=weights,
             manual_override=override,
-            reason=f"override:{override.value}:{reason}",
+            reason=snap_reason,
             min_diag_A=self._snapshot.min_diag_A if self._snapshot is not None else None,
             account_id=self.account_id,
             symbol=self.symbol,
+            gross_budget_multiplier=inherited_gbm,
         )
         self._snapshot = snap
         self.save_snapshot()
@@ -800,6 +914,18 @@ class LiveRegimeRouterBridge:
         weights to sum to 1.0, and optionally syncs Gate G5 DRAINING/OFF lifecycles
         to ``ledger``. Passing an empty set restores normal regime weights.
         """
+        # Capture existing dynamic weights before degraded overlay modifies them
+        if (
+            self._base_weights is None
+            and self._snapshot is not None
+            and not self._is_fail_closed_state()
+            and self._snapshot.manual_override == ManualRoutingOverride.AUTO
+            and not self._degraded_strategies
+            and any(float(v) > 0.0 for v in (self._snapshot.weights or {}).values())
+        ):
+            self._base_active = tuple(self._snapshot.active_strategies)
+            self._base_weights = {str(k): float(v) for k, v in self._snapshot.weights.items()}
+
         new_set = {
             canonical_strategy_id(str(s), registry=self.registry)
             for s in (degraded or ())
@@ -808,12 +934,21 @@ class LiveRegimeRouterBridge:
         self._degraded_strategies = new_set
         if self._snapshot is not None:
             ts = int(as_of_ts) if as_of_ts is not None else int(self._snapshot.as_of_ts)
-            base_active, base_weights = _active_and_weights_for_regime(
-                self._snapshot.regime,
-                self._manual_override,
-                routing_policy=self.routing_policy,
-            )
-            adj_active, adj_weights = self._apply_degraded_overlay(base_active, base_weights)
+            sids = self.routing_policy.strategy_ids if self.routing_policy is not None else ALL_STRATEGY_IDS
+            inherited_gbm = float(self._snapshot.gross_budget_multiplier)
+            if self._is_fail_closed_state() or self._manual_override != ManualRoutingOverride.AUTO:
+                adj_active: Tuple[str, ...] = ()
+                weight_keys = (
+                    list(self._snapshot.weights.keys())
+                    if self._snapshot.weights
+                    else list(sids)
+                )
+                adj_weights: Dict[str, float] = {sid: 0.0 for sid in weight_keys}
+            else:
+                base_active, base_weights = self._resolve_base_active_and_weights(
+                    self._snapshot.regime
+                )
+                adj_active, adj_weights = self._apply_degraded_overlay(base_active, base_weights)
             base_reason = str(self._snapshot.reason).split("|degraded:")[0]
             if new_set:
                 base_reason = f"{base_reason}|degraded:{','.join(sorted(new_set))}"
@@ -831,6 +966,7 @@ class LiveRegimeRouterBridge:
                 prev_regime=self._snapshot.prev_regime,
                 account_id=self.account_id,
                 symbol=self.symbol,
+                gross_budget_multiplier=inherited_gbm,
             )
             self._snapshot = snap
             self.save_snapshot()

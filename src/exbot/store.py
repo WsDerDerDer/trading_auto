@@ -283,6 +283,17 @@ class IntentStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_acc_ts ON audit_events (account_id, ts_ms)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS runner_state (
+                    account_id TEXT PRIMARY KEY,
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    pause_reason TEXT,
+                    api_error_paused INTEGER NOT NULL DEFAULT 0,
+                    updated_ts_ms INTEGER NOT NULL
+                )
+                """
+            )
 
     # -- WAL 维护与旧审计归档（P2-04）-------------------------------------- #
 
@@ -704,3 +715,59 @@ class IntentStore:
         cur = self._conn.execute(sql, tuple(params))
         row = cur.fetchone()
         return int(row["cnt"]) if row is not None else 0
+
+    # -- Runner 暂停/熔断状态持久化（AUD-RN-P0-01）-------------------------- #
+
+    def get_runner_pause_state(
+        self,
+        account_id: str = "default",
+    ) -> Optional[Dict[str, Any]]:
+        """读取指定账号持久化的暂停/熔断状态；无记录时返回 ``None``。"""
+        acc = str(account_id or "default").strip() or "default"
+        cur = self._conn.execute(
+            "SELECT account_id, paused, pause_reason, api_error_paused, updated_ts_ms "
+            "FROM runner_state WHERE account_id = ?",
+            (acc,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "account_id": str(row["account_id"]),
+            "paused": bool(row["paused"]),
+            "pause_reason": row["pause_reason"],
+            "api_error_paused": bool(row["api_error_paused"]),
+            "updated_ts_ms": int(row["updated_ts_ms"]),
+        }
+
+    def set_runner_pause_state(
+        self,
+        account_id: str = "default",
+        *,
+        paused: bool,
+        reason: Optional[str] = None,
+        api_error_paused: bool = False,
+        ts_ms: Optional[int] = None,
+    ) -> None:
+        """持久化指定账号的暂停/熔断状态，重启后由 ExecutionRunner 自动恢复。"""
+        acc = str(account_id or "default").strip() or "default"
+        now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO runner_state (account_id, paused, pause_reason, api_error_paused, updated_ts_ms)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    paused=excluded.paused,
+                    pause_reason=excluded.pause_reason,
+                    api_error_paused=excluded.api_error_paused,
+                    updated_ts_ms=excluded.updated_ts_ms
+                """,
+                (
+                    acc,
+                    1 if paused else 0,
+                    reason,
+                    1 if api_error_paused else 0,
+                    now_ms,
+                ),
+            )

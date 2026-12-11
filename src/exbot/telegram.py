@@ -4662,8 +4662,19 @@ class TelegramBotController:
         cmd = parts[0].split("@")[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        # P1-05 / P2-07: 敏感指令同时校验 chat_id 与 from.id（当 allowed_user_ids 非空时强制要求）
-        if cmd in ("/panic", "/exit", "/cancel", "/pause", "/resume", "/drain", "/auto_route", "/audit_ack"):
+        # P1-05 / P2-07 / AUD-SR-P0-05: 敏感指令同时校验 chat_id 与 from.id（当 allowed_user_ids 非空时强制要求）
+        if cmd in (
+            "/panic",
+            "/exit",
+            "/cancel",
+            "/pause",
+            "/resume",
+            "/drain",
+            "/auto_route",
+            "/audit_ack",
+            "/autoscan",
+            "/collect",
+        ):
             if not self.config.is_authorized(chat_id, user_id=user_id, require_user=True):
                 return None
 
@@ -5034,6 +5045,8 @@ class TelegramBotController:
             "action:resume",
             "action:drain",
             "action:auto_route",
+            "action:toggle_scan",
+            "action:collect_now",
             "menu:panic_confirm",
         ) or data.startswith((
             "action:panic_exec:",

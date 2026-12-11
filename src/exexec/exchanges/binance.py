@@ -489,15 +489,52 @@ class BinanceAdapter(ExchangeAdapter):
         is_contract: bool,
         reduce_only: bool,
         position_side: Optional[str],
+        side: Optional[Any] = None,
+        operation: str = "create_order",
     ) -> None:
         if not is_contract:
             return
         if self._hedge_mode:
-            if position_side:
-                # Binance 双向持仓（Hedge Mode）必须传 positionSide 且禁止同时传 reduceOnly（否则报 -1106）
-                params["positionSide"] = str(position_side).strip().upper()
+            # Binance 双向持仓（Hedge Mode）严禁同时传 reduceOnly（否则报 -1106）
+            params.pop("reduceOnly", None)
+            ps = str(position_side).strip().upper() if position_side is not None else ""
+            if ps in ("LONG", "SHORT"):
+                params["positionSide"] = ps
+                return
+            if ps not in ("", "BOTH"):
+                raise GridOrderRejected(
+                    self.id,
+                    operation,
+                    f"Hedge Mode 不支持的 position_side: {position_side!r}（仅支持 LONG/SHORT）",
+                    payload={"position_side": position_side, "reduce_only": reduce_only},
+                )
+            # AUD-EX-P0-05: Hedge Mode 缺失或传入 BOTH 时，按 (side, reduce_only) 确定性推导 LONG/SHORT
+            norm_side: Optional[Side] = None
+            if isinstance(side, Side):
+                norm_side = side
+            elif side is not None:
+                try:
+                    norm_side = Side.from_value(side)
+                except ValueError:
+                    norm_side = None
+            if norm_side is None:
+                raise GridOrderRejected(
+                    self.id,
+                    operation,
+                    f"Hedge Mode 缺少有效 positionSide 且无法从 side={side!r} 推导持仓方向",
+                    payload={
+                        "position_side": position_side,
+                        "side": str(side) if side is not None else None,
+                        "reduce_only": reduce_only,
+                    },
+                )
+            if reduce_only:
+                params["positionSide"] = "LONG" if norm_side is Side.SELL else "SHORT"
+            else:
+                params["positionSide"] = "LONG" if norm_side is Side.BUY else "SHORT"
             return
         # D4: 单向持仓（One-Way Mode）严禁透传 LONG/SHORT positionSide（否则 Binance 返回 -4061）
+        params.pop("positionSide", None)
         if reduce_only:
             params["reduceOnly"] = True
 
@@ -525,6 +562,8 @@ class BinanceAdapter(ExchangeAdapter):
             is_contract=is_contract,
             reduce_only=bool(req.reduce_only),
             position_side=req.position_side,
+            side=req.side,
+            operation="create_order",
         )
         return params
 
@@ -646,6 +685,8 @@ class BinanceAdapter(ExchangeAdapter):
             is_contract=is_contract,
             reduce_only=bool(reduce_only),
             position_side=position_side,
+            side=side,
+            operation="create_stop_market_order",
         )
         if client_id:
             params["clientOrderId"] = client_id
@@ -737,6 +778,8 @@ class BinanceAdapter(ExchangeAdapter):
             is_contract=is_contract,
             reduce_only=bool(reduce_only),
             position_side=position_side,
+            side=side,
+            operation="create_stop_limit_order",
         )
         if client_id:
             params["clientOrderId"] = client_id
@@ -808,6 +851,8 @@ class BinanceAdapter(ExchangeAdapter):
             is_contract=is_contract,
             reduce_only=bool(reduce_only),
             position_side=position_side,
+            side=side,
+            operation="create_market_order",
         )
         if client_id:
             params["clientOrderId"] = client_id
