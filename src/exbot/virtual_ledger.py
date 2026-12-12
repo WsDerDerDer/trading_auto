@@ -97,6 +97,8 @@ class VirtualStrategyPosition:
     opened_ts_ms: int = 0
     entry_atr: Optional[Decimal] = None
     peak_favorable_price: Optional[Decimal] = None
+    funding_pnl_accum: Decimal = ZERO
+    slippage_bps_ewma: Decimal = ZERO
 
     @property
     def is_open(self) -> bool:
@@ -136,6 +138,8 @@ class VirtualStrategyPosition:
             "peak_favorable_price": (
                 str(self.peak_favorable_price) if self.peak_favorable_price is not None else None
             ),
+            "funding_pnl_accum": str(self.funding_pnl_accum),
+            "slippage_bps_ewma": str(self.slippage_bps_ewma),
         }
 
     @classmethod
@@ -176,6 +180,8 @@ class VirtualStrategyPosition:
             opened_ts_ms=opened_ts,
             entry_atr=_opt_dec(raw.get("entry_atr")),
             peak_favorable_price=_opt_dec(raw.get("peak_favorable_price")),
+            funding_pnl_accum=_dec(raw.get("funding_pnl_accum"), ZERO),
+            slippage_bps_ewma=_dec(raw.get("slippage_bps_ewma"), ZERO),
         )
 
 
@@ -372,8 +378,12 @@ class PersistentVirtualLedger:
         strategy_ids: Iterable[str] = ALL_STRATEGY_IDS,
         default_leverage: Decimal = Decimal("2.0"),
         auto_load: bool = True,
+        store: Optional[Any] = None,
+        export_json_snapshot: bool = True,
     ) -> None:
         self.state_path: Optional[Path] = Path(state_path) if state_path is not None else None
+        self.store: Optional[Any] = store
+        self.export_json_snapshot: bool = bool(export_json_snapshot)
         self.symbol: str = str(symbol)
         self.account_id: str = str(account_id)
         self.default_leverage: Decimal = _dec(default_leverage, Decimal("2.0"))
@@ -387,7 +397,10 @@ class PersistentVirtualLedger:
             for sid in strategy_ids
         }
         self.last_reconcile: Optional[VirtualReconcileReport] = None
-        if auto_load and self.state_path is not None and self.state_path.exists():
+        if auto_load and (
+            self.store is not None
+            or (self.state_path is not None and self.state_path.exists())
+        ):
             self.load()
 
     @property
@@ -1009,44 +1022,137 @@ class PersistentVirtualLedger:
             finally:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
+    def bind_store(self, store: Any, *, auto_load: bool = True) -> None:
+        """绑定 SQLiteIntentStore 作为主权威持久化源（P2-05）。"""
+        self.store = store
+        if auto_load and self.store is not None:
+            self.load()
+
+    def to_sqlite_row(self, pos: VirtualStrategyPosition) -> Dict[str, Any]:
+        """将 ``VirtualStrategyPosition`` 序列化为 ``virtual_positions`` 表行字典（全 Decimal 存 TEXT）。"""
+        return {
+            "account_id": self.account_id,
+            "strategy_id": pos.strategy_id,
+            "symbol": pos.symbol,
+            "side": pos.side or "flat",
+            "qty": str(pos.qty),
+            "avg_entry_price": str(pos.entry_price),
+            "entry_atr": str(pos.entry_atr) if pos.entry_atr is not None else None,
+            "peak_favorable_price": (
+                str(pos.peak_favorable_price) if pos.peak_favorable_price is not None else None
+            ),
+            "funding_pnl_accum": str(pos.funding_pnl_accum),
+            "slippage_bps_ewma": str(pos.slippage_bps_ewma),
+            "updated_at_ms": int(pos.updated_ts_ms),
+            "payload": pos.to_dict(),
+        }
+
+    def export_snapshot(self, target_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
+        """导出向后兼容的只读 JSON 快照（采用 flock + fsync + 原子替换）。"""
+        out_path = Path(target_path) if target_path is not None else self.state_path
+        if out_path is None:
+            return None
+        parent = out_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        prev_state_path = self.state_path
+        try:
+            self.state_path = out_path
+            with self._state_file_lock():
+                payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(parent),
+                    prefix=f".{out_path.name}.",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_name, out_path)
+                    try:
+                        self._fsync_dir(parent)
+                    except OSError:
+                        pass
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+        finally:
+            self.state_path = prev_state_path
+        return out_path
+
     def save(self) -> None:
-        """Atomically persist ledger JSON under cross-process flock + file/dir fsync (AUD-RN-P2-04)."""
+        """持久化虚拟账本：若绑定 SQLite store 则以单事务 ``virtual_positions`` 为主权威源，
+        同时按需导出向后兼容 JSON 快照（P2-05 / AUD-RN-P2-04）。"""
+        if self.store is not None:
+            upsert_batch = getattr(self.store, "upsert_virtual_positions_batch", None)
+            if callable(upsert_batch):
+                rows = [
+                    self.to_sqlite_row(pos)
+                    for _, pos in sorted(self.positions.items())
+                ]
+                upsert_batch(self.account_id, rows, replace_account=True)
+            if self.state_path is not None and self.export_json_snapshot:
+                self.export_snapshot(self.state_path)
+            return
         if self.state_path is None:
             return
-        parent = self.state_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        with self._state_file_lock():
-            payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(parent),
-                prefix=f".{self.state_path.name}.",
-                suffix=".tmp",
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, self.state_path)
-                try:
-                    self._fsync_dir(parent)
-                except OSError:
-                    pass
-            except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
+        self.export_snapshot(self.state_path)
+
+    def _load_from_sqlite(self) -> bool:
+        if self.store is None:
+            return False
+        list_fn = getattr(self.store, "list_virtual_positions", None)
+        if not callable(list_fn):
+            return False
+        rows = list_fn(account_id=self.account_id)
+        if not rows:
+            return False
+        for row in rows:
+            payload = dict(row.get("payload") or {})
+            payload.setdefault("strategy_id", row["strategy_id"])
+            payload.setdefault("symbol", row["symbol"])
+            payload["qty"] = row.get("qty", payload.get("qty", "0"))
+            payload["entry_price"] = row.get("avg_entry_price", payload.get("entry_price", "0"))
+            if row.get("entry_atr") is not None:
+                payload["entry_atr"] = row["entry_atr"]
+            if row.get("peak_favorable_price") is not None:
+                payload["peak_favorable_price"] = row["peak_favorable_price"]
+            if row.get("funding_pnl_accum") is not None:
+                payload["funding_pnl_accum"] = row["funding_pnl_accum"]
+            if row.get("slippage_bps_ewma") is not None:
+                payload["slippage_bps_ewma"] = row["slippage_bps_ewma"]
+            if row.get("updated_at_ms") is not None:
+                payload["updated_ts_ms"] = int(row["updated_at_ms"])
+            pos = VirtualStrategyPosition.from_dict(payload)
+            norm_key, res_sym, res_sid = self._storage_key(pos.strategy_id, symbol=pos.symbol)
+            pos.symbol = res_sym
+            pos.strategy_id = res_sid
+            self.positions[norm_key] = pos
+        return True
 
     def load(self) -> None:
-        """Load persisted ledger JSON (v3.2 or v3.3) from ``self.state_path``.
+        """优先从 SQLite ``virtual_positions`` 加载；若表为空且存在旧 JSON 文件则自动导入迁移（P2-05）。
 
         AUD-RN-P1-08: Normalize both legacy bare keys (``strategy_id``) and
         composite keys (``symbol::strategy_id``) through ``_storage_key(...)``
         and deduplicate deterministically so a ``(symbol, strategy_id)`` pair
         can never exist twice in ``self.positions`` and double-count exposure.
         """
+        if self.store is not None:
+            if self._load_from_sqlite():
+                return
+            # SQLite 尚无该账号记录：若旧 JSON 存在则自动导入迁移并立即落库
+            if self.state_path is not None and self.state_path.exists():
+                self._load_from_json_file()
+                self.save()
+            return
+        self._load_from_json_file()
+
+    def _load_from_json_file(self) -> None:
         if self.state_path is None or not self.state_path.exists():
             return
         raw = json.loads(self.state_path.read_text(encoding="utf-8"))

@@ -26,6 +26,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from exbacktest.models import FillConfig, IntraBarPath, MarketFillTiming  # noqa: E402
+from exbacktest.validation.runner import finalize_script_validation_run  # noqa: E402
 from strategies.portfolio_replay import (  # noqa: E402
     PortfolioReplaySummary,
     StrategyAllocationSpec,
@@ -268,19 +269,42 @@ def run_phase0_suite(
                     rm["bh_pct"] = round(bh_pct, 2)
                     micro_rows.append(rm)
 
-    return {
+    payload: Dict[str, Any] = {
         "dmrr_ablation": dmrr_ablation_rows,
         "portfolio_baselines": portfolio_rows,
         "micro_100_stress": micro_rows,
     }
+    payload, _ = finalize_script_validation_run(
+        payload,
+        script_name="run_phase0_baseline",
+        symbol="SOXL/USDT:USDT",
+        timeframe="30m",
+        bars=snapshot.bars_by_tf.get("30m"),
+        funding_events=snapshot.funding_events,
+        initial_equity=Decimal("10000"),
+        leverage=Decimal("5"),
+        fill_config=FillConfig.realistic(),
+        source_paths=[Path(__file__)],
+        repo_root=ROOT,
+    )
+    return payload
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Phase 0 baseline & DMRR ablation study.")
     parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument("--baseline-json", type=Path, default=None)
+    parser.add_argument("--strict-compare", action="store_true")
     args = parser.parse_args()
 
     res = run_phase0_suite()
+    if args.baseline_json is not None:
+        from exbacktest.validation.comparison import compare_validation_runs
+
+        baseline_obj = json.loads(args.baseline_json.read_text(encoding="utf-8"))
+        cmp_res = compare_validation_runs(baseline_obj, res, strict=args.strict_compare)
+        res["baseline_comparison"] = cmp_res.to_dict()
+        print(f"Baseline comparison verdict: {cmp_res.verdict} (comparable={cmp_res.comparable})")
     if args.output_json:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")

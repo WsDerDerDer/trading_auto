@@ -383,7 +383,6 @@ class StrategyScanner:
         )
         self._ref_bars_stale_max_hours: int = int(entry.get("ref_bars_stale_max_hours", 48) or 48)
         self._min_kline_limit: int = int(entry.get("kline_limit", 0) or 0)
-        self._supports_open_pos_eval: bool = hasattr(self._factory, "evaluate_open_position")
         self._funding_cache_rows: List[Dict[str, Any]] = []
         self._funding_cache_ts_ms: Optional[int] = None
         self._data_degradation_reasons: Dict[str, set[str]] = {}

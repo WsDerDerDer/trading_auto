@@ -19,6 +19,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from exbacktest.engine import BacktestEngine, BacktestStrategy  # noqa: E402
+from exbacktest.validation.runner import finalize_script_validation_run  # noqa: E402
 from exbacktest.metrics import BacktestResult  # noqa: E402
 from exbacktest.models import (  # noqa: E402
     FillConfig,
@@ -1048,6 +1049,19 @@ def run_all_experiments(
         },
     }
 
+    results, _ = finalize_script_validation_run(
+        results,
+        script_name="run_soxl_research",
+        symbol=SYMBOL,
+        timeframe="30m",
+        bars=snapshot.bars_by_tf.get("30m"),
+        funding_events=snapshot.funding_events,
+        initial_equity=Decimal("10000"),
+        leverage=Decimal("5"),
+        fill_config=FillConfig.realistic(),
+        source_paths=[Path(__file__)],
+        repo_root=ROOT,
+    )
     out_json.parent.mkdir(parents=True, exist_ok=True)
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
@@ -1093,6 +1107,17 @@ def main() -> int:
         action="store_true",
         help="Skip writing the Markdown report (write JSON and stdout only).",
     )
+    parser.add_argument(
+        "--baseline-json",
+        type=Path,
+        default=None,
+        help="Optional baseline results JSON for compare_validation_runs regression check.",
+    )
+    parser.add_argument(
+        "--strict-compare",
+        action="store_true",
+        help="Raise if baseline fingerprint mismatches.",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -1102,6 +1127,14 @@ def main() -> int:
         out_json=args.out_json,
         out_report=None if args.no_report else args.out_report,
     )
+    if args.baseline_json is not None:
+        from exbacktest.validation.comparison import compare_validation_runs
+
+        baseline_obj = json.loads(args.baseline_json.read_text(encoding="utf-8"))
+        cmp_res = compare_validation_runs(baseline_obj, results, strict=args.strict_compare)
+        results["baseline_comparison"] = cmp_res.to_dict()
+        args.out_json.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Baseline comparison verdict: {cmp_res.verdict} (comparable={cmp_res.comparable})")
     total_elapsed = time.perf_counter() - t0
     _print_summary_tables(results)
     print(f"\nAll invariants verified PASSED. Total runtime: {total_elapsed:.2f}s")

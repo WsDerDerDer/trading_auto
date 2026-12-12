@@ -635,7 +635,7 @@ class TestP04DirV1BridgeAndDualLongLedger(unittest.TestCase):
             live=False,
         )
         sc = StrategyScanner(cfg, ohlcv_fn=lambda *a, **k: [], balance_fn=lambda: Decimal("10000"))
-        self.assertTrue(sc._supports_open_pos_eval)
+        self.assertTrue(callable(getattr(sc._factory, "evaluate_open_position", None)))
 
         # Build 40 hourly bars with ~1.00 ATR
         t0 = 1_718_600_000_000 - (1_718_600_000_000 % TF_MS["1h"])

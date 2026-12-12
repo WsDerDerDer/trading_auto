@@ -12,6 +12,13 @@ import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from exbacktest.validation.plateau import PlateauCandidate, rank_plateau_candidates
+from exbacktest.validation.robustness import (
+    DSRResult,
+    PBOResult,
+    build_cscv_score_matrix,
+    compute_deflated_sharpe_ratio,
+    compute_pbo_cscv,
+)
 from exbacktest.validation.runner import (
     EvalSummary,
     EvaluatorFn,
@@ -134,9 +141,13 @@ class WalkForwardResult:
     median_oos_is_return_ratio: Optional[float]
     parameter_stability: Dict[str, Dict[str, Any]]
     monte_carlo: Optional[MonteCarloSummary]
-    verdict: str  # "PASS" | "WARN" | "FAIL"
+    verdict: str  # "PASS" | "WARN" | "FAIL" | "INSUFFICIENT_SAMPLE"
     verdict_reasons: Tuple[str, ...]
     block_bootstrap: Optional[MonteCarloSummary] = None
+    dsr: Optional[DSRResult] = None
+    cscv_pbo: Optional[PBOResult] = None
+    oos_trade_count: int = 0
+    dd_gate_degraded_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -165,6 +176,10 @@ class WalkForwardResult:
                 if self.block_bootstrap is not None
                 else None
             ),
+            "dsr": self.dsr.to_dict() if self.dsr is not None else None,
+            "cscv_pbo": self.cscv_pbo.to_dict() if self.cscv_pbo is not None else None,
+            "oos_trade_count": self.oos_trade_count,
+            "dd_gate_degraded_reason": self.dd_gate_degraded_reason,
             "verdict": self.verdict,
             "verdict_reasons": list(self.verdict_reasons),
             "folds": [f.to_dict() for f in self.folds],
@@ -304,14 +319,23 @@ def run_walk_forward(
     mc_iterations: int = 1000,
     mc_seed: int = 42,
     mc_block_size: int = 0,
+    purge_bars: int = 0,
+    embargo_bars: int = 0,
+    cscv_slices: int = 8,
     executor: Optional[ProcessPoolExecutor] = None,
 ) -> WalkForwardResult:
-    """执行严格因果的 Walk-Forward 滚动样本外验证。"""
+    """执行严格因果的 Walk-Forward 滚动样本外验证（含带成本 Block Bootstrap、DSR 与 CSCV-PBO 强制门控）。"""
     fold_results: List[FoldResult] = []
     oos_std_returns: List[float] = []
     oos_stress_returns: List[float] = []
     oos_is_ratios: List[float] = []
     oos_trade_returns: List[float] = []
+    oos_stress_trade_returns: List[float] = []
+    oos_std_bar_returns: List[float] = []
+    oos_stress_bar_returns: List[float] = []
+    cand_bar_returns_by_coords: Dict[Tuple[int, ...], List[float]] = {}
+    cand_fold_scores_by_coords: Dict[Tuple[int, ...], List[float]] = {}
+    oos_trade_count = 0
     selected_param_history: Dict[str, List[Any]] = {name: [] for name in grid.axis_names}
     any_oos_liquidation = False
     oos_dd_breach_folds: List[int] = []
@@ -328,6 +352,11 @@ def run_walk_forward(
             min_round_trips_override=is_min_round_trips,
             executor=executor,
         )
+        for ev in is_evals:
+            cand_fold_scores_by_coords.setdefault(ev.coords, []).append(ev.raw_score)
+            if ev.bar_returns:
+                cand_bar_returns_by_coords.setdefault(ev.coords, []).extend(ev.bar_returns)
+
         # 单次全量排序，避免重复调用 rank_plateau_candidates
         all_accepted = rank_plateau_candidates(
             is_evals,
@@ -404,6 +433,15 @@ def run_walk_forward(
         oos_std_returns.append(oos_std.total_return_pct)
         oos_stress_returns.append(oos_stress.total_return_pct)
         oos_trade_returns.extend(oos_std.round_trip_returns)
+        oos_stress_trade_returns.extend(oos_stress.round_trip_returns)
+        if oos_std.bar_returns:
+            oos_std_bar_returns.extend(oos_std.bar_returns)
+        if oos_stress.bar_returns:
+            oos_stress_bar_returns.extend(oos_stress.bar_returns)
+        oos_trade_count += max(
+            int(oos_stress.total_round_trips),
+            len(oos_stress.round_trip_returns),
+        )
 
         # 使用几何日收益率计算 OOS/IS 衰减比（避免复利策略跨时长线性缩放偏差）
         is_days = max(
@@ -479,16 +517,69 @@ def run_walk_forward(
         seed=mc_seed,
         compounding=True,
     )
+    # P2-02: Block Bootstrap 切换为带成本的 oos_stress 交易收益率序列
     block_bs = compute_monte_carlo_drawdown(
-        oos_trade_returns,
+        oos_stress_trade_returns,
         iterations=mc_iterations,
         seed=mc_seed,
         compounding=True,
         block_size=mc_block_size,
     )
+    dd_gate_degraded_reason: Optional[str] = None
+    if block_bs is None and valid_folds > 0:
+        dd_gate_degraded_reason = "oos_stress 交易收益率样本为空，block_bs 不可用，已降级为 OOS 实测最大回撤门控"
+
+    # P2-02: 自动计算非年化 DSR（优先带成本 oos_stress 逐 bar 收益，其次 oos_std，最后回退逐笔收益）
+    dsr_series: Sequence[float] = ()
+    for cand_seq in (
+        oos_stress_bar_returns,
+        oos_std_bar_returns,
+        oos_stress_trade_returns,
+        oos_trade_returns,
+    ):
+        if len(cand_seq) >= 10:
+            dsr_series = cand_seq
+            break
+    dsr_res: Optional[DSRResult] = (
+        compute_deflated_sharpe_ratio(dsr_series, n_trials=grid.total_candidates())
+        if dsr_series
+        else None
+    )
+
+    # P2-02: 自动计算 CSCV-PBO（含切片边界 Purge + Embargo）
+    cscv_pbo: Optional[PBOResult] = None
+    sorted_coords = sorted(cand_bar_returns_by_coords.keys())
+    if len(sorted_coords) >= 2:
+        aligned_series = [cand_bar_returns_by_coords[c] for c in sorted_coords]
+        if len({len(s) for s in aligned_series}) == 1:
+            max_even = max(4, int(cscv_slices) - (int(cscv_slices) % 2))
+            for s_try in range(max_even, 3, -2):
+                mat = build_cscv_score_matrix(
+                    aligned_series,
+                    n_slices=s_try,
+                    metric="sharpe",
+                    purge_bars=max(0, int(purge_bars)),
+                    embargo_bars=max(0, int(embargo_bars)),
+                )
+                if mat:
+                    cscv_pbo = compute_pbo_cscv(mat, seed=mc_seed)
+                    break
+    if cscv_pbo is None and len(cand_fold_scores_by_coords) >= 2:
+        score_coords = sorted(cand_fold_scores_by_coords.keys())
+        score_rows = [cand_fold_scores_by_coords[c] for c in score_coords]
+        min_len = min((len(r) for r in score_rows), default=0)
+        even_len = min_len - (min_len % 2)
+        if even_len >= 4:
+            trimmed = [r[:even_len] for r in score_rows]
+            cscv_pbo = compute_pbo_cscv(trimmed, seed=mc_seed)
 
     # 综合判定（Fail-Closed）
     reasons: List[str] = []
+    dd_limit_stress = (
+        float(gate.max_stress_drawdown_pct)
+        if gate.max_stress_drawdown_pct is not None
+        else float(gate.max_drawdown_pct)
+    )
     if total_folds == 0:
         verdict = "FAIL"
         reasons.append("数据时间跨度不足，无法生成任何 Walk-Forward 折叠")
@@ -514,16 +605,38 @@ def run_walk_forward(
             warn_flags.append(f"正收益 OOS 折叠占比偏低 ({pos_std_ratio:.0%})")
         if med_ratio is not None and med_ratio < 0.3:
             warn_flags.append(f"OOS/IS 收益衰减显著 (中位数={med_ratio:.2f})")
-        if mc is not None and mc.p95_max_dd_pct > float(gate.max_drawdown_pct):
-            warn_flags.append(
-                f"Monte Carlo P95 回撤超门禁 ({mc.p95_max_dd_pct:.2f}%>{float(gate.max_drawdown_pct):.2f}%)"
-            )
+        # P2-02: 回撤门控切换为带成本 oos_stress 的 block_bs.p95_max_dd_pct（不可用时显式降级并标注原因）
+        if block_bs is not None:
+            if block_bs.p95_max_dd_pct > dd_limit_stress:
+                warn_flags.append(
+                    f"Block Bootstrap (oos_stress) P95 回撤超门禁 "
+                    f"({block_bs.p95_max_dd_pct:.2f}%>{dd_limit_stress:.2f}%)"
+                )
+        elif dd_gate_degraded_reason is not None:
+            warn_flags.append(dd_gate_degraded_reason)
+
         if warn_flags:
             verdict = "WARN"
             reasons.extend(warn_flags)
         else:
             verdict = "PASS"
             reasons.append("OOS 标准与压力拼接收益均为正，无强平且稳定性达标")
+
+    # P2-02: 统计门控强制通电（DSR / CSCV-PBO / INSUFFICIENT_SAMPLE 直接否决 verdict）
+    if (gate.min_dsr is not None or gate.max_pbo is not None) and valid_folds > 0:
+        ok_rob, rob_reasons = gate.check_robustness(
+            dsr_prob=dsr_res.dsr_prob if dsr_res is not None else None,
+            pbo=cscv_pbo.pbo if cscv_pbo is not None else None,
+            sample_count=oos_trade_count,
+        )
+        if not ok_rob:
+            is_insuff = any("INSUFFICIENT_SAMPLE" in r for r in rob_reasons)
+            if is_insuff:
+                if verdict != "FAIL":
+                    verdict = "INSUFFICIENT_SAMPLE"
+            else:
+                verdict = "FAIL"
+            reasons.extend(rob_reasons)
 
     return WalkForwardResult(
         folds=tuple(fold_results),
@@ -539,6 +652,10 @@ def run_walk_forward(
         verdict=verdict,
         verdict_reasons=tuple(reasons),
         block_bootstrap=block_bs,
+        dsr=dsr_res,
+        cscv_pbo=cscv_pbo,
+        oos_trade_count=oos_trade_count,
+        dd_gate_degraded_reason=dd_gate_degraded_reason,
     )
 
 

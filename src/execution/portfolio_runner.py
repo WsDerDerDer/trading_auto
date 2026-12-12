@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import math
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from exbacktest.models import (
     BacktestConfig,
@@ -59,6 +59,13 @@ from strategies.soxl_data import (
 )
 from strategies.soxl_paradigms import STRATEGY_REGISTRY
 
+from .decision_engine import (
+    AccountState,
+    MarketSnapshot,
+    OrderIntent,
+    OrderIntentType,
+    StrategyDecisionEngine,
+)
 from .margin_ledger import UnifiedMarginLedger
 
 ONE = Decimal("1")
@@ -119,19 +126,24 @@ class _VirtualStrategyContext:
         broker: _VirtualSubBroker,
         *,
         continuous_perp: bool,
-        spread_bp: float = 2.0,
-        taker_slippage_bp: float = 3.0,
-        cost_multiplier: float = 1.0,
+        spread_bp: Union[Decimal, float, str] = Decimal("2.0"),
+        taker_slippage_bp: Union[Decimal, float, str] = Decimal("3.0"),
+        cost_multiplier: Union[Decimal, float, str] = Decimal("1.0"),
+        decision_engine: Optional[StrategyDecisionEngine] = None,
+        reject_legacy_stubs: bool = False,
     ) -> None:
         self.strategy_id = strategy_id
         self.ledger = ledger
         self.broker = broker
         self.continuous_perp = bool(continuous_perp)
-        self.adverse_slip_frac = (
-            (float(spread_bp) / 2.0 + float(taker_slippage_bp))
-            * float(cost_multiplier)
-            / 10_000.0
+        self.adverse_slip_frac: Decimal = (
+            (Decimal(str(spread_bp)) / Decimal("2") + Decimal(str(taker_slippage_bp)))
+            * Decimal(str(cost_multiplier))
+            / Decimal("10000")
         )
+        self.decision_engine: Optional[StrategyDecisionEngine] = decision_engine
+        self.reject_legacy_stubs: bool = bool(reject_legacy_stubs)
+        self.emitted_intents: List[OrderIntent] = []
 
         self.now_ts: int = 0
         self.current_mark: Decimal = ZERO
@@ -213,52 +225,60 @@ class _VirtualStrategyContext:
         self._queued_orders.clear()
         return n
 
-    def _fill_price_with_slip(self, base_px: float, side: Side) -> float:
+    def _fill_price_with_slip(self, base_px: Union[Decimal, float, str], side: Side) -> Decimal:
+        px = base_px if isinstance(base_px, Decimal) else Decimal(str(base_px))
+        one = Decimal("1")
+        min_px = Decimal("0.000001")
         if side is Side.BUY:
-            return base_px * (1.0 + self.adverse_slip_frac)
-        return max(1e-6, base_px * (1.0 - self.adverse_slip_frac))
+            return px * (one + self.adverse_slip_frac)
+        return max(min_px, px * (one - self.adverse_slip_frac))
 
     def _execute_immediately(
         self,
         side: Side,
         qty: Decimal,
-        base_px: float,
+        base_px: Union[Decimal, float, str],
         *,
         ts: int,
         reduce_only: bool,
         apply_slip: bool = True,
     ) -> Optional[Fill]:
         pos = self.ledger.get_position(self.strategy_id)
-        q_float = float(qty)
+        q_dec = qty if isinstance(qty, Decimal) else Decimal(str(qty))
         if reduce_only:
             if not pos.is_open:
                 return None
-            q_float = min(q_float, abs(pos.qty))
-            if q_float <= 1e-12:
+            pos_abs_dec = Decimal(str(abs(pos.qty)))
+            q_dec = min(q_dec, pos_abs_dec)
+            if q_dec <= Decimal("1e-12"):
                 return None
-        signed_q = q_float if side is Side.BUY else -q_float
-        exec_px = (
-            self._fill_price_with_slip(base_px, side)
+        signed_q_dec = q_dec if side is Side.BUY else -q_dec
+        px_dec = base_px if isinstance(base_px, Decimal) else Decimal(str(base_px))
+        exec_px_dec = (
+            self._fill_price_with_slip(px_dec, side)
             if apply_slip
-            else max(1e-6, float(base_px))
+            else max(Decimal("0.000001"), px_dec)
         )
         vf = self.ledger.execute_trade(
             self.strategy_id,
-            signed_q,
-            exec_px,
+            float(signed_q_dec),
+            float(exec_px_dec),
             ts=ts,
             is_maker=False,
         )
         self._order_seq += 1
         oid = f"{self.strategy_id}_ord_{self._order_seq}"
+        fill_price_dec = Decimal(str(vf.price)).quantize(Decimal("0.000001"))
+        fill_amt_dec = abs(Decimal(str(vf.signed_qty))).quantize(Decimal("0.00000001"))
+        fill_fee_dec = Decimal(str(vf.fee)).quantize(Decimal("0.000001"))
         return Fill(
             trade_id=f"{oid}_fill",
             order_id=oid,
             symbol=self.broker.symbol,
             side=side,
-            price=Decimal(f"{vf.price:.6f}"),
-            amount=Decimal(f"{abs(vf.signed_qty):.8f}"),
-            fee_cost=Decimal(f"{vf.fee:.6f}"),
+            price=fill_price_dec,
+            amount=fill_amt_dec,
+            fee_cost=fill_fee_dec,
             fee_currency="USDT",
             timestamp=int(ts),
         )
@@ -379,30 +399,165 @@ class _VirtualStrategyContext:
     def sell_market(self, symbol: str, amount: Decimal, *, reduce_only: bool = False, **kwargs: Any) -> None:
         self._submit_market(symbol, Side.SELL, amount, reduce_only=reduce_only)
 
-    def buy_limit(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def sell_limit(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def buy_stop_market(self, *args: Any, **kwargs: Any) -> Any:
+    def _emit_declarative_intent(
+        self,
+        *,
+        side: Side,
+        order_type: OrderIntentType,
+        symbol: str,
+        amount: Decimal,
+        price: Optional[Decimal] = None,
+        trigger_price: Optional[Decimal] = None,
+        reduce_only: bool = False,
+        reason: str = "",
+    ) -> OrderIntent:
         self._order_seq += 1
-        return _QueuedOrder(
-            id=f"{self.strategy_id}_sl_{self._order_seq}",
-            symbol=SYMBOL,
+        qty_dec = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+        if qty_dec <= ZERO:
+            raise ValueError(f"Declarative OrderIntent qty 必须 > 0，当前 {qty_dec}")
+        intent = OrderIntent(
+            intent_id=f"{self.strategy_id}_{order_type.value}_{self._order_seq}",
+            strategy_id=self.strategy_id,
+            symbol=str(symbol or self.broker.symbol or SYMBOL),
+            side="buy" if side is Side.BUY else "sell",
+            order_type=order_type,
+            qty=qty_dec,
+            price=price,
+            trigger_price=trigger_price,
+            reduce_only=bool(reduce_only),
+            signal_ts_ms=int(self.now_ts),
+            reason=reason,
+        )
+        self.emitted_intents.append(intent)
+        return intent
+
+    def evaluate_decision_engine(
+        self,
+        bar: Bar,
+        *,
+        atr: Optional[Decimal] = None,
+    ) -> List[OrderIntent]:
+        """使用统一 :class:`StrategyDecisionEngine` 契约评估当前 K 线并返回声明式 ``OrderIntent``（P2-06）。"""
+        if self.decision_engine is None:
+            return []
+        pos = self.ledger.get_position(self.strategy_id)
+        pos_qty = abs(Decimal(str(pos.qty))) if pos.is_open else ZERO
+        pos_side = ("long" if pos.qty > 0 else "short") if pos.is_open else None
+        snap = MarketSnapshot(
+            symbol=self.broker.symbol,
+            timeframe="4h",
+            ts_ms=int(bar.ts),
+            open=bar.open,
+            high=bar.high,
+            low=bar.low,
+            close=bar.close,
+            volume=getattr(bar, "volume", ZERO),
+            atr=atr,
+            mark_price=bar.close,
+            bars=tuple(self.history(self.broker.symbol)),
+        )
+        acc = AccountState(
+            account_id=self.strategy_id,
+            equity=self.equity(),
+            available_margin=self.broker._futures_available_margin("USDT"),
+            open_position_qty=pos_qty,
+            open_position_side=pos_side,
+            avg_entry_price=Decimal(str(pos.entry_price)) if pos.is_open else None,
+        )
+        intents = self.decision_engine.evaluate(snap, acc)
+        self.emitted_intents.extend(intents)
+        return intents
+
+    def buy_limit(
+        self,
+        symbol: str = SYMBOL,
+        amount: Decimal = ZERO,
+        price: Optional[Decimal] = None,
+        *,
+        reduce_only: bool = False,
+        **kwargs: Any,
+    ) -> OrderIntent:
+        if self.reject_legacy_stubs:
+            raise NotImplementedError(
+                "buy_limit 空壳存根已废除（P2-06），请通过 StrategyDecisionEngine 产出声明式 OrderIntent"
+            )
+        return self._emit_declarative_intent(
             side=Side.BUY,
-            qty=ZERO,
-            reduce_only=True,
+            order_type=OrderIntentType.LIMIT,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            reduce_only=reduce_only,
+            reason=str(kwargs.get("reason", "limit_order")),
         )
 
-    def sell_stop_market(self, *args: Any, **kwargs: Any) -> Any:
-        self._order_seq += 1
-        return _QueuedOrder(
-            id=f"{self.strategy_id}_sl_{self._order_seq}",
-            symbol=SYMBOL,
+    def sell_limit(
+        self,
+        symbol: str = SYMBOL,
+        amount: Decimal = ZERO,
+        price: Optional[Decimal] = None,
+        *,
+        reduce_only: bool = False,
+        **kwargs: Any,
+    ) -> OrderIntent:
+        if self.reject_legacy_stubs:
+            raise NotImplementedError(
+                "sell_limit 空壳存根已废除（P2-06），请通过 StrategyDecisionEngine 产出声明式 OrderIntent"
+            )
+        return self._emit_declarative_intent(
             side=Side.SELL,
-            qty=ZERO,
-            reduce_only=True,
+            order_type=OrderIntentType.LIMIT,
+            symbol=symbol,
+            amount=amount,
+            price=price,
+            reduce_only=reduce_only,
+            reason=str(kwargs.get("reason", "limit_order")),
+        )
+
+    def buy_stop_market(
+        self,
+        symbol: str = SYMBOL,
+        amount: Decimal = ZERO,
+        stop_price: Optional[Decimal] = None,
+        *,
+        reduce_only: bool = True,
+        **kwargs: Any,
+    ) -> OrderIntent:
+        if self.reject_legacy_stubs:
+            raise NotImplementedError(
+                "buy_stop_market 空壳存根已废除（P2-06），请通过 StrategyDecisionEngine 产出声明式 OrderIntent"
+            )
+        return self._emit_declarative_intent(
+            side=Side.BUY,
+            order_type=OrderIntentType.STOP_MARKET,
+            symbol=symbol,
+            amount=amount,
+            trigger_price=stop_price,
+            reduce_only=reduce_only,
+            reason=str(kwargs.get("reason", "stop_market")),
+        )
+
+    def sell_stop_market(
+        self,
+        symbol: str = SYMBOL,
+        amount: Decimal = ZERO,
+        stop_price: Optional[Decimal] = None,
+        *,
+        reduce_only: bool = True,
+        **kwargs: Any,
+    ) -> OrderIntent:
+        if self.reject_legacy_stubs:
+            raise NotImplementedError(
+                "sell_stop_market 空壳存根已废除（P2-06），请通过 StrategyDecisionEngine 产出声明式 OrderIntent"
+            )
+        return self._emit_declarative_intent(
+            side=Side.SELL,
+            order_type=OrderIntentType.STOP_MARKET,
+            symbol=symbol,
+            amount=amount,
+            trigger_price=stop_price,
+            reduce_only=reduce_only,
+            reason=str(kwargs.get("reason", "stop_market")),
         )
 
 

@@ -631,7 +631,7 @@ class MultiAccountSupervisor:
         for acc_id in target_ids:
             ctx = self._contexts[acc_id]
             mon = self.audit_monitors.get(acc_id) or ctx.audit_monitor
-            async with ctx.op_lock:  # type: ignore[union-attr]
+            async with ctx.exclusive():
                 prev_reason = ctx.audit_draining_reason or (
                     getattr(mon, "draining_reason", None) if mon is not None else None
                 )
@@ -2012,7 +2012,7 @@ class MultiAccountSupervisor:
         _set_flag = getattr(self.store, "set_runtime_flag", None)
         for acc_id in target_ids:
             ctx = self._contexts[acc_id]
-            async with ctx.op_lock:  # type: ignore[union-attr]
+            async with ctx.exclusive():
                 ctx.pause(reason=reason)
                 if callable(_set_flag):
                     try:
@@ -2120,7 +2120,11 @@ class MultiAccountSupervisor:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
 
         loop_t0 = time.perf_counter()
-        async with ctx.op_lock:  # type: ignore[union-attr]
+        scanners_to_run: List[Any] = []
+        eff_precision: Optional[Mapping[str, MarketPrecision]] = None
+        mon: Optional[Any] = None
+        lcs_map_step: Dict[str, Any] = {}
+        async with ctx.exclusive():
             if ctx.paused or ctx.runner.paused:
                 self._sync_health_audit_state(ctx)
                 self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
@@ -2346,45 +2350,96 @@ class MultiAccountSupervisor:
                             blk_reason,
                         )
                         continue
-                try:
-                    await scanner.scan_and_submit(
-                        ctx.runner,
-                        now_ms=ts,
-                        precision_by_symbol=eff_precision,
-                        default_precision=default_precision,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "账号 %s 策略 %s 扫盘异常: %s",
+                scanners_to_run.append(scanner)
+
+        # P2-05 读写锁分离：行情拉取与策略信号扫描移出 ctx.op_lock；
+        # 仅在扫描命中信号后由 runner.submit_intent / update_stop_loss_price / force_exit_intent 内部获取共享排他锁。
+        for scanner in scanners_to_run:
+            if not scanner.enabled or ctx.paused or ctx.runner.paused:
+                continue
+            # P2-05 BLOCKER-2 修复：无锁扫描循环中，前置扫描器可能新触发 L2 audit_draining 或入场门控；
+            # 在调用下一扫描器前必须重新校验 draining 与统一入场门控，无持仓时立即跳过。
+            _draining_now = bool(ctx.audit_draining) or (
+                mon is not None and bool(getattr(mon, "draining_active", False))
+            )
+            if _draining_now:
+                _has_open_pos_post = False
+                _resolve_pos_fn_post = getattr(scanner, "_resolve_open_strategy_position", None)
+                if callable(_resolve_pos_fn_post):
+                    try:
+                        _open_pos_post, _ = _resolve_pos_fn_post(ctx.runner, scanner.config.strategy_id)
+                        _has_open_pos_post = _open_pos_post is not None
+                    except Exception:  # noqa: BLE001
+                        _has_open_pos_post = False
+                if not _has_open_pos_post:
+                    logger.info(
+                        "账号 %s 标的 %s 策略 %s 在无锁扫描前命中 L2 audit_draining，跳过新开仓",
                         ctx.account_id,
+                        scanner.config.symbol,
                         scanner.config.strategy_id,
-                        exc,
                     )
-                # Re-sync shared peak equity after scan
-                if len(lcs_map_step) > 1:
-                    shared_peak = max(
-                        (float(getattr(c, "peak_equity", 0.0) or 0.0) for c in lcs_map_step.values()),
-                        default=0.0,
+                    continue
+                _gate_fn_post = getattr(ctx.runner, "check_entry_gate", None)
+                if callable(_gate_fn_post):
+                    _is_blk_post, _blk_reason_post = _gate_fn_post(
+                        scanner.config.symbol,
+                        scanner.config.strategy_id,
+                        fill_role="ENTRY",
+                        now_ms=ts,
                     )
-                    if shared_peak > 0.0:
-                        for c in lcs_map_step.values():
-                            sync_fn = getattr(c, "sync_peak_equity", None)
-                            if callable(sync_fn):
-                                sync_fn(shared_peak)
-                if mon is not None and getattr(mon, "draining_active", False):
-                    if not ctx.audit_draining:
-                        _drain_reason = str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
-                        ctx.enter_audit_draining(reason=_drain_reason)
-                        _cancel_entering_fn = getattr(ctx.runner, "cancel_entering_intents", None)
-                        if callable(_cancel_entering_fn):
-                            try:
-                                await _cancel_entering_fn(reason=_drain_reason)
-                            except Exception as _ce_exc:  # noqa: BLE001
-                                logger.warning("账号 %s audit_draining 撤在途单异常: %s", ctx.account_id, _ce_exc)
-                    self._sync_health_audit_state(ctx)
-            self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
-            await self._maybe_emit_paper_digest(now_sec=ts / 1000.0)
-            return summary
+                    if _is_blk_post and not _has_open_pos_post:
+                        logger.info(
+                            "账号 %s 标的 %s 策略 %s 在无锁扫描前被统一门控阻断，跳过: %s",
+                            ctx.account_id,
+                            scanner.config.symbol,
+                            scanner.config.strategy_id,
+                            _blk_reason_post,
+                        )
+                        continue
+            try:
+                await scanner.scan_and_submit(
+                    ctx.runner,
+                    now_ms=ts,
+                    precision_by_symbol=eff_precision,
+                    default_precision=default_precision,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "账号 %s 策略 %s 扫盘异常: %s",
+                    ctx.account_id,
+                    scanner.config.strategy_id,
+                    exc,
+                )
+            need_post_sync = len(lcs_map_step) > 1 or (
+                mon is not None and getattr(mon, "draining_active", False)
+            )
+            if need_post_sync:
+                async with ctx.exclusive():
+                    if len(lcs_map_step) > 1:
+                        shared_peak = max(
+                            (float(getattr(c, "peak_equity", 0.0) or 0.0) for c in lcs_map_step.values()),
+                            default=0.0,
+                        )
+                        if shared_peak > 0.0:
+                            for c in lcs_map_step.values():
+                                sync_fn = getattr(c, "sync_peak_equity", None)
+                                if callable(sync_fn):
+                                    sync_fn(shared_peak)
+                    if mon is not None and getattr(mon, "draining_active", False):
+                        if not ctx.audit_draining:
+                            _drain_reason = str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
+                            ctx.enter_audit_draining(reason=_drain_reason)
+                            _cancel_entering_fn = getattr(ctx.runner, "cancel_entering_intents", None)
+                            if callable(_cancel_entering_fn):
+                                try:
+                                    await _cancel_entering_fn(reason=_drain_reason)
+                                except Exception as _ce_exc:  # noqa: BLE001
+                                    logger.warning("账号 %s audit_draining 撤在途单异常: %s", ctx.account_id, _ce_exc)
+                        self._sync_health_audit_state(ctx)
+
+        self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
+        await self._maybe_emit_paper_digest(now_sec=ts / 1000.0)
+        return summary
 
     async def run(
         self,

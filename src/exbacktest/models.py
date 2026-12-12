@@ -163,6 +163,7 @@ class FillConfig:
     spread_bp: Decimal = Decimal("0")
     taker_slippage_bp: Decimal = Decimal("0")
     volume_participation_cap: Optional[Decimal] = None
+    allow_same_bar_limit_tp: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "intra_bar_path", IntraBarPath.from_value(self.intra_bar_path))

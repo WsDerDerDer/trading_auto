@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""单账号隔离执行上下文（AccountContext，P2-04）。
+"""单账号隔离执行上下文（AccountContext，P2-04 / P2-05）。
 
 每个 ``account_id`` 持有完全独立的运行态边界：
 * 独立 :class:`~exbot.runner.ExecutionRunner` 与 :class:`~exbot.risk.RiskGuard`；
-* 独立异步操作锁 ``op_lock``（单账号慢请求或对账不阻塞其它账号）；
+* 单一共享可重入异步操作锁 ``op_lock``（与 ``runner._exclusive()`` 共享同一锁实例，
+  单账号慢请求或对账不阻塞其它账号，且彻底消除双锁竞态与重入死锁）；
 * 独立私有订单流 :class:`~exbot.ws_state.PrivateAccountWsBridge`；
 * 独立暂停标志 ``paused`` 与连续 API 错误熔断器 :class:`ApiErrorBreaker`。
 """
@@ -11,14 +12,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .risk import RiskGuard
-from .runner import ExecutionRunner
+from .runner import ExecutionRunner, ReentrantAsyncLock
 from .ws_state import PrivateAccountWsBridge
 
 __all__ = [
+    "ReentrantAsyncLock",
     "ApiErrorBreaker",
     "AccountContext",
 ]
@@ -67,14 +70,14 @@ class ApiErrorBreaker:
 
 @dataclass
 class AccountContext:
-    """单账号完全隔离的执行上下文（P2-04）。"""
+    """单账号完全隔离的执行上下文（P2-04 / P2-05）。"""
 
     account_id: str
     exchange: str
     environment: str
     runner: ExecutionRunner
     risk_guard: Optional[RiskGuard] = None
-    op_lock: Optional[asyncio.Lock] = None
+    op_lock: Optional[Any] = None
     private_ws: Optional[PrivateAccountWsBridge] = None
     paused: bool = False
     audit_draining: bool = False
@@ -104,8 +107,18 @@ class AccountContext:
 
         if self.risk_guard is None:
             self.risk_guard = self.runner.risk_guard
+
+        # P2-05: 合并 ctx.op_lock 与 runner._exclusive() 为同一锁实例，消除双锁竞态
         if self.op_lock is None:
-            self.op_lock = asyncio.Lock()
+            existing_runner_lock = getattr(self.runner, "_op_lock", None)
+            self.op_lock = (
+                existing_runner_lock
+                if isinstance(existing_runner_lock, ReentrantAsyncLock)
+                else ReentrantAsyncLock()
+            )
+        bind_fn = getattr(self.runner, "bind_op_lock", None)
+        if callable(bind_fn):
+            bind_fn(self.op_lock)
 
         # 同步账号标识与熔断阈值到 runner
         self.runner.account_id = self.account_id
@@ -115,6 +128,20 @@ class AccountContext:
             self.runner.pause(reason="context_init")
         elif self.runner.paused:
             self.paused = True
+
+    @asynccontextmanager
+    async def exclusive(self) -> Any:
+        """进入与 ``runner._exclusive()`` 共享的账号级排他临界区（P2-05）。"""
+        exclusive_fn = getattr(self.runner, "_exclusive", None)
+        if callable(exclusive_fn):
+            async with exclusive_fn():
+                yield
+            return
+        if self.op_lock is not None:
+            async with self.op_lock:
+                yield
+            return
+        yield
 
     @property
     def sandbox(self) -> bool:

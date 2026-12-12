@@ -16,7 +16,8 @@ import bisect
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Deque, Dict, List, Optional, Sequence, Tuple
+import logging
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 from exexec.exchanges.base import GridOrderRejected
 from exexec.exchanges.common import (
@@ -57,6 +58,7 @@ __all__ = ["SimulatedBroker"]
 
 ONE = Decimal("1")
 BPS_DIVISOR = Decimal("10000")
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -131,6 +133,20 @@ class SimulatedBroker:
             for sym, evts in (funding_events or {}).items()
         }
         self._funding_cursor: Dict[str, int] = {sym: 0 for sym in self.instruments}
+        self.funding_unverified_symbols: List[str] = []
+        for sym, inst in self.instruments.items():
+            if inst.is_futures and not self.funding_events.get(sym):
+                self.funding_unverified_symbols.append(sym)
+                logger.warning(
+                    "永续/合约标的 %s 回测未提供 funding_events，资金费率未校验 (funding_unverified=True)",
+                    sym,
+                )
+        self.funding_unverified: bool = bool(self.funding_unverified_symbols)
+        self.metadata: Dict[str, Any] = {
+            "funding_unverified": self.funding_unverified,
+            "funding_unverified_symbols": list(self.funding_unverified_symbols),
+        }
+        self._bar_flat_limit_entries: Dict[Tuple[str, Optional[str]], Side] = {}
 
         self.now_ts: int = 0
         self.last_bars: Dict[str, Bar] = {}
@@ -1065,34 +1081,61 @@ class SimulatedBroker:
     # 撮合与 K 线推进
     # ------------------------------------------------------------------ #
 
-    def step_bars(self, bars: Sequence[Bar]) -> List[Fill]:
-        """推进同一时间戳批次的多标的 K 线。
+    def _is_position_flat(self, sym: str, position_side: Optional[str]) -> bool:
+        inst = self._inst(sym)
+        if inst.is_futures:
+            return self._get_pos_state(sym, position_side).signed_contracts == ZERO
+        base_ccy = inst.base_currency or "BASE"
+        b_bal = self.balances.get(base_ccy)
+        return b_bal is None or b_bal.total == ZERO
 
-        先统一更新本批次全部标的的 ``last_prices``，再依次推进撮合与强平检查，
-        消除跨标的交叉强平判定对标的字典序的依赖（P1-08）。
-        """
-        if not bars:
-            return []
-        for b in bars:
-            self._inst(b.symbol)
-            self.last_prices[b.symbol] = b.close
-        all_fills: List[Fill] = []
-        for b in bars:
-            all_fills.extend(self.step_bar(b))
-        return all_fills
+    def _is_blocked_same_bar_limit_tp(self, order: _SimOrder) -> bool:
+        if self.config.fill_config.allow_same_bar_limit_tp:
+            return False
+        entry_side = self._bar_flat_limit_entries.get((order.symbol, order.position_side))
+        if entry_side is None:
+            return False
+        # 空仓限价开仓后，禁止在同一根 bar 内直接触发反向限价止盈成交
+        return order.side is not entry_side
 
-    def step_bar(self, bar: Bar) -> List[Fill]:
-        """推进单根已收盘 K 线：借币计息 -> 资金费率 -> 市价/跳空/子段撮合与强平 -> 更新参考价。"""
+    def _record_flat_limit_entry(self, order: _SimOrder, was_flat: bool) -> None:
+        if not was_flat:
+            return
+        key = (order.symbol, order.position_side)
+        if key not in self._bar_flat_limit_entries:
+            self._bar_flat_limit_entries[key] = order.side
+
+    def _pessimistic_bar_price(self, bar: Bar) -> Decimal:
+        """返回该标的在本 bar 内对当前持仓最不利的价格极值（仅用 open/high/low，绝不用 close）。"""
+        inst = self._inst(bar.symbol)
+        if not inst.is_futures:
+            return bar.open
+        positions = [
+            pos for _, _, pos in self._iter_futures_positions(bar.symbol)
+            if pos.signed_contracts != ZERO
+        ]
+        if not positions:
+            return bar.open
+        upnl_at_low = sum(
+            (self._unrealized_pnl(p.signed_contracts, p.entry_price, bar.low, inst) for p in positions),
+            ZERO,
+        )
+        upnl_at_high = sum(
+            (self._unrealized_pnl(p.signed_contracts, p.entry_price, bar.high, inst) for p in positions),
+            ZERO,
+        )
+        return bar.low if upnl_at_low <= upnl_at_high else bar.high
+
+    def _step_bar_open_phase(
+        self,
+        bar: Bar,
+        *,
+        check_liquidation_here: bool = True,
+    ) -> Tuple[List[Fill], Decimal, Optional[Decimal]]:
+        """单标的开盘阶段：资金费 -> next_open 市价单 -> 开盘跳空条件/限价单 ->（可选）开盘强平。"""
         sym = bar.symbol
         inst = self._inst(sym)
-        prev_ts = self.now_ts
-        self.now_ts = bar.ts
-
         new_fills: List[Fill] = []
-
-        # 0. 现货杠杆借币计息
-        if self.config.borrow_rate_hourly > ZERO and prev_ts > 0 and bar.ts > prev_ts:
-            self._accrue_borrow_interest(bar.ts, prev_ts)
 
         # 1. 资金费率结算（在 bar 时间点前及当前开盘到期的全部结算事件，取 bar.open 无前视）
         if inst.is_futures:
@@ -1184,12 +1227,15 @@ class SimulatedBroker:
             key=lambda o: (-o.price, o.created_ts),
         )
         for o in gap_buys:
+            if self._is_blocked_same_bar_limit_tp(o):
+                continue
             qty_to_fill = o.remaining
             if vol_cap is not None:
                 avail_vol = max(ZERO, vol_cap - bar_filled_qty)
                 if avail_vol <= ZERO:
                     break
                 qty_to_fill = min(qty_to_fill, avail_vol)
+            was_flat = self._is_position_flat(sym, o.position_side)
             f = self._execute_fill(
                 o,
                 fill_qty=qty_to_fill,
@@ -1198,6 +1244,7 @@ class SimulatedBroker:
                 ts=bar.ts,
             )
             if f is not None:
+                self._record_flat_limit_entry(o, was_flat)
                 new_fills.append(f)
                 bar_filled_qty += f.amount
 
@@ -1209,12 +1256,15 @@ class SimulatedBroker:
             key=lambda o: (o.price, o.created_ts),
         )
         for o in gap_sells:
+            if self._is_blocked_same_bar_limit_tp(o):
+                continue
             qty_to_fill = o.remaining
             if vol_cap is not None:
                 avail_vol = max(ZERO, vol_cap - bar_filled_qty)
                 if avail_vol <= ZERO:
                     break
                 qty_to_fill = min(qty_to_fill, avail_vol)
+            was_flat = self._is_position_flat(sym, o.position_side)
             f = self._execute_fill(
                 o,
                 fill_qty=qty_to_fill,
@@ -1223,14 +1273,26 @@ class SimulatedBroker:
                 ts=bar.ts,
             )
             if f is not None:
+                self._record_flat_limit_entry(o, was_flat)
                 new_fills.append(f)
                 bar_filled_qty += f.amount
 
-        if inst.is_futures and self.config.check_liquidation:
+        if check_liquidation_here and inst.is_futures and self.config.check_liquidation:
             liq_fills = self._check_liquidation_segment(sym, bar.open, bar.open, bar.ts)
             new_fills.extend(liq_fills)
 
-        # 3b. 按 K 线内部价格子段依次撮合与强平判定
+        return new_fills, bar_filled_qty, vol_cap
+
+    def _step_bar_intraday_segments(
+        self,
+        bar: Bar,
+        vol_cap: Optional[Decimal],
+        bar_filled_qty: Decimal,
+    ) -> List[Fill]:
+        """单标的盘中价格子段撮合与强平判定。"""
+        sym = bar.symbol
+        inst = self._inst(sym)
+        new_fills: List[Fill] = []
         segments = self._bar_segments(bar)
         for p_start, p_end in segments:
             has_open = any(
@@ -1244,11 +1306,8 @@ class SimulatedBroker:
                 break
 
             if p_end < p_start:
-                # 下行段：价格从 p_start 跌至 p_end
-                # 若存在多头持仓，先计算理论爆仓价；位于爆仓价之上的止损单先于强平触发
                 long_liq_px = self._estimate_liquidation_price_for_direction(sym, is_long=True) if has_fut_pos else None
                 if long_liq_px is not None and p_end <= long_liq_px:
-                    # 1) 先触发 stop_px > long_liq_px 的 SELL 止损（Stop-Limit 与 Stop-Market）
                     sl_pre, bar_filled_qty = self._trigger_stop_limits(
                         sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
                         side_filter=Side.SELL, stop_gt=long_liq_px,
@@ -1257,12 +1316,10 @@ class SimulatedBroker:
                     new_fills.extend(
                         self._fill_stop_markets_down(sym, p_start, p_end, bar.ts, stop_gt=long_liq_px)
                     )
-                    # 2) 检查多头强平（若止损未完全平仓则强平并撤销剩余挂单）
                     new_fills.extend(
                         self._check_liquidation_segment(sym, p_start, p_end, bar.ts, direction="long")
                     )
 
-                # 3) 剩余 SELL Stop-Limit / Stop-Market 与下行 BUY 限价单
                 sl_f, bar_filled_qty = self._trigger_stop_limits(
                     sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
                 )
@@ -1275,8 +1332,6 @@ class SimulatedBroker:
                     new_fills.extend(self._check_liquidation_segment(sym, p_start, p_end, bar.ts))
 
             elif p_end > p_start:
-                # 上行段：价格从 p_start 涨至 p_end
-                # 若存在空头持仓，位于爆仓价之下的 BUY 止损单先于强平触发
                 short_liq_px = self._estimate_liquidation_price_for_direction(sym, is_long=False) if has_fut_pos else None
                 if short_liq_px is not None and p_end >= short_liq_px:
                     sl_pre, bar_filled_qty = self._trigger_stop_limits(
@@ -1303,7 +1358,6 @@ class SimulatedBroker:
                     new_fills.extend(self._check_liquidation_segment(sym, p_start, p_end, bar.ts))
 
             else:
-                # 平段 (p_start == p_end)
                 sl_f, bar_filled_qty = self._trigger_stop_limits(
                     sym, p_start, p_end, bar.ts, vol_cap, bar_filled_qty,
                 )
@@ -1316,11 +1370,129 @@ class SimulatedBroker:
                 new_fills.extend(lim_s)
                 if inst.is_futures and self.config.check_liquidation:
                     new_fills.extend(self._check_liquidation_segment(sym, p_start, p_end, bar.ts))
+        return new_fills
 
-        # 4. 更新最新行情与已收盘历史（严格无前视）
-        self.last_bars[sym] = bar
-        self.last_prices[sym] = bar.close
-        self._bar_history.setdefault(sym, []).append(bar)
+    def _run_joint_liquidation_pass(
+        self,
+        bars: Sequence[Bar],
+        price_by_symbol: Dict[str, Decimal],
+    ) -> List[Fill]:
+        """在同步估值快照下对本批次全部全仓/合约标的执行联合强平检查，消除字典序与前视偏差。"""
+        if not self.config.check_liquidation:
+            return []
+        for sym, px in price_by_symbol.items():
+            self.last_prices[sym] = px
+
+        liq_fills: List[Fill] = []
+        # 迭代直至收敛：某品种强平会改变全仓余额与维持保证金需求
+        for _ in range(len(bars) + 1):
+            round_fills: List[Fill] = []
+            for b in bars:
+                inst = self._inst(b.symbol)
+                if not inst.is_futures:
+                    continue
+                px = price_by_symbol[b.symbol]
+                round_fills.extend(self._check_liquidation_segment(b.symbol, px, px, b.ts))
+            if not round_fills:
+                break
+            liq_fills.extend(round_fills)
+        return liq_fills
+
+    def step_bars(self, bars: Sequence[Bar]) -> List[Fill]:
+        """推进同一时间戳批次的多标的 K 线（P2-01 全品种同步分段估值与联合强平，彻底消除 b.close 前视）。
+
+        1. 开盘同步阶段：全品种更新为 ``bar.open``，处理计息/资金费/next_open 市价与跳空挂单，并执行全品种开盘联合强平；
+        2. 盘中同步阶段：在无 ``b.close`` 前视下执行各标的盘中子段撮合，随后同步切换为各标的悲观极值执行跨品种联合强平；
+        3. 收盘结算阶段：统一推进所有标的至 ``bar.close`` 并写入已收盘历史。
+        """
+        if not bars:
+            return []
+        if len(bars) == 1:
+            return self.step_bar(bars[0])
+
+        for b in bars:
+            self._inst(b.symbol)
+
+        prev_ts = self.now_ts
+        batch_ts = bars[0].ts
+        self.now_ts = batch_ts
+        all_fills: List[Fill] = []
+        self._bar_flat_limit_entries = {}
+
+        try:
+            # 阶段 0：全品种同步设为开盘价（严禁用 b.close 预写 last_prices）
+            open_prices: Dict[str, Decimal] = {}
+            for b in bars:
+                open_prices[b.symbol] = b.open
+                self.last_prices[b.symbol] = b.open
+
+            # 现货杠杆借币计息（同时间戳批次只计一次）
+            if self.config.borrow_rate_hourly > ZERO and prev_ts > 0 and batch_ts > prev_ts:
+                self._accrue_borrow_interest(batch_ts, prev_ts)
+
+            # 阶段 1：各品种开盘撮合 + 全品种开盘联合强平
+            bar_state: Dict[str, Tuple[Decimal, Optional[Decimal]]] = {}
+            for b in bars:
+                fills_open, filled_qty, vol_cap = self._step_bar_open_phase(
+                    b, check_liquidation_here=False
+                )
+                all_fills.extend(fills_open)
+                bar_state[b.symbol] = (filled_qty, vol_cap)
+
+            all_fills.extend(self._run_joint_liquidation_pass(bars, open_prices))
+
+            # 阶段 2a：盘中子段撮合（其他品种维持开盘价，绝无收盘价前视）
+            for b in bars:
+                filled_qty, vol_cap = bar_state[b.symbol]
+                all_fills.extend(
+                    self._step_bar_intraday_segments(b, vol_cap, filled_qty)
+                )
+
+            # 阶段 2b：全品种同步悲观极值跨品种联合强平检查
+            pessimistic_prices = {b.symbol: self._pessimistic_bar_price(b) for b in bars}
+            all_fills.extend(self._run_joint_liquidation_pass(bars, pessimistic_prices))
+
+            # 阶段 3：收盘同步结算
+            for b in bars:
+                self.last_bars[b.symbol] = b
+                self.last_prices[b.symbol] = b.close
+                self._bar_history.setdefault(b.symbol, []).append(b)
+        finally:
+            self._bar_flat_limit_entries = {}
+
+        return all_fills
+
+    def step_bar(self, bar: Bar) -> List[Fill]:
+        """推进单根已收盘 K 线：借币计息 -> 资金费率 -> 市价/跳空/子段撮合与强平 -> 更新参考价。"""
+        sym = bar.symbol
+        self._inst(sym)
+        prev_ts = self.now_ts
+        self.now_ts = bar.ts
+
+        new_fills: List[Fill] = []
+        self._bar_flat_limit_entries = {}
+        try:
+            # 0. 现货杠杆借币计息
+            if self.config.borrow_rate_hourly > ZERO and prev_ts > 0 and bar.ts > prev_ts:
+                self._accrue_borrow_interest(bar.ts, prev_ts)
+
+            # 1-3a. 开盘阶段
+            open_fills, bar_filled_qty, vol_cap = self._step_bar_open_phase(
+                bar, check_liquidation_here=True
+            )
+            new_fills.extend(open_fills)
+
+            # 3b. 盘中价格子段撮合与强平判定
+            new_fills.extend(
+                self._step_bar_intraday_segments(bar, vol_cap, bar_filled_qty)
+            )
+
+            # 4. 更新最新行情与已收盘历史（严格无前视）
+            self.last_bars[sym] = bar
+            self.last_prices[sym] = bar.close
+            self._bar_history.setdefault(sym, []).append(bar)
+        finally:
+            self._bar_flat_limit_entries = {}
         return new_fills
 
     def _fill_stop_markets_down(
@@ -1408,6 +1580,8 @@ class SimulatedBroker:
             key=lambda o: (-o.price, o.created_ts),
         )
         for o in buy_candidates:
+            if self._is_blocked_same_bar_limit_tp(o):
+                continue
             if not self._limit_triggered(o.side, o.price, p_start, p_end):
                 continue
             qty_to_fill = o.remaining
@@ -1416,6 +1590,7 @@ class SimulatedBroker:
                 if avail_vol <= ZERO:
                     break
                 qty_to_fill = min(qty_to_fill, avail_vol)
+            was_flat = self._is_position_flat(sym, o.position_side)
             fill_px = min(o.price, p_start)
             f = self._execute_fill(
                 o,
@@ -1425,6 +1600,7 @@ class SimulatedBroker:
                 ts=bar_ts,
             )
             if f is not None:
+                self._record_flat_limit_entry(o, was_flat)
                 fills.append(f)
                 bar_filled_qty += f.amount
         return fills, bar_filled_qty
@@ -1450,6 +1626,8 @@ class SimulatedBroker:
             key=lambda o: (o.price, o.created_ts),
         )
         for o in sell_candidates:
+            if self._is_blocked_same_bar_limit_tp(o):
+                continue
             if not self._limit_triggered(o.side, o.price, p_start, p_end):
                 continue
             qty_to_fill = o.remaining
@@ -1458,6 +1636,7 @@ class SimulatedBroker:
                 if avail_vol <= ZERO:
                     break
                 qty_to_fill = min(qty_to_fill, avail_vol)
+            was_flat = self._is_position_flat(sym, o.position_side)
             fill_px = max(o.price, p_start)
             f = self._execute_fill(
                 o,
@@ -1467,6 +1646,7 @@ class SimulatedBroker:
                 ts=bar_ts,
             )
             if f is not None:
+                self._record_flat_limit_entry(o, was_flat)
                 fills.append(f)
                 bar_filled_qty += f.amount
         return fills, bar_filled_qty
@@ -1898,7 +2078,8 @@ class SimulatedBroker:
                 eq_before = self._notional(pos.signed_contracts, pos.entry_price, inst) / inst.leverage
             else:
                 other_upnl = self._other_positions_upnl(symbol, ps, settle)
-                eq_before = wallet + other_upnl
+                other_mm = self._other_positions_maint_margin(symbol, ps, settle)
+                eq_before = wallet + other_upnl - other_mm
 
             notional_entry = self._notional(pos.signed_contracts, pos.entry_price, inst)
             mmr = inst.mmr_for_notional(notional_entry)
@@ -1957,6 +2138,33 @@ class SimulatedBroker:
                 other_upnl += self._unrealized_pnl(other_pos.signed_contracts, other_pos.entry_price, px, other_inst)
         return other_upnl
 
+    def _other_positions_maint_margin(
+        self,
+        exclude_symbol: str,
+        exclude_ps: Optional[str],
+        settle: str,
+    ) -> Decimal:
+        """累加全仓账户下除当前仓位外所有其他活跃合约持仓的维持保证金 (P2-01)。"""
+        other_mm = ZERO
+        for other_sym, other_ps, other_pos in self._iter_futures_positions():
+            if other_sym == exclude_symbol and other_ps == exclude_ps:
+                continue
+            if other_pos.signed_contracts == ZERO:
+                continue
+            other_inst = self._inst(other_sym)
+            if other_inst.margin_mode is MarginMode.ISOLATED:
+                continue
+            if (other_inst.settle_currency or self.config.quote_currency) != settle:
+                continue
+            px = self.last_prices.get(other_sym)
+            if px is None:
+                px = other_pos.entry_price
+            if px > ZERO:
+                other_notional = self._notional(other_pos.signed_contracts, px, other_inst)
+                other_mmr = other_inst.mmr_for_notional(other_notional)
+                other_mm += other_notional * other_mmr
+        return other_mm
+
     def _check_liquidation_segment(
         self,
         symbol: str,
@@ -1988,13 +2196,15 @@ class SimulatedBroker:
             worst_upnl = self._unrealized_pnl(pos.signed_contracts, pos.entry_price, worst_px, inst)
             notional_worst = self._notional(pos.signed_contracts, worst_px, inst)
             mmr = inst.mmr_for_notional(notional_worst)
-            maint_margin = notional_worst * mmr
 
             if inst.margin_mode is MarginMode.ISOLATED:
+                maint_margin = notional_worst * mmr
                 pos_im = self._notional(pos.signed_contracts, pos.entry_price, inst) / inst.leverage
                 worst_equity = pos_im + worst_upnl
                 equity_before = pos_im
             else:
+                other_mm = self._other_positions_maint_margin(symbol, ps, settle)
+                maint_margin = notional_worst * mmr + other_mm
                 worst_equity = wallet + other_upnl + worst_upnl
                 equity_before = wallet + other_upnl
 

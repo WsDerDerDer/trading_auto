@@ -95,7 +95,7 @@ def build_soxl_instrument_and_config(
         initial_cash=initial_cash,
         quote_currency="USDT",
         fee_schedule=FeeSchedule(maker_rate=maker_rate, taker_rate=taker_rate),
-        fill_config=fill_config or FillConfig(),
+        fill_config=fill_config if fill_config is not None else FillConfig.realistic(),
     )
     return inst, cfg
 

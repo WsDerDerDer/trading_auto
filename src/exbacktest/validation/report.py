@@ -84,7 +84,7 @@ class ValidationReport:
     walk_forward: Optional[WalkForwardResult]
     rolling_slices: Tuple[SliceEvalResult, ...]
     recommended_candidate: Optional[StressCheckResult]
-    overall_verdict: str  # "PASS" | "WARN" | "FAIL"
+    overall_verdict: str  # "PASS" | "WARN" | "FAIL" | "INSUFFICIENT_SAMPLE"
     verdict_reasons: Tuple[str, ...]
     snapshot_path: Optional[str] = None
     snapshot_sha256: Optional[str] = None
@@ -257,7 +257,7 @@ def render_candidate_yaml(report: ValidationReport) -> str:
     gate = report.config.gate
     allow_rec = (
         rec is not None
-        and report.overall_verdict != "FAIL"
+        and report.overall_verdict not in ("FAIL", "INSUFFICIENT_SAMPLE")
         and (rec.passed_stress_gate or not gate.require_stress_pass)
     )
     safe_rec = rec if allow_rec else None

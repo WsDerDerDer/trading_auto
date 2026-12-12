@@ -298,9 +298,14 @@ class TestCSCVPBO:
 class TestBackwardCompatibilityAndReportAlerts:
     def test_gate_policy_default_and_robustness_checks(self) -> None:
         default_gate = GatePolicy()
-        assert default_gate.min_dsr is None
-        assert default_gate.max_pbo is None
-        ok, reasons = default_gate.check_robustness(dsr_prob=None, pbo=None)
+        assert default_gate.min_dsr == 0.95
+        assert default_gate.max_pbo == 0.35
+        ok_def, reasons_def = default_gate.check_robustness(dsr_prob=None, pbo=None)
+        assert ok_def is False
+        assert "dsr=None" in reasons_def and "pbo=None" in reasons_def
+
+        disabled_gate = GatePolicy(min_dsr=None, max_pbo=None)
+        ok, reasons = disabled_gate.check_robustness(dsr_prob=None, pbo=None)
         assert ok is True and reasons == []
 
         strict_gate = GatePolicy(min_dsr=0.80, max_pbo=0.40)
@@ -328,10 +333,10 @@ class TestBackwardCompatibilityAndReportAlerts:
     def test_validation_report_backward_compat_and_pbo_high_risk_warning(self, tmp_path: Path) -> None:
         grid = ParamGrid((ParamAxis("x", (1, 2)),))
         win = TimeRange("FULL", 100_000, 200_000, 50_000)
-        gate = GatePolicy(min_round_trips=10)
+        gate = GatePolicy(min_round_trips=10, min_dsr=None, max_pbo=None)
         obj = ObjectiveSpec()
 
-        # 1. 默认构造（不传 dsr / cscv_pbo / block_bootstrap）100% 向后兼容
+        # 1. 关闭 DSR/PBO 门控时不传 dsr / cscv_pbo / block_bootstrap 100% 向后兼容
         base_report = ValidationReport(
             strategy_name="CompatStrat",
             symbol="BTC/USDT:USDT",

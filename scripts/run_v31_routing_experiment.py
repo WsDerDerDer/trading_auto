@@ -15,6 +15,7 @@ Executes the complete Step 4 fixed experiment matrix on SOXL 2021-2026 (6Y OOS):
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -27,6 +28,8 @@ SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from exbacktest.models import FillConfig  # noqa: E402
+from exbacktest.validation.runner import finalize_script_validation_run  # noqa: E402
 from execution.portfolio_runner import (  # noqa: E402
     PortfolioRunner,
     PortfolioRunResult,
@@ -148,7 +151,12 @@ def _print_row(res: PortfolioRunResult, tag: str = "") -> None:
     )
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Run v3.1-v2 dynamic routing experiment matrix.")
+    parser.add_argument("--output-json", type=Path, default=Path("/tmp/v31_routing_results_v2.json"))
+    parser.add_argument("--baseline-json", type=Path, default=None)
+    parser.add_argument("--strict-compare", action="store_true")
+    args = parser.parse_args(argv)
     t0 = time.time()
     print("Loading TwelveData multi-year SOXL snapshot...", flush=True)
     snap, daily_map = load_twelvedata_multiyear(DEFAULT_TWELVEDATA_JSON)
@@ -361,7 +369,22 @@ def main() -> None:
             flush=True,
         )
 
-    out_path = Path("/tmp/v31_routing_results_v2.json")
+    results, cmp_res = finalize_script_validation_run(
+        results,
+        script_name="run_v31_routing_experiment",
+        symbol="SOXL/USDT:USDT",
+        timeframe="4h",
+        bars=bars_4h,
+        funding_events=getattr(snap, "funding_events", None),
+        fill_config=FillConfig.realistic(),
+        source_paths=[Path(__file__)],
+        repo_root=ROOT,
+        baseline_path=args.baseline_json,
+        strict_compare=args.strict_compare,
+    )
+    if cmp_res is not None:
+        print(f"Baseline comparison verdict: {cmp_res.verdict} (comparable={cmp_res.comparable})", flush=True)
+    out_path = args.output_json
     out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
     elapsed = time.time() - t0
     print(f"\nCompleted full v3.1-v2 experiment matrix in {elapsed:.1f}s -> saved to {out_path}", flush=True)

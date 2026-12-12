@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
+from typing import Mapping, Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from .intent import IntentStatus, TradeIntent
 
@@ -454,6 +454,31 @@ class IntentStore:
                     updated_at_ms   INTEGER NOT NULL,
                     operator        TEXT DEFAULT ''
                 )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS virtual_positions (
+                    account_id            TEXT NOT NULL,
+                    strategy_id           TEXT NOT NULL,
+                    symbol                TEXT NOT NULL,
+                    side                  TEXT NOT NULL DEFAULT 'flat',
+                    qty                   TEXT NOT NULL DEFAULT '0',
+                    avg_entry_price       TEXT NOT NULL DEFAULT '0',
+                    entry_atr             TEXT,
+                    peak_favorable_price  TEXT,
+                    funding_pnl_accum     TEXT NOT NULL DEFAULT '0',
+                    slippage_bps_ewma     TEXT NOT NULL DEFAULT '0',
+                    updated_at_ms         INTEGER NOT NULL DEFAULT 0,
+                    payload_json          TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (account_id, strategy_id, symbol)
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_virtual_positions_account
+                ON virtual_positions (account_id, updated_at_ms)
                 """
             )
 
@@ -1453,3 +1478,243 @@ class IntentStore:
                 (acc, sym, sid, side_norm),
             )
         return (False, 0)
+
+    # -- 虚拟子账本单事务持久化（P2-05）------------------------------------ #
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """公开的 ``BEGIN IMMEDIATE`` 写事务上下文管理器，用于跨表原子提交（P2-05）。"""
+        with self._write_tx() as conn:
+            yield conn
+
+    def upsert_virtual_position(
+        self,
+        *,
+        account_id: str,
+        strategy_id: str,
+        symbol: str,
+        side: str = "flat",
+        qty: str = "0",
+        avg_entry_price: str = "0",
+        entry_atr: Optional[str] = None,
+        peak_favorable_price: Optional[str] = None,
+        funding_pnl_accum: str = "0",
+        slippage_bps_ewma: str = "0",
+        updated_at_ms: Optional[int] = None,
+        payload: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """在 ``BEGIN IMMEDIATE`` 事务中幂等写入单条虚拟仓位记录。"""
+        ts_val = int(updated_at_ms) if updated_at_ms is not None else int(time.time() * 1000)
+        payload_str = (
+            json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+            if payload is not None
+            else "{}"
+        )
+        with self._write_tx():
+            self._conn.execute(
+                """
+                INSERT INTO virtual_positions (
+                    account_id, strategy_id, symbol, side, qty, avg_entry_price,
+                    entry_atr, peak_favorable_price, funding_pnl_accum,
+                    slippage_bps_ewma, updated_at_ms, payload_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, strategy_id, symbol) DO UPDATE SET
+                    side = excluded.side,
+                    qty = excluded.qty,
+                    avg_entry_price = excluded.avg_entry_price,
+                    entry_atr = excluded.entry_atr,
+                    peak_favorable_price = excluded.peak_favorable_price,
+                    funding_pnl_accum = excluded.funding_pnl_accum,
+                    slippage_bps_ewma = excluded.slippage_bps_ewma,
+                    updated_at_ms = excluded.updated_at_ms,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    str(account_id),
+                    str(strategy_id),
+                    str(symbol),
+                    str(side or "flat"),
+                    str(qty),
+                    str(avg_entry_price),
+                    str(entry_atr) if entry_atr is not None else None,
+                    str(peak_favorable_price) if peak_favorable_price is not None else None,
+                    str(funding_pnl_accum),
+                    str(slippage_bps_ewma),
+                    ts_val,
+                    payload_str,
+                ),
+            )
+
+    def upsert_virtual_positions_batch(
+        self,
+        account_id: str,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        replace_account: bool = False,
+    ) -> int:
+        """在单个 ``BEGIN IMMEDIATE`` 事务中批量原子写入某账号的全部虚拟仓位。"""
+        acc = str(account_id)
+        now_ms = int(time.time() * 1000)
+        with self._write_tx():
+            if replace_account:
+                self._conn.execute(
+                    "DELETE FROM virtual_positions WHERE account_id = ?",
+                    (acc,),
+                )
+            for row in rows:
+                payload = row.get("payload")
+                if isinstance(payload, Mapping):
+                    payload_str = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+                elif isinstance(row.get("payload_json"), str):
+                    payload_str = str(row["payload_json"])
+                else:
+                    payload_str = "{}"
+                ts_val = int(row.get("updated_at_ms") or now_ms)
+                self._conn.execute(
+                    """
+                    INSERT INTO virtual_positions (
+                        account_id, strategy_id, symbol, side, qty, avg_entry_price,
+                        entry_atr, peak_favorable_price, funding_pnl_accum,
+                        slippage_bps_ewma, updated_at_ms, payload_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, strategy_id, symbol) DO UPDATE SET
+                        side = excluded.side,
+                        qty = excluded.qty,
+                        avg_entry_price = excluded.avg_entry_price,
+                        entry_atr = excluded.entry_atr,
+                        peak_favorable_price = excluded.peak_favorable_price,
+                        funding_pnl_accum = excluded.funding_pnl_accum,
+                        slippage_bps_ewma = excluded.slippage_bps_ewma,
+                        updated_at_ms = excluded.updated_at_ms,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        acc,
+                        str(row["strategy_id"]),
+                        str(row["symbol"]),
+                        str(row.get("side") or "flat"),
+                        str(row.get("qty", "0")),
+                        str(row.get("avg_entry_price", "0")),
+                        str(row["entry_atr"]) if row.get("entry_atr") is not None else None,
+                        (
+                            str(row["peak_favorable_price"])
+                            if row.get("peak_favorable_price") is not None
+                            else None
+                        ),
+                        str(row.get("funding_pnl_accum", "0")),
+                        str(row.get("slippage_bps_ewma", "0")),
+                        ts_val,
+                        payload_str,
+                    ),
+                )
+        return len(rows)
+
+    def list_virtual_positions(
+        self,
+        *,
+        account_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """读取持久化的虚拟仓位列表（全部数值字段均为 TEXT 字符串以保留 Decimal 精度）。"""
+        if account_id is not None:
+            cur = self._conn.execute(
+                """
+                SELECT account_id, strategy_id, symbol, side, qty, avg_entry_price,
+                       entry_atr, peak_favorable_price, funding_pnl_accum,
+                       slippage_bps_ewma, updated_at_ms, payload_json
+                FROM virtual_positions
+                WHERE account_id = ?
+                ORDER BY symbol, strategy_id
+                """,
+                (str(account_id),),
+            )
+        else:
+            cur = self._conn.execute(
+                """
+                SELECT account_id, strategy_id, symbol, side, qty, avg_entry_price,
+                       entry_atr, peak_favorable_price, funding_pnl_accum,
+                       slippage_bps_ewma, updated_at_ms, payload_json
+                FROM virtual_positions
+                ORDER BY account_id, symbol, strategy_id
+                """
+            )
+        out: List[Dict[str, Any]] = []
+        for r in cur.fetchall():
+            try:
+                payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
+            except Exception:  # noqa: BLE001
+                payload = {}
+            out.append(
+                {
+                    "account_id": str(r["account_id"]),
+                    "strategy_id": str(r["strategy_id"]),
+                    "symbol": str(r["symbol"]),
+                    "side": str(r["side"]),
+                    "qty": str(r["qty"]),
+                    "avg_entry_price": str(r["avg_entry_price"]),
+                    "entry_atr": str(r["entry_atr"]) if r["entry_atr"] is not None else None,
+                    "peak_favorable_price": (
+                        str(r["peak_favorable_price"])
+                        if r["peak_favorable_price"] is not None
+                        else None
+                    ),
+                    "funding_pnl_accum": str(r["funding_pnl_accum"]),
+                    "slippage_bps_ewma": str(r["slippage_bps_ewma"]),
+                    "updated_at_ms": int(r["updated_at_ms"]),
+                    "payload": payload if isinstance(payload, dict) else {},
+                }
+            )
+        return out
+
+    def delete_virtual_position(
+        self,
+        account_id: str,
+        strategy_id: str,
+        symbol: str,
+    ) -> bool:
+        """删除单条虚拟仓位记录。"""
+        with self._write_tx():
+            cur = self._conn.execute(
+                """
+                DELETE FROM virtual_positions
+                WHERE account_id = ? AND strategy_id = ? AND symbol = ?
+                """,
+                (str(account_id), str(strategy_id), str(symbol)),
+            )
+            return cur.rowcount > 0
+
+    def commit_intent_and_virtual_position(
+        self,
+        record: IntentRecord,
+        *,
+        event_type: Optional[str] = None,
+        event_payload: Optional[Mapping[str, Any]] = None,
+        virtual_position: Optional[Mapping[str, Any]] = None,
+        virtual_positions: Optional[Sequence[Mapping[str, Any]]] = None,
+        ts_ms: Optional[int] = None,
+    ) -> None:
+        """在单个 ``BEGIN IMMEDIATE`` 事务中原子提交 ``intents``、``audit_events`` 与 ``virtual_positions``（P2-05）。"""
+        now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        with self._write_tx():
+            self.upsert_intent(record)
+            if event_type:
+                self.record_event(
+                    record.intent_id,
+                    event_type,
+                    dict(event_payload or {}),
+                    ts_ms=now_ms,
+                    account_id=record.account_id,
+                    strategy_id=record.strategy_id,
+                )
+            rows_to_write: List[Mapping[str, Any]] = []
+            if virtual_position is not None:
+                rows_to_write.append(virtual_position)
+            if virtual_positions:
+                rows_to_write.extend(virtual_positions)
+            if rows_to_write:
+                self.upsert_virtual_positions_batch(
+                    record.account_id,
+                    rows_to_write,
+                    replace_account=False,
+                )

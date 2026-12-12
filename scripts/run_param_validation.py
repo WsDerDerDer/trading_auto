@@ -7,6 +7,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 from decimal import Decimal
 import inspect
+import json
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple, get_args, get_origin, get_type_hints
@@ -27,7 +28,8 @@ from exbacktest.validation import (  # noqa: E402
     SplitSpec,
     TimeRange,
     ValidationConfig,
-    ValidationReport,
+    assemble_validation_report,
+    compare_validation_runs,
     compute_file_sha256,
     detect_git_commit,
     evaluate_grid,
@@ -292,12 +294,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=1, help="并行 worker 进程数（1=单进程确定性执行）")
     p.add_argument("--mc-iterations", type=int, default=1000)
     p.add_argument("--mc-seed", type=int, default=42)
+    p.add_argument("--embargo-bars", type=int, default=0, help="相邻折叠/切片 Embargo 隔离 bar 数")
     p.add_argument("--output-dir", type=Path, default=ROOT / "reports" / "validation")
     p.add_argument("--stem", type=str, default=None, help="输出文件名前缀")
     p.add_argument(
+        "--baseline-json",
+        type=Path,
+        default=None,
+        help="可选基线验证报告 JSON 路径（传入时执行 compare_validation_runs 基线回归比对）",
+    )
+    p.add_argument(
+        "--strict-compare",
+        action="store_true",
+        help="基线比对发现指纹不一致时直接报错退出",
+    )
+    p.add_argument(
         "--fail-on-verdict",
         action="store_true",
-        help="当综合结论为 FAIL 时返回退出码 2（便于 CI 门禁集成）",
+        help="当综合结论为 FAIL 或 INSUFFICIENT_SAMPLE 时返回退出码 2（便于 CI 门禁集成）",
     )
     return p
 
@@ -324,6 +338,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         step_days=args.wf_step_days,
         warmup_days=args.warmup_days,
         purge_bars=args.purge_bars,
+        embargo_bars=args.embargo_bars,
         allow_overlapping_oos=args.allow_overlapping_oos,
     )
     gate = GatePolicy(
@@ -459,6 +474,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 oos_min_round_trips=1,
                 mc_iterations=args.mc_iterations,
                 mc_seed=args.mc_seed,
+                purge_bars=int(split.purge_bars or 0),
+                embargo_bars=int(split.embargo_bars or 0),
                 executor=pool,
             )
 
@@ -486,7 +503,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         gate=gate,
     )
 
-    report = ValidationReport(
+    report = assemble_validation_report(
         strategy_name=args.strategy,
         symbol=SYMBOL,
         exec_timeframe=exec_tf,
@@ -504,15 +521,36 @@ def main(argv: Optional[List[str]] = None) -> int:
         snapshot_path=str(args.snapshot),
         snapshot_sha256=compute_file_sha256(args.snapshot),
         git_commit=detect_git_commit(ROOT),
+        bars=snapshot.bars_by_tf.get(exec_tf),
+        funding_events=snapshot.funding_events,
+        initial_equity=args.initial_cash,
+        leverage=args.leverage,
+        fill_config=val_cfg.stress_fill_config,
+        source_paths=[Path(__file__)],
+        repo_root=ROOT,
     )
 
     stem = args.stem or f"{args.strategy.lower()}_validation"
     paths = save_validation_artifacts(report, args.output_dir, stem)
-    print(f"[{verdict}] {'；'.join(reasons)}")
+    print(f"[{report.overall_verdict}] {'；'.join(report.verdict_reasons)}")
     for k, p in paths.items():
         print(f"  {k}: {p}")
 
-    if args.fail_on_verdict and verdict == "FAIL":
+    if args.baseline_json is not None:
+        baseline_obj = json.loads(args.baseline_json.read_text(encoding="utf-8"))
+        cmp_res = compare_validation_runs(
+            baseline_obj,
+            report,
+            strict=args.strict_compare,
+        )
+        cmp_path = args.output_dir / f"{stem}_baseline_comparison.json"
+        cmp_path.write_text(
+            json.dumps(cmp_res.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        print(f"  baseline_comparison ({cmp_res.verdict}): {cmp_path}")
+
+    if args.fail_on_verdict and report.overall_verdict in ("FAIL", "INSUFFICIENT_SAMPLE"):
         return 2
     return 0
 

@@ -251,10 +251,14 @@ def build_cscv_score_matrix(
     *,
     n_slices: int = 16,
     metric: Literal["sharpe", "mean_return"] = "sharpe",
+    purge_bars: int = 0,
+    embargo_bars: int = 0,
 ) -> List[List[float]]:
-    """将多候选等长 bar 收益序列按等长切片聚合为 N × S CSCV 绩效矩阵。"""
+    """将多候选等长 bar 收益序列按等长切片聚合为 N × S CSCV 绩效矩阵（支持切片边界 Purge + Embargo）。"""
     if metric not in ("sharpe", "mean_return"):
         raise ValueError(f"不支持的 CSCV metric: {metric!r}（仅支持 'sharpe' 或 'mean_return'）")
+    if purge_bars < 0 or embargo_bars < 0:
+        raise ValueError(f"purge_bars ({purge_bars}) 与 embargo_bars ({embargo_bars}) 不能为负")
 
     n_candidates = len(candidate_bar_returns)
     s_slices = int(n_slices)
@@ -267,8 +271,9 @@ def build_cscv_score_matrix(
 
     m_bars = next(iter(lengths))
     slice_len = m_bars // s_slices
+    eff_slice_len = slice_len - int(purge_bars) - int(embargo_bars)
     min_slice_len = 2 if metric == "sharpe" else 1
-    if slice_len < min_slice_len:
+    if eff_slice_len < min_slice_len:
         return []
 
     offset = m_bars % s_slices
@@ -277,8 +282,8 @@ def build_cscv_score_matrix(
     for seq in candidate_bar_returns:
         row: List[float] = []
         for s_idx in range(s_slices):
-            start = offset + s_idx * slice_len
-            end = start + slice_len
+            start = offset + s_idx * slice_len + int(embargo_bars)
+            end = offset + (s_idx + 1) * slice_len - int(purge_bars)
             sl: List[float] = []
             for raw_v in seq[start:end]:
                 v = float(raw_v)
@@ -286,11 +291,12 @@ def build_cscv_score_matrix(
                     return []
                 sl.append(v)
 
-            mean_s = sum(sl) / slice_len
+            n_eff = len(sl)
+            mean_s = sum(sl) / n_eff
             if metric == "mean_return":
                 row.append(mean_s)
             else:
-                var_s = sum((x - mean_s) ** 2 for x in sl) / (slice_len - 1)
+                var_s = sum((x - mean_s) ** 2 for x in sl) / (n_eff - 1)
                 std_s = math.sqrt(var_s)
                 if std_s <= 1e-12:
                     row.append(0.0)

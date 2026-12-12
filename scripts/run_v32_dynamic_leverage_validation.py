@@ -20,6 +20,7 @@ Outputs structured JSON with yearly 2021-2026 breakdown to:
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -33,6 +34,8 @@ SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from exbacktest.models import FillConfig  # noqa: E402
+from exbacktest.validation.runner import finalize_script_validation_run  # noqa: E402
 from execution.portfolio_runner import PortfolioRunner, PortfolioRunResult  # noqa: E402
 from routing.dynamic_leverage import DynamicLeverageConfig, DynamicLeverageController  # noqa: E402
 from routing.m2_causal_hmm import CausalExpandingHMMRouter  # noqa: E402
@@ -79,7 +82,12 @@ def _print_row(res: PortfolioRunResult, tag: str) -> None:
     )
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="Run v3.2 dynamic leverage validation.")
+    parser.add_argument("out_path", nargs="?", type=Path, default=Path("/tmp/v32_dynamic_leverage_results_v2.json"))
+    parser.add_argument("--baseline-json", type=Path, default=None)
+    parser.add_argument("--strict-compare", action="store_true")
+    args = parser.parse_args(argv)
     t0 = time.time()
     print("Loading TwelveData 6-year SOXL snapshot...", flush=True)
     snap, daily_map = load_twelvedata_multiyear(DEFAULT_TWELVEDATA_JSON)
@@ -170,7 +178,22 @@ def main() -> None:
 
     results["M2_DIAGNOSTICS"] = hmm_router.get_period_diagnostics()
 
-    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/v32_dynamic_leverage_results_v2.json")
+    results, cmp_res = finalize_script_validation_run(
+        results,
+        script_name="run_v32_dynamic_leverage_validation",
+        symbol="SOXL/USDT:USDT",
+        timeframe="4h",
+        bars=snap.bars_by_tf.get("4h"),
+        funding_events=getattr(snap, "funding_events", None),
+        fill_config=FillConfig.realistic(),
+        source_paths=[Path(__file__)],
+        repo_root=ROOT,
+        baseline_path=args.baseline_json,
+        strict_compare=args.strict_compare,
+    )
+    if cmp_res is not None:
+        print(f"Baseline comparison verdict: {cmp_res.verdict} (comparable={cmp_res.comparable})", flush=True)
+    out_path = args.out_path
     out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
     elapsed = time.time() - t0
     print(f"\nCompleted v3.2 dynamic leverage validation in {elapsed:.1f}s -> {out_path}", flush=True)

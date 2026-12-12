@@ -383,16 +383,19 @@ class TimeRange:
 
 @dataclass(frozen=True)
 class WalkForwardFold:
-    """单个 Walk-Forward 折叠：IS（样本内选参）+ Purge 隔离带 + OOS（样本外验收）。"""
+    """单个 Walk-Forward 折叠：IS（样本内选参）+ Purge 隔离带 + OOS（样本外验收）+ Embargo 缓冲带。"""
 
     fold_id: int
     is_window: TimeRange
     oos_window: TimeRange
     purge_ms: int
+    embargo_ms: int = 0
 
     def __post_init__(self) -> None:
         if self.purge_ms < 0:
             raise ValueError(f"purge_ms 不能为负: {self.purge_ms}")
+        if self.embargo_ms < 0:
+            raise ValueError(f"embargo_ms 不能为负: {self.embargo_ms}")
         if self.oos_window.eval_start_ts < self.is_window.eval_end_ts + self.purge_ms:
             raise ValueError(
                 f"Fold {self.fold_id} 存在跨窗泄漏："
@@ -404,6 +407,7 @@ class WalkForwardFold:
         return {
             "fold_id": self.fold_id,
             "purge_ms": self.purge_ms,
+            "embargo_ms": self.embargo_ms,
             "is_window": self.is_window.to_dict(),
             "oos_window": self.oos_window.to_dict(),
         }
@@ -411,22 +415,35 @@ class WalkForwardFold:
 
 @dataclass(frozen=True)
 class SplitSpec:
-    """时间切分配置（默认禁止 OOS 窗口重叠，防止拼接收益与 Monte Carlo 双重计数）。"""
+    """时间切分配置（默认禁止 OOS 窗口重叠，支持动态 purge_bars=max(4, p95_holding_bars) 与 embargo_bars）。"""
 
     mode: SplitMode = SplitMode.ROLLING_WF
     is_days: float = 60.0
     oos_days: float = 30.0
     step_days: float = 30.0
     warmup_days: float = 30.0
-    purge_bars: int = 4
+    purge_bars: Optional[int] = None
     allow_overlapping_oos: bool = False
+    p95_holding_bars: Optional[int] = None
+    embargo_bars: int = 0
 
     def __post_init__(self) -> None:
         if self.is_days <= 0 or self.oos_days <= 0 or self.step_days <= 0:
             raise ValueError("is_days / oos_days / step_days 必须 > 0")
         if self.warmup_days < 0:
             raise ValueError("warmup_days 不能为负")
-        if self.purge_bars < 0:
+        if self.p95_holding_bars is not None and self.p95_holding_bars < 0:
+            raise ValueError("p95_holding_bars 不能为负")
+        if self.embargo_bars < 0:
+            raise ValueError("embargo_bars 不能为负")
+        if self.purge_bars is None:
+            resolved_purge = (
+                max(4, int(math.ceil(self.p95_holding_bars)))
+                if self.p95_holding_bars is not None
+                else 4
+            )
+            object.__setattr__(self, "purge_bars", resolved_purge)
+        elif self.purge_bars < 0:
             raise ValueError("purge_bars 不能为负")
         if (
             self.mode in (SplitMode.ROLLING_WF, SplitMode.ANCHORED_WF)
@@ -438,20 +455,31 @@ class SplitSpec:
                 f"以防止 OOS 窗口重叠造成收益与交易双重计数；如确需重叠请显式设置 allow_overlapping_oos=True"
             )
 
+    def resolve_purge_bars(self, p95_holding_bars: Optional[float] = None) -> int:
+        """计算生效的 purge_bars：若传入 p95_holding_bars，则取 max(4, purge_bars, ceil(p95_holding_bars))。"""
+        base = int(self.purge_bars) if self.purge_bars is not None else 4
+        if p95_holding_bars is not None and math.isfinite(p95_holding_bars) and p95_holding_bars > 0:
+            return max(4, base, int(math.ceil(p95_holding_bars)))
+        return base
+
     def generate_folds(
         self,
         data_start_ts: int,
         data_end_ts: int,
         bar_ms: int,
+        *,
+        p95_holding_bars: Optional[float] = None,
     ) -> List[WalkForwardFold]:
-        """在 ``[data_start_ts, data_end_ts]`` 内生成严格无前视泄漏的 Walk-Forward 折叠。"""
+        """在 ``[data_start_ts, data_end_ts]`` 内生成严格无前视泄漏的 Walk-Forward 折叠（含 Purge + Embargo）。"""
         if bar_ms <= 0:
             raise ValueError(f"bar_ms 必须 > 0: {bar_ms}")
         warmup_ms = int(round(self.warmup_days * DAY_MS))
         is_ms = int(round(self.is_days * DAY_MS))
         oos_ms = int(round(self.oos_days * DAY_MS))
         step_ms = int(round(self.step_days * DAY_MS))
-        purge_ms = int(self.purge_bars) * int(bar_ms)
+        eff_purge_bars = self.resolve_purge_bars(p95_holding_bars)
+        purge_ms = eff_purge_bars * int(bar_ms)
+        embargo_ms = int(self.embargo_bars) * int(bar_ms)
 
         first_eval_start = data_start_ts + warmup_ms
         folds: List[WalkForwardFold] = []
@@ -489,10 +517,12 @@ class SplitSpec:
                         warmup_start_ts=oos_warmup,
                     ),
                     purge_ms=purge_ms,
+                    embargo_ms=embargo_ms,
                 )
             )
             fold_id += 1
-            cursor += step_ms
+            # 相邻折叠 OOS 边界施加 embargo_ms 隔离（不破坏 allow_overlapping_oos=False 时的无重叠约束）
+            cursor += step_ms + (embargo_ms if not self.allow_overlapping_oos else 0)
 
         return folds
 
@@ -535,6 +565,8 @@ class SplitSpec:
             "step_days": self.step_days,
             "warmup_days": self.warmup_days,
             "purge_bars": self.purge_bars,
+            "p95_holding_bars": self.p95_holding_bars,
+            "embargo_bars": self.embargo_bars,
             "allow_overlapping_oos": self.allow_overlapping_oos,
         }
 
@@ -552,8 +584,9 @@ class GatePolicy:
     min_stress_return_pct: Decimal = Decimal("0")
     min_stress_profit_factor: Decimal = Decimal("1.00")
     max_stress_drawdown_pct: Optional[Decimal] = None
-    min_dsr: Optional[float] = None
-    max_pbo: Optional[float] = None
+    min_dsr: Optional[float] = 0.95
+    max_pbo: Optional[float] = 0.35
+    min_stat_samples: int = 30
 
     def __post_init__(self) -> None:
         if self.min_dsr is not None:
@@ -562,15 +595,23 @@ class GatePolicy:
         if self.max_pbo is not None:
             if not math.isfinite(self.max_pbo) or not (0.0 <= self.max_pbo <= 1.0):
                 raise ValueError(f"max_pbo 必须在 [0, 1] 之间: {self.max_pbo!r}")
+        if self.min_stat_samples < 0:
+            raise ValueError(f"min_stat_samples 不能为负: {self.min_stat_samples!r}")
 
     def check_robustness(
         self,
         *,
         dsr_prob: Optional[float] = None,
         pbo: Optional[float] = None,
+        sample_count: Optional[int] = None,
     ) -> Tuple[bool, List[str]]:
-        """校验可选的 DSR / PBO 稳健性门禁（均默认 None 关闭；启用时 Fail-Closed）。"""
+        """校验 DSR / CSCV-PBO 统计稳健性门禁（默认强制 min_dsr=0.95, max_pbo=0.35, 样本 < 30 返 INSUFFICIENT_SAMPLE）。"""
         reasons: List[str] = []
+        if self.min_dsr is None and self.max_pbo is None:
+            return True, reasons
+        if sample_count is not None and sample_count < self.min_stat_samples:
+            reasons.append(f"INSUFFICIENT_SAMPLE(trades={sample_count}<{self.min_stat_samples})")
+            return False, reasons
         if self.min_dsr is not None:
             if dsr_prob is None or not math.isfinite(dsr_prob):
                 reasons.append("dsr=None")
@@ -695,6 +736,7 @@ class GatePolicy:
             ),
             "min_dsr": self.min_dsr,
             "max_pbo": self.max_pbo,
+            "min_stat_samples": self.min_stat_samples,
         }
 
 

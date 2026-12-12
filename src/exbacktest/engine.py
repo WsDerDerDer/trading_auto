@@ -668,7 +668,7 @@ class BacktestEngine:
             total_fees_base=broker.total_fees_base,
             total_funding_base=broker.total_funding_base,
         )
-        return BacktestResult(
+        result = BacktestResult(
             metrics=metrics,
             equity_curve=equity_curve,
             fills=list(broker.fills),
@@ -678,6 +678,9 @@ class BacktestEngine:
             total_fees_by_currency=dict(broker.total_fees_by_currency),
             total_funding_by_currency=dict(broker.total_funding_by_currency),
         )
+        result.funding_unverified = broker.funding_unverified  # type: ignore[attr-defined]
+        result.metadata = dict(broker.metadata)  # type: ignore[attr-defined]
+        return result
 
 
 @dataclass
@@ -999,6 +1002,8 @@ class MultiAccountBacktestEngine:
                 total_fees_by_currency=dict(broker.total_fees_by_currency),
                 total_funding_by_currency=dict(broker.total_funding_by_currency),
             )
+            res.funding_unverified = broker.funding_unverified  # type: ignore[attr-defined]
+            res.metadata = dict(broker.metadata)  # type: ignore[attr-defined]
             account_results[acc_id] = res
             all_fills.extend(broker.fills)
             all_rts.extend(broker.round_trips)
@@ -1031,9 +1036,23 @@ class MultiAccountBacktestEngine:
             total_fees_base=sum((r.metrics.total_fees_base for r in account_results.values()), ZERO),
             total_funding_base=sum((r.metrics.total_funding_base for r in account_results.values()), ZERO),
         )
-        return MultiAccountBacktestResult(
+        multi_res = MultiAccountBacktestResult(
             account_results=account_results,
             combined_metrics=combined_metrics,
             combined_equity_curve=comb_curve,
             strategy_attributions=all_attributions,
         )
+        unverified_syms = sorted(
+            {
+                sym
+                for r in account_results.values()
+                for sym in (getattr(r, "metadata", {}) or {}).get("funding_unverified_symbols", [])
+            }
+        )
+        any_unverified = any(bool(getattr(r, "funding_unverified", False)) for r in account_results.values())
+        multi_res.funding_unverified = any_unverified  # type: ignore[attr-defined]
+        multi_res.metadata = {  # type: ignore[attr-defined]
+            "funding_unverified": any_unverified,
+            "funding_unverified_symbols": unverified_syms,
+        }
+        return multi_res

@@ -12,9 +12,17 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from exbacktest.metrics import BacktestResult, compute_metrics
+import json
 from exbacktest.validation.comparison import (
+    RunComparisonResult,
     ValidationFingerprint,
     build_validation_fingerprint,
+    compare_validation_runs,
+)
+from exbacktest.validation.robustness import (
+    build_cscv_score_matrix,
+    compute_deflated_sharpe_ratio,
+    compute_pbo_cscv,
 )
 from exbacktest.validation.spec import (
     GatePolicy,
@@ -34,6 +42,7 @@ __all__ = [
     "build_run_fingerprint",
     "evaluate_grid",
     "extract_bar_returns",
+    "finalize_script_validation_run",
     "run_derivatives_ablation",
     "run_stress_checks",
     "summarize_backtest_result",
@@ -579,6 +588,71 @@ def assemble_validation_report(
             timeframe=exec_timeframe,
         )
 
+    resolved_dsr = dsr if dsr is not None else getattr(walk_forward, "dsr", None)
+    resolved_pbo = cscv_pbo if cscv_pbo is not None else getattr(walk_forward, "cscv_pbo", None)
+    resolved_bb = (
+        block_bootstrap
+        if block_bootstrap is not None
+        else getattr(walk_forward, "block_bootstrap", None)
+    )
+
+    # 若外部未显式提供 DSR/PBO，尽量基于推荐候选与网格 bar_returns 自动补算
+    if resolved_dsr is None and recommended_candidate is not None:
+        cand_series = (
+            recommended_candidate.stress_eval.bar_returns
+            or recommended_candidate.standard_eval.bar_returns
+            or recommended_candidate.stress_eval.round_trip_returns
+            or recommended_candidate.standard_eval.round_trip_returns
+        )
+        if len(cand_series) >= 10:
+            resolved_dsr = compute_deflated_sharpe_ratio(
+                cand_series,
+                n_trials=config.grid.total_candidates(),
+            )
+    if resolved_pbo is None and len(grid_evals) >= 2:
+        aligned = [e.bar_returns for e in grid_evals if e.bar_returns]
+        if len(aligned) >= 2 and len({len(s) for s in aligned}) == 1:
+            for s_try in (16, 12, 8, 6, 4):
+                mat = build_cscv_score_matrix(
+                    aligned,
+                    n_slices=s_try,
+                    metric="sharpe",
+                    purge_bars=int(config.split.purge_bars or 0),
+                    embargo_bars=int(config.split.embargo_bars or 0),
+                )
+                if mat:
+                    resolved_pbo = compute_pbo_cscv(mat, seed=config.mc_seed)
+                    break
+
+    # P2-02: 统计验证门控真正通电 —— DSR / CSCV-PBO / INSUFFICIENT_SAMPLE 直接否决 overall_verdict
+    final_verdict = overall_verdict
+    final_reasons = list(verdict_reasons)
+    gate = config.gate
+    if gate.min_dsr is not None or gate.max_pbo is not None:
+        sample_count: Optional[int] = None
+        if walk_forward is not None and getattr(walk_forward, "oos_trade_count", None) is not None:
+            sample_count = int(walk_forward.oos_trade_count)
+        elif recommended_candidate is not None:
+            sample_count = int(recommended_candidate.stress_eval.total_round_trips)
+        elif grid_evals:
+            sample_count = max(int(e.total_round_trips) for e in grid_evals)
+
+        ok_rob, rob_reasons = gate.check_robustness(
+            dsr_prob=resolved_dsr.dsr_prob if resolved_dsr is not None else None,
+            pbo=resolved_pbo.pbo if resolved_pbo is not None else None,
+            sample_count=sample_count,
+        )
+        if not ok_rob:
+            is_insuff = any("INSUFFICIENT_SAMPLE" in r for r in rob_reasons)
+            if is_insuff:
+                if final_verdict != "FAIL":
+                    final_verdict = "INSUFFICIENT_SAMPLE"
+            else:
+                final_verdict = "FAIL"
+            for r in rob_reasons:
+                if r not in final_reasons:
+                    final_reasons.append(r)
+
     return ValidationReport(
         strategy_name=strategy_name,
         symbol=symbol,
@@ -592,14 +666,66 @@ def assemble_validation_report(
         walk_forward=walk_forward,
         rolling_slices=tuple(rolling_slices),
         recommended_candidate=recommended_candidate,
-        overall_verdict=overall_verdict,
-        verdict_reasons=tuple(verdict_reasons),
+        overall_verdict=final_verdict,
+        verdict_reasons=tuple(final_reasons),
         snapshot_path=snapshot_path,
         snapshot_sha256=snapshot_sha256,
         git_commit=git_commit,
         generated_at_utc=generated_at_utc,
-        dsr=dsr,
-        cscv_pbo=cscv_pbo,
-        block_bootstrap=block_bootstrap,
+        dsr=resolved_dsr,
+        cscv_pbo=resolved_pbo,
+        block_bootstrap=resolved_bb,
         fingerprint=resolved_fp,
     )
+
+
+def finalize_script_validation_run(
+    payload: Dict[str, Any],
+    *,
+    script_name: str,
+    symbol: str,
+    timeframe: str,
+    bars: Optional[Sequence[Any]] = None,
+    funding_events: Optional[Sequence[Any]] = None,
+    cost_params: Optional[Mapping[str, Any]] = None,
+    fill_config: Any = None,
+    fee_schedule: Any = None,
+    initial_equity: Any = None,
+    leverage: Any = None,
+    source_paths: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+    repo_root: Optional[Union[str, Path]] = None,
+    baseline_path: Optional[Union[str, Path]] = None,
+    strict_compare: bool = False,
+) -> Tuple[Dict[str, Any], Optional[RunComparisonResult]]:
+    """统一收口研究脚本输出：注入标准 ValidationFingerprint 并可选执行 compare_validation_runs 基线回归。"""
+    fp = build_run_fingerprint(
+        bars=bars,
+        funding_events=funding_events,
+        cost_params=cost_params,
+        fill_config=fill_config,
+        fee_schedule=fee_schedule,
+        initial_equity=initial_equity,
+        leverage=leverage,
+        source_paths=source_paths,
+        repo_root=repo_root,
+        symbol=symbol,
+        timeframe=timeframe,
+    )
+    meta = dict(payload.get("meta") or {})
+    meta.setdefault("script_name", script_name)
+    meta.setdefault("symbol", symbol)
+    meta.setdefault("exec_timeframe", timeframe)
+    payload["meta"] = meta
+    payload["fingerprint"] = fp.to_dict()
+
+    comparison: Optional[RunComparisonResult] = None
+    if baseline_path is not None:
+        bpath = Path(baseline_path)
+        baseline_obj = json.loads(bpath.read_text(encoding="utf-8"))
+        comparison = compare_validation_runs(
+            baseline_obj,
+            payload,
+            strict=strict_compare,
+        )
+        payload["baseline_comparison"] = comparison.to_dict()
+    return payload, comparison
