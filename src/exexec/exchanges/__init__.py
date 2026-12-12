@@ -186,36 +186,87 @@ class TokenBucketLimiter:
 
 
 class DualLayerRateLimiter:
-    """双层限流器（P2-03）：
+    """双层限流器与全局 429/418/50011 断路器（P2-03 / P1-06）：
 
-    1. **出口 IP 共享权重桶**：按 ``(exchange, egress_ip)`` 共享，防止同 IP 下多账号叠加触发交易所 429/418 封禁；
-    2. **账号独立下单桶**：按 ``account_id`` 隔离，确保单个高频/异常账号不拖垮其它账号的下单配额。
+    1. **出口 IP 共享权重桶**：按 ``(exchange, egress_ip, market_type)`` 共享，支持按市场类型配置权重上限
+       （如 Binance USDT-M 合约默认 ``2400/min``，现货 ``1200/min``）；
+    2. **账号独立下单桶**：按 ``account_id`` 隔离，跟踪 ``x-mbx-order-count-10s`` / ``1m`` 动态降速；
+    3. **全局共享断路器**：收到 429/418/OKX 50011 时设置 ``pause_until``，普通请求暂停等待，
+       ``priority_reduce_only=True`` 优先放行减仓与撤单。
     """
+
+    DEFAULT_MARKET_WEIGHT_LIMITS: Dict[Tuple[str, str], int] = {
+        ("binance", "future"): 2400,
+        ("binance", "swap"): 2400,
+        ("binance", "linear"): 2400,
+        ("binance", "usdtm"): 2400,
+        ("binance", "delivery"): 2400,
+        ("binance", "coinm"): 2400,
+        ("binance", "spot"): 1200,
+        ("binance", "margin"): 1200,
+        ("okx", "swap"): 1200,
+        ("okx", "future"): 1200,
+        ("okx", "spot"): 1200,
+    }
 
     def __init__(
         self,
         *,
-        ip_capacity: float = 1200.0,
-        ip_refill_per_sec: float = 20.0,
+        ip_capacity: Optional[float] = None,
+        ip_refill_per_sec: Optional[float] = None,
         account_order_capacity: float = 20.0,
         account_order_refill_per_sec: float = 5.0,
+        market_weight_limits: Optional[Dict[Tuple[str, str], int]] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._ip_capacity = float(ip_capacity)
-        self._ip_refill = float(ip_refill_per_sec)
+        self._custom_ip_capacity = ip_capacity is not None
+        self._ip_capacity = float(ip_capacity) if ip_capacity is not None else 1200.0
+        self._ip_refill = float(ip_refill_per_sec) if ip_refill_per_sec is not None else 20.0
         self._acc_capacity = float(account_order_capacity)
         self._acc_refill = float(account_order_refill_per_sec)
+        self._market_weight_limits: Dict[Tuple[str, str], int] = dict(
+            self.DEFAULT_MARKET_WEIGHT_LIMITS
+        )
+        if market_weight_limits:
+            for (ex_k, mt_k), lim in market_weight_limits.items():
+                self._market_weight_limits[(str(ex_k).strip().lower(), str(mt_k).strip().lower())] = int(lim)
         self._clock = clock
         self._ip_buckets: Dict[Tuple[str, str], TokenBucketLimiter] = {}
         self._account_buckets: Dict[str, TokenBucketLimiter] = {}
+        self._pause_until: Dict[Tuple[str, str], float] = {}
+        self._order_counts: Dict[str, Dict[str, int]] = {}
 
-    def get_ip_bucket(self, exchange: str, egress_ip: str = "default") -> TokenBucketLimiter:
-        key = (str(exchange).strip().lower(), str(egress_ip or "default").strip() or "default")
+    @staticmethod
+    def _norm_ip_key(exchange: str, egress_ip: str = "default") -> Tuple[str, str]:
+        return (str(exchange).strip().lower(), str(egress_ip or "default").strip() or "default")
+
+    def get_weight_limit(self, exchange: str, market_type: Optional[str] = None) -> int:
+        ex_norm = str(exchange).strip().lower()
+        mt_norm = str(market_type or "").strip().lower()
+        if mt_norm and (ex_norm, mt_norm) in self._market_weight_limits:
+            return self._market_weight_limits[(ex_norm, mt_norm)]
+        return int(self._ip_capacity)
+
+    def get_ip_bucket(
+        self,
+        exchange: str,
+        egress_ip: str = "default",
+        *,
+        market_type: Optional[str] = None,
+    ) -> TokenBucketLimiter:
+        ex_norm, ip_norm = self._norm_ip_key(exchange, egress_ip)
+        mt_norm = str(market_type or "").strip().lower()
+        key = (ex_norm, ip_norm)
         bucket = self._ip_buckets.get(key)
         if bucket is None:
-            bucket = TokenBucketLimiter(
-                self._ip_capacity, self._ip_refill, clock=self._clock
-            )
+            if not self._custom_ip_capacity and mt_norm and (ex_norm, mt_norm) in self._market_weight_limits:
+                lim = float(self._market_weight_limits[(ex_norm, mt_norm)])
+                cap = lim
+                refill = max(1.0, lim / 60.0)
+            else:
+                cap = self._ip_capacity
+                refill = self._ip_refill
+            bucket = TokenBucketLimiter(cap, refill, clock=self._clock)
             self._ip_buckets[key] = bucket
         return bucket
 
@@ -229,16 +280,68 @@ class DualLayerRateLimiter:
             self._account_buckets[key] = bucket
         return bucket
 
+    def trigger_circuit_breaker(
+        self,
+        exchange: str,
+        *,
+        cooldown_sec: float = 30.0,
+        egress_ip: str = "default",
+        reason: str = "",
+    ) -> float:
+        """P1-06: 收到 429/418/OKX 50011 时拉起同出口 IP 共享断路器。"""
+        key = self._norm_ip_key(exchange, egress_ip)
+        now = float(self._clock())
+        target = now + max(0.1, float(cooldown_sec))
+        prev = self._pause_until.get(key, 0.0)
+        new_until = max(prev, target)
+        self._pause_until[key] = new_until
+        return new_until
+
+    def get_pause_remaining(self, exchange: str, *, egress_ip: str = "default") -> float:
+        key = self._norm_ip_key(exchange, egress_ip)
+        until = self._pause_until.get(key, 0.0)
+        now = float(self._clock())
+        return max(0.0, until - now)
+
+    def is_paused(self, exchange: str, *, egress_ip: str = "default") -> bool:
+        return self.get_pause_remaining(exchange, egress_ip=egress_ip) > 0.0
+
+    async def _wait_circuit_breaker(
+        self,
+        exchange: str,
+        *,
+        egress_ip: str = "default",
+        priority_reduce_only: bool = False,
+        sleep: bool = True,
+    ) -> float:
+        if priority_reduce_only:
+            return 0.0
+        remaining = self.get_pause_remaining(exchange, egress_ip=egress_ip)
+        if remaining <= 0.0:
+            return 0.0
+        if sleep:
+            await asyncio.sleep(remaining)
+        return remaining
+
     async def acquire_weight(
         self,
         exchange: str,
         *,
         egress_ip: str = "default",
         weight: float = 1.0,
+        market_type: Optional[str] = None,
+        priority_reduce_only: bool = False,
         sleep: bool = True,
     ) -> float:
-        bucket = self.get_ip_bucket(exchange, egress_ip)
-        return await bucket.acquire(weight, sleep=sleep)
+        pause_wait = await self._wait_circuit_breaker(
+            exchange,
+            egress_ip=egress_ip,
+            priority_reduce_only=priority_reduce_only,
+            sleep=sleep,
+        )
+        bucket = self.get_ip_bucket(exchange, egress_ip, market_type=market_type)
+        bucket_wait = await bucket.acquire(weight, sleep=sleep)
+        return pause_wait + bucket_wait
 
     async def acquire_order(
         self,
@@ -247,21 +350,63 @@ class DualLayerRateLimiter:
         *,
         egress_ip: str = "default",
         weight: float = 1.0,
+        market_type: Optional[str] = None,
+        priority_reduce_only: bool = False,
         sleep: bool = True,
     ) -> float:
-        ip_wait = await self.get_ip_bucket(exchange, egress_ip).acquire(weight, sleep=sleep)
+        pause_wait = await self._wait_circuit_breaker(
+            exchange,
+            egress_ip=egress_ip,
+            priority_reduce_only=priority_reduce_only,
+            sleep=sleep,
+        )
+        ip_wait = await self.get_ip_bucket(
+            exchange, egress_ip, market_type=market_type
+        ).acquire(weight, sleep=sleep)
         acc_wait = await self.get_account_bucket(account_id).acquire(1.0, sleep=sleep)
-        return ip_wait + acc_wait
+        return pause_wait + ip_wait + acc_wait
 
     def report_used_weight(
         self,
         exchange: str,
         used_weight: int,
         *,
-        limit: int = 1200,
+        limit: Optional[int] = None,
         egress_ip: str = "default",
+        market_type: Optional[str] = None,
     ) -> None:
-        self.get_ip_bucket(exchange, egress_ip).update_used_weight(used_weight, limit)
+        eff_limit = int(limit) if limit is not None else self.get_weight_limit(exchange, market_type)
+        self.get_ip_bucket(
+            exchange, egress_ip, market_type=market_type
+        ).update_used_weight(used_weight, eff_limit)
+
+    def report_order_counts(
+        self,
+        account_id: str,
+        *,
+        count_10s: Optional[int] = None,
+        count_1m: Optional[int] = None,
+        limit_10s: int = 300,
+        limit_1m: int = 1200,
+    ) -> None:
+        """P1-06: 跟踪 Binance ``x-mbx-order-count-10s`` / ``1m`` 并动态调节账号下单桶速率。"""
+        acc_key = str(account_id or "default").strip() or "default"
+        rec = self._order_counts.setdefault(acc_key, {})
+        ratios: list[float] = []
+        if count_10s is not None and limit_10s > 0:
+            rec["10s"] = int(count_10s)
+            ratios.append(float(count_10s) / float(limit_10s))
+        if count_1m is not None and limit_1m > 0:
+            rec["1m"] = int(count_1m)
+            ratios.append(float(count_1m) / float(limit_1m))
+        if ratios:
+            max_ratio = max(ratios)
+            scaled_used = int(round(max_ratio * 1000.0))
+            self.get_account_bucket(acc_key).update_used_weight(scaled_used, 1000)
+
+    def get_order_counts(self, account_id: str) -> Dict[str, int]:
+        acc_key = str(account_id or "default").strip() or "default"
+        return dict(self._order_counts.get(acc_key, {}))
 
 
 # --------------------------------------------------------------------------- #

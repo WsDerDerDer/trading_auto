@@ -58,7 +58,9 @@ accounts:
     runner:
       confirm_live: false                # Git 基线恒为 false，实盘切换为 true
       shadow_mode: true                  # 首阶段影子模式观测，实盘切换为 false
+      shadow_execution: "paper"          # P1-02: 默认开启 PaperBackend 完整模拟撮合
       shadow_audit_path: "logs/shadow_audit_btc_eth_joint_v45.jsonl"
+      shutdown_cancel_entering: true     # P1-03: SIGTERM 停机先撤未成 ENTERING 挂单
       chase_enabled: true
       chase_max_slippage_pct: "0.0020"   # Tight slippage guard protects TRACK_D OOS edge
       chase_fallback_to_taker: false

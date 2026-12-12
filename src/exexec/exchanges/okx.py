@@ -8,7 +8,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from decimal import Decimal
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
+import time
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ..models import (
     ZERO,
@@ -34,6 +35,7 @@ from .base import (
     GridNotSupported,
     GridOrderNotFoundError,
     GridOrderRejected,
+    GridRateLimitError,
     Secrets,
 )
 from .common import (
@@ -257,30 +259,113 @@ class OkxAdapter(ExchangeAdapter):
 
     # -- 内部工具 ---------------------------------------------------------- #
 
+    def _rate_limit_market_type(self) -> str:
+        if self._is_contract:
+            return "swap"
+        return "margin" if self._margin_mode.is_margin else "spot"
+
+    def _trigger_rate_limit_breaker(self, exc: BaseException, translated: GridExchangeError) -> None:
+        limiter = getattr(self, "_rate_limiter", None)
+        trigger_fn = getattr(limiter, "trigger_circuit_breaker", None) if limiter is not None else None
+        if not callable(trigger_fn):
+            return
+        cooldown_sec = 5.0
+        headers = getattr(self._ex, "last_response_headers", None) if self._ex is not None else None
+        if isinstance(headers, Mapping):
+            for k, v in headers.items():
+                if str(k).strip().lower() == "retry-after":
+                    try:
+                        cooldown_sec = max(1.0, float(str(v).strip()))
+                    except (TypeError, ValueError):
+                        pass
+                    break
+        egress_ip = str(getattr(self, "egress_ip", "default") or "default")
+        trigger_fn(self.id, cooldown_sec=cooldown_sec, egress_ip=egress_ip, reason=str(translated))
+
     def _fail(self, operation: str, exc: BaseException, *,
               post_only: bool = False) -> GridExchangeError:
-        return translate_error(exc, self.id, operation,
-                               secrets=self._secrets, post_only=post_only)
+        translated = translate_error(exc, self.id, operation,
+                                     secrets=self._secrets, post_only=post_only)
+        if isinstance(translated, GridRateLimitError):
+            self._trigger_rate_limit_breaker(exc, translated)
+        return translated
 
-    async def _acquire_limit(self, *, is_order: bool = False, weight: int = 1) -> None:
-        """若挂载了 ``DualLayerRateLimiter``，在 REST 请求/下单前扣减令牌。"""
+    @staticmethod
+    def _is_timestamp_error(exc: BaseException) -> bool:
+        text = f"{type(exc).__name__} {exc}".lower()
+        return (
+            "50102" in text
+            or "timestamp request expired" in text
+            or ("timestamp" in text and "expired" in text)
+        )
+
+    async def _sync_time_difference(self) -> bool:
+        load_td = getattr(self._ex, "load_time_difference", None)
+        if not callable(load_td):
+            return False
+        try:
+            await load_td()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("okx.load_time_difference 重试校准失败: %s", exc)
+            return False
+
+    async def _call_read_with_time_sync(self, operation: str, fn: Callable[[], Any]) -> Any:
+        """P1-06: 捕获 OKX 50102/时间戳过期错误时自动调用 load_time_difference() 并对幂等读操作重试一次。"""
+        try:
+            return await fn()
+        except Exception as exc:  # noqa: BLE001
+            if self._is_timestamp_error(exc):
+                _LOG.warning("okx.%s 捕获时间戳过期错误，尝试 load_time_difference 后重试一次", operation)
+                if await self._sync_time_difference():
+                    return await fn()
+            raise
+
+    async def _acquire_limit(
+        self,
+        *,
+        is_order: bool = False,
+        weight: int = 1,
+        priority_reduce_only: bool = False,
+    ) -> None:
+        """若挂载了 ``DualLayerRateLimiter``，在 REST 请求/下单前扣减令牌（P1-06 支持减仓优先）。"""
         limiter = getattr(self, "_rate_limiter", None)
         if limiter is None:
             return
         egress_ip = str(getattr(self, "egress_ip", "default") or "default")
+        market_type = self._rate_limit_market_type()
         if is_order:
-            await limiter.acquire_order(
-                self.account_id,
-                self.id,
-                egress_ip=egress_ip,
-                weight=float(weight),
-            )
+            try:
+                await limiter.acquire_order(
+                    self.account_id,
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                    market_type=market_type,
+                    priority_reduce_only=priority_reduce_only,
+                )
+            except TypeError:
+                await limiter.acquire_order(
+                    self.account_id,
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                )
         else:
-            await limiter.acquire_weight(
-                self.id,
-                egress_ip=egress_ip,
-                weight=float(weight),
-            )
+            try:
+                await limiter.acquire_weight(
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                    market_type=market_type,
+                    priority_reduce_only=priority_reduce_only,
+                )
+            except TypeError:
+                await limiter.acquire_weight(
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                )
 
     def _report_rate_headers(self) -> None:
         """OKX 响应头权重回馈钩子（当前 OKX 无 1M 权重头，保留与 Binance 一致契约）。"""
@@ -506,7 +591,9 @@ class OkxAdapter(ExchangeAdapter):
         self._require_markets("fetch_ticker")
         await self._acquire_limit()
         try:
-            data = await self._ex.fetch_ticker(symbol)
+            data = await self._call_read_with_time_sync(
+                "fetch_ticker", lambda: self._ex.fetch_ticker(symbol)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_ticker", exc) from exc
         finally:
@@ -523,9 +610,11 @@ class OkxAdapter(ExchangeAdapter):
             params = {"type": "margin"}
         else:
             params = {"type": "trading"}
-        await self._acquire_limit()
+        await self._acquire_limit(weight=5)
         try:
-            raw = await self._ex.fetch_balance(params)
+            raw = await self._call_read_with_time_sync(
+                "fetch_balance", lambda: self._ex.fetch_balance(params)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_balance", exc) from exc
         finally:
@@ -559,7 +648,7 @@ class OkxAdapter(ExchangeAdapter):
         balances: Dict[str, Balance] = {}
         if isinstance(raw, Mapping):
             for code, account in raw.items():
-                if code in ("info", "timestamp", "datetime", "free", "used", "total"):
+                if code in ("info", "timestamp", "datetime", "free", "used", "total", "debt"):
                     continue
                 if not isinstance(account, Mapping):
                     continue
@@ -758,7 +847,7 @@ class OkxAdapter(ExchangeAdapter):
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
         validate_client_id(req.client_id, exchange=self.id, operation="create_order")
         precision = await self.market_precision(req.symbol)
-        price, qty = quantize_order(req.price, req.qty, precision)
+        price, qty = quantize_order(req.price, req.qty, precision, side=req.side)
 
         min_amount = self.min_order_amount(req.symbol)
         # P0-06: reduce_only=True 放行本地 < min_amount 拦截以允许平掉残余粉尘仓位（qty <= 0 仍拦截）
@@ -786,7 +875,7 @@ class OkxAdapter(ExchangeAdapter):
             )
 
         params = self._order_params(req, post_only=post_only)
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(req.reduce_only))
         try:
             payload = await self._ex.create_order(
                 req.symbol,
@@ -917,7 +1006,7 @@ class OkxAdapter(ExchangeAdapter):
         )
         params["algoClOrdId"] = cid
         params["clientOrderId"] = cid
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(reduce_only))
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), format_decimal(q_qty), None, params
@@ -958,7 +1047,7 @@ class OkxAdapter(ExchangeAdapter):
         """提交 OKX 原生 Stop-Limit 条件止损限价单；仅合约市场传递 ``reduceOnly``（P0-05/P0-06/P0-09）。"""
         cid = validate_client_id(client_id, exchange=self.id, operation="create_stop_limit_order")
         precision = await self.market_precision(symbol)
-        q_price, q_qty = quantize_order(price, qty, precision)
+        q_price, q_qty = quantize_order(price, qty, precision, side=side)
         q_stop, _ = quantize_order(stop_price, qty, precision)
         if q_price <= ZERO:
             raise GridOrderRejected(
@@ -1031,7 +1120,7 @@ class OkxAdapter(ExchangeAdapter):
         )
         params["algoClOrdId"] = cid
         params["clientOrderId"] = cid
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(reduce_only))
         try:
             payload = await self._ex.create_order(
                 symbol,
@@ -1171,7 +1260,7 @@ class OkxAdapter(ExchangeAdapter):
             operation="create_market_order",
         )
         params["clientOrderId"] = cid
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(reduce_only))
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), format_decimal(q_qty), None, params
@@ -1199,7 +1288,7 @@ class OkxAdapter(ExchangeAdapter):
                 }
                 if params.get("posSide"):
                     cp_req["posSide"] = params["posSide"]
-                await self._acquire_limit(is_order=True)
+                await self._acquire_limit(is_order=True, priority_reduce_only=True)
                 try:
                     cp_resp = await close_pos_fn(cp_req)
                 except Exception as cp_exc:  # noqa: BLE001
@@ -1251,7 +1340,7 @@ class OkxAdapter(ExchangeAdapter):
         self._require_markets("cancel_order")
         not_found = False
         payload: Any = {}
-        await self._acquire_limit()
+        await self._acquire_limit(priority_reduce_only=True)
         try:
             payload = await self._ex.cancel_order(order_id, symbol)
         except Exception as exc:  # noqa: BLE001
@@ -1264,7 +1353,7 @@ class OkxAdapter(ExchangeAdapter):
         finally:
             self._report_rate_headers()
         if not_found:
-            await self._acquire_limit()
+            await self._acquire_limit(priority_reduce_only=True)
             try:
                 payload = await self._ex.cancel_order(order_id, symbol, {"trigger": True})
                 not_found = False
@@ -1504,7 +1593,9 @@ class OkxAdapter(ExchangeAdapter):
         self._require_markets("fetch_open_orders")
         await self._acquire_limit()
         try:
-            payload = await self._ex.fetch_open_orders(symbol)
+            payload = await self._call_read_with_time_sync(
+                "fetch_open_orders", lambda: self._ex.fetch_open_orders(symbol)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_open_orders", exc) from exc
         finally:
@@ -1550,32 +1641,64 @@ class OkxAdapter(ExchangeAdapter):
         symbol: str,
         since: Optional[int] = None,
         limit: Optional[int] = None,
+        *,
+        max_pages: int = 10,
     ) -> List[Fill]:
         self._require_markets("fetch_my_trades")
-        await self._acquire_limit()
-        try:
-            payload = await self._ex.fetch_my_trades(
-                symbol, since=coerce_int_ts(since), limit=limit
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise self._fail("fetch_my_trades", exc) from exc
-        finally:
-            self._report_rate_headers()
-        if payload is None:
-            return []
+        cur_since = coerce_int_ts(since)
+        page_limit = int(limit) if limit is not None and int(limit) > 0 else None
+        effective_page_size = page_limit if page_limit is not None else 100
+        pages_cap = max(1, int(max_pages))
         fills: List[Fill] = []
-        for trade in payload:
-            if not isinstance(trade, Mapping):
-                continue
+        seen_ids: set[str] = set()
+
+        for _ in range(pages_cap):
+            await self._acquire_limit(weight=5)
             try:
-                fills.append(parse_fill(trade, exchange=self.id,
-                                        operation="fetch_my_trades",
-                                        fallback_symbol=symbol))
-            except ValueError as exc:
-                raise GridExchangeError(
-                    self.id, "fetch_my_trades",
-                    f"交易所返回的成交记录无法解析: {exc}",
-                ) from exc
+                payload = await self._call_read_with_time_sync(
+                    "fetch_my_trades",
+                    lambda cs=cur_since: self._ex.fetch_my_trades(
+                        symbol, since=cs, limit=page_limit
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise self._fail("fetch_my_trades", exc) from exc
+            finally:
+                self._report_rate_headers()
+            if not payload:
+                break
+            raw_count = 0
+            added_this_page = 0
+            max_ts_this_page: Optional[int] = None
+            for trade in payload:
+                if not isinstance(trade, Mapping):
+                    continue
+                raw_count += 1
+                try:
+                    parsed = parse_fill(
+                        trade,
+                        exchange=self.id,
+                        operation="fetch_my_trades",
+                        fallback_symbol=symbol,
+                    )
+                except ValueError as exc:
+                    raise GridExchangeError(
+                        self.id, "fetch_my_trades",
+                        f"交易所返回的成交记录无法解析: {exc}",
+                    ) from exc
+                if parsed.trade_id not in seen_ids:
+                    seen_ids.add(parsed.trade_id)
+                    fills.append(parsed)
+                    added_this_page += 1
+                if parsed.timestamp is not None:
+                    if max_ts_this_page is None or parsed.timestamp > max_ts_this_page:
+                        max_ts_this_page = parsed.timestamp
+            if raw_count < effective_page_size or added_this_page == 0 or max_ts_this_page is None:
+                break
+            next_since = max_ts_this_page + 1
+            if cur_since is not None and next_since <= cur_since:
+                break
+            cur_since = next_since
         return fills
 
     # -- 借贷（isolated 走 quick-margin，cross 走 spot-manual-borrow-repay） -- #
@@ -2012,9 +2135,11 @@ class OkxAdapter(ExchangeAdapter):
         if not hasattr(self._ex, "fetch_positions"):
             raise GridNotSupported(self.id, "fetch_positions", "底层 ccxt 实例不支持 fetch_positions")
         symbols = [symbol] if symbol else None
-        await self._acquire_limit()
+        await self._acquire_limit(weight=5)
         try:
-            payload = await self._ex.fetch_positions(symbols)
+            payload = await self._call_read_with_time_sync(
+                "fetch_positions", lambda: self._ex.fetch_positions(symbols)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_positions", exc) from exc
         finally:
@@ -2203,47 +2328,54 @@ class OkxAdapter(ExchangeAdapter):
         *,
         since_ms: Optional[int] = None,
         limit: int = 100,
+        max_pages: int = 10,
+        inst_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """拉取 OKX 永续合约资金费率实际结算流水（``privateGetAccountBills(type="8")``）。"""
+        """拉取 OKX 永续合约资金费率实际结算流水（P1-06：>7 天自动切 Archive、过滤 instType、权重 30、自动分页）。"""
         self._require_markets("fetch_funding_payments")
-        bills_fn = getattr(self._ex, "privateGetAccountBills", None)
+        begin_ts = coerce_int_ts(since_ms) if since_ms is not None else None
+        now_ms = int(time.time() * 1000)
+        seven_days_ms = 7 * 86_400_000
+        use_archive = begin_ts is not None and (now_ms - begin_ts) > seven_days_ms
+
+        bills_fn = None
+        if use_archive:
+            bills_fn = getattr(self._ex, "privateGetAccountBillsArchive", None)
+            if not callable(bills_fn):
+                _LOG.warning(
+                    "okx.fetch_funding_payments: 底层 ccxt 实例不支持 privateGetAccountBillsArchive，回退 privateGetAccountBills"
+                )
+        if not callable(bills_fn):
+            bills_fn = getattr(self._ex, "privateGetAccountBills", None)
         if not callable(bills_fn):
             _LOG.warning("okx.fetch_funding_payments: 底层 ccxt 实例不支持 privateGetAccountBills，返回空列表")
             return []
-        params: Dict[str, Any] = {
+
+        resolved_inst_type = str(inst_type or "").strip().upper()
+        if not resolved_inst_type:
+            if symbol:
+                try:
+                    market = self._ex.market(symbol)
+                    if isinstance(market, Mapping):
+                        if market.get("swap"):
+                            resolved_inst_type = "SWAP"
+                        elif market.get("future"):
+                            resolved_inst_type = "FUTURES"
+                except Exception as exc:  # noqa: BLE001
+                    _LOG.debug("okx.fetch_funding_payments 解析 instType 失败: %s", exc)
+            if not resolved_inst_type and self._is_contract:
+                resolved_inst_type = "SWAP"
+
+        page_limit = min(max(1, int(limit)), 100)
+        base_params: Dict[str, Any] = {
             "type": "8",
-            "limit": str(min(max(1, int(limit)), 100)),
+            "limit": str(page_limit),
         }
-        if since_ms is not None:
-            begin_ts = coerce_int_ts(since_ms)
-            if begin_ts is not None:
-                params["begin"] = str(begin_ts)
-        await self._acquire_limit()
-        try:
-            response = await bills_fn(params)
-        except Exception as exc:  # noqa: BLE001
-            if _is_endpoint_gone(exc):
-                _LOG.warning("okx.fetch_funding_payments 端点不可用（返回空列表）: %s", exc)
-                return []
-            translated = self._fail("fetch_funding_payments", exc)
-            if isinstance(translated, GridNotSupported) or self.sandbox:
-                _LOG.warning("okx.fetch_funding_payments 不可用（返回空列表）: %s", translated)
-                return []
-            raise translated from exc
-        finally:
-            self._report_rate_headers()
-        if isinstance(response, Mapping) and "code" in response:
-            try:
-                ensure_okx_response_ok(
-                    scrub_secrets(response, self._secrets),
-                    operation="fetch_funding_payments",
-                    symbol=symbol,
-                )
-            except GridExchangeError as exc:
-                if self.sandbox:
-                    _LOG.warning("okx.fetch_funding_payments 沙箱返回异常（返回空列表）: %s", exc)
-                    return []
-                raise
+        if resolved_inst_type:
+            base_params["instType"] = resolved_inst_type
+        if begin_ts is not None:
+            base_params["begin"] = str(begin_ts)
+
         target_symbols = set()
         target_inst_ids = set()
         if symbol:
@@ -2255,54 +2387,113 @@ class OkxAdapter(ExchangeAdapter):
                         target_symbols.add(str(market["symbol"]).strip())
                     if market.get("id"):
                         target_inst_ids.add(str(market["id"]).strip())
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOG.debug("okx.fetch_funding_payments 解析 symbol 市场失败: %s", exc)
+
+        pages_cap = max(1, int(max_pages))
         results: List[Dict[str, Any]] = []
-        for row in self._rows(response):
-            bill_type = first_present(row, "type")
-            if bill_type is not None and str(bill_type).strip() != "8":
-                continue
-            ts_ms = coerce_int_ts(first_present(row, "ts", "timestamp"))
-            if ts_ms is None:
-                continue
-            pnl_dec = decimal_str(first_present(row, "pnl"))
-            bal_chg_dec = decimal_str(first_present(row, "balChg"))
-            if pnl_dec is not None and (pnl_dec != ZERO or bal_chg_dec is None):
-                payment_dec = pnl_dec
-            else:
-                payment_dec = bal_chg_dec
-            if payment_dec is None:
-                continue
-            payment_quote = str(payment_dec)
-            currency = str(first_present(row, "ccy", "currency") or "USDT").strip().upper()
-            raw_inst_id = str(first_present(row, "instId") or "").strip()
-            norm_symbol = self._normalize_funding_symbol(raw_inst_id, ccy=currency)
-            if symbol:
-                if norm_symbol not in target_symbols and (
-                    not target_inst_ids or raw_inst_id not in target_inst_ids
-                ):
+        seen_ids: set[str] = set()
+        cursor_after: Optional[str] = None
+
+        for _ in range(pages_cap):
+            params = dict(base_params)
+            if cursor_after:
+                params["after"] = cursor_after
+            await self._acquire_limit(weight=30)
+            try:
+                response = await self._call_read_with_time_sync(
+                    "fetch_funding_payments",
+                    lambda p=params: bills_fn(p),
+                )
+            except Exception as exc:  # noqa: BLE001
+                if _is_endpoint_gone(exc):
+                    _LOG.warning("okx.fetch_funding_payments 端点不可用（返回空列表）: %s", exc)
+                    return results
+                translated = self._fail("fetch_funding_payments", exc)
+                if isinstance(translated, GridNotSupported) or self.sandbox:
+                    _LOG.warning("okx.fetch_funding_payments 不可用（返回空列表）: %s", translated)
+                    return results
+                raise translated from exc
+            finally:
+                self._report_rate_headers()
+            if isinstance(response, Mapping) and "code" in response:
+                try:
+                    ensure_okx_response_ok(
+                        scrub_secrets(response, self._secrets),
+                        operation="fetch_funding_payments",
+                        symbol=symbol,
+                    )
+                except GridExchangeError as exc:
+                    if isinstance(exc, GridRateLimitError):
+                        self._trigger_rate_limit_breaker(exc, exc)
+                    if self.sandbox:
+                        _LOG.warning("okx.fetch_funding_payments 沙箱返回异常（返回空列表）: %s", exc)
+                        return results
+                    raise
+            rows = self._rows(response)
+            if not rows:
+                break
+            raw_count = len(rows)
+            added_this_page = 0
+            last_bill_id: Optional[str] = None
+            for row in rows:
+                bill_type = first_present(row, "type")
+                if bill_type is not None and str(bill_type).strip() != "8":
                     continue
-            raw_bill_id = first_present(row, "billId", "id")
-            exchange_bill_id = (
-                str(raw_bill_id).strip()
-                if raw_bill_id is not None
-                else f"{norm_symbol}:{ts_ms}:{payment_quote}"
-            )
-            fr_dec = decimal_str(first_present(row, "fundingRate"))
-            notional_dec = decimal_str(first_present(row, "positionNotional", "notional"))
-            results.append(
-                {
-                    "exchange_bill_id": exchange_bill_id,
-                    "ts_ms": ts_ms,
-                    "symbol": norm_symbol,
-                    "funding_rate": str(fr_dec) if fr_dec is not None else None,
-                    "position_notional": str(notional_dec) if notional_dec is not None else None,
-                    "payment_quote": payment_quote,
-                    "currency": currency,
-                    "source": "exchange_bill",
-                    "raw": dict(row),
-                }
-            )
+                if resolved_inst_type:
+                    row_it = first_present(row, "instType")
+                    if row_it is not None and str(row_it).strip().upper() != resolved_inst_type:
+                        continue
+                raw_bill_id = first_present(row, "billId", "id")
+                if raw_bill_id is not None:
+                    last_bill_id = str(raw_bill_id).strip()
+                ts_ms = coerce_int_ts(first_present(row, "ts", "timestamp"))
+                if ts_ms is None:
+                    continue
+                pnl_dec = decimal_str(first_present(row, "pnl"))
+                bal_chg_dec = decimal_str(first_present(row, "balChg"))
+                if pnl_dec is not None and (pnl_dec != ZERO or bal_chg_dec is None):
+                    payment_dec = pnl_dec
+                else:
+                    payment_dec = bal_chg_dec
+                if payment_dec is None:
+                    continue
+                payment_quote = str(payment_dec)
+                currency = str(first_present(row, "ccy", "currency") or "USDT").strip().upper()
+                raw_inst_id = str(first_present(row, "instId") or "").strip()
+                norm_symbol = self._normalize_funding_symbol(raw_inst_id, ccy=currency)
+                if symbol:
+                    if norm_symbol not in target_symbols and (
+                        not target_inst_ids or raw_inst_id not in target_inst_ids
+                    ):
+                        continue
+                exchange_bill_id = (
+                    last_bill_id
+                    if last_bill_id
+                    else f"{norm_symbol}:{ts_ms}:{payment_quote}"
+                )
+                if exchange_bill_id in seen_ids:
+                    continue
+                seen_ids.add(exchange_bill_id)
+                fr_dec = decimal_str(first_present(row, "fundingRate"))
+                notional_dec = decimal_str(first_present(row, "positionNotional", "notional"))
+                results.append(
+                    {
+                        "exchange_bill_id": exchange_bill_id,
+                        "ts_ms": ts_ms,
+                        "symbol": norm_symbol,
+                        "funding_rate": str(fr_dec) if fr_dec is not None else None,
+                        "position_notional": str(notional_dec) if notional_dec is not None else None,
+                        "payment_quote": payment_quote,
+                        "currency": currency,
+                        "source": "exchange_bill",
+                        "raw": dict(row),
+                    }
+                )
+                added_this_page += 1
+            if raw_count < page_limit or added_this_page == 0 or not last_bill_id or last_bill_id == cursor_after:
+                break
+            cursor_after = last_bill_id
         return results
 
     # -- WebSocket --------------------------------------------------------- #

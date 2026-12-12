@@ -109,21 +109,57 @@ class WeightAllocator:
         for sid in active:
             v = self._causal_vol(sid, as_of_date)
             if v is None:
-                # Insufficient 60-day history -> fall back to equal weight
-                eq = 1.0 / len(active)
+                # Insufficient 60-day history -> fall back to capped equal weight (P1-08)
+                eq = min(self.max_single_strategy_weight, 1.0 / len(active))
                 return {s: (eq if s in active else 0.0) for s in universe}
             vols[sid] = v
 
         inv_vols = {sid: 1.0 / vols[sid] for sid in active}
         total_inv = sum(inv_vols.values())
         if total_inv <= 0.0:
-            eq = 1.0 / len(active)
+            eq = min(self.max_single_strategy_weight, 1.0 / len(active))
             return {s: (eq if s in active else 0.0) for s in universe}
 
-        return {
-            sid: (inv_vols[sid] / total_inv if sid in inv_vols else 0.0)
-            for sid in universe
-        }
+        capped = self._apply_water_filling_cap(inv_vols, self.max_single_strategy_weight)
+        return {sid: capped.get(sid, 0.0) for sid in universe}
+
+    @staticmethod
+    def _apply_water_filling_cap(
+        raw_scores: Mapping[str, float],
+        cap: float,
+    ) -> Dict[str, float]:
+        """Iterative water-filling projection enforcing ``w_i <= cap`` (P1-08)."""
+        keys = list(raw_scores.keys())
+        if not keys:
+            return {}
+        cap_f = max(0.0, min(1.0, float(cap)))
+        if len(keys) * cap_f <= 1.0 + 1e-12:
+            return {k: cap_f for k in keys}
+
+        free = list(keys)
+        locked: Dict[str, float] = {}
+        weights: Dict[str, float] = {}
+        while free:
+            rem_budget = max(0.0, 1.0 - sum(locked.values()))
+            free_sum = sum(max(0.0, float(raw_scores[k])) for k in free)
+            if free_sum <= 0.0:
+                eq = min(cap_f, rem_budget / len(free))
+                for k in free:
+                    weights[k] = eq
+                break
+            over: List[str] = []
+            for k in free:
+                w = rem_budget * (max(0.0, float(raw_scores[k])) / free_sum)
+                weights[k] = w
+                if w > cap_f + 1e-12:
+                    over.append(k)
+            if not over:
+                break
+            for k in over:
+                locked[k] = cap_f
+                free.remove(k)
+        result = {k: locked[k] if k in locked else weights.get(k, 0.0) for k in keys}
+        return result
 
 
 __all__ = ["WeightAllocator"]

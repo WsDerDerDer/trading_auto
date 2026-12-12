@@ -13,6 +13,6 @@
     delaycompress
     missingok
     notifempty
-    copytruncate
+    create 0640 exbot exbot
     dateext
 }

@@ -45,7 +45,7 @@ USER exbot
 EXPOSE 9108
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import os, urllib.request; port = os.environ.get('EXBOT_HEALTH_PORT', '9108'); urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=3)" || exit 1
+    CMD python -c "import os, urllib.request; port = os.environ.get('EXBOT_HEALTH_PORT', '9108'); urllib.request.urlopen(f'http://127.0.0.1:{port}/livez', timeout=3)" || exit 1
 
 STOPSIGNAL SIGTERM
 

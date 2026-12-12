@@ -1,0 +1,18 @@
+# Production systemd timer for 6-hourly exbot SQLite hot backups (P1-04)
+# Install to: /etc/systemd/system/exbot-backup.timer
+# Then run:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now exbot-backup.timer
+#   systemctl list-timers exbot-backup.timer
+
+[Unit]
+Description=Run exbot Trading State Hot Backup Every 6 Hours
+Documentation=https://github.com/WsDerDerDer/trading_auto
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00 UTC
+Persistent=true
+Unit=exbot-backup.service
+
+[Install]
+WantedBy=timers.target

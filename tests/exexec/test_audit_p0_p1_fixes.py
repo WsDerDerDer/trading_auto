@@ -1117,7 +1117,7 @@ def test_r1_major_2_dual_layer_rate_limiter_wired_into_binance_and_okx(monkeypat
     # REST 读请求仅消耗 IP 权重桶，不消耗账号下单桶
     _run(bn.fetch_ticker("BTC/USDT:USDT"))
     _run(bn.fetch_balance())
-    assert ip_bucket.available_tokens == pytest.approx(98.0)
+    assert ip_bucket.available_tokens == pytest.approx(94.0)
     assert acc_bucket.available_tokens == pytest.approx(20.0)
 
     # 四类下单方法均消耗 IP 权重桶 + 账号下单桶
@@ -1129,12 +1129,12 @@ def test_r1_major_2_dual_layer_rate_limiter_wired_into_binance_and_okx(monkeypat
     _run(bn.create_stop_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("58000"), client_id="cidr1bn2"))
     _run(bn.create_stop_limit_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("57900"), Decimal("58000"), client_id="cidr1bn3"))
     _run(bn.create_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), client_id="cidr1bn4"))
-    assert ip_bucket.available_tokens == pytest.approx(94.0)
+    assert ip_bucket.available_tokens == pytest.approx(90.0)
     assert acc_bucket.available_tokens == pytest.approx(16.0)
 
     # Binance 响应头 X-MBX-USED-WEIGHT-1M 触发动态降速
     base_refill = ip_bucket.refill_per_sec
-    bn_cli.last_response_headers = {"X-MBX-USED-WEIGHT-1M": "1140"}
+    bn_cli.last_response_headers = {"X-MBX-USED-WEIGHT-1M": "2280"}
     _run(bn.fetch_ticker("BTC/USDT:USDT"))
     assert ip_bucket.refill_per_sec < base_refill
 

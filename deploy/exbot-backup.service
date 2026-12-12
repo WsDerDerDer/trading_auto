@@ -1,0 +1,47 @@
+# Production systemd oneshot service for automated SQLite hot backup (P1-04)
+# Triggered by exbot-backup.timer (every 6 hours).
+# Install to: /etc/systemd/system/exbot-backup.service
+# Manual run:
+#   sudo systemctl start exbot-backup.service
+#   journalctl -u exbot-backup.service -n 100 --no-pager
+
+[Unit]
+Description=exbot Automated SQLite & State Hot Backup
+Documentation=https://github.com/WsDerDerDer/trading_auto
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=exbot
+Group=exbot
+WorkingDirectory=/opt/trading_auto
+# Optional backup-only env file (EXBOT_BACKUP_AGE_RECIPIENT / EXBOT_BACKUP_RCLONE_REMOTE); no trading keys
+EnvironmentFile=-/opt/trading_auto/.secrets/backup.env
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/opt/trading_auto/.venv/bin/python /opt/trading_auto/scripts/backup_trading_state.py \
+  --state-db /opt/trading_auto/data/exbot_state.sqlite \
+  --telemetry-db /opt/trading_auto/state/telemetry.db \
+  --audit-db /opt/trading_auto/state/self_audit.db \
+  --state-dir /opt/trading_auto/state \
+  --output-dir /opt/trading_auto/backups \
+  --retain-days 30 \
+  --json
+
+# Security hardening (read-only access to state/data, write only to backups)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/trading_auto/backups
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=exbot-backup

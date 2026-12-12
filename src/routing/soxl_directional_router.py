@@ -90,6 +90,8 @@ class SOXLDirectionalRegimeRouter:
         routing_policy: Optional[RoutingPolicy] = None,
         m1_calibration: Optional[M1FrozenCalibration] = None,
         hmm_router: Optional[CausalExpandingHMMRouter] = None,
+        liberation_confirm_days: int = 2,
+        liberation_ema50_band_pct: float = 0.0,
     ) -> None:
         self._daily_bars: List[DailyBar] = sorted(
             list(daily_bars), key=lambda b: b.bar_date
@@ -157,6 +159,8 @@ class SOXLDirectionalRegimeRouter:
                 ema20.append(a20 * c + (1.0 - a20) * ema20[-1])
                 ema50.append(a50 * c + (1.0 - a50) * ema50[-1])
 
+        self.liberation_confirm_days: int = max(1, int(liberation_confirm_days))
+        self.liberation_ema50_band_pct: float = max(0.0, float(liberation_ema50_band_pct))
         self._ema_pts: List[Tuple[int, float, float, float]] = [
             (_obs_ts_for_daily_bar(b.bar_date), closes[i], ema20[i], ema50[i])
             for i, b in enumerate(self._daily_bars)
@@ -172,6 +176,7 @@ class SOXLDirectionalRegimeRouter:
         self._cur_close: Optional[float] = None
         self._cur_ema20: Optional[float] = None
         self._cur_ema50: Optional[float] = None
+        self._high_vol_bull_streak: int = 0
 
     def _advance(self, ts: int) -> None:
         c = self.calib
@@ -197,6 +202,10 @@ class SOXLDirectionalRegimeRouter:
             self._cur_close = cl
             self._cur_ema20 = e20
             self._cur_ema50 = e50
+            if cl > e50 * (1.0 + self.liberation_ema50_band_pct) and e20 > e50:
+                self._high_vol_bull_streak += 1
+            else:
+                self._high_vol_bull_streak = 0
             self._ema_cursor += 1
 
     def evaluate(self, as_of_ts: int) -> AllocationDecision:
@@ -213,7 +222,7 @@ class SOXLDirectionalRegimeRouter:
 
         if dec2.regime == RegimeState.BEAR_CRASH:
             state = RegimeState.BEAR_CRASH
-            if has_ema and cl > e50 and e20 > e50:  # type: ignore[operator]
+            if has_ema and self._high_vol_bull_streak >= self.liberation_confirm_days:
                 state = RegimeState.TREND_BULL
                 liberated_high_vol_bull = True
         else:
@@ -224,6 +233,8 @@ class SOXLDirectionalRegimeRouter:
             {
                 "hmm_2state_regime": dec2.regime.value,
                 "liberated_high_vol_bull": liberated_high_vol_bull,
+                "high_vol_bull_streak": int(self._high_vol_bull_streak),
+                "liberation_confirm_days": int(self.liberation_confirm_days),
                 "daily_close": round(cl, 4) if cl is not None else None,
                 "daily_ema20": round(e20, 4) if e20 is not None else None,
                 "daily_ema50": round(e50, 4) if e50 is not None else None,

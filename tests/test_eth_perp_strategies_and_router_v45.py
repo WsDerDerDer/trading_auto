@@ -535,7 +535,7 @@ class TestTakerBuyVolumeAndFundingFailClosed(unittest.IsolatedAsyncioTestCase):
                 routing_policy=ETH_ROUTED_ACD_POLICY,
                 router_type="eth_causal_4state",
             )
-            now_ms = eth_rows_no_tbv[-1][0] + TF_MS["4h"] + 1000
+            now_ms = eth_rows_no_tbv[-1][0] + TF_MS["4h"] + 2000
             rb.refresh_if_due(now_ms)
 
             scanner = StrategyScanner(

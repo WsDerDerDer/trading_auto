@@ -470,6 +470,90 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def _cmd_reconcile(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "repair", False)):
+        mode = getattr(args, "mode", None)
+        if mode not in ("adopt", "flatten"):
+            sys.stderr.write("reconcile --repair 必须指定 --mode {adopt,flatten}\n")
+            return EXIT_VALIDATION
+        dry_run_flag = getattr(args, "dry_run", None)
+        confirm_flag = bool(getattr(args, "confirm", False))
+        if dry_run_flag is False and not confirm_flag:
+            sys.stderr.write("reconcile --repair 实际执行写入必须显式传入 --confirm\n")
+            return EXIT_VALIDATION
+        # 默认 True 安全预览；仅当显式传入 --confirm 且未强制 --dry-run 时才执行写入
+        if dry_run_flag is True:
+            effective_dry_run = True
+        elif confirm_flag:
+            effective_dry_run = False
+        else:
+            effective_dry_run = True
+
+        from .reconciler import repair_account_state
+
+        account_id = str(getattr(args, "account_id", "default") or "default")
+        vl_path = getattr(args, "virtual_ledger_path", None)
+        use_live = bool(getattr(args, "live", False))
+        exchange_name = str(getattr(args, "exchange", None) or "binance")
+        margin_mode = MarginMode(str(getattr(args, "margin_mode", "cross") or "cross").strip().lower())
+        hedge_mode = True
+        adapter = None
+
+        store = IntentStore(args.state_db)
+        try:
+            if use_live:
+                accounts_cfg = getattr(args, "accounts_config", None)
+                if accounts_cfg:
+                    from exexec.accounts import AccountRegistry
+
+                    reg = AccountRegistry.from_yaml(accounts_cfg)
+                    prof = reg.get(account_id)
+                    exchange_name = prof.exchange
+                    margin_mode = MarginMode(str(prof.margin_mode or "cross").strip().lower())
+                    hedge_mode = bool(prof.hedge_mode)
+                    backend, adapter = _build_live_backend(
+                        exchange=prof.exchange,
+                        sandbox=bool(prof.sandbox),
+                        margin_mode=margin_mode,
+                        account_profile=prof,
+                    )
+                else:
+                    backend, adapter = _build_live_backend(
+                        exchange=exchange_name,
+                        sandbox=bool(getattr(args, "sandbox", False)),
+                        margin_mode=margin_mode,
+                    )
+            else:
+                backend = DryRunBackend()
+
+            async def _run_repair() -> Any:
+                try:
+                    return await repair_account_state(
+                        store=store,
+                        backend=backend,
+                        mode=mode,
+                        dry_run=effective_dry_run,
+                        account_id=account_id,
+                        symbols=args.symbol,
+                        virtual_ledger_path=vl_path,
+                        state_db_path=args.state_db,
+                        check_lock=True,
+                        hedge_mode=hedge_mode,
+                        exchange=exchange_name,
+                        margin_mode=margin_mode,
+                    )
+                finally:
+                    if adapter is not None:
+                        await adapter.close()
+
+            result = asyncio.run(_run_repair())
+            _emit({"command": "reconcile_repair", **result.to_dict()}, args.json)
+            return EXIT_OK if not result.has_errors else EXIT_VALIDATION
+        except RuntimeError as exc:
+            sys.stderr.write(f"reconcile --repair 执行被阻断: {exc}\n")
+            return EXIT_VALIDATION
+        finally:
+            store.close()
+
     store = IntentStore(args.state_db)
     try:
         if args.intent_id:
@@ -1143,6 +1227,7 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
                     "audit_state_dir": getattr(args, "audit_state_dir", None),
                     "paper_digest_interval_sec": paper_digest_hours * 3600.0,
                     "default_policy": default_policy,
+                    "shutdown_cancel_entering": bool(getattr(args, "shutdown_cancel_entering", True)),
                 },
             )
             if asyncio.iscoroutine(res):
@@ -1607,6 +1692,39 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="可选：额外纳入巡检的交易对（可多次传入）",
     )
+    sp_reconcile.add_argument(
+        "--repair",
+        action="store_true",
+        help="开启对账修复模式（默认 dry-run 预览，实际写入须传 --confirm）",
+    )
+    sp_reconcile.add_argument(
+        "--mode",
+        choices=("adopt", "flatten"),
+        default=None,
+        help="修复模式：adopt（以交易所真值重建本地 intents/virtual_ledger）或 flatten（撤全单并 reduceOnly 市价平仓归零）",
+    )
+    sp_reconcile.add_argument(
+        "--dry-run",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="仅预览差异不执行写操作（默认启用；传入 --confirm 且不传 --dry-run 时执行写入）",
+    )
+    sp_reconcile.add_argument(
+        "--confirm",
+        action="store_true",
+        help="显式确认执行 --repair 写操作（与 --repair --mode 联用）",
+    )
+    sp_reconcile.add_argument("--account-id", default="default", help="修复目标 account_id（默认 default）")
+    sp_reconcile.add_argument(
+        "--virtual-ledger-path",
+        default=None,
+        help="可选：virtual_ledger.json 路径（repair 时同步原子重建或清空）",
+    )
+    sp_reconcile.add_argument("--accounts-config", default=None, help="可选：账号配置 YAML 路径（配合 --live）")
+    sp_reconcile.add_argument("--live", action="store_true", help="连接交易所拉取真实持仓与挂单")
+    sp_reconcile.add_argument("--exchange", default=None, help="交易所名称（binance/okx）")
+    sp_reconcile.add_argument("--sandbox", action="store_true", help="使用交易所测试网/Demo")
+    sp_reconcile.add_argument("--margin-mode", default="cross", help="保证金模式（isolated/cross/spot）")
     sp_reconcile.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_reconcile.set_defaults(func=_cmd_reconcile)
 
@@ -1800,6 +1918,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_multi_watch.add_argument("--paper-state-dir", default=None, help="跨进程 /paper 只读查询目录（默认 state，支持环境变量 EXBOT_PAPER_STATE_DIR）")
     sp_multi_watch.add_argument("--paper-health-url", default=None, help="可选：模拟盘服务健康检查 URL（如 http://127.0.0.1:9109/healthz，支持环境变量 EXBOT_PAPER_HEALTH_URL）")
     sp_multi_watch.add_argument("--paper-digest-hours", type=float, default=0.0, help="模拟盘定时播报间隔小时数（默认 0.0 关闭；>0 时定期发送 [PAPER] 净值与持仓摘要）")
+    sp_multi_watch.add_argument(
+        "--shutdown-cancel-entering",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="SIGTERM 优雅停机时自动撤销所有未成交（filled_qty==0）的 entering 挂单（默认 True）",
+    )
     sp_multi_watch.add_argument("--json", action="store_true", help="输出单行 JSON")
     sp_multi_watch.set_defaults(func=_cmd_multi_watch)
 

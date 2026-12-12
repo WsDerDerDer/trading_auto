@@ -420,7 +420,7 @@ class ETHTrackCCrashShortStrategy:
     fail_closed_without_taker_buy_volume: bool = True
     requires_reference_symbols: Tuple[str, ...] = ("BTC/USDT:USDT",)
     reference_timeframes: Tuple[str, ...] = ("1d",)
-    trailing_atr_mult: float = 2.8
+    trailing_atr_mult: Optional[float] = None
 
     def __init__(
         self,
@@ -468,7 +468,7 @@ class ETHTrackCCrashShortStrategy:
         self.max_hold_hours_crash = int(max_hold_hours_crash)
         self.use_slow_bear = bool(use_slow_bear)
         self.max_leverage = float(max_leverage)
-        self.trailing_atr_mult = float(base_sl_atr)
+        self.trailing_atr_mult = None
         self.asset_profile = asset_profile
         self._last_exit_bar_ts: Optional[int] = None
 
@@ -702,7 +702,8 @@ class TrackDEthOfiFundStrategy:
         self.use_vol_target = bool(use_vol_target)
         self.target_ann_vol = float(target_ann_vol)
         self.fixed_leverage = float(fixed_leverage)
-        self.max_leverage = float(max_leverage)
+        # P1-07: Lock Track D strategy leverage cap to 1.80x so account-level 2.5x cannot elevate it
+        self.max_leverage = min(1.80, float(max_leverage))
         self.rebal_deadband = float(rebal_deadband)
         self.stop_atr_mult = float(stop_atr_mult)
         self.trail_atr_mult = float(trail_atr_mult)
@@ -720,19 +721,24 @@ class TrackDEthOfiFundStrategy:
         if len(bars_4h) < min_bars:
             return None
 
-        # Strict Fail-Closed when taker_buy_volume is missing/invalid (NEVER CLV proxy)
+        # P1-07: Strict real-time Fail-Closed on last 3 bars; historical single-point gaps
+        # (missing ratio <= 2% and outside the latest 3 bars) are skipped neutrally instead of
+        # poisoning the entire 23-day lookback window (NEVER CLV proxy).
+        def _tbv_is_valid(bar_obj: Any) -> bool:
+            raw_tbv = getattr(bar_obj, "taker_buy_volume", None)
+            if raw_tbv is None:
+                return False
+            try:
+                val = float(raw_tbv)
+            except (TypeError, ValueError):
+                return False
+            return math.isfinite(val) and val > 0.0
+
         check_window = bars_4h[-min_bars:]
-        missing_count = 0
-        for b in check_window:
-            tbv = getattr(b, "taker_buy_volume", None)
-            if tbv is None or float(tbv) <= 0.0:
-                missing_count += 1
-        last3_missing = all(
-            getattr(b, "taker_buy_volume", None) is None
-            or float(getattr(b, "taker_buy_volume", ZERO) or ZERO) <= 0.0
-            for b in bars_4h[-3:]
-        )
-        if last3_missing or missing_count > 0:
+        last3_has_missing = any(not _tbv_is_valid(b) for b in bars_4h[-3:])
+        missing_count = sum(1 for b in check_window if not _tbv_is_valid(b))
+        missing_ratio = missing_count / float(len(check_window)) if check_window else 1.0
+        if last3_has_missing or missing_ratio > 0.02:
             self.last_data_degraded = True
             return None
 
@@ -741,21 +747,39 @@ class TrackDEthOfiFundStrategy:
             return None
 
         _o, h4, l4, c4, v4 = _bars_to_arrays(bars_4h)
-        qv4 = np.array(
-            [
-                float(b.quote_volume)
-                if getattr(b, "quote_volume", None) is not None
-                else float(b.volume) * float(b.close)
-                for b in bars_4h
-            ],
-            dtype=np.float64,
-        )
-        tbqv4 = np.array(
-            [float(getattr(b, "taker_buy_volume", ZERO) or ZERO) * float(b.close) for b in bars_4h],
-            dtype=np.float64,
-        )
+        # P1-07: Unify numerator/denominator price basis for delta_qv:
+        # prefer native taker_buy_quote_volume paired with quote_volume; otherwise use volume * close for both.
+        qv_vals: List[float] = []
+        delta_qv_vals: List[float] = []
+        for b in bars_4h:
+            vol_close = float(b.volume) * float(b.close)
+            raw_qv = getattr(b, "quote_volume", None)
+            raw_tbqv = getattr(b, "taker_buy_quote_volume", None)
+            has_native_pair = False
+            if raw_qv is not None and raw_tbqv is not None:
+                try:
+                    qv_native = float(raw_qv)
+                    tbqv_native = float(raw_tbqv)
+                    if math.isfinite(qv_native) and qv_native > 0.0 and math.isfinite(tbqv_native) and tbqv_native > 0.0:
+                        has_native_pair = True
+                except (TypeError, ValueError):
+                    has_native_pair = False
+            if has_native_pair:
+                qv_bar = qv_native
+                delta_bar = 2.0 * tbqv_native - qv_native
+            else:
+                qv_bar = vol_close
+                if _tbv_is_valid(b):
+                    tbqv_bar = float(getattr(b, "taker_buy_volume", ZERO) or ZERO) * float(b.close)
+                    delta_bar = 2.0 * tbqv_bar - qv_bar
+                else:
+                    # Neutral skip for occasional historical missing TBV bar
+                    delta_bar = 0.0
+            qv_vals.append(qv_bar)
+            delta_qv_vals.append(delta_bar)
 
-        delta_qv = 2.0 * tbqv4 - qv4
+        qv4 = np.array(qv_vals, dtype=np.float64)
+        delta_qv = np.array(delta_qv_vals, dtype=np.float64)
         ema_qv = _ema_series(qv4, 42)
         norm_ofi = delta_qv / np.maximum(ema_qv, 1.0)
         ofi_sm = _ema_series(norm_ofi, self.ofi_smooth_span)
@@ -852,6 +876,72 @@ class TrackDEthOfiFundStrategy:
                 return self._build_plan(ctx, Side.SELL, st, "SHORT_SIG")
         return None
 
+    def _evaluate_ohlcv_trailing(
+        self,
+        *,
+        bars_4h: Sequence[Bar],
+        pos: Any,
+        side: str,
+        cur_close: float,
+        atr4: float,
+        since_ts: int,
+        data_degraded: bool = False,
+    ) -> Optional[PositionAction]:
+        if not (self.use_trailing and atr4 > 0.0):
+            return None
+        cur_sl_raw = getattr(pos, "hard_sl", None)
+        if cur_sl_raw is None:
+            cur_sl_raw = getattr(pos, "stop_loss", None)
+        cur_sl = float(cur_sl_raw) if cur_sl_raw is not None else None
+        persisted_peak_raw = getattr(pos, "peak_favorable_price", None)
+        persisted_peak: Optional[float] = None
+        if persisted_peak_raw is not None:
+            try:
+                _pf = float(persisted_peak_raw)
+                if math.isfinite(_pf) and _pf > 0.0:
+                    persisted_peak = _pf
+            except (TypeError, ValueError):
+                persisted_peak = None
+
+        meta: Dict[str, Any] = {"data_degraded": True} if data_degraded else {}
+        if side == "long":
+            ref_hi = cur_close
+            if persisted_peak is not None:
+                ref_hi = max(ref_hi, persisted_peak)
+            for b4 in bars_4h:
+                if since_ts <= 0 or int(b4.ts) >= since_ts:
+                    ref_hi = max(ref_hi, float(b4.high))
+            cand_sl = max(ref_hi - self.trail_atr_mult * atr4, cur_close * 0.78)
+            new_sl = max(cur_sl, cand_sl) if cur_sl is not None else cand_sl
+            if new_sl < cur_close and (
+                cur_sl is None or (new_sl - cur_sl) / max(cur_sl, 1e-9) > 0.001
+            ):
+                return PositionAction(
+                    action="UPDATE_SL",
+                    new_stop_loss=Decimal(f"{new_sl:.8f}"),
+                    reason="TRAIL_UPDATE_DEGRADED" if data_degraded else "TRAIL_UPDATE",
+                    meta=meta,
+                )
+        else:
+            ref_lo = cur_close
+            if persisted_peak is not None:
+                ref_lo = min(ref_lo, persisted_peak)
+            for b4 in bars_4h:
+                if since_ts <= 0 or int(b4.ts) >= since_ts:
+                    ref_lo = min(ref_lo, float(b4.low))
+            cand_sl = min(ref_lo + self.trail_atr_mult * atr4, cur_close * 1.22)
+            new_sl = min(cur_sl, cand_sl) if cur_sl is not None else cand_sl
+            if new_sl > cur_close and (
+                cur_sl is None or (cur_sl - new_sl) / max(cur_sl, 1e-9) > 0.001
+            ):
+                return PositionAction(
+                    action="UPDATE_SL",
+                    new_stop_loss=Decimal(f"{new_sl:.8f}"),
+                    reason="TRAIL_UPDATE_DEGRADED" if data_degraded else "TRAIL_UPDATE",
+                    meta=meta,
+                )
+        return None
+
     def evaluate_open_position(
         self,
         ctx: Any,
@@ -862,9 +952,39 @@ class TrackDEthOfiFundStrategy:
         side = _pos_side_str(pos)
         if side is None:
             return PositionAction(action="HOLD", reason="flat_position")
+
+        since_ts = int(
+            getattr(pos, "opened_ts_ms", 0)
+            or getattr(pos, "entry_ts_ms", 0)
+            or getattr(pos, "updated_ts_ms", 0)
+            or 0
+        )
+
         st = self._compute_state(snap)
         if st is None:
             if self.last_data_degraded:
+                # P1-07: During TBV degradation, still advance pure-OHLCV 4.2x ATR trailing stop
+                look = max(self.ofi_z_window + 80, 200)
+                bars_4h = snap.bars("4h", limit=look) or []
+                if len(bars_4h) >= 15:
+                    _o, h4, l4, c4, _v4 = _bars_to_arrays(bars_4h)
+                    tr = np.maximum(
+                        h4[1:] - l4[1:],
+                        np.maximum(np.abs(h4[1:] - c4[:-1]), np.abs(l4[1:] - c4[:-1])),
+                    )
+                    atr4 = float(np.mean(tr[-14:])) if len(tr) >= 14 else float(np.mean(tr))
+                    cur_close = float(c4[-1])
+                    trail_act = self._evaluate_ohlcv_trailing(
+                        bars_4h=bars_4h,
+                        pos=pos,
+                        side=side,
+                        cur_close=cur_close,
+                        atr4=atr4,
+                        since_ts=since_ts,
+                        data_degraded=True,
+                    )
+                    if trail_act is not None:
+                        return trail_act
                 return PositionAction(
                     action="HOLD",
                     reason="data_degraded_hold_hard_sl",
@@ -876,13 +996,6 @@ class TrackDEthOfiFundStrategy:
         fr_z = st["fr_z"]
         cur_close = st["cur_close"]
         atr4 = st["atr4"]
-
-        since_ts = int(
-            getattr(pos, "opened_ts_ms", 0)
-            or getattr(pos, "entry_ts_ms", 0)
-            or getattr(pos, "updated_ts_ms", 0)
-            or 0
-        )
         bars_held_4h = max(0, (int(bar.ts) - since_ts) // TF_MS["4h"]) if since_ts > 0 else self.min_hold_4h
 
         if bars_held_4h >= self.min_hold_4h:
@@ -903,42 +1016,17 @@ class TrackDEthOfiFundStrategy:
                 if score >= self.exit_th or (self.use_funding and fr_z <= self.fr_crowd_short_cap_z - 0.6):
                     return PositionAction(action="EXIT", reason="SIGNAL_EXIT")
 
-        if self.use_trailing and atr4 > 0.0:
-            cur_sl_raw = getattr(pos, "hard_sl", None)
-            if cur_sl_raw is None:
-                cur_sl_raw = getattr(pos, "stop_loss", None)
-            cur_sl = float(cur_sl_raw) if cur_sl_raw is not None else None
-
-            if side == "long":
-                ref_hi = cur_close
-                for b4 in st["bars_4h"]:
-                    if since_ts <= 0 or int(b4.ts) >= since_ts:
-                        ref_hi = max(ref_hi, float(b4.high))
-                cand_sl = max(ref_hi - self.trail_atr_mult * atr4, cur_close * 0.78)
-                new_sl = max(cur_sl, cand_sl) if cur_sl is not None else cand_sl
-                if new_sl < cur_close and (
-                    cur_sl is None or (new_sl - cur_sl) / max(cur_sl, 1e-9) > 0.001
-                ):
-                    return PositionAction(
-                        action="UPDATE_SL",
-                        new_stop_loss=Decimal(f"{new_sl:.8f}"),
-                        reason="TRAIL_UPDATE",
-                    )
-            else:
-                ref_lo = cur_close
-                for b4 in st["bars_4h"]:
-                    if since_ts <= 0 or int(b4.ts) >= since_ts:
-                        ref_lo = min(ref_lo, float(b4.low))
-                cand_sl = min(ref_lo + self.trail_atr_mult * atr4, cur_close * 1.22)
-                new_sl = min(cur_sl, cand_sl) if cur_sl is not None else cand_sl
-                if new_sl > cur_close and (
-                    cur_sl is None or (cur_sl - new_sl) / max(cur_sl, 1e-9) > 0.001
-                ):
-                    return PositionAction(
-                        action="UPDATE_SL",
-                        new_stop_loss=Decimal(f"{new_sl:.8f}"),
-                        reason="TRAIL_UPDATE",
-                    )
+        trail_act = self._evaluate_ohlcv_trailing(
+            bars_4h=st["bars_4h"],
+            pos=pos,
+            side=side,
+            cur_close=cur_close,
+            atr4=atr4,
+            since_ts=since_ts,
+            data_degraded=False,
+        )
+        if trail_act is not None:
+            return trail_act
 
         return PositionAction(action="HOLD", reason="HOLD_LONG" if side == "long" else "HOLD_SHORT")
 
@@ -974,7 +1062,7 @@ ETH_STRATEGY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "slug": "ethc",
         "canonical_id": "ETH_TRACK_C_CRASH_SHORT",
         "kline_limit": 200,
-        "trailing_atr_mult": Decimal("2.8"),
+        "trailing_atr_mult": None,
         "trailing_activation_atr_mult": None,
         "requires_taker_buy_volume": True,
         "fail_closed_without_taker_buy_volume": True,

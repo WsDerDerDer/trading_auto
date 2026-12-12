@@ -90,16 +90,23 @@ def bars_from_ohlcv_rows(
     symbol: str,
     timeframe: str,
     now_ms: int,
+    clock_buffer_ms: int = 1500,
+    time_offset_ms: int = 0,
 ) -> List[Bar]:
-    """将 CCXT ``fetch_ohlcv`` 行列表转换为严格已收盘、按 ``ts`` 升序去重的 ``Bar`` 列表。"""
+    """将 CCXT ``fetch_ohlcv`` 行列表转换为严格已收盘、按 ``ts`` 升序去重的 ``Bar`` 列表。
+
+    P1-09: 使用交易所时钟偏移 ``time_offset_ms`` 与 ``clock_buffer_ms``（默认 1500ms）
+    缓冲严格过滤未收盘 bar，防止跨秒时钟漂移误用未收线 K 线。
+    """
     tf_ms = TF_MS[timeframe]
+    effective_now_ms = int(now_ms) + int(time_offset_ms) - max(0, int(clock_buffer_ms))
     by_ts: Dict[int, Bar] = {}
     for row in rows:
         if len(row) < 6:
             continue
         ts = int(row[0])
-        if ts + tf_ms > now_ms:
-            # 未收盘 bar 仍在变化，严禁用于信号评估（docs/lessons.md D2）
+        if ts + tf_ms > effective_now_ms:
+            # 未收盘 bar 仍在变化，严禁用于信号评估（docs/lessons.md D2 / P1-09）
             continue
         o = Decimal(str(row[1]))
         h = Decimal(str(row[2]))
@@ -182,6 +189,8 @@ class StrategyScannerConfig:
     max_ohlcv_staleness_sec: Optional[float] = None
     #: P0-07: 禁止合约策略静默回退现货 OHLCV（None 时合约策略默认 True）。
     forbid_spot_ohlcv_fallback: Optional[bool] = None
+    #: P1-09: 未收盘 bar 过滤安全缓冲（毫秒），防止本地时钟略快于交易所导致误读未收线 bar。
+    clock_buffer_ms: int = 1500
     #: P0-07: 是否显式要求 taker_buy_base_volume 扩展 K 线（None 时按策略元数据自动判定）。
     require_tbv: Optional[bool] = None
 
@@ -1528,6 +1537,35 @@ class StrategyScanner:
         payload["summary_line"] = f"${close_px:.2f} | {regime_txt} | {sess_tag}"
         return payload
 
+    @staticmethod
+    def _resolve_exchange_time_offset_ms(runner: Any) -> int:
+        """Read calibrated exchange clock offset (ms) from backend/adapter/ccxt options (P1-09)."""
+        backend = getattr(runner, "backend", None)
+        candidates = (
+            backend,
+            getattr(backend, "adapter", None),
+            getattr(backend, "exchange", None),
+            getattr(getattr(backend, "adapter", None), "exchange", None),
+            getattr(getattr(backend, "adapter", None), "_exchange", None),
+        )
+        for obj in candidates:
+            if obj is None:
+                continue
+            for attr in ("time_offset_ms", "time_difference_ms"):
+                raw = getattr(obj, attr, None)
+                if raw is not None:
+                    try:
+                        return int(raw)
+                    except (TypeError, ValueError):
+                        continue
+            opts = getattr(obj, "options", None)
+            if isinstance(opts, Mapping) and opts.get("timeDifference") is not None:
+                try:
+                    return int(opts["timeDifference"])
+                except (TypeError, ValueError):
+                    continue
+        return 0
+
     async def refresh_signal_snapshot(
         self,
         runner: Any,
@@ -1537,6 +1575,7 @@ class StrategyScanner:
         """按需拉取最新已收盘 K 线并刷新市场信号快照（只读，不提交下单也不改写扫盘节流状态）。"""
         ts_now = int(now_ms if now_ms is not None else time.time() * 1000)
         bars_by_tf: Dict[str, List[Bar]] = {}
+        _time_offset_ms = self._resolve_exchange_time_offset_ms(runner)
         for tf in self._timeframes:
             raw_rows = await self._fetch_ohlcv(runner, tf)
             bars_by_tf[tf] = bars_from_ohlcv_rows(
@@ -1544,6 +1583,8 @@ class StrategyScanner:
                 symbol=self.config.symbol,
                 timeframe=tf,
                 now_ms=ts_now,
+                clock_buffer_ms=self.config.clock_buffer_ms,
+                time_offset_ms=_time_offset_ms,
             )
         exec_bars = bars_by_tf.get(self.exec_timeframe, [])
         if not exec_bars:
@@ -2643,12 +2684,15 @@ class StrategyScanner:
             fetched_lists = await asyncio.gather(
                 *(self._fetch_ohlcv(runner, tf, now_ms=now_ms) for tf in self._timeframes)
             )
+            _time_offset_ms = self._resolve_exchange_time_offset_ms(runner)
             for tf, raw_rows in zip(self._timeframes, fetched_lists):
                 bars_by_tf[tf] = bars_from_ohlcv_rows(
                     raw_rows,
                     symbol=self.config.symbol,
                     timeframe=tf,
                     now_ms=now_ms,
+                    clock_buffer_ms=self.config.clock_buffer_ms,
+                    time_offset_ms=_time_offset_ms,
                 )
         except Exception:
             await self._emit_audit_scanner_heartbeat(
@@ -2729,8 +2773,8 @@ class StrategyScanner:
             )
             return _finish(ScanResult(status="already_evaluated", bar_ts=latest_bar.ts, **base_kw))
 
-        # P1-3 + P0-AUD-1: Fail-Closed taker_buy_volume degradation & automatic recovery probe
-        if self._fail_closed_no_tbv and len(exec_bars) >= 3:
+        # P1-3 + P0-AUD-1 + P1-09: Fail-Closed taker_buy_volume degradation & automatic recovery probe
+        if self._fail_closed_no_tbv and len(exec_bars) >= 1:
             from .regime_bridge import canonical_strategy_id as _canon_sid_fn
 
             _canon_s = _canon_sid_fn(strat_key)
@@ -2817,7 +2861,7 @@ class StrategyScanner:
                             "reason": "consecutive_tbv_degraded_gt_3",
                         },
                     )
-                if _tbv_missing_3 or (allow_tbv_recovery_probe and not _latest_tbv_valid):
+                if _tbv_missing_3 or not _latest_tbv_valid:
                     self._set_data_degradation_reason(
                         _canon_s, "missing_taker_buy_volume", True, now_ms=now_ms
                     )
@@ -3115,6 +3159,8 @@ class StrategyScanner:
                             symbol=ref_sym,
                             timeframe=ref_tf,
                             now_ms=now_ms,
+                            clock_buffer_ms=self.config.clock_buffer_ms,
+                            time_offset_ms=_time_offset_ms,
                         )
                         ref_tf_map[ref_tf] = ref_bars
                         if not ref_bars:

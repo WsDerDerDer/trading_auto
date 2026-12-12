@@ -37,6 +37,7 @@ def test_weight_allocator_60d_causal_truncation_and_equal_fallback() -> None:
         WeightMode.CAUSAL_INV_VOL,
         shadow_daily_returns={"RBOT": rbot_series, "DMRR": dmrr_series},
         lookback_days=60,
+        max_single_strategy_weight=1.0,
     )
 
     # On day index 59 (60th calendar day): only 59 strictly prior days (0..58) -> MUST fallback to 50/50
@@ -65,6 +66,7 @@ def test_weight_allocator_60d_causal_truncation_and_equal_fallback() -> None:
         WeightMode.CAUSAL_INV_VOL,
         shadow_daily_returns={"RBOT": rbot_mut, "DMRR": dmrr_mut},
         lookback_days=60,
+        max_single_strategy_weight=1.0,
     )
     w_iv_mut = alloc_mut.allocate(("RBOT", "DMRR"), day60_ts)
     assert abs(w_iv["RBOT"] - w_iv_mut["RBOT"]) < 1e-12

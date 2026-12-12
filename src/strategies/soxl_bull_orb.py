@@ -510,15 +510,24 @@ class BMOM_B2_Session_ORB_1h(SOXLBaseStrategy):
                 meta={"bars_in_pos": bars_in_pos, "max_hold_bars": self.max_hold_bars},
             )
 
-        # Resolve 1h ATR14 (fallback to structural SL distance / sl_atr_min if unavailable)
+        # P1-07: Prefer persisted entry_atr (restart-safe) before falling back to live 1h ATR14
         atr_dec: Optional[Decimal] = None
-        try:
-            t1 = snap.technicals("1h", groups=["volatility"])
-            atr_1h = (t1.get("volatility") or {}).get("atr14") if t1 else None
-            if atr_1h is not None and float(atr_1h) > 0:
-                atr_dec = Decimal(str(float(atr_1h)))
-        except Exception:
-            atr_dec = None
+        persisted_atr_raw = getattr(pos, "entry_atr", None)
+        if persisted_atr_raw is not None:
+            try:
+                _cand_atr = Decimal(str(persisted_atr_raw))
+                if _cand_atr > ZERO:
+                    atr_dec = _cand_atr
+            except (ValueError, TypeError, ArithmeticError):
+                atr_dec = None
+        if atr_dec is None:
+            try:
+                t1 = snap.technicals("1h", groups=["volatility"])
+                atr_1h = (t1.get("volatility") or {}).get("atr14") if t1 else None
+                if atr_1h is not None and float(atr_1h) > 0:
+                    atr_dec = Decimal(str(float(atr_1h)))
+            except (ValueError, TypeError, ArithmeticError):
+                atr_dec = None
 
         hard_sl_raw = getattr(pos, "hard_sl", None)
         hard_sl = Decimal(str(hard_sl_raw)) if hard_sl_raw is not None else None
@@ -536,9 +545,16 @@ class BMOM_B2_Session_ORB_1h(SOXLBaseStrategy):
             tp1_price = Decimal(str(tp1_raw)) if tp1_raw is not None else None
             if (tp1_price is None or tp1_price <= ZERO) and hard_sl is not None and entry_px > hard_sl:
                 tp1_price = entry_px + Decimal(str(self.tp1_r_mult)) * (entry_px - hard_sl)
-            peak_px = max(
-                [entry_px, bar.high] + [b.high for b in bars_since_entry]
-            )
+            peak_candidates = [entry_px, bar.high] + [b.high for b in bars_since_entry]
+            persisted_peak_raw = getattr(pos, "peak_favorable_price", None)
+            if persisted_peak_raw is not None:
+                try:
+                    _p = Decimal(str(persisted_peak_raw))
+                    if _p > ZERO:
+                        peak_candidates.append(_p)
+                except (ValueError, TypeError, ArithmeticError):
+                    _p = None
+            peak_px = max(peak_candidates)
             tp1_done = bool(tp1_price is not None and tp1_price > ZERO and peak_px >= tp1_price)
 
         if (not tp1_done) or (bar.close - entry_px) < Decimal("1.2") * atr_dec:

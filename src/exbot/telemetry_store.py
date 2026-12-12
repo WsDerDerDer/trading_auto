@@ -86,6 +86,7 @@ _SCHEMA_DDL_STATEMENTS: Tuple[str, ...] = (
         order_latency_ms    REAL,
         chase_attempts      INTEGER DEFAULT 0,
         extra_json          TEXT NOT NULL DEFAULT '{}',
+        trade_id            TEXT DEFAULT '',
         UNIQUE(account_id, order_id, fill_role)
     )
     """,
@@ -108,6 +109,8 @@ _SCHEMA_DDL_STATEMENTS: Tuple[str, ...] = (
         currency            TEXT NOT NULL DEFAULT 'USDT',
         source              TEXT NOT NULL,
         raw_json            TEXT NOT NULL DEFAULT '{}',
+        strategy_id         TEXT DEFAULT '',
+        allocation_weight   TEXT DEFAULT '1',
         UNIQUE(account_id, exchange, exchange_bill_id)
     )
     """,
@@ -262,6 +265,18 @@ _SCHEMA_DDL_STATEMENTS: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_ex_order_pnl_acc_ts ON exchange_order_pnl (account_id, dry_run, fetched_ts_ms)",
+    # Table 9: account_transfers (P1-05)
+    """
+    CREATE TABLE IF NOT EXISTS account_transfers (
+        transfer_id TEXT PRIMARY KEY,
+        account_id  TEXT NOT NULL,
+        asset       TEXT NOT NULL,
+        amount      TEXT NOT NULL,
+        direction   TEXT NOT NULL,
+        ts_ms       INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_transfers_acc_ts ON account_transfers(account_id, ts_ms)",
 )
 
 # Table metadata for safe generic querying (whitelist against SQL injection)
@@ -278,6 +293,7 @@ _TABLE_META: Dict[str, Dict[str, Any]] = {
             "qty", "contract_size", "ref_price", "fill_price", "slippage_bps",
             "fee_cost", "fee_currency", "fee_quote", "realized_pnl_gross",
             "realized_pnl_net", "order_latency_ms", "chase_attempts", "extra_json",
+            "trade_id",
         }),
     },
     "funding_payments": {
@@ -289,6 +305,7 @@ _TABLE_META: Dict[str, Dict[str, Any]] = {
             "id", "ts_ms", "account_id", "dry_run", "exchange", "symbol",
             "exchange_bill_id", "funding_rate", "position_notional",
             "payment_quote", "currency", "source", "raw_json",
+            "strategy_id", "allocation_weight",
         }),
     },
     "daily_account_snapshots": {
@@ -369,6 +386,15 @@ _TABLE_META: Dict[str, Dict[str, Any]] = {
             "reported_funding_quote", "slippage_bps", "reported_net_pnl",
             "local_net_pnl", "pnl_diff_quote", "source", "fetched_ts_ms",
             "raw_json",
+        }),
+    },
+    "account_transfers": {
+        "time_col": "ts_ms",
+        "account_col": "account_id",
+        "has_dry_run": False,
+        "order_cols": ("ts_ms", "transfer_id"),
+        "columns": frozenset({
+            "transfer_id", "account_id", "asset", "amount", "direction", "ts_ms",
         }),
     },
 }
@@ -576,6 +602,7 @@ class TelemetryStore:
         )
         conn.row_factory = sqlite3.Row
         if not self._is_memory:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA busy_timeout=5000;")
@@ -586,12 +613,34 @@ class TelemetryStore:
 
         for stmt in _SCHEMA_DDL_STATEMENTS:
             conn.execute(stmt)
+        self._apply_idempotent_migrations(conn)
         conn.execute(
             "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
         )
         conn.commit()
         return conn
+
+    @staticmethod
+    def _apply_idempotent_migrations(conn: sqlite3.Connection) -> None:
+        """P1-05: Idempotently add new columns and indexes on existing telemetry DBs."""
+        def _cols(table: str) -> set[str]:
+            return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+        fill_cols = _cols("trade_fills")
+        if "trade_id" not in fill_cols:
+            conn.execute("ALTER TABLE trade_fills ADD COLUMN trade_id TEXT DEFAULT ''")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_fills_acc_trade_id "
+            "ON trade_fills(account_id, exchange, trade_id) "
+            "WHERE trade_id IS NOT NULL AND trade_id != ''"
+        )
+
+        funding_cols = _cols("funding_payments")
+        if "strategy_id" not in funding_cols:
+            conn.execute("ALTER TABLE funding_payments ADD COLUMN strategy_id TEXT DEFAULT ''")
+        if "allocation_weight" not in funding_cols:
+            conn.execute("ALTER TABLE funding_payments ADD COLUMN allocation_weight TEXT DEFAULT '1'")
 
     def _ensure_conn_locked(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -680,30 +729,43 @@ class TelemetryStore:
         chase_attempts: int = 0,
         extra: Optional[Union[Mapping[str, Any], str]] = None,
         extra_json: Optional[Union[Mapping[str, Any], str]] = None,
+        trade_id: Optional[str] = None,
     ) -> bool:
-        """Idempotently record a trade fill (UNIQUE on account_id, order_id, fill_role)."""
+        """Idempotently record or incrementally update a trade fill (P1-05).
+
+        Deduplicates by non-empty ``trade_id`` first; on ``(account_id, order_id, fill_role)``
+        conflict, updates cumulative qty/fill_price/fee/realized_pnl only when
+        ``new_qty >= existing_qty`` (exact Decimal comparison).
+        """
         try:
             ts = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
             slip = _opt_float(slippage_bps)
             if slip is None and ref_price is not None:
                 slip = compute_slippage_bps(side, _opt_dec_str(ref_price), _dec_str(fill_price))
             extra_payload = extra_json if extra_json is not None else extra
+            clean_trade_id = str(trade_id).strip() if trade_id is not None else ""
+            qty_str = _dec_str(qty, default="0")
+            new_qty_dec = _parse_decimal(qty_str) or Decimal("0")
+            acc_str = str(account_id)
+            ex_str = str(exchange)
+            oid_str = str(order_id)
+            role_str = str(fill_role)
             params = (
                 ts,
-                str(account_id),
+                acc_str,
                 1 if dry_run else 0,
-                str(exchange),
+                ex_str,
                 str(symbol),
                 str(strategy_id) if strategy_id is not None else None,
                 str(intent_id),
-                str(order_id),
+                oid_str,
                 str(client_order_id) if client_order_id is not None else None,
-                str(fill_role),
+                role_str,
                 str(side).strip().lower(),
                 str(direction).strip().lower(),
                 str(order_type) if order_type is not None else None,
                 str(maker_taker) if maker_taker is not None else None,
-                _dec_str(qty, default="0"),
+                qty_str,
                 _dec_str(contract_size, default="1"),
                 _opt_dec_str(ref_price),
                 _dec_str(fill_price, default="0"),
@@ -716,23 +778,38 @@ class TelemetryStore:
                 _opt_float(order_latency_ms),
                 int(chase_attempts or 0),
                 _dump_json(extra_payload, default="{}"),
+                clean_trade_id,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("TelemetryStore record_trade_fill param error (isolated): %s", exc)
             return False
 
-        return self._run_write(
-            "record_trade_fill",
-            lambda conn: conn.execute(
+        def _upsert_fill(conn: sqlite3.Connection) -> None:
+            if clean_trade_id:
+                dup = conn.execute(
+                    "SELECT id FROM trade_fills WHERE account_id = ? AND exchange = ? AND trade_id = ? LIMIT 1",
+                    (acc_str, ex_str, clean_trade_id),
+                ).fetchone()
+                if dup is not None:
+                    return
+            existing = conn.execute(
+                "SELECT qty FROM trade_fills WHERE account_id = ? AND order_id = ? AND fill_role = ? LIMIT 1",
+                (acc_str, oid_str, role_str),
+            ).fetchone()
+            if existing is not None:
+                old_qty_dec = _parse_decimal(existing["qty"]) or Decimal("0")
+                if new_qty_dec < old_qty_dec:
+                    return
+            conn.execute(
                 """
-                INSERT OR IGNORE INTO trade_fills (
+                INSERT INTO trade_fills (
                     ts_ms, account_id, dry_run, exchange, symbol,
                     strategy_id, intent_id, order_id, client_order_id,
                     fill_role, side, direction, order_type, maker_taker,
                     qty, contract_size, ref_price, fill_price, slippage_bps,
                     fee_cost, fee_currency, fee_quote,
                     realized_pnl_gross, realized_pnl_net,
-                    order_latency_ms, chase_attempts, extra_json
+                    order_latency_ms, chase_attempts, extra_json, trade_id
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
@@ -740,12 +817,33 @@ class TelemetryStore:
                     ?, ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?,
-                    ?, ?, ?
+                    ?, ?, ?, ?
                 )
+                ON CONFLICT(account_id, order_id, fill_role) DO UPDATE SET
+                    ts_ms = excluded.ts_ms,
+                    qty = excluded.qty,
+                    fill_price = excluded.fill_price,
+                    ref_price = COALESCE(excluded.ref_price, trade_fills.ref_price),
+                    slippage_bps = COALESCE(excluded.slippage_bps, trade_fills.slippage_bps),
+                    fee_cost = excluded.fee_cost,
+                    fee_currency = COALESCE(excluded.fee_currency, trade_fills.fee_currency),
+                    fee_quote = excluded.fee_quote,
+                    realized_pnl_gross = COALESCE(excluded.realized_pnl_gross, trade_fills.realized_pnl_gross),
+                    realized_pnl_net = COALESCE(excluded.realized_pnl_net, trade_fills.realized_pnl_net),
+                    maker_taker = COALESCE(excluded.maker_taker, trade_fills.maker_taker),
+                    order_latency_ms = COALESCE(excluded.order_latency_ms, trade_fills.order_latency_ms),
+                    chase_attempts = excluded.chase_attempts,
+                    extra_json = excluded.extra_json,
+                    trade_id = CASE
+                        WHEN excluded.trade_id IS NOT NULL AND excluded.trade_id != '' THEN excluded.trade_id
+                        ELSE trade_fills.trade_id
+                    END
+                WHERE CAST(excluded.qty AS REAL) >= CAST(trade_fills.qty AS REAL)
                 """,
                 params,
-            ),
-        )
+            )
+
+        return self._run_write("record_trade_fill", _upsert_fill)
 
     def record_funding_payment(
         self,
@@ -763,11 +861,15 @@ class TelemetryStore:
         currency: str = "USDT",
         raw: Optional[Union[Mapping[str, Any], str]] = None,
         raw_json: Optional[Union[Mapping[str, Any], str]] = None,
+        strategy_id: Optional[str] = None,
+        allocation_weight: DecimalLike = Decimal("1"),
     ) -> bool:
         """Idempotently record a funding payment (UNIQUE on account_id, exchange, exchange_bill_id)."""
         try:
             ts = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
             raw_payload = raw_json if raw_json is not None else raw
+            strat_str = str(strategy_id).strip() if strategy_id is not None else ""
+            alloc_str = _dec_str(allocation_weight, default="1")
             params = (
                 ts,
                 str(account_id),
@@ -781,6 +883,8 @@ class TelemetryStore:
                 str(currency or "USDT"),
                 str(source),
                 _dump_json(raw_payload, default="{}"),
+                strat_str,
+                alloc_str,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("TelemetryStore record_funding_payment param error (isolated): %s", exc)
@@ -793,11 +897,79 @@ class TelemetryStore:
                 INSERT OR IGNORE INTO funding_payments (
                     ts_ms, account_id, dry_run, exchange, symbol,
                     exchange_bill_id, funding_rate, position_notional,
-                    payment_quote, currency, source, raw_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    payment_quote, currency, source, raw_json,
+                    strategy_id, allocation_weight
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 params,
             ),
+        )
+
+    def record_account_transfer(
+        self,
+        *,
+        transfer_id: str,
+        account_id: str,
+        asset: str = "USDT",
+        amount: DecimalLike,
+        direction: str,
+        ts_ms: Optional[int] = None,
+    ) -> bool:
+        """Idempotently record an external account deposit/withdrawal transfer (P1-05)."""
+        try:
+            tid = str(transfer_id or "").strip()
+            acc = str(account_id or "").strip()
+            dir_clean = str(direction or "").strip().lower()
+            if not tid or not acc or not dir_clean:
+                raise ValueError("transfer_id, account_id, and direction must be non-empty")
+            ts = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+            params = (
+                tid,
+                acc,
+                str(asset or "USDT").strip().upper(),
+                _dec_str(amount, default="0"),
+                dir_clean,
+                ts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TelemetryStore record_account_transfer param error (isolated): %s", exc)
+            return False
+
+        return self._run_write(
+            "record_account_transfer",
+            lambda conn: conn.execute(
+                """
+                INSERT OR IGNORE INTO account_transfers (
+                    transfer_id, account_id, asset, amount, direction, ts_ms
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            ),
+        )
+
+    def list_account_transfers(
+        self,
+        *,
+        account_id: Optional[str] = None,
+        start_ts_ms: Optional[int] = None,
+        end_ts_ms: Optional[int] = None,
+        asset: Optional[str] = None,
+        direction: Optional[str] = None,
+        limit: Optional[int] = None,
+        order_desc: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """List recorded account deposits/withdrawals from ``account_transfers`` (P1-05)."""
+        return self.query_table(
+            "account_transfers",
+            start_ts_ms=start_ts_ms,
+            end_ts_ms=end_ts_ms,
+            account_id=account_id,
+            extra_filters={
+                "asset": str(asset).strip().upper() if asset is not None else None,
+                "direction": str(direction).strip().lower() if direction is not None else None,
+            },
+            limit=limit,
+            order_desc=order_desc,
         )
 
     def record_daily_snapshot(
@@ -1824,6 +1996,26 @@ class TelemetryStore:
                         logger.warning("TelemetryStore wal_checkpoint failed (isolated): %s", exc)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("TelemetryStore wal_checkpoint unexpected error: %s", exc)
+                    return False
+        return False
+
+    def incremental_vacuum(self, pages: int = 200) -> bool:
+        """Run SQLite ``PRAGMA incremental_vacuum(N)`` safely under ``_io_lock`` (P1-05)."""
+        if self._is_memory:
+            return True
+        page_count = max(1, int(pages))
+        with self._io_lock:
+            for attempt in range(2):
+                try:
+                    conn = self._ensure_conn_locked()
+                    conn.execute(f"PRAGMA incremental_vacuum({page_count});")
+                    return True
+                except sqlite3.Error as exc:
+                    self._reset_conn_locked()
+                    if attempt == 1:
+                        logger.warning("TelemetryStore incremental_vacuum failed (isolated): %s", exc)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("TelemetryStore incremental_vacuum unexpected error: %s", exc)
                     return False
         return False
 

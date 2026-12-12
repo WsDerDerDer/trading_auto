@@ -283,6 +283,8 @@ class RunnerConfig:
     max_signal_bar_lag_sec: int = 3600
     #: P0-01 红线 #4: 4h 收线到下单 ACK 告警阈值秒数（> 900s 告警）。
     signal_bar_lag_warn_sec: int = 900
+    #: P1-03: SIGTERM 优雅停机时是否自动撤销未成交的 ENTERING 挂单（默认 True）。
+    shutdown_cancel_entering: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow_mode", bool(self.shadow_mode))
@@ -8004,6 +8006,16 @@ class ExecutionRunner:
                         ts_ms=now_ms,
                     )
                     self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
+                    # P1-01: 确认交易所仓位归零并核销虚拟账本后，同步在 SQLite 将意图置为 CLOSED
+                    # 并清理终态资源，释放 max_open_positions 与 D3 单策略持仓互斥锁。
+                    self._set_status(rec, IntentStatus.CLOSED)
+                    rec.closed_qty = rec.filled_qty
+                    rec.stop_order_id = None
+                    rec.sl_covered_qty = "0"
+                    rec.reject_reason = "shortfall_external_closed_writeoff"
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
+                    self._cleanup_terminal_intent_state(rec.intent_id)
                     if self.config.strict_account_pause_on_drift or (
                         (rec.intent.symbol, _expected_side_heal) not in self._shortfall_blocked_legs
                         and self.virtual_ledger is None
@@ -9397,6 +9409,9 @@ class ExecutionRunner:
                 rec.filled_qty = str(effective_filled)
                 if observed_notional > ZERO:
                     rec.avg_entry_price = str(observed_notional / effective_filled)
+                # P1-01: 撤单发现已有部分成交时，就地完成 ENTERING -> ACTIVE 迁移、
+                # VirtualLedger 同步与保护单挂载，绝不留裸仓滞留在 ENTERING 态。
+                self._set_status(rec, IntentStatus.ACTIVE)
                 rec.updated_ts_ms = now_ms
                 self.store.upsert_intent(rec)
                 self.store.record_event(
@@ -9405,6 +9420,105 @@ class ExecutionRunner:
                     {"expires_at_ms": rec.intent.expires_at_ms, "filled_qty": rec.filled_qty, "ts_ms": now_ms},
                     ts_ms=now_ms,
                 )
+                _active_rem_qty = max(
+                    ZERO, effective_filled - Decimal(getattr(rec, "closed_qty", "0") or "0")
+                )
+                if _active_rem_qty > ZERO:
+                    await self._sync_virtual_ledger_open(
+                        rec,
+                        open_qty=_active_rem_qty,
+                        entry_price=(
+                            Decimal(rec.avg_entry_price)
+                            if rec.avg_entry_price
+                            else rec.intent.entry_price
+                        ),
+                        ts_ms=now_ms,
+                    )
+                    precision = default_precision_for_symbol(rec.intent.symbol)
+                    if rec.stop_order_id is None:
+                        sl_req = _build_sl_order(
+                            rec.intent,
+                            _active_rem_qty,
+                            rec.intent.stop_loss,
+                            precision,
+                            suffix="ep",
+                            stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                            client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
+                        )
+                        if sl_req.qty > ZERO:
+                            if isinstance(rec.client_order_ids, dict) and sl_req.client_id:
+                                rec.client_order_ids["sl_cid"] = sl_req.client_id
+                                rec.updated_ts_ms = now_ms
+                                self.store.upsert_intent(rec)
+                            try:
+                                sl_res = await self.backend.place_order(sl_req)
+                                _ensure_sl_order_accepted(sl_res)
+                            except Exception as sl_exc:  # noqa: BLE001
+                                self._record_api_error(
+                                    "expire_partial_place_stop_loss", str(sl_exc), exc=sl_exc
+                                )
+                                await self._emergency_close_unprotected(
+                                    rec,
+                                    qty=sl_req.qty,
+                                    reason="expire_partial_stop_loss_failed",
+                                    error=str(sl_exc),
+                                    now_ms=now_ms,
+                                    contract_size=precision.contract_size or ONE,
+                                )
+                                continue
+                            rec.stop_order_id = sl_res.id
+                            rec.sl_covered_qty = str(sl_req.qty)
+                            rec.updated_ts_ms = now_ms
+                            self.store.upsert_intent(rec)
+                            self.store.record_event(
+                                rec.intent_id,
+                                "stop_loss_placed",
+                                {
+                                    "stop_order_id": sl_res.id,
+                                    "qty": str(sl_req.qty),
+                                    "source": "expire_stale_entering_partial",
+                                },
+                                ts_ms=now_ms,
+                            )
+                    if (
+                        rec.status == IntentStatus.ACTIVE
+                        and not rec.tp_order_ids
+                        and rec.intent.take_profits
+                    ):
+                        tp_reqs = _build_tp_orders(
+                            rec.intent,
+                            _active_rem_qty,
+                            precision,
+                            suffix="ep",
+                            client_id_prefix=self.client_id_prefix,
+                            hedge_mode=self.hedge_mode,
+                        )
+                        placed_tp_ids: List[str] = []
+                        for tp_req in tp_reqs:
+                            try:
+                                tp_res = await self.backend.place_order(tp_req)
+                                placed_tp_ids.append(tp_res.id)
+                            except Exception as tp_exc:  # noqa: BLE001
+                                self._record_api_error(
+                                    "expire_partial_place_take_profit", str(tp_exc), exc=tp_exc
+                                )
+                                logger.warning(
+                                    "过期部分成交补挂止盈失败 (%s): %s", rec.intent_id, tp_exc
+                                )
+                        if placed_tp_ids:
+                            rec.tp_order_ids = placed_tp_ids
+                            rec.updated_ts_ms = now_ms
+                            self.store.upsert_intent(rec)
+                            self.store.record_event(
+                                rec.intent_id,
+                                "take_profits_placed",
+                                {
+                                    "tp_order_ids": placed_tp_ids,
+                                    "source": "expire_stale_entering_partial",
+                                },
+                                ts_ms=now_ms,
+                            )
             elif not cancel_failed:
                 self._set_status(rec, IntentStatus.EXPIRED)
                 rec.reject_reason = "挂单超时过期撤单"

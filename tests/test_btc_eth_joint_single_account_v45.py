@@ -396,7 +396,7 @@ class TestPortfolioRiskAllocatorCore(unittest.TestCase):
         self.assertAlmostEqual(snap.w_btc, 0.50, places=6)
         self.assertAlmostEqual(snap.vol_mult, 0.65, places=6)
         self.assertAlmostEqual(snap.corr_mult, 0.85, places=6)
-        self.assertAlmostEqual(snap.overlay_mult, 0.65, places=6)
+        self.assertAlmostEqual(snap.overlay_mult, 0.5525, places=6)  # P1-08: max(0.50, 0.65 * 0.85)
         self.assertLessEqual(snap.overlay_mult, 1.0)
         # Verify 0.05 quantization
         self.assertAlmostEqual(round(snap.vol_mult / 0.05) * 0.05, snap.vol_mult, places=8)

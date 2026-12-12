@@ -1491,7 +1491,7 @@ class MultiAccountSupervisor:
             )
             prev_day_end_ms = prev_day_start_ms + 86_400_000
 
-            realized_by_sym: Dict[str, float] = {}
+            realized_dec_by_sym: Dict[str, Decimal] = {}
             list_fn = getattr(ctx.runner.store, "list_intents", None)
             if callable(list_fn):
                 for rec in list_fn(account_id=ctx.account_id) or ():
@@ -1502,7 +1502,38 @@ class MultiAccountSupervisor:
                         sym_k = str(getattr(getattr(rec, "intent", None), "symbol", "") or "")
                         pnl_raw = getattr(rec, "realized_pnl_quote", None)
                         if sym_k and pnl_raw is not None:
-                            realized_by_sym[sym_k] = realized_by_sym.get(sym_k, 0.0) + float(pnl_raw)
+                            realized_dec_by_sym[sym_k] = (
+                                realized_dec_by_sym.get(sym_k, Decimal("0")) + Decimal(str(pnl_raw))
+                            )
+
+            # P1-08 (supervisor side): merge previous day's per-symbol funding net into realized_by_sym
+            if self.telemetry_store is not None and callable(
+                getattr(self.telemetry_store, "query_funding_payments", None)
+            ):
+                try:
+                    funding_rows = self.telemetry_store.query_funding_payments(
+                        account_id=ctx.account_id,
+                        dry_run=self._ctx_is_dry_run(ctx),
+                        start_ts_ms=prev_day_start_ms,
+                        end_ts_ms=prev_day_end_ms - 1,
+                    )
+                    for fp in funding_rows or ():
+                        sym_k = str(fp.get("symbol") or "").strip()
+                        pay_raw = fp.get("payment_quote")
+                        if sym_k and pay_raw is not None:
+                            realized_dec_by_sym[sym_k] = (
+                                realized_dec_by_sym.get(sym_k, Decimal("0")) + Decimal(str(pay_raw))
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "账号 %s PortfolioRiskAllocator 合并日度资金费失败（已隔离）: %s",
+                        ctx.account_id,
+                        exc,
+                    )
+
+            realized_by_sym: Dict[str, float] = {
+                sym_k: float(val) for sym_k, val in realized_dec_by_sym.items()
+            }
 
             unrealized_by_sym: Dict[str, float] = {}
             vl = getattr(ctx.runner, "virtual_ledger", None)
@@ -1567,6 +1598,32 @@ class MultiAccountSupervisor:
             res = fetch_fn(since_ms=since_ms)
             rows = await res if inspect.isawaitable(res) else res
             is_dry = self._ctx_is_dry_run(ctx)
+            vl = getattr(ctx.runner, "virtual_ledger", None)
+            vl_positions = getattr(vl, "positions", None) if vl is not None else None
+
+            def _resolve_strategy_weights(sym_name: str) -> List[Tuple[str, Decimal]]:
+                if not isinstance(vl_positions, Mapping):
+                    return []
+                qty_by_strat: Dict[str, Decimal] = {}
+                for pos in vl_positions.values():
+                    if not getattr(pos, "is_open", False):
+                        continue
+                    if str(getattr(pos, "symbol", "") or "") != sym_name:
+                        continue
+                    sid = str(getattr(pos, "strategy_id", "") or "").strip()
+                    if not sid:
+                        continue
+                    abs_q = abs(Decimal(str(getattr(pos, "qty", "0"))))
+                    if abs_q > Decimal("0"):
+                        qty_by_strat[sid] = qty_by_strat.get(sid, Decimal("0")) + abs_q
+                total_q = sum(qty_by_strat.values(), Decimal("0"))
+                if total_q <= Decimal("0"):
+                    return []
+                return [
+                    (sid, q / total_q)
+                    for sid, q in sorted(qty_by_strat.items())
+                ]
+
             for row in rows or ():
                 if not isinstance(row, Mapping):
                     continue
@@ -1574,20 +1631,68 @@ class MultiAccountSupervisor:
                 pay_q = row.get("payment_quote")
                 if bill_id is None or pay_q is None:
                     continue
-                self.telemetry_store.record_funding_payment(
-                    ts_ms=row.get("ts_ms", ts_ms),
-                    account_id=ctx.account_id,
-                    dry_run=is_dry,
-                    exchange=ctx.exchange,
-                    symbol=str(row.get("symbol") or (ctx.symbols[0] if ctx.symbols else "")),
-                    exchange_bill_id=str(bill_id),
-                    funding_rate=row.get("funding_rate"),
-                    position_notional=row.get("position_notional"),
-                    payment_quote=pay_q,
-                    currency=str(row.get("currency") or "USDT"),
-                    source=str(row.get("source") or "exchange_bill"),
-                    raw=row.get("raw") if "raw" in row else row,
-                )
+                sym_name = str(row.get("symbol") or (ctx.symbols[0] if ctx.symbols else ""))
+                pay_dec = Decimal(str(pay_q))
+                weights = _resolve_strategy_weights(sym_name)
+                if not weights:
+                    self.telemetry_store.record_funding_payment(
+                        ts_ms=row.get("ts_ms", ts_ms),
+                        account_id=ctx.account_id,
+                        dry_run=is_dry,
+                        exchange=ctx.exchange,
+                        symbol=sym_name,
+                        exchange_bill_id=str(bill_id),
+                        funding_rate=row.get("funding_rate"),
+                        position_notional=row.get("position_notional"),
+                        payment_quote=pay_dec,
+                        currency=str(row.get("currency") or "USDT"),
+                        source=str(row.get("source") or "exchange_bill"),
+                        raw=row.get("raw") if "raw" in row else row,
+                        strategy_id="",
+                        allocation_weight=Decimal("1"),
+                    )
+                elif len(weights) == 1:
+                    sid, w = weights[0]
+                    self.telemetry_store.record_funding_payment(
+                        ts_ms=row.get("ts_ms", ts_ms),
+                        account_id=ctx.account_id,
+                        dry_run=is_dry,
+                        exchange=ctx.exchange,
+                        symbol=sym_name,
+                        exchange_bill_id=str(bill_id),
+                        funding_rate=row.get("funding_rate"),
+                        position_notional=row.get("position_notional"),
+                        payment_quote=pay_dec,
+                        currency=str(row.get("currency") or "USDT"),
+                        source=str(row.get("source") or "exchange_bill"),
+                        raw=row.get("raw") if "raw" in row else row,
+                        strategy_id=sid,
+                        allocation_weight=w,
+                    )
+                else:
+                    allocated_sum = Decimal("0")
+                    for idx, (sid, w) in enumerate(weights):
+                        if idx == len(weights) - 1:
+                            share = pay_dec - allocated_sum
+                        else:
+                            share = (pay_dec * w).quantize(Decimal("0.00000001"))
+                            allocated_sum += share
+                        self.telemetry_store.record_funding_payment(
+                            ts_ms=row.get("ts_ms", ts_ms),
+                            account_id=ctx.account_id,
+                            dry_run=is_dry,
+                            exchange=ctx.exchange,
+                            symbol=sym_name,
+                            exchange_bill_id=f"{bill_id}::{sid}",
+                            funding_rate=row.get("funding_rate"),
+                            position_notional=row.get("position_notional"),
+                            payment_quote=share,
+                            currency=str(row.get("currency") or "USDT"),
+                            source=str(row.get("source") or "exchange_bill"),
+                            raw=row.get("raw") if "raw" in row else row,
+                            strategy_id=sid,
+                            allocation_weight=w,
+                        )
             self._last_funding_sync_ts_ms[ctx.account_id] = ts_ms
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -1862,6 +1967,22 @@ class MultiAccountSupervisor:
                     await asyncio.to_thread(self.telemetry_store.prune_old_records, now_ms=ts_ms)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("遥测数据库过期数据清理失败（已隔离）: %s", exc)
+
+            if self.telemetry_store is not None and callable(
+                getattr(self.telemetry_store, "incremental_vacuum", None)
+            ):
+                try:
+                    await asyncio.to_thread(self.telemetry_store.incremental_vacuum, 200)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("遥测数据库 incremental_vacuum 失败（已隔离）: %s", exc)
+
+            if self.telemetry_store is not None and callable(
+                getattr(self.telemetry_store, "wal_checkpoint", None)
+            ):
+                try:
+                    await asyncio.to_thread(self.telemetry_store.wal_checkpoint, "TRUNCATE")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("遥测数据库低峰 WAL TRUNCATE checkpoint 失败（已隔离）: %s", exc)
 
         await self._maybe_emit_paper_digest(now_sec=ts_ms / 1000.0)
 

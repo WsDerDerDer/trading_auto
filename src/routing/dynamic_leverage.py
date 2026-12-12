@@ -178,6 +178,7 @@ class DynamicLeverageDecision:
     survival_leverage_cap: float
     reason: str = ""
     gross_equity_base: Optional[float] = None
+    external_l2_locked: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -195,6 +196,7 @@ class DynamicLeverageDecision:
             "dd_multiplier": round(self.dd_multiplier, 6),
             "leverage_multiplier": round(self.leverage_multiplier, 6),
             "soft_halt": self.soft_halt,
+            "external_l2_locked": self.external_l2_locked,
             "max_strategy_leverage": round(self.max_strategy_leverage, 6),
             "max_gross_leverage": round(self.max_gross_leverage, 6),
             "gross_notional_open": round(self.gross_notional_open, 4),
@@ -409,6 +411,7 @@ class DynamicLeverageController:
         gross_notional_open: float = 0.0,
         regime: Optional[str] = None,
         gross_equity_base: Optional[float] = None,
+        external_l2_locked: bool = False,
     ) -> DynamicLeverageDecision:
         """Evaluate causal volatility target, drawdown hysteresis brake, and gross headroom."""
         cfg = self.config
@@ -476,6 +479,7 @@ class DynamicLeverageController:
             survival_leverage_cap=surv_cap,
             reason=";".join(reason_parts),
             gross_equity_base=cap_eq if gross_equity_base is not None else None,
+            external_l2_locked=bool(external_l2_locked),
         )
         self._last_decision = dec
         return dec

@@ -33,6 +33,7 @@ from .base import (
     GridNotSupported,
     GridOrderNotFoundError,
     GridOrderRejected,
+    GridRateLimitError,
     Secrets,
 )
 from .common import (
@@ -190,52 +191,161 @@ class BinanceAdapter(ExchangeAdapter):
 
     # -- 内部工具 ---------------------------------------------------------- #
 
+    def _rate_limit_market_type(self) -> str:
+        if self._default_type in ("future", "swap", "delivery", "linear", "inverse"):
+            return self._default_type
+        if self._is_contract:
+            return "delivery" if self._is_inverse_market(self._symbol) else "future"
+        return "margin" if self._margin_mode.is_margin else "spot"
+
+    def _trigger_rate_limit_breaker(self, exc: BaseException, translated: GridExchangeError) -> None:
+        limiter = getattr(self, "_rate_limiter", None)
+        trigger_fn = getattr(limiter, "trigger_circuit_breaker", None) if limiter is not None else None
+        if not callable(trigger_fn):
+            return
+        cooldown_sec = 5.0
+        headers = getattr(self._ex, "last_response_headers", None) if self._ex is not None else None
+        if isinstance(headers, Mapping):
+            for k, v in headers.items():
+                if str(k).strip().lower() == "retry-after":
+                    try:
+                        cooldown_sec = max(1.0, float(str(v).strip()))
+                    except (TypeError, ValueError):
+                        pass
+                    break
+        msg = f"{exc} {translated}".lower()
+        if "418" in msg:
+            cooldown_sec = max(cooldown_sec, 60.0)
+        egress_ip = str(getattr(self, "egress_ip", "default") or "default")
+        trigger_fn(self.id, cooldown_sec=cooldown_sec, egress_ip=egress_ip, reason=str(translated))
+
     def _fail(self, operation: str, exc: BaseException, *,
               post_only: bool = False) -> GridExchangeError:
-        return translate_error(exc, self.id, operation,
-                               secrets=self._secrets, post_only=post_only)
+        translated = translate_error(exc, self.id, operation,
+                                     secrets=self._secrets, post_only=post_only)
+        if isinstance(translated, GridRateLimitError):
+            self._trigger_rate_limit_breaker(exc, translated)
+        return translated
 
-    async def _acquire_limit(self, *, is_order: bool = False, weight: int = 1) -> None:
-        """若挂载了 ``DualLayerRateLimiter``，在 REST 请求/下单前扣减令牌。"""
+    @staticmethod
+    def _is_timestamp_error(exc: BaseException) -> bool:
+        text = f"{type(exc).__name__} {exc}".lower()
+        return (
+            "-1021" in text
+            or "timestamp for this request" in text
+            or "outside of the recvwindow" in text
+            or "ahead of the server" in text
+        )
+
+    async def _sync_time_difference(self) -> bool:
+        load_td = getattr(self._ex, "load_time_difference", None)
+        if not callable(load_td):
+            return False
+        try:
+            await load_td()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("binance.load_time_difference 重试校准失败: %s", exc)
+            return False
+
+    async def _call_read_with_time_sync(self, operation: str, fn: Callable[[], Any]) -> Any:
+        """P1-06: 捕获 Binance -1021 时自动调用 load_time_difference() 并对幂等读操作重试一次。"""
+        try:
+            return await fn()
+        except Exception as exc:  # noqa: BLE001
+            if self._is_timestamp_error(exc):
+                _LOG.warning("binance.%s 捕获 -1021 时间戳偏移，尝试 load_time_difference 后重试一次", operation)
+                if await self._sync_time_difference():
+                    return await fn()
+            raise
+
+    async def _acquire_limit(
+        self,
+        *,
+        is_order: bool = False,
+        weight: int = 1,
+        priority_reduce_only: bool = False,
+    ) -> None:
+        """若挂载了 ``DualLayerRateLimiter``，在 REST 请求/下单前扣减令牌（P1-06 支持市场权重与减仓优先）。"""
         limiter = getattr(self, "_rate_limiter", None)
         if limiter is None:
             return
         egress_ip = str(getattr(self, "egress_ip", "default") or "default")
+        market_type = self._rate_limit_market_type()
         if is_order:
-            await limiter.acquire_order(
-                self.account_id,
-                self.id,
-                egress_ip=egress_ip,
-                weight=float(weight),
-            )
+            try:
+                await limiter.acquire_order(
+                    self.account_id,
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                    market_type=market_type,
+                    priority_reduce_only=priority_reduce_only,
+                )
+            except TypeError:
+                await limiter.acquire_order(
+                    self.account_id,
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                )
         else:
-            await limiter.acquire_weight(
-                self.id,
-                egress_ip=egress_ip,
-                weight=float(weight),
-            )
+            try:
+                await limiter.acquire_weight(
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                    market_type=market_type,
+                    priority_reduce_only=priority_reduce_only,
+                )
+            except TypeError:
+                await limiter.acquire_weight(
+                    self.id,
+                    egress_ip=egress_ip,
+                    weight=float(weight),
+                )
 
     def _report_rate_headers(self) -> None:
-        """把 Binance 响应头 ``X-MBX-USED-WEIGHT-1M`` 回馈给 ``DualLayerRateLimiter``。"""
+        """把 Binance 响应头 ``X-MBX-USED-WEIGHT-1M`` 与 ``X-MBX-ORDER-COUNT-10S/1M`` 回馈给限流器（P1-06）。"""
         limiter = getattr(self, "_rate_limiter", None)
         if limiter is None or self._ex is None:
             return
         headers = getattr(self._ex, "last_response_headers", None)
         if not isinstance(headers, Mapping):
             return
-        raw_val = None
-        for key, val in headers.items():
-            if str(key).strip().lower() == "x-mbx-used-weight-1m":
-                raw_val = val
-                break
-        if raw_val is None:
-            return
-        try:
-            used_weight = int(str(raw_val).strip())
-        except (TypeError, ValueError):
-            return
         egress_ip = str(getattr(self, "egress_ip", "default") or "default")
-        limiter.report_used_weight(self.id, used_weight, egress_ip=egress_ip)
+        market_type = self._rate_limit_market_type()
+        used_weight: Optional[int] = None
+        count_10s: Optional[int] = None
+        count_1m: Optional[int] = None
+        for key, val in headers.items():
+            k = str(key).strip().lower()
+            if k == "x-mbx-used-weight-1m":
+                try:
+                    used_weight = int(str(val).strip())
+                except (TypeError, ValueError):
+                    pass
+            elif k == "x-mbx-order-count-10s":
+                try:
+                    count_10s = int(str(val).strip())
+                except (TypeError, ValueError):
+                    pass
+            elif k == "x-mbx-order-count-1m":
+                try:
+                    count_1m = int(str(val).strip())
+                except (TypeError, ValueError):
+                    pass
+        if used_weight is not None:
+            try:
+                limiter.report_used_weight(
+                    self.id, used_weight, egress_ip=egress_ip, market_type=market_type
+                )
+            except TypeError:
+                limiter.report_used_weight(self.id, used_weight, egress_ip=egress_ip)
+        if count_10s is not None or count_1m is not None:
+            report_ord = getattr(limiter, "report_order_counts", None)
+            if callable(report_ord):
+                report_ord(self.account_id, count_10s=count_10s, count_1m=count_1m)
 
     def _require_markets(self, operation: str) -> None:
         if not self._markets_loaded:
@@ -441,7 +551,9 @@ class BinanceAdapter(ExchangeAdapter):
         self._require_markets("fetch_ticker")
         await self._acquire_limit()
         try:
-            data = await self._ex.fetch_ticker(symbol)
+            data = await self._call_read_with_time_sync(
+                "fetch_ticker", lambda: self._ex.fetch_ticker(symbol)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_ticker", exc) from exc
         finally:
@@ -462,9 +574,11 @@ class BinanceAdapter(ExchangeAdapter):
                 params["symbols"] = [self._symbol]
         else:
             params = {"type": "margin"}
-        await self._acquire_limit()
+        await self._acquire_limit(weight=5)
         try:
-            raw = await self._ex.fetch_balance(params)
+            raw = await self._call_read_with_time_sync(
+                "fetch_balance", lambda: self._ex.fetch_balance(params)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_balance", exc) from exc
         finally:
@@ -653,7 +767,7 @@ class BinanceAdapter(ExchangeAdapter):
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
         validate_client_id(req.client_id, exchange=self.id, operation="create_order")
         precision = await self.market_precision(req.symbol)
-        price, qty = quantize_order(req.price, req.qty, precision)
+        price, qty = quantize_order(req.price, req.qty, precision, side=req.side)
 
         min_amount = self.min_order_amount(req.symbol)
         # P0-06: reduce_only=True 放行本地 < min_amount 拦截以允许清理残余粉尘仓位（qty <= 0 仍由 quantize_order 拦截）
@@ -681,7 +795,7 @@ class BinanceAdapter(ExchangeAdapter):
             )
 
         params = self._order_params(req, post_only=post_only)
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(req.reduce_only))
         try:
             payload = await self._ex.create_order(
                 req.symbol,
@@ -831,7 +945,7 @@ class BinanceAdapter(ExchangeAdapter):
         params["newClientOrderId"] = cid
         params["clientAlgoId"] = cid
         order_amount = None if close_position else format_decimal(q_qty)
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(reduce_only or close_position))
         try:
             payload = await self._ex.create_order(
                 symbol, "STOP_MARKET", str(side), order_amount, None, params
@@ -879,7 +993,7 @@ class BinanceAdapter(ExchangeAdapter):
             q_stop = quantize_to_step(stop_price, precision.price_tick)
             q_qty = floor_to_step(qty, precision.amount_step) if (qty is not None and to_decimal(qty) > ZERO) else ZERO
         else:
-            q_price, q_qty = quantize_order(price, qty, precision)
+            q_price, q_qty = quantize_order(price, qty, precision, side=side)
             q_stop, _ = quantize_order(stop_price, qty, precision)
         if q_price <= ZERO:
             raise GridOrderRejected(
@@ -954,7 +1068,7 @@ class BinanceAdapter(ExchangeAdapter):
             params["clientAlgoId"] = cid
         ccxt_type = "STOP" if is_contract else "STOP_LOSS_LIMIT"
         order_amount = None if (is_contract and close_position) else format_decimal(q_qty)
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(reduce_only or close_position))
         try:
             payload = await self._ex.create_order(
                 symbol,
@@ -1048,7 +1162,7 @@ class BinanceAdapter(ExchangeAdapter):
         params["clientOrderId"] = cid
         params["newClientOrderId"] = cid
         used_close_position_fallback = False
-        await self._acquire_limit(is_order=True)
+        await self._acquire_limit(is_order=True, priority_reduce_only=bool(reduce_only))
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), format_decimal(q_qty), None, params
@@ -1086,7 +1200,7 @@ class BinanceAdapter(ExchangeAdapter):
                 cp_cid = derive_fallback_client_id(cid, suffix="cp") or cid
                 cp_params["clientOrderId"] = cp_cid
                 cp_params["newClientOrderId"] = cp_cid
-                await self._acquire_limit(is_order=True)
+                await self._acquire_limit(is_order=True, priority_reduce_only=True)
                 try:
                     payload = await self._ex.create_order(
                         symbol, "market", str(side), None, None, cp_params
@@ -1155,7 +1269,7 @@ class BinanceAdapter(ExchangeAdapter):
         params = self._margin_params(symbol=symbol)
         not_found = False
         payload: Any = None
-        await self._acquire_limit()
+        await self._acquire_limit(priority_reduce_only=True)
         try:
             payload = await self._ex.cancel_order(order_id, symbol, params)
         except Exception as exc:  # noqa: BLE001
@@ -1163,7 +1277,7 @@ class BinanceAdapter(ExchangeAdapter):
             translated = self._fail("cancel_order", exc)
             if self._is_order_not_found(exc, translated):
                 if is_contract:
-                    await self._acquire_limit()
+                    await self._acquire_limit(priority_reduce_only=True)
                     try:
                         payload = await self._ex.cancel_order(
                             order_id, symbol, {**params, "trigger": True}
@@ -1479,7 +1593,9 @@ class BinanceAdapter(ExchangeAdapter):
         params = self._margin_params(symbol=symbol)
         await self._acquire_limit()
         try:
-            payload = await self._ex.fetch_open_orders(symbol, None, None, params)
+            payload = await self._call_read_with_time_sync(
+                "fetch_open_orders", lambda: self._ex.fetch_open_orders(symbol, None, None, params)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_open_orders", exc) from exc
         finally:
@@ -1550,33 +1666,65 @@ class BinanceAdapter(ExchangeAdapter):
         symbol: str,
         since: Optional[int] = None,
         limit: Optional[int] = None,
+        *,
+        max_pages: int = 10,
     ) -> List[Fill]:
         self._require_markets("fetch_my_trades")
         params = self._margin_params(symbol=symbol)
-        await self._acquire_limit()
-        try:
-            payload = await self._ex.fetch_my_trades(
-                symbol, since=coerce_int_ts(since), limit=limit, params=params
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise self._fail("fetch_my_trades", exc) from exc
-        finally:
-            self._report_rate_headers()
-        if payload is None:
-            return []
+        cur_since = coerce_int_ts(since)
+        page_limit = int(limit) if limit is not None and int(limit) > 0 else None
+        effective_page_size = page_limit if page_limit is not None else 500
+        pages_cap = max(1, int(max_pages))
         fills: List[Fill] = []
-        for trade in payload:
-            if not isinstance(trade, Mapping):
-                continue
+        seen_ids: set[str] = set()
+
+        for _ in range(pages_cap):
+            await self._acquire_limit(weight=5)
             try:
-                fills.append(parse_fill(trade, exchange=self.id,
-                                        operation="fetch_my_trades",
-                                        fallback_symbol=symbol))
-            except ValueError as exc:
-                raise GridExchangeError(
-                    self.id, "fetch_my_trades",
-                    f"交易所返回的成交记录无法解析: {exc}",
-                ) from exc
+                payload = await self._call_read_with_time_sync(
+                    "fetch_my_trades",
+                    lambda cs=cur_since: self._ex.fetch_my_trades(
+                        symbol, since=cs, limit=page_limit, params=params
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise self._fail("fetch_my_trades", exc) from exc
+            finally:
+                self._report_rate_headers()
+            if not payload:
+                break
+            raw_count = 0
+            added_this_page = 0
+            max_ts_this_page: Optional[int] = None
+            for trade in payload:
+                if not isinstance(trade, Mapping):
+                    continue
+                raw_count += 1
+                try:
+                    parsed = parse_fill(
+                        trade,
+                        exchange=self.id,
+                        operation="fetch_my_trades",
+                        fallback_symbol=symbol,
+                    )
+                except ValueError as exc:
+                    raise GridExchangeError(
+                        self.id, "fetch_my_trades",
+                        f"交易所返回的成交记录无法解析: {exc}",
+                    ) from exc
+                if parsed.trade_id not in seen_ids:
+                    seen_ids.add(parsed.trade_id)
+                    fills.append(parsed)
+                    added_this_page += 1
+                if parsed.timestamp is not None:
+                    if max_ts_this_page is None or parsed.timestamp > max_ts_this_page:
+                        max_ts_this_page = parsed.timestamp
+            if raw_count < effective_page_size or added_this_page == 0 or max_ts_this_page is None:
+                break
+            next_since = max_ts_this_page + 1
+            if cur_since is not None and next_since <= cur_since:
+                break
+            cur_since = next_since
         return fills
 
     # -- 借贷 -------------------------------------------------------------- #
@@ -1613,13 +1761,13 @@ class BinanceAdapter(ExchangeAdapter):
                     )
                 await self._acquire_limit()
                 try:
-                    await isolated_call(target, ccy, float(dec_amount))
+                    await isolated_call(target, ccy, format_decimal(dec_amount))
                 finally:
                     self._report_rate_headers()
             else:
                 await self._acquire_limit()
                 try:
-                    await cross_call(ccy, float(dec_amount))
+                    await cross_call(ccy, format_decimal(dec_amount))
                 finally:
                     self._report_rate_headers()
         except GridExchangeError:
@@ -2141,9 +2289,11 @@ class BinanceAdapter(ExchangeAdapter):
         if not hasattr(self._ex, "fetch_positions"):
             raise GridNotSupported(self.id, "fetch_positions", "底层 ccxt 实例不支持 fetch_positions")
         symbols = [symbol] if symbol else None
-        await self._acquire_limit()
+        await self._acquire_limit(weight=5)
         try:
-            payload = await self._ex.fetch_positions(symbols)
+            payload = await self._call_read_with_time_sync(
+                "fetch_positions", lambda: self._ex.fetch_positions(symbols)
+            )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("fetch_positions", exc) from exc
         finally:
@@ -2373,16 +2523,22 @@ class BinanceAdapter(ExchangeAdapter):
         *,
         since_ms: Optional[int] = None,
         limit: int = 100,
+        max_pages: int = 10,
     ) -> List[Dict[str, Any]]:
-        """拉取 Binance USDT-M 永续合约资金费率实际结算流水（``fapiPrivateGetIncome``）。"""
+        """拉取 Binance 永续合约资金费率实际结算流水（P1-06：区分 fapi/dapi、权重 30、自动分页）。"""
         self._require_markets("fetch_funding_payments")
-        fapi_fn = getattr(self._ex, "fapiPrivateGetIncome", None)
-        if not callable(fapi_fn):
-            _LOG.warning("binance.fetch_funding_payments: 底层 ccxt 实例不支持 fapiPrivateGetIncome，返回空列表")
+        is_inverse = self._is_inverse_market(symbol) or (
+            symbol is None and self._default_type == "delivery"
+        )
+        endpoint_name = "dapiPrivateGetIncome" if is_inverse else "fapiPrivateGetIncome"
+        income_fn = getattr(self._ex, endpoint_name, None)
+        if not callable(income_fn):
+            _LOG.warning("binance.fetch_funding_payments: 底层 ccxt 实例不支持 %s，返回空列表", endpoint_name)
             return []
-        params: Dict[str, Any] = {
+        page_limit = min(max(1, int(limit)), 1000)
+        base_params: Dict[str, Any] = {
             "incomeType": "FUNDING_FEE",
-            "limit": min(max(1, int(limit)), 1000),
+            "limit": page_limit,
         }
         if symbol:
             market_id: Optional[str] = None
@@ -2401,65 +2557,89 @@ class BinanceAdapter(ExchangeAdapter):
                     market_id = None
             if not market_id:
                 market_id = str(symbol).replace("/", "").split(":")[0]
-            params["symbol"] = market_id
-        if since_ms is not None:
-            start_ts = coerce_int_ts(since_ms)
-            if start_ts is not None:
-                params["startTime"] = start_ts
-        await self._acquire_limit()
-        try:
-            rows = await fapi_fn(params)
-        except Exception as exc:  # noqa: BLE001
-            translated = self._fail("fetch_funding_payments", exc)
-            if isinstance(translated, GridNotSupported) or self.sandbox:
-                _LOG.warning("binance.fetch_funding_payments 不可用（返回空列表）: %s", translated)
-                return []
-            raise translated from exc
-        finally:
-            self._report_rate_headers()
-        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
-            return []
+            base_params["symbol"] = market_id
+
+        cur_start = coerce_int_ts(since_ms) if since_ms is not None else None
+        pages_cap = max(1, int(max_pages))
         results: List[Dict[str, Any]] = []
-        for row in rows:
-            if not isinstance(row, Mapping):
-                continue
-            income_type = first_present(row, "incomeType")
-            if income_type is not None and str(income_type).strip().upper() != "FUNDING_FEE":
-                continue
-            ts_ms = coerce_int_ts(first_present(row, "time", "timestamp"))
-            if ts_ms is None:
-                continue
-            payment_dec = decimal_str(first_present(row, "income"))
-            if payment_dec is None:
-                continue
-            payment_quote = str(payment_dec)
-            currency = str(first_present(row, "asset", "currency") or "USDT").strip().upper()
-            norm_symbol = self._normalize_funding_symbol(
-                row.get("symbol"),
-                fallback_symbol=symbol,
-                asset=currency,
-            )
-            raw_tran_id = first_present(row, "tranId", "id")
-            exchange_bill_id = (
-                str(raw_tran_id).strip()
-                if raw_tran_id is not None
-                else f"{norm_symbol}:{ts_ms}:{payment_quote}"
-            )
-            fr_dec = decimal_str(first_present(row, "fundingRate"))
-            notional_dec = decimal_str(first_present(row, "positionNotional", "notional"))
-            results.append(
-                {
-                    "exchange_bill_id": exchange_bill_id,
-                    "ts_ms": ts_ms,
-                    "symbol": norm_symbol,
-                    "funding_rate": str(fr_dec) if fr_dec is not None else None,
-                    "position_notional": str(notional_dec) if notional_dec is not None else None,
-                    "payment_quote": payment_quote,
-                    "currency": currency,
-                    "source": "exchange_bill",
-                    "raw": dict(row),
-                }
-            )
+        seen_ids: set[str] = set()
+
+        for _ in range(pages_cap):
+            params = dict(base_params)
+            if cur_start is not None:
+                params["startTime"] = cur_start
+            await self._acquire_limit(weight=30)
+            try:
+                rows = await self._call_read_with_time_sync(
+                    "fetch_funding_payments",
+                    lambda p=params: income_fn(p),
+                )
+            except Exception as exc:  # noqa: BLE001
+                translated = self._fail("fetch_funding_payments", exc)
+                if isinstance(translated, GridNotSupported) or self.sandbox:
+                    _LOG.warning("binance.fetch_funding_payments 不可用（返回空列表）: %s", translated)
+                    return results
+                raise translated from exc
+            finally:
+                self._report_rate_headers()
+            if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or not rows:
+                break
+            raw_count = 0
+            added_this_page = 0
+            max_ts_this_page: Optional[int] = None
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                raw_count += 1
+                income_type = first_present(row, "incomeType")
+                if income_type is not None and str(income_type).strip().upper() != "FUNDING_FEE":
+                    continue
+                ts_ms = coerce_int_ts(first_present(row, "time", "timestamp"))
+                if ts_ms is None:
+                    continue
+                if max_ts_this_page is None or ts_ms > max_ts_this_page:
+                    max_ts_this_page = ts_ms
+                payment_dec = decimal_str(first_present(row, "income"))
+                if payment_dec is None:
+                    continue
+                payment_quote = str(payment_dec)
+                currency = str(first_present(row, "asset", "currency") or "USDT").strip().upper()
+                norm_symbol = self._normalize_funding_symbol(
+                    row.get("symbol"),
+                    fallback_symbol=symbol,
+                    asset=currency,
+                )
+                raw_tran_id = first_present(row, "tranId", "id")
+                exchange_bill_id = (
+                    str(raw_tran_id).strip()
+                    if raw_tran_id is not None
+                    else f"{norm_symbol}:{ts_ms}:{payment_quote}"
+                )
+                if exchange_bill_id in seen_ids:
+                    continue
+                seen_ids.add(exchange_bill_id)
+                fr_dec = decimal_str(first_present(row, "fundingRate"))
+                notional_dec = decimal_str(first_present(row, "positionNotional", "notional"))
+                results.append(
+                    {
+                        "exchange_bill_id": exchange_bill_id,
+                        "ts_ms": ts_ms,
+                        "symbol": norm_symbol,
+                        "funding_rate": str(fr_dec) if fr_dec is not None else None,
+                        "position_notional": str(notional_dec) if notional_dec is not None else None,
+                        "payment_quote": payment_quote,
+                        "currency": currency,
+                        "source": "exchange_bill",
+                        "raw": dict(row),
+                    }
+                )
+                added_this_page += 1
+            if raw_count < page_limit or added_this_page == 0 or max_ts_this_page is None:
+                break
+            next_start = max_ts_this_page + 1
+            if cur_start is not None and next_start <= cur_start:
+                break
+            cur_start = next_start
         return results
 
     def _assert_contract_market_for_ohlcv(

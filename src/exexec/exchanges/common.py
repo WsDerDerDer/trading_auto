@@ -441,12 +441,32 @@ def first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
     return None
 
 
-def quantize_order(price: Any, qty: Any, precision: MarketPrecision) -> Tuple[Decimal, Decimal]:
-    """下单前的最后一道量化保险。"""
+def quantize_order(
+    price: Any,
+    qty: Any,
+    precision: MarketPrecision,
+    *,
+    side: Optional[Union[Side, str]] = None,
+) -> Tuple[Decimal, Decimal]:
+    """下单前的最后一道量化保险（P1-06：按买卖方向保守舍入限价）。
+
+    - 买单（``buy`` / ``Side.BUY``）：限价 ``ROUND_DOWN``（``floor_to_step``），避免被动越过盘口；
+    - 卖单（``sell`` / ``Side.SELL``）：限价 ``ROUND_UP``（``ceil_to_step``），避免被动越过盘口；
+    - 未指定 ``side``：保持向后兼容默认四舍五入；
+    - 数量始终维持 ``ROUND_DOWN``（``floor_to_step``）。
+    """
     from .base import GridOrderRejected  # 局部导入，避免模块级循环
 
     try:
-        dec_price = quantize_to_step(price, precision.price_tick)
+        resolved_side: Optional[Side] = None
+        if side is not None:
+            resolved_side = side if isinstance(side, Side) else Side.from_value(side)
+        if resolved_side is Side.BUY:
+            dec_price = floor_to_step(price, precision.price_tick)
+        elif resolved_side is Side.SELL:
+            dec_price = ceil_to_step(price, precision.price_tick)
+        else:
+            dec_price = quantize_to_step(price, precision.price_tick)
         dec_qty = floor_to_step(qty, precision.amount_step)
     except (TypeError, ValueError, InvalidOperation) as exc:
         raise GridOrderRejected(
@@ -1085,9 +1105,68 @@ def parse_fill(trade: Mapping[str, Any], *, exchange: str = "",
         raise ValueError(
             f"{exchange}.{operation}: 成交记录缺少 price/amount（trade id={raw_id}）"
         )
-    fee = trade.get("fee") if isinstance(trade.get("fee"), Mapping) else {}
-    fee_cost = decimal_str(fee.get("cost")) if fee else None
-    fee_currency = fee.get("currency") if fee else None
+    fee_cost: Optional[Decimal] = None
+    fee_currency: Optional[str] = None
+    fee_from_raw_info = False
+
+    # P1-06: 1) 优先聚合 ccxt `fees` 列表（多笔/多段手续费）
+    fees_list = trade.get("fees")
+    if isinstance(fees_list, (list, tuple)) and fees_list:
+        agg_cost = Decimal("0")
+        agg_ccy: Optional[str] = None
+        matched_any = False
+        for item in fees_list:
+            if not isinstance(item, Mapping):
+                continue
+            c = decimal_str(item.get("cost"))
+            if c is None:
+                continue
+            ccy_raw = item.get("currency")
+            ccy_str = str(ccy_raw).strip().upper() if ccy_raw else None
+            if agg_ccy is None and ccy_str:
+                agg_ccy = ccy_str
+            if agg_ccy is None or ccy_str is None or ccy_str == agg_ccy:
+                agg_cost += c
+                matched_any = True
+        if matched_any:
+            fee_cost = agg_cost
+            fee_currency = agg_ccy
+
+    # 2) 回退到单对象 `fee`
+    if fee_cost is None:
+        fee = trade.get("fee") if isinstance(trade.get("fee"), Mapping) else {}
+        if fee:
+            fee_cost = decimal_str(fee.get("cost"))
+            raw_ccy = fee.get("currency")
+            fee_currency = str(raw_ccy).strip().upper() if raw_ccy else None
+
+    # 3) 回退到原始 `info`（Binance: commission/commissionAsset; OKX: fee/feeCcy）
+    ex_lower = str(exchange or "").strip().lower()
+    raw_okx_fee = decimal_str(first_present(info, "fee")) if info and ex_lower == "okx" else None
+    if fee_cost is None and info:
+        if ex_lower == "okx":
+            if raw_okx_fee is not None:
+                fee_cost = -raw_okx_fee
+                fee_from_raw_info = True
+            raw_ccy = first_present(info, "feeCcy", "ccy")
+            if raw_ccy is not None:
+                fee_currency = str(raw_ccy).strip().upper()
+        else:
+            raw_comm = decimal_str(first_present(info, "commission", "fee"))
+            if raw_comm is not None:
+                fee_cost = raw_comm
+                fee_from_raw_info = True
+            raw_ccy = first_present(info, "commissionAsset", "feeCcy")
+            if raw_ccy is not None:
+                fee_currency = str(raw_ccy).strip().upper()
+
+    # 4) 统一标准化手续费符号：「正数=支出，负数=返佣」
+    # OKX 原生 info.fee 约定：负数=扣费支出，正数=Maker 返佣
+    if fee_cost is not None and not fee_from_raw_info and ex_lower == "okx" and raw_okx_fee is not None:
+        if raw_okx_fee < ZERO and fee_cost < ZERO:
+            fee_cost = -fee_cost
+        elif raw_okx_fee > ZERO and fee_cost > ZERO:
+            fee_cost = -fee_cost
     raw_order_id = first_present(trade, "order")
     if raw_order_id is None and info:
         raw_order_id = first_present(info, "orderId", "ordId")

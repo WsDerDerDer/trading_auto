@@ -12,12 +12,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import random
 import time
 from collections import OrderedDict
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from exexec.models import OrderResult, Ticker
 
@@ -40,6 +41,10 @@ DEFAULT_MAX_CACHED_ORDERS = 2_000
 DEFAULT_WS_RECEIVE_TIMEOUT_SEC = 30.0
 #: 默认私有订单流 WS 单次接收超时（秒），空闲账号避免 30s 误触发超时重连风暴。
 DEFAULT_PRIVATE_WS_RECEIVE_TIMEOUT_SEC = 120.0
+#: 默认交易所行情时间戳滞后陈旧阈值（毫秒，P1-06）。
+DEFAULT_STALE_EXCHANGE_MS = 3_000
+#: 默认 Binance listenKey 定时续期间隔（秒，30 分钟，P1-06）。
+DEFAULT_LISTEN_KEY_RENEW_INTERVAL_SEC = 1800.0
 
 
 def _compute_backoff(attempt: int, base_sec: float, max_sec: float) -> float:
@@ -59,6 +64,22 @@ def _backend_supports_ws(backend: Any) -> bool:
         return False
 
 
+def _extract_exchange_ts_ms(ticker: Any) -> int:
+    raw = getattr(ticker, "timestamp", None)
+    if raw is None:
+        return 0
+    try:
+        val = int(raw)
+        return val if val > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_listen_key_expired_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "listenkeyexpired" in text or ("listenkey" in text and "expired" in text)
+
+
 class WsStateBridge:
     """订阅 ``watch_ticker`` / ``watch_orders`` 并维护最新状态缓存（向后兼容单账号桥）。"""
 
@@ -68,6 +89,7 @@ class WsStateBridge:
         symbols: Sequence[str],
         *,
         stale_ms: int = 5_000,
+        stale_exchange_ms: int = DEFAULT_STALE_EXCHANGE_MS,
         stop_timeout_sec: float = 5.0,
         max_orders: int = DEFAULT_MAX_CACHED_ORDERS,
         reconnect_base_sec: float = 0.5,
@@ -79,6 +101,7 @@ class WsStateBridge:
         self._backend = backend
         self._symbols: List[str] = sorted({str(s) for s in symbols if s})
         self._stale_ms = max(1, int(stale_ms))
+        self._stale_exchange_ms = max(1, int(stale_exchange_ms))
         self._stop_timeout_sec = max(0.1, float(stop_timeout_sec))
         self._max_orders = max(1, int(max_orders))
         self._reconnect_base_sec = max(0.01, float(reconnect_base_sec))
@@ -88,6 +111,8 @@ class WsStateBridge:
         self._now_ms_fn = now_ms_fn
         self._tickers: Dict[str, Ticker] = {}
         self._ticker_ts_ms: Dict[str, int] = {}
+        self._ticker_exchange_ts_ms: Dict[str, int] = {}
+        self._ticker_stale: Dict[str, bool] = {}
         self._orders: "OrderedDict[str, OrderResult]" = OrderedDict()
         self._order_ts_ms: "OrderedDict[str, int]" = OrderedDict()
         self._order_events: int = 0
@@ -253,8 +278,20 @@ class WsStateBridge:
                 await asyncio.sleep(delay)
                 continue
             attempt = 0
+            recv_ts = self._now_ms()
+            ex_ts = _extract_exchange_ts_ms(ticker)
+            prev_ex_ts = self._ticker_exchange_ts_ms.get(symbol, 0)
+            is_stale = False
+            if ex_ts > 0:
+                if prev_ex_ts > 0 and ex_ts < prev_ex_ts:
+                    is_stale = True
+                elif (recv_ts - ex_ts) > self._stale_exchange_ms:
+                    is_stale = True
+                else:
+                    self._ticker_exchange_ts_ms[symbol] = ex_ts
             self._tickers[symbol] = ticker
-            self._ticker_ts_ms[symbol] = self._now_ms()
+            self._ticker_ts_ms[symbol] = recv_ts
+            self._ticker_stale[symbol] = is_stale
             self._errors.pop(key, None)
             await asyncio.sleep(0)
             if time.monotonic() - started < _MIN_YIELD_SEC:
@@ -272,6 +309,9 @@ class WsStateBridge:
                 )
             except asyncio.CancelledError:
                 raise
+            except (asyncio.TimeoutError, TimeoutError):
+                # P1-06: 私有订单流空闲接收超时与真实网络断连解耦，不计重连/错误
+                continue
             except Exception as exc:  # noqa: BLE001
                 self._errors[key] = f"{type(exc).__name__}: {exc}"
                 self._reconnect_count += 1
@@ -309,12 +349,17 @@ class WsStateBridge:
         now = self._now_ms(now_ms)
         return max(0, now - ts)
 
+    def is_ticker_stale(self, symbol: str, now_ms: Optional[int] = None) -> bool:
+        if self._ticker_stale.get(symbol, False):
+            return True
+        age = self.ticker_age_ms(symbol, now_ms)
+        return age is None or age > self._stale_ms
+
     def latest_price(self, symbol: str, now_ms: Optional[int] = None) -> Optional[Decimal]:
         ticker = self._tickers.get(symbol)
         if ticker is None:
             return None
-        age = self.ticker_age_ms(symbol, now_ms)
-        if age is None or age > self._stale_ms:
+        if self.is_ticker_stale(symbol, now_ms):
             return None
         px = ticker.last if ticker.last is not None else (ticker.bid or ticker.ask)
         if px is None or px <= Decimal("0"):
@@ -387,6 +432,7 @@ class PublicMarketWsPool:
         self,
         *,
         stale_ms: int = 5_000,
+        stale_exchange_ms: int = DEFAULT_STALE_EXCHANGE_MS,
         stop_timeout_sec: float = 5.0,
         reconnect_base_sec: float = 0.5,
         reconnect_max_sec: float = 30.0,
@@ -394,6 +440,7 @@ class PublicMarketWsPool:
         now_ms_fn: Optional[Callable[[], int]] = None,
     ) -> None:
         self._stale_ms = max(1, int(stale_ms))
+        self._stale_exchange_ms = max(1, int(stale_exchange_ms))
         self._stop_timeout_sec = max(0.1, float(stop_timeout_sec))
         self._reconnect_base_sec = max(0.01, float(reconnect_base_sec))
         self._reconnect_max_sec = max(self._reconnect_base_sec, float(reconnect_max_sec))
@@ -403,6 +450,8 @@ class PublicMarketWsPool:
         self._subscriptions: set[Tuple[str, bool, str]] = set()
         self._tickers: Dict[Tuple[str, bool, str], Ticker] = {}
         self._ticker_ts_ms: Dict[Tuple[str, bool, str], int] = {}
+        self._ticker_exchange_ts_ms: Dict[Tuple[str, bool, str], int] = {}
+        self._ticker_stale: Dict[Tuple[str, bool, str], bool] = {}
         self._tasks: Dict[Tuple[str, bool, str], asyncio.Task[Any]] = {}
         self._errors: Dict[Tuple[str, bool, str], str] = {}
         self._reconnect_count: int = 0
@@ -590,8 +639,20 @@ class PublicMarketWsPool:
                 await asyncio.sleep(delay)
                 continue
             attempt = 0
+            recv_ts = self._now_ms()
+            ex_ts = _extract_exchange_ts_ms(ticker)
+            prev_ex_ts = self._ticker_exchange_ts_ms.get(key, 0)
+            is_stale = False
+            if ex_ts > 0:
+                if prev_ex_ts > 0 and ex_ts < prev_ex_ts:
+                    is_stale = True
+                elif (recv_ts - ex_ts) > self._stale_exchange_ms:
+                    is_stale = True
+                else:
+                    self._ticker_exchange_ts_ms[key] = ex_ts
             self._tickers[key] = ticker
-            self._ticker_ts_ms[key] = self._now_ms()
+            self._ticker_ts_ms[key] = recv_ts
+            self._ticker_stale[key] = is_stale
             self._errors.pop(key, None)
             await asyncio.sleep(0)
             if time.monotonic() - started < _MIN_YIELD_SEC:
@@ -615,6 +676,20 @@ class PublicMarketWsPool:
             return None
         return max(0, self._now_ms(now_ms) - ts)
 
+    def is_ticker_stale(
+        self,
+        exchange: str,
+        symbol: str,
+        now_ms: Optional[int] = None,
+        *,
+        sandbox: bool = False,
+    ) -> bool:
+        key = self._norm_key(exchange, symbol, sandbox=sandbox)
+        if self._ticker_stale.get(key, False):
+            return True
+        age = self.ticker_age_ms(key[0], key[2], now_ms, sandbox=key[1])
+        return age is None or age > self._stale_ms
+
     def latest_price(
         self,
         exchange: str,
@@ -627,8 +702,7 @@ class PublicMarketWsPool:
         ticker = self._tickers.get(key)
         if ticker is None:
             return None
-        age = self.ticker_age_ms(key[0], key[2], now_ms, sandbox=key[1])
-        if age is None or age > self._stale_ms:
+        if self.is_ticker_stale(key[0], key[2], now_ms, sandbox=key[1]):
             return None
         px = ticker.last if ticker.last is not None else (ticker.bid or ticker.ask)
         if px is None or px <= Decimal("0"):
@@ -682,12 +756,12 @@ class PublicMarketWsPool:
 
 
 class PrivateAccountWsBridge:
-    """按 ``account_id`` 严格隔离的私有订单流 WS 桥（P2-06 / AUD-SR-P1-02）。
+    """按 ``account_id`` 严格隔离的私有状态流 WS 桥（P2-06 / AUD-SR-P1-02 / P1-06）。
 
-    * 缓存键为 ``(account_id, order_id)``，带 LRU 容量上限；
-    * ``watch_orders`` 强制带 ``asyncio.wait_for`` 接收超时防止半开连接永久挂起；
-    * ``healthy()`` 校验事件/心跳新鲜度，超时即报不健康触发重连与 REST 回退；
-    * 单账号私有 WS 异常仅影响该账号自身，不影响同进程其它账号。
+    * 订阅 ``watch_orders``，并按后端能力扩展订阅 ``watch_positions``、``watch_balance``、``watch_my_trades``；
+    * 初次建连与断线重连后标记 ``syncing=True`` 执行全量 REST 快照补全与 ``on_reconnect_reconcile`` 回调；
+    * 空闲接收超时（``TimeoutError``）与真实网络断连解耦：不计重连、不写错误字典；
+    * 支持 Binance ``listenKey`` 每 30 分钟定时续期与 ``listenKeyExpired`` 触发重建连接。
     """
 
     def __init__(
@@ -704,6 +778,12 @@ class PrivateAccountWsBridge:
         reconnect_max_sec: float = 30.0,
         receive_timeout_sec: float = DEFAULT_PRIVATE_WS_RECEIVE_TIMEOUT_SEC,
         now_ms_fn: Optional[Callable[[], int]] = None,
+        on_reconnect_reconcile: Optional[Callable[[], Any]] = None,
+        enable_positions: bool = True,
+        enable_balance: bool = True,
+        enable_my_trades: bool = True,
+        listen_key_renew_interval_sec: float = DEFAULT_LISTEN_KEY_RENEW_INTERVAL_SEC,
+        reconcile_on_connect: bool = True,
     ) -> None:
         self.account_id = str(account_id or "default").strip() or "default"
         self._backend = backend
@@ -720,15 +800,40 @@ class PrivateAccountWsBridge:
         self._reconnect_base_sec = max(0.01, float(reconnect_base_sec))
         self._reconnect_max_sec = max(self._reconnect_base_sec, float(reconnect_max_sec))
         self._now_ms_fn = now_ms_fn
+        self._on_reconnect_reconcile = on_reconnect_reconcile
+        self._enable_positions = bool(enable_positions)
+        self._enable_balance = bool(enable_balance)
+        self._enable_my_trades = bool(enable_my_trades)
+        self._listen_key_renew_interval_sec = max(0.05, float(listen_key_renew_interval_sec))
+        self._reconcile_on_connect = bool(reconcile_on_connect)
+
         self._orders: "OrderedDict[Tuple[str, str], OrderResult]" = OrderedDict()
         self._order_ts_ms: "OrderedDict[Tuple[str, str], int]" = OrderedDict()
+        self._positions: Dict[str, Any] = {}
+        self._positions_ts_ms: Optional[int] = None
+        self._balances: Dict[str, Any] = {}
+        self._balance_ts_ms: Optional[int] = None
+        self._my_trades: "OrderedDict[Tuple[str, str], Any]" = OrderedDict()
+        self._my_trades_ts_ms: Optional[int] = None
+
         self._order_events: int = 0
+        self._position_events: int = 0
+        self._balance_events: int = 0
+        self._trade_events: int = 0
         self._last_order_ts_ms: Optional[int] = None
         self._last_event_ts_ms: Optional[int] = None
         self._last_heartbeat_ts_ms: Optional[int] = None
         self._reconnect_count: int = 0
         self._reconnect_counts_by_symbol: Dict[str, int] = {}
+        self._syncing: bool = False
+        self._reconcile_count: int = 0
+        self._last_reconcile_ts_ms: Optional[int] = None
+        self._reconcile_lock = asyncio.Lock()
+        self._listen_key_renew_count: int = 0
+        self._listen_key_expired_count: int = 0
+
         self._orders_tasks: Dict[str, asyncio.Task[Any]] = {}
+        self._extra_tasks: Dict[str, asyncio.Task[Any]] = {}
         self._errors: Dict[str, str] = {}
         self._running = False
 
@@ -754,9 +859,59 @@ class PrivateAccountWsBridge:
             evicted_key, _ = self._order_ts_ms.popitem(last=False)
             self._orders.pop(evicted_key, None)
 
+    def _put_trade(self, trade: Any) -> None:
+        tid = str(
+            getattr(trade, "trade_id", None)
+            or getattr(trade, "id", None)
+            or (trade.get("trade_id") or trade.get("id") if isinstance(trade, Mapping) else "")
+            or ""
+        ).strip()
+        if not tid:
+            tid = f"t_{self._trade_events}_{self._now_ms()}"
+        key = (self.account_id, tid)
+        if key in self._my_trades:
+            self._my_trades.move_to_end(key)
+        self._my_trades[key] = trade
+        while len(self._my_trades) > self._max_orders:
+            self._my_trades.popitem(last=False)
+
+    def _store_positions(self, positions: Any, ts_ms: int) -> None:
+        if isinstance(positions, Mapping):
+            self._positions = dict(positions)
+        elif isinstance(positions, Sequence) and not isinstance(positions, (str, bytes)):
+            updated: Dict[str, Any] = {}
+            for idx, pos in enumerate(positions):
+                sym = str(
+                    getattr(pos, "symbol", None)
+                    or (pos.get("symbol") if isinstance(pos, Mapping) else "")
+                    or f"pos_{idx}"
+                )
+                side = str(
+                    getattr(pos, "side", None)
+                    or (pos.get("side") if isinstance(pos, Mapping) else "")
+                    or ""
+                )
+                pkey = f"{sym}:{side}" if side else sym
+                updated[pkey] = pos
+            self._positions = updated
+        self._positions_ts_ms = ts_ms
+
+    def _store_balances(self, balances: Any, ts_ms: int) -> None:
+        if isinstance(balances, Mapping):
+            self._balances = dict(balances)
+            self._balance_ts_ms = ts_ms
+
+    def set_on_reconnect_reconcile(self, callback: Optional[Callable[[], Any]]) -> None:
+        """注册建连/断线重连后的全量对账回调。"""
+        self._on_reconnect_reconcile = callback
+
     @property
     def running(self) -> bool:
         return self._running
+
+    @property
+    def syncing(self) -> bool:
+        return self._syncing
 
     @property
     def symbols(self) -> List[str]:
@@ -765,6 +920,26 @@ class PrivateAccountWsBridge:
     @property
     def order_events(self) -> int:
         return self._order_events
+
+    @property
+    def position_events(self) -> int:
+        return self._position_events
+
+    @property
+    def balance_events(self) -> int:
+        return self._balance_events
+
+    @property
+    def trade_events(self) -> int:
+        return self._trade_events
+
+    @property
+    def reconcile_count(self) -> int:
+        return self._reconcile_count
+
+    @property
+    def listen_key_renew_count(self) -> int:
+        return self._listen_key_renew_count
 
     @property
     def last_event_ts_ms(self) -> Optional[int]:
@@ -782,6 +957,15 @@ class PrivateAccountWsBridge:
         if symbol is None:
             return self._reconnect_count
         return self._reconnect_counts_by_symbol.get(str(symbol).strip(), 0)
+
+    def latest_positions(self) -> Dict[str, Any]:
+        return dict(self._positions)
+
+    def latest_balances(self) -> Dict[str, Any]:
+        return dict(self._balances)
+
+    def recent_trades(self) -> List[Any]:
+        return list(self._my_trades.values())
 
     def record_heartbeat(self, now_ms: Optional[int] = None) -> int:
         """记录私有流心跳时间戳并返回记录值。"""
@@ -801,6 +985,203 @@ class PrivateAccountWsBridge:
         if task is None or task.done():
             self._orders_tasks[symbol] = asyncio.create_task(self._orders_loop(symbol))
 
+    def _has_listen_key_renew_hook(self) -> bool:
+        for attr in ("renew_listen_key", "keepalive_listen_key"):
+            if callable(getattr(self._backend, attr, None)):
+                return True
+        ex = getattr(self._backend, "_ex", None)
+        if ex is not None:
+            for attr in (
+                "fapiPrivatePutListenKey",
+                "dapiPrivatePutListenKey",
+                "sapiPutUserDataStream",
+                "publicPutUserDataStream",
+            ):
+                if callable(getattr(ex, attr, None)):
+                    return True
+        return False
+
+    async def _renew_listen_key_once(self) -> bool:
+        for attr in ("renew_listen_key", "keepalive_listen_key"):
+            fn = getattr(self._backend, attr, None)
+            if callable(fn):
+                res = fn()
+                if inspect.isawaitable(res):
+                    await res
+                return True
+        ex = getattr(self._backend, "_ex", None)
+        if ex is not None:
+            for attr in (
+                "fapiPrivatePutListenKey",
+                "dapiPrivatePutListenKey",
+                "sapiPutUserDataStream",
+                "publicPutUserDataStream",
+            ):
+                fn = getattr(ex, attr, None)
+                if callable(fn):
+                    res = fn()
+                    if inspect.isawaitable(res):
+                        await res
+                    return True
+        return False
+
+    async def _run_reconnect_reconcile(self, *, reason: str = "reconnect") -> None:
+        """P1-06: 建连/断线重连后置 syncing=True 执行全量 REST 快照补全与外部回调。"""
+        async with self._reconcile_lock:
+            self._syncing = True
+            try:
+                now_ms = self._now_ms()
+                fetch_open = getattr(self._backend, "fetch_open_orders", None)
+                if callable(fetch_open):
+                    for sym in list(self._symbols):
+                        try:
+                            res = fetch_open(sym)
+                            orders = await res if inspect.isawaitable(res) else res
+                            for order in orders or ():
+                                oid = str(getattr(order, "id", "") or "")
+                                if oid:
+                                    self._put_order(oid, order, now_ms)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "PrivateAccountWsBridge [%s] %s REST fetch_open_orders(%s) 失败: %s",
+                                self.account_id,
+                                reason,
+                                sym,
+                                exc,
+                            )
+
+                fetch_pos = getattr(self._backend, "fetch_positions", None)
+                if callable(fetch_pos):
+                    try:
+                        res = fetch_pos()
+                        positions = await res if inspect.isawaitable(res) else res
+                        if positions is not None:
+                            self._store_positions(positions, now_ms)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "PrivateAccountWsBridge [%s] %s REST fetch_positions 失败: %s",
+                            self.account_id,
+                            reason,
+                            exc,
+                        )
+
+                fetch_bal = getattr(self._backend, "fetch_balance", None)
+                if callable(fetch_bal):
+                    try:
+                        res = fetch_bal()
+                        balances = await res if inspect.isawaitable(res) else res
+                        if balances is not None:
+                            self._store_balances(balances, now_ms)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "PrivateAccountWsBridge [%s] %s REST fetch_balance 失败: %s",
+                            self.account_id,
+                            reason,
+                            exc,
+                        )
+
+                fetch_trades = getattr(self._backend, "fetch_my_trades", None)
+                if callable(fetch_trades):
+                    for sym in list(self._symbols):
+                        try:
+                            res = fetch_trades(sym)
+                            trades = await res if inspect.isawaitable(res) else res
+                            for tr in trades or ():
+                                self._put_trade(tr)
+                            if trades is not None:
+                                self._my_trades_ts_ms = now_ms
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "PrivateAccountWsBridge [%s] %s REST fetch_my_trades(%s) 失败: %s",
+                                self.account_id,
+                                reason,
+                                sym,
+                                exc,
+                            )
+
+                cb = self._on_reconnect_reconcile
+                if callable(cb):
+                    try:
+                        res = cb()
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "PrivateAccountWsBridge [%s] %s on_reconnect_reconcile 回调失败: %s",
+                            self.account_id,
+                            reason,
+                            exc,
+                        )
+
+                self._reconcile_count += 1
+                self._last_reconcile_ts_ms = self._now_ms()
+            finally:
+                self._syncing = False
+
+    async def handle_listen_key_expired(self) -> None:
+        """P1-06: 收到 Binance ``listenKeyExpired`` 事件时触发重建连接并全量 REST 补全。"""
+        self._listen_key_expired_count += 1
+        logger.warning(
+            "PrivateAccountWsBridge [%s] 检测到 listenKeyExpired，触发重建连接与全量对账",
+            self.account_id,
+        )
+        reset_fn = getattr(self._backend, "reset_listen_key", None) or getattr(
+            self._backend, "close_ws", None
+        )
+        if callable(reset_fn):
+            try:
+                res = reset_fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "PrivateAccountWsBridge [%s] 重建 listenKey/WS 连接失败: %s",
+                    self.account_id,
+                    exc,
+                )
+        await self._run_reconnect_reconcile(reason="listen_key_expired")
+
+    def _spawn_extra_tasks(self) -> None:
+        if self._enable_positions:
+            if callable(getattr(self._backend, "watch_positions", None)):
+                t = self._extra_tasks.get("positions")
+                if t is None or t.done():
+                    self._extra_tasks["positions"] = asyncio.create_task(self._positions_loop())
+            else:
+                logger.info(
+                    "PrivateAccountWsBridge [%s] 后端不支持 watch_positions，已优雅降级",
+                    self.account_id,
+                )
+
+        if self._enable_balance:
+            if callable(getattr(self._backend, "watch_balance", None)):
+                t = self._extra_tasks.get("balance")
+                if t is None or t.done():
+                    self._extra_tasks["balance"] = asyncio.create_task(self._balance_loop())
+            else:
+                logger.info(
+                    "PrivateAccountWsBridge [%s] 后端不支持 watch_balance，已优雅降级",
+                    self.account_id,
+                )
+
+        if self._enable_my_trades:
+            if callable(getattr(self._backend, "watch_my_trades", None)):
+                for sym in self._symbols:
+                    key = f"my_trades:{sym}"
+                    t = self._extra_tasks.get(key)
+                    if t is None or t.done():
+                        self._extra_tasks[key] = asyncio.create_task(self._my_trades_loop(sym))
+            else:
+                logger.info(
+                    "PrivateAccountWsBridge [%s] 后端不支持 watch_my_trades，已优雅降级",
+                    self.account_id,
+                )
+
+        if self._has_listen_key_renew_hook():
+            t = self._extra_tasks.get("listen_key")
+            if t is None or t.done():
+                self._extra_tasks["listen_key"] = asyncio.create_task(self._listen_key_loop())
+
     async def start(self) -> bool:
         if self._running:
             return True
@@ -810,6 +1191,9 @@ class PrivateAccountWsBridge:
         self._last_heartbeat_ts_ms = self._now_ms()
         for sym in self._symbols:
             self._spawn_symbol_task(sym)
+        self._spawn_extra_tasks()
+        if self._reconcile_on_connect:
+            await self._run_reconnect_reconcile(reason="initial_connect")
         return True
 
     def add_symbol(self, symbol: str) -> bool:
@@ -819,6 +1203,11 @@ class PrivateAccountWsBridge:
         self._symbols = sorted(set(self._symbols) | {sym})
         if self._running:
             self._spawn_symbol_task(sym)
+            if self._enable_my_trades and callable(getattr(self._backend, "watch_my_trades", None)):
+                key = f"my_trades:{sym}"
+                t = self._extra_tasks.get(key)
+                if t is None or t.done():
+                    self._extra_tasks[key] = asyncio.create_task(self._my_trades_loop(sym))
         return True
 
     async def remove_symbol(self, symbol: str) -> bool:
@@ -826,23 +1215,32 @@ class PrivateAccountWsBridge:
         if sym not in self._symbols:
             return False
         self._symbols = [s for s in self._symbols if s != sym]
+        tasks_to_cancel: List[asyncio.Task[Any]] = []
         task = self._orders_tasks.pop(sym, None)
         if task is not None:
-            task.cancel()
+            tasks_to_cancel.append(task)
+        mt_task = self._extra_tasks.pop(f"my_trades:{sym}", None)
+        if mt_task is not None:
+            tasks_to_cancel.append(mt_task)
+        for t in tasks_to_cancel:
+            t.cancel()
+        if tasks_to_cancel:
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(task, return_exceptions=True),
+                    asyncio.gather(*tasks_to_cancel, return_exceptions=True),
                     timeout=self._stop_timeout_sec,
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("PrivateAccountWsBridge remove_symbol(%s) stop error: %s", sym, exc)
         self._errors.pop(f"orders:{sym}", None)
+        self._errors.pop(f"my_trades:{sym}", None)
         return True
 
     async def stop(self) -> None:
         self._running = False
-        tasks = list(self._orders_tasks.values())
+        tasks = list(self._orders_tasks.values()) + list(self._extra_tasks.values())
         self._orders_tasks.clear()
+        self._extra_tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
@@ -851,12 +1249,13 @@ class PrivateAccountWsBridge:
                     asyncio.gather(*tasks, return_exceptions=True),
                     timeout=self._stop_timeout_sec,
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("PrivateAccountWsBridge stop gather error: %s", exc)
 
     async def _orders_loop(self, symbol: str) -> None:
         err_key = f"orders:{symbol}"
         attempt = 0
+        needs_reconcile = False
         while self._running and symbol in self._symbols:
             if self._last_heartbeat_ts_ms is None or attempt > 0:
                 self._last_heartbeat_ts_ms = self._now_ms()
@@ -868,12 +1267,20 @@ class PrivateAccountWsBridge:
                 )
             except asyncio.CancelledError:
                 raise
+            except (asyncio.TimeoutError, TimeoutError):
+                # P1-06: 空闲超时与真实网络断连解耦（不递增 reconnect_count、不写错误字典）
+                self._last_heartbeat_ts_ms = self._now_ms()
+                continue
             except Exception as exc:  # noqa: BLE001
                 self._errors[err_key] = f"{type(exc).__name__}: {exc}"
                 self._reconnect_count += 1
                 self._reconnect_counts_by_symbol[symbol] = (
                     self._reconnect_counts_by_symbol.get(symbol, 0) + 1
                 )
+                needs_reconcile = True
+                if _is_listen_key_expired_error(exc):
+                    await self.handle_listen_key_expired()
+                    needs_reconcile = False
                 delay = _compute_backoff(
                     attempt, self._reconnect_base_sec, self._reconnect_max_sec
                 )
@@ -899,9 +1306,198 @@ class PrivateAccountWsBridge:
             self._last_event_ts_ms = now_ms
             self._last_heartbeat_ts_ms = now_ms
             self._errors.pop(err_key, None)
+            if needs_reconcile:
+                needs_reconcile = False
+                await self._run_reconnect_reconcile(reason="orders_reconnect")
             await asyncio.sleep(0)
             if time.monotonic() - started < _MIN_YIELD_SEC:
                 await asyncio.sleep(_MIN_YIELD_SEC)
+
+    async def _positions_loop(self) -> None:
+        err_key = "positions"
+        attempt = 0
+        needs_reconcile = False
+        watch_fn = getattr(self._backend, "watch_positions", None)
+        if not callable(watch_fn):
+            return
+        while self._running:
+            started = time.monotonic()
+            try:
+                positions = await asyncio.wait_for(
+                    watch_fn(),
+                    timeout=self._receive_timeout_sec,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (asyncio.TimeoutError, TimeoutError):
+                self._last_heartbeat_ts_ms = self._now_ms()
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._errors[err_key] = f"{type(exc).__name__}: {exc}"
+                self._reconnect_count += 1
+                needs_reconcile = True
+                if _is_listen_key_expired_error(exc):
+                    await self.handle_listen_key_expired()
+                    needs_reconcile = False
+                delay = _compute_backoff(
+                    attempt, self._reconnect_base_sec, self._reconnect_max_sec
+                )
+                attempt += 1
+                logger.warning(
+                    "PrivateAccountWsBridge [%s] positions 异常，%.2fs 后重连 (attempt=%d): %s",
+                    self.account_id,
+                    delay,
+                    attempt,
+                    exc,
+                )
+                await asyncio.sleep(delay)
+                continue
+            attempt = 0
+            now_ms = self._now_ms()
+            if positions is not None:
+                self._store_positions(positions, now_ms)
+                self._position_events += len(positions) if isinstance(positions, (list, tuple, dict)) else 1
+            self._last_event_ts_ms = now_ms
+            self._last_heartbeat_ts_ms = now_ms
+            self._errors.pop(err_key, None)
+            if needs_reconcile:
+                needs_reconcile = False
+                await self._run_reconnect_reconcile(reason="positions_reconnect")
+            await asyncio.sleep(0)
+            if time.monotonic() - started < _MIN_YIELD_SEC:
+                await asyncio.sleep(_MIN_YIELD_SEC)
+
+    async def _balance_loop(self) -> None:
+        err_key = "balance"
+        attempt = 0
+        needs_reconcile = False
+        watch_fn = getattr(self._backend, "watch_balance", None)
+        if not callable(watch_fn):
+            return
+        while self._running:
+            started = time.monotonic()
+            try:
+                balances = await asyncio.wait_for(
+                    watch_fn(),
+                    timeout=self._receive_timeout_sec,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (asyncio.TimeoutError, TimeoutError):
+                self._last_heartbeat_ts_ms = self._now_ms()
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._errors[err_key] = f"{type(exc).__name__}: {exc}"
+                self._reconnect_count += 1
+                needs_reconcile = True
+                if _is_listen_key_expired_error(exc):
+                    await self.handle_listen_key_expired()
+                    needs_reconcile = False
+                delay = _compute_backoff(
+                    attempt, self._reconnect_base_sec, self._reconnect_max_sec
+                )
+                attempt += 1
+                logger.warning(
+                    "PrivateAccountWsBridge [%s] balance 异常，%.2fs 后重连 (attempt=%d): %s",
+                    self.account_id,
+                    delay,
+                    attempt,
+                    exc,
+                )
+                await asyncio.sleep(delay)
+                continue
+            attempt = 0
+            now_ms = self._now_ms()
+            if balances is not None:
+                self._store_balances(balances, now_ms)
+                self._balance_events += 1
+            self._last_event_ts_ms = now_ms
+            self._last_heartbeat_ts_ms = now_ms
+            self._errors.pop(err_key, None)
+            if needs_reconcile:
+                needs_reconcile = False
+                await self._run_reconnect_reconcile(reason="balance_reconnect")
+            await asyncio.sleep(0)
+            if time.monotonic() - started < _MIN_YIELD_SEC:
+                await asyncio.sleep(_MIN_YIELD_SEC)
+
+    async def _my_trades_loop(self, symbol: str) -> None:
+        err_key = f"my_trades:{symbol}"
+        attempt = 0
+        needs_reconcile = False
+        watch_fn = getattr(self._backend, "watch_my_trades", None)
+        if not callable(watch_fn):
+            return
+        while self._running and symbol in self._symbols:
+            started = time.monotonic()
+            try:
+                trades = await asyncio.wait_for(
+                    watch_fn(symbol),
+                    timeout=self._receive_timeout_sec,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (asyncio.TimeoutError, TimeoutError):
+                self._last_heartbeat_ts_ms = self._now_ms()
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._errors[err_key] = f"{type(exc).__name__}: {exc}"
+                self._reconnect_count += 1
+                needs_reconcile = True
+                if _is_listen_key_expired_error(exc):
+                    await self.handle_listen_key_expired()
+                    needs_reconcile = False
+                delay = _compute_backoff(
+                    attempt, self._reconnect_base_sec, self._reconnect_max_sec
+                )
+                attempt += 1
+                logger.warning(
+                    "PrivateAccountWsBridge [%s] my_trades(%s) 异常，%.2fs 后重连 (attempt=%d): %s",
+                    self.account_id,
+                    symbol,
+                    delay,
+                    attempt,
+                    exc,
+                )
+                await asyncio.sleep(delay)
+                continue
+            attempt = 0
+            now_ms = self._now_ms()
+            for tr in trades or ():
+                self._put_trade(tr)
+            self._trade_events += len(trades or ())
+            self._my_trades_ts_ms = now_ms
+            self._last_event_ts_ms = now_ms
+            self._last_heartbeat_ts_ms = now_ms
+            self._errors.pop(err_key, None)
+            if needs_reconcile:
+                needs_reconcile = False
+                await self._run_reconnect_reconcile(reason="my_trades_reconnect")
+            await asyncio.sleep(0)
+            if time.monotonic() - started < _MIN_YIELD_SEC:
+                await asyncio.sleep(_MIN_YIELD_SEC)
+
+    async def _listen_key_loop(self) -> None:
+        """P1-06: Binance listenKey 每 30 分钟定时续期，过期则触发重建连接。"""
+        while self._running:
+            await asyncio.sleep(self._listen_key_renew_interval_sec)
+            if not self._running:
+                break
+            try:
+                renewed = await self._renew_listen_key_once()
+                if renewed:
+                    self._listen_key_renew_count += 1
+                    self._last_heartbeat_ts_ms = self._now_ms()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "PrivateAccountWsBridge [%s] listenKey 续期异常: %s",
+                    self.account_id,
+                    exc,
+                )
+                if _is_listen_key_expired_error(exc):
+                    await self.handle_listen_key_expired()
 
     def cached_order(
         self, order_id: str, now_ms: Optional[int] = None
@@ -919,7 +1515,7 @@ class PrivateAccountWsBridge:
         return order
 
     def healthy(self, now_ms: Optional[int] = None) -> bool:
-        if not self._running or not self._symbols:
+        if not self._running or not self._symbols or self._syncing:
             return False
         for sym in self._symbols:
             t = self._orders_tasks.get(sym)
@@ -946,10 +1542,21 @@ class PrivateAccountWsBridge:
         return {
             "account_id": self.account_id,
             "running": self._running,
+            "syncing": self._syncing,
             "healthy": self.healthy(now_ms),
             "symbols": list(self._symbols),
             "order_events": self._order_events,
+            "position_events": self._position_events,
+            "balance_events": self._balance_events,
+            "trade_events": self._trade_events,
             "cached_orders": len(self._orders),
+            "cached_positions": len(self._positions),
+            "cached_balances": len(self._balances),
+            "cached_trades": len(self._my_trades),
+            "reconcile_count": self._reconcile_count,
+            "last_reconcile_ts_ms": self._last_reconcile_ts_ms,
+            "listen_key_renew_count": self._listen_key_renew_count,
+            "listen_key_expired_count": self._listen_key_expired_count,
             "last_order_ts_ms": self._last_order_ts_ms,
             "last_event_ts_ms": self._last_event_ts_ms,
             "last_heartbeat_ts_ms": self._last_heartbeat_ts_ms,

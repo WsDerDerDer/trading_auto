@@ -590,7 +590,7 @@ class TestP04DirV1BridgeAndDualLongLedger(unittest.TestCase):
 
         scanner1 = StrategyScanner(cfg, ohlcv_fn=_ohlcv, balance_fn=_bal)
         res1 = asyncio.run(
-            scanner1.scan_and_submit(runner, now_ms=t_1000 + TF_MS["1h"] + 1000, default_precision=prec)
+            scanner1.scan_and_submit(runner, now_ms=t_1000 + TF_MS["1h"] + 2000, default_precision=prec)
         )
         self.assertEqual(res1.status, "submitted")
         self.assertEqual(len(runner.submitted), 1)
@@ -601,7 +601,7 @@ class TestP04DirV1BridgeAndDualLongLedger(unittest.TestCase):
         current_bars = _make_bars_up_to(t_1200)
         scanner2 = StrategyScanner(cfg, ohlcv_fn=_ohlcv, balance_fn=_bal)
         res2 = asyncio.run(
-            scanner2.scan_and_submit(runner, now_ms=t_1200 + TF_MS["1h"] + 1000, default_precision=prec)
+            scanner2.scan_and_submit(runner, now_ms=t_1200 + TF_MS["1h"] + 2000, default_precision=prec)
         )
         self.assertEqual(res2.status, "no_signal")
         self.assertEqual(len(runner.submitted), 1)
@@ -611,7 +611,7 @@ class TestP04DirV1BridgeAndDualLongLedger(unittest.TestCase):
         current_bars = _make_bars_up_to(t_next_1000)
         scanner3 = StrategyScanner(cfg, ohlcv_fn=_ohlcv, balance_fn=_bal)
         res3 = asyncio.run(
-            scanner3.scan_and_submit(runner, now_ms=t_next_1000 + TF_MS["1h"] + 1000, default_precision=prec)
+            scanner3.scan_and_submit(runner, now_ms=t_next_1000 + TF_MS["1h"] + 2000, default_precision=prec)
         )
         self.assertEqual(res3.status, "submitted")
         self.assertEqual(len(runner.submitted), 2)

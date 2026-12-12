@@ -96,6 +96,8 @@ class BTCCausalRegimeRouter:
         trading_days_per_year: int = 365,
         routing_policy: Optional[RoutingPolicy] = None,
         min_warmup_bars: int = 35,
+        fast_path_min_bars: int = 21,
+        bear_exit_confirm_days: int = 3,
     ) -> None:
         by_date: Dict[date, DailyBar] = {}
         for bar in daily_bars or ():
@@ -108,6 +110,8 @@ class BTCCausalRegimeRouter:
             routing_policy if routing_policy is not None else BTC_ROUTED_CONS_POLICY
         )
         self.min_warmup_bars: int = max(31, int(min_warmup_bars))
+        self.fast_path_min_bars: int = max(21, int(fast_path_min_bars))
+        self.bear_exit_confirm_days: int = max(1, int(bear_exit_confirm_days))
 
     def evaluate(self, decision_ts: int) -> AllocationDecision:
         """Deterministically evaluate causal regime at ``decision_ts`` (ms UTC).
@@ -146,6 +150,7 @@ class BTCCausalRegimeRouter:
 
         state = RegimeState.NORMAL
         dwell_days = 0
+        bear_exit_streak = 0
         ema20 = float(closes[0])
         ema60 = float(closes[0])
         alpha20 = 2.0 / 21.0
@@ -170,8 +175,32 @@ class BTCCausalRegimeRouter:
             nd = i + 1
             last_fast_path = False
 
+            # P1-08: Enable fast-path crash protection once >= 21 closed bars are available
             if nd < self.min_warmup_bars:
-                last_reason = f"warmup_bars_{nd}_of_{self.min_warmup_bars}"
+                if nd >= self.fast_path_min_bars:
+                    px = c
+                    seg21 = closes[i - 20 : i + 1]
+                    rets20 = np.diff(seg21) / np.maximum(seg21[:-1], 1e-12)
+                    rv20 = float(np.std(rets20, ddof=1)) * ann_scale if len(rets20) > 1 else 0.0
+                    peak30 = float(np.max(closes[max(0, i - 29) : i + 1]))
+                    dd30 = px / max(peak30, 1e-12) - 1.0
+                    last_rv20 = rv20
+                    last_dd30 = dd30
+                    if dd30 <= -0.18 and rv20 >= 0.60:
+                        last_fast_path = True
+                        dwell_days = 0
+                        bear_exit_streak = 0
+                        if state != RegimeState.BEAR_CRASH:
+                            state = RegimeState.BEAR_CRASH
+                            switch_dates.append(dates[i])
+                            last_reason = "fast_path_crash_switch_cold_start"
+                        else:
+                            last_reason = "fast_path_crash_hold_cold_start"
+                        continue
+                if state == RegimeState.NORMAL:
+                    last_reason = f"warmup_bars_{nd}_of_{self.min_warmup_bars}"
+                else:
+                    last_reason = f"warmup_hold_{state.value}"
                 continue
 
             px = c
@@ -188,12 +217,13 @@ class BTCCausalRegimeRouter:
             last_r30 = r30
             last_ema_gap = ema_gap
 
-            # Fast-path crash protection (0-day dwell delay)
+            # Fast-path crash protection (0-day dwell delay; P1-08: reset dwell_days on sustained hits)
             if dd30 <= -0.18 and rv20 >= 0.60:
                 last_fast_path = True
+                dwell_days = 0
+                bear_exit_streak = 0
                 if state != RegimeState.BEAR_CRASH:
                     state = RegimeState.BEAR_CRASH
-                    dwell_days = 0
                     switch_dates.append(dates[i])
                     last_reason = "fast_path_crash_switch"
                 else:
@@ -207,13 +237,25 @@ class BTCCausalRegimeRouter:
             else:
                 cand = RegimeState.RANGE_CHOP
 
-            if cand != state and dwell_days >= self.min_dwell_days:
-                state = cand
-                dwell_days = 0
-                switch_dates.append(dates[i])
-                last_reason = f"causal_switch_to_{cand.value}"
+            if state == RegimeState.BEAR_CRASH and cand != RegimeState.BEAR_CRASH:
+                bear_exit_streak += 1
+                if dwell_days >= self.min_dwell_days and bear_exit_streak >= self.bear_exit_confirm_days:
+                    state = cand
+                    dwell_days = 0
+                    bear_exit_streak = 0
+                    switch_dates.append(dates[i])
+                    last_reason = f"causal_switch_to_{cand.value}"
+                else:
+                    last_reason = f"causal_hold_{state.value}"
             else:
-                last_reason = f"causal_hold_{state.value}"
+                bear_exit_streak = 0
+                if cand != state and dwell_days >= self.min_dwell_days:
+                    state = cand
+                    dwell_days = 0
+                    switch_dates.append(dates[i])
+                    last_reason = f"causal_switch_to_{cand.value}"
+                else:
+                    last_reason = f"causal_hold_{state.value}"
 
         last_bar_date = dates[-1]
         cutoff_14d = last_bar_date - timedelta(days=14)

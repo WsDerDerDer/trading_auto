@@ -12,7 +12,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=120s
 User=exbot
 Group=exbot
 WorkingDirectory=/opt/trading_auto
@@ -34,7 +35,7 @@ ExecStart=/opt/trading_auto/.venv/bin/exbot multi-watch \
 
 # Graceful shutdown coordinated with exbot SIGTERM handler
 KillSignal=SIGTERM
-TimeoutStopSec=30
+TimeoutStopSec=60
 Restart=on-failure
 RestartSec=5
 StartLimitIntervalSec=300

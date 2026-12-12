@@ -85,12 +85,14 @@ EXPECTED_TABLES = {
     "system_health_samples",
     "review_runs",
     "exchange_order_pnl",
+    "account_transfers",
 }
 
 EXPECTED_INDEXES = {
     "idx_fills_acc_ts",
     "idx_fills_intent",
     "idx_fills_strat_ts",
+    "idx_fills_acc_trade_id",
     "idx_funding_acc_ts",
     "idx_funding_sym_ts",
     "idx_daily_snap_acc_date",
@@ -100,6 +102,7 @@ EXPECTED_INDEXES = {
     "idx_sig_eval_status",
     "idx_sys_health_acc_ts",
     "idx_ex_order_pnl_acc_ts",
+    "idx_transfers_acc_ts",
 }
 
 EXPECTED_PROMETHEUS_METRICS = (

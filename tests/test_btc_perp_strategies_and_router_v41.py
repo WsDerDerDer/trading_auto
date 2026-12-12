@@ -408,7 +408,7 @@ class TestBTCStrategiesAndLifecycle(unittest.TestCase):
                     for i, c in enumerate(closes)
                 ]
 
-            end_ts = start_4h + len(closes) * step + 1000
+            end_ts = start_4h + len(closes) * step + 2000
             fr_state = {"rate": -0.00005}
             rows_state = {"rows": _rows(0.58)}
 
@@ -479,7 +479,7 @@ class TestBTCStrategiesAndLifecycle(unittest.TestCase):
                 # 2. Next bar with still-bullish flow -> HOLD (anti-stacking!)
                 closes.append(61100.0)
                 rows_state["rows"] = _rows(0.58)
-                end_ts2 = start_4h + len(closes) * step + 1000
+                end_ts2 = start_4h + len(closes) * step + 2000
                 res2 = await scanner.scan_and_submit(runner, now_ms=end_ts2)
                 self.assertEqual(res2.status, "already_in_position")
                 self.assertEqual(len(runner._submitted), 1)
@@ -489,7 +489,7 @@ class TestBTCStrategiesAndLifecycle(unittest.TestCase):
                 rows_state["rows"] = _rows(0.41)
                 fr_state["rate"] = 0.0004
                 scanner._funding_cache_ts_ms = None
-                end_ts3 = start_4h + len(closes) * step + 1000
+                end_ts3 = start_4h + len(closes) * step + 2000
                 res3 = await scanner.scan_and_submit(runner, now_ms=end_ts3)
                 self.assertEqual(res3.status, "submitted")
                 self.assertEqual(res3.direction, str(TradeDirection.SHORT))
@@ -514,7 +514,7 @@ class TestBTCStrategiesAndLifecycle(unittest.TestCase):
                 rows_state["rows"] = _rows(0.59)
                 fr_state["rate"] = -0.0001
                 scanner._funding_cache_ts_ms = None
-                end_ts4 = start_4h + len(closes) * step + 1000
+                end_ts4 = start_4h + len(closes) * step + 2000
                 # Simulate DRAINING (allowed_new_entry=False) with valid TBV rows
                 bridge._degraded_strategies = {"BTC_FLOW_D"}
                 bridge.set_degraded_strategies({"BTC_FLOW_D"}, ledger=vl, symbol="BTC/USDT:USDT")
@@ -671,7 +671,7 @@ class TestDataPipelineRegistryAndTemplates(unittest.TestCase):
             self.assertAlmostEqual(rows[0][6], 720.3)
 
             bars = bars_from_ohlcv_rows(
-                rows, symbol="BTC/USDT:USDT", timeframe="4h", now_ms=1735689600000 + TF_MS["4h"] + 1000
+                rows, symbol="BTC/USDT:USDT", timeframe="4h", now_ms=1735689600000 + TF_MS["4h"] + 2000
             )
             self.assertEqual(len(bars), 1)
             self.assertEqual(bars[0].taker_buy_volume, Decimal("720.3"))
@@ -848,7 +848,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
                 ]
 
             rows_state = {"rows": _rows(None)}
-            end_ts = start_4h + len(closes) * step + 1000
+            end_ts = start_4h + len(closes) * step + 2000
 
             class _MockBackend:
                 async def fetch_ohlcv_extended(self, symbol, *, timeframe="4h", limit=200):
@@ -909,7 +909,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
                 # 2. Next bar STILL missing TBV -> probes OHLCV, remains degraded (NOT regime_blocked)
                 closes.append(61060.0)
                 rows_state["rows"] = _rows(None)
-                end_ts2 = start_4h + len(closes) * step + 1000
+                end_ts2 = start_4h + len(closes) * step + 2000
                 res2 = await scanner.scan_and_submit(runner, now_ms=end_ts2)
                 self.assertEqual(res2.status, "data_degraded_skip")
                 self.assertIn("BTC_FLOW_D", bridge.degraded_strategies)
@@ -918,7 +918,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
                 # 3. TBV recovers -> automatically clears degradation, restores weight, submits entry!
                 closes.append(61070.0)
                 rows_state["rows"] = _rows(0.58)
-                end_ts3 = start_4h + len(closes) * step + 1000
+                end_ts3 = start_4h + len(closes) * step + 2000
                 res3 = await scanner.scan_and_submit(runner, now_ms=end_ts3)
                 self.assertNotIn("BTC_FLOW_D", bridge.degraded_strategies)
                 self.assertAlmostEqual(bridge.weight_for_strategy("BTC_FLOW_D"), orig_flow_weight)
@@ -933,7 +933,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
                 bridge.set_manual_override(ManualRoutingOverride.FORCE_OFF, reason="ops_halt", as_of_ts=end_ts3)
                 closes.append(61080.0)
                 rows_state["rows"] = _rows(0.58)
-                end_ts4 = start_4h + len(closes) * step + 1000
+                end_ts4 = start_4h + len(closes) * step + 2000
                 res4 = await scanner.scan_and_submit(runner, now_ms=end_ts4)
                 self.assertNotIn("BTC_FLOW_D", bridge.degraded_strategies)
                 self.assertEqual(res4.status, "regime_blocked")
@@ -963,7 +963,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
 
             rows_state = {"rows": _rows(0.58)}
             fr_state = {"rate": -0.00005}
-            end_ts = start_4h + len(closes) * step + 1000
+            end_ts = start_4h + len(closes) * step + 2000
 
             class _MockBackend:
                 async def fetch_ohlcv_extended(self, symbol, *, timeframe="4h", limit=200):
@@ -1038,7 +1038,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
                 rows_state["rows"] = _rows(0.41)
                 fr_state["rate"] = 0.0004
                 scanner._funding_cache_ts_ms = None
-                end_ts2 = start_4h + len(closes) * step + 1000
+                end_ts2 = start_4h + len(closes) * step + 2000
                 res2 = await scanner.scan_and_submit(runner, now_ms=end_ts2)
                 self.assertEqual(res2.status, "reverse_waiting_flat")
                 self.assertEqual(len(runner._submitted), 1)
@@ -1056,7 +1056,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
 
                 closes.append(60950.0)
                 rows_state["rows"] = _rows(0.41)
-                end_ts3 = start_4h + len(closes) * step + 1000
+                end_ts3 = start_4h + len(closes) * step + 2000
                 res3 = await scanner.scan_and_submit(runner, now_ms=end_ts3)
                 self.assertEqual(res3.status, "exit_pending")
                 self.assertEqual(res3.detail, "intent_closing_in_flight")
@@ -1077,7 +1077,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
                 bridge.set_manual_override(ManualRoutingOverride.FORCE_DRAINING, reason="test_exit", as_of_ts=end_ts3)
                 closes.append(60900.0)
                 rows_state["rows"] = _rows(0.41)
-                end_ts4 = start_4h + len(closes) * step + 1000
+                end_ts4 = start_4h + len(closes) * step + 2000
                 res4 = await scanner.scan_and_submit(runner, now_ms=end_ts4)
                 self.assertEqual(res4.status, "exit_pending")
                 self.assertTrue(vl.get_position("BTC_FLOW_D", symbol="BTC/USDT:USDT").is_open)
@@ -1088,7 +1088,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
                 bridge.set_manual_override(ManualRoutingOverride.AUTO, reason="resume", as_of_ts=end_ts4)
                 closes.append(60850.0)
                 rows_state["rows"] = _rows(0.41)
-                end_ts5 = start_4h + len(closes) * step + 1000
+                end_ts5 = start_4h + len(closes) * step + 2000
                 res5 = await scanner.scan_and_submit(runner, now_ms=end_ts5)
                 self.assertEqual(res5.status, "submitted")
                 self.assertEqual(res5.direction, str(TradeDirection.SHORT))
@@ -1189,7 +1189,7 @@ class TestStage6AdversarialAuditRegressions(unittest.TestCase):
         #         and MUST preserve vpos.opened_ts_ms when runner succeeds.
         async def _run_scanner_sl():
             t0 = bars_4h[-8].ts
-            end_ts = bars_4h[-1].ts + TF_MS["4h"] + 1000
+            end_ts = bars_4h[-1].ts + TF_MS["4h"] + 2000
             rows_1d = [[b.ts, float(b.open), float(b.high), float(b.low), float(b.close), float(b.volume)] for b in bars_1d]
             rows_4h = [[b.ts, float(b.open), float(b.high), float(b.low), float(b.close), float(b.volume), float(b.taker_buy_volume)] for b in bars_4h]
 

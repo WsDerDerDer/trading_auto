@@ -421,11 +421,14 @@ def _open_readonly_sqlite(db_path: Optional[Union[str, Path]]) -> Optional[sqlit
         uri = f"file:{path.resolve()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
         return conn
     except sqlite3.Error:
         try:
             conn = sqlite3.connect(str(path), timeout=5.0)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
             return conn
         except sqlite3.Error as exc:
             logger.warning("Review engine failed to open SQLite %s: %s", path, exc)
@@ -483,6 +486,7 @@ def _load_telemetry_data(
         "signal_evaluations": [],
         "system_health_samples": [],
         "exchange_order_pnl": [],
+        "account_transfers": [],
     }
     conn = _open_readonly_sqlite(telemetry_db)
     if conn is None:
@@ -537,6 +541,13 @@ def _load_telemetry_data(
                 "exchange_order_pnl",
                 "fetched_ts_ms",
                 "fetched_ts_ms ASC, id ASC",
+            )
+        if _table_exists(conn, "account_transfers"):
+            data["account_transfers"] = _build_query(
+                "account_transfers",
+                "ts_ms",
+                "ts_ms ASC, transfer_id ASC",
+                has_dry_run=False,
             )
     finally:
         conn.close()
@@ -1582,6 +1593,7 @@ def _build_execution_section(
     alerts: List[ReviewAlert],
     exchange_order_pnl: Sequence[Dict[str, Any]] = (),
     signal_evaluations: Sequence[Dict[str, Any]] = (),
+    account_transfers: Sequence[Dict[str, Any]] = (),
     account_scope: str = "all",
     signal_bar_timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS,
     signal_bar_lookup: Optional[Callable[..., Any]] = None,
@@ -1722,6 +1734,10 @@ def _build_execution_section(
         key = (str(fp.get("account_id") or "default"), 1 if fp.get("dry_run") else 0)
         funding_by_scope[key].append(fp)
 
+    transfers_by_account: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for tr in account_transfers:
+        transfers_by_account[str(tr.get("account_id") or "default")].append(tr)
+
     reconciliation_rows: List[Dict[str, Any]] = []
     for (acc_id, dry_int), snaps in sorted(snaps_by_scope.items()):
         ordered_snaps = sorted(snaps, key=lambda r: (str(r.get("utc_date") or ""), int(r.get("ts_ms") or 0)))
@@ -1770,7 +1786,22 @@ def _build_execution_section(
                 if pay is not None:
                     scope_funding += pay
 
-        expected_delta = scope_gross - scope_fee + scope_funding + delta_upnl
+        scope_net_transfer = Decimal("0")
+        for tr in transfers_by_account.get(acc_id, []):
+            tr_ts = int(tr.get("ts_ms") or 0)
+            if t_start < tr_ts <= t_end:
+                amt = _parse_decimal(tr.get("amount"))
+                if amt is None:
+                    continue
+                direction = str(tr.get("direction") or "").strip().lower()
+                if direction in ("deposit", "in", "transfer_in", "credit"):
+                    scope_net_transfer += abs(amt)
+                elif direction in ("withdraw", "withdrawal", "out", "transfer_out", "debit"):
+                    scope_net_transfer -= abs(amt)
+                else:
+                    scope_net_transfer += amt
+
+        expected_delta = scope_gross - scope_fee + scope_funding + delta_upnl + scope_net_transfer
         discrepancy_quote = equity_delta - expected_delta
 
         base_eq = abs(start_eq) if abs(start_eq) > Decimal("0") else abs(end_eq)
@@ -1812,6 +1843,7 @@ def _build_execution_section(
                 "realized_gross_quote": _dec_str(scope_gross, 6),
                 "fee_quote": _dec_str(scope_fee, 6),
                 "funding_quote": _dec_str(scope_funding, 6),
+                "net_transfer_quote": _dec_str(scope_net_transfer, 6),
                 "delta_unrealized_quote": _dec_str(delta_upnl, 6),
                 "expected_delta_quote": _dec_str(expected_delta, 6),
                 "discrepancy_quote": _dec_str(discrepancy_quote, 6),
@@ -1879,8 +1911,9 @@ def _compute_trade_metrics(
     trades: Sequence[Tuple[int, Decimal, Decimal, Decimal]],
     *,
     baseline_win_rate_pct: Optional[float] = None,
+    funding_quote: Decimal = Decimal("0"),
 ) -> Dict[str, Any]:
-    """Compute win rate, PF, payoff ratio, consecutive losses from ``(ts_ms, net, gross, fee)``."""
+    """Compute win rate, PF, payoff ratio, consecutive losses from ``(ts_ms, net, gross, fee)`` + funding."""
     ordered = sorted(trades, key=lambda x: x[0])
     n = len(ordered)
     if n == 0:
@@ -1895,9 +1928,10 @@ def _compute_trade_metrics(
             "payoff_ratio": None,
             "max_consecutive_losses": 0,
             "current_consecutive_losses": 0,
-            "total_net_pnl": "0",
+            "total_net_pnl": _dec_str(funding_quote, 6) if funding_quote != Decimal("0") else "0",
             "total_gross_pnl": "0",
             "total_fee_quote": "0",
+            "total_funding_quote": _dec_str(funding_quote, 6) if funding_quote != Decimal("0") else "0",
         }
 
     wins = 0
@@ -1928,10 +1962,14 @@ def _compute_trade_metrics(
         else:
             breakeven += 1
 
+    total_net_with_funding = total_net + funding_quote
+    pf_win = gross_win + (funding_quote if funding_quote > Decimal("0") else Decimal("0"))
+    pf_loss = gross_loss + (abs(funding_quote) if funding_quote < Decimal("0") else Decimal("0"))
+
     win_rate_pct = (wins / n) * 100.0
     profit_factor: Optional[float] = None
-    if gross_loss > Decimal("0"):
-        profit_factor = float(gross_win / gross_loss)
+    if pf_loss > Decimal("0"):
+        profit_factor = float(pf_win / pf_loss)
 
     payoff_ratio: Optional[float] = None
     if wins > 0 and losses > 0 and gross_loss > Decimal("0"):
@@ -1951,9 +1989,10 @@ def _compute_trade_metrics(
         "payoff_ratio": _round_opt(payoff_ratio, 3),
         "max_consecutive_losses": max_consec,
         "current_consecutive_losses": cur_consec,
-        "total_net_pnl": _dec_str(total_net, 6),
+        "total_net_pnl": _dec_str(total_net_with_funding, 6),
         "total_gross_pnl": _dec_str(total_gross, 6),
         "total_fee_quote": _dec_str(total_fee, 6),
+        "total_funding_quote": _dec_str(funding_quote, 6) if funding_quote != Decimal("0") else "0",
     }
 
 
@@ -2040,6 +2079,110 @@ def _compute_equity_curve_metrics(
     }
 
 
+def _allocate_funding_by_strategy(
+    funding_payments: Sequence[Dict[str, Any]],
+    regime_history: Sequence[Dict[str, Any]],
+    known_strategies: Sequence[str],
+) -> Tuple[Decimal, Dict[str, Decimal]]:
+    """Allocate funding_payments to strategy_id (direct or pro-rata by concurrent strategy weights)."""
+    total_funding = Decimal("0")
+    by_strategy: Dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    if not funding_payments:
+        return total_funding, by_strategy
+
+    # Pre-parse regime_history strategy weights sorted by ts_ms
+    parsed_regimes: List[Tuple[int, str, str, Dict[str, Decimal]]] = []
+    for r in regime_history:
+        raw_w = r.get("strategy_weights_json")
+        if not raw_w:
+            continue
+        try:
+            obj = json.loads(raw_w) if isinstance(raw_w, str) else raw_w
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(obj, Mapping):
+            continue
+        weights: Dict[str, Decimal] = {}
+        for sid, val in obj.items():
+            d = _parse_decimal(val)
+            if d is not None and d > Decimal("0"):
+                weights[str(sid).strip()] = d
+        if weights:
+            parsed_regimes.append(
+                (
+                    int(r.get("ts_ms") or 0),
+                    str(r.get("account_id") or "default"),
+                    str(r.get("symbol") or ""),
+                    weights,
+                )
+            )
+    parsed_regimes.sort(key=lambda x: x[0])
+
+    def _lookup_weights(ts_ms: int, acc: str, sym: str) -> Optional[Dict[str, Decimal]]:
+        # Prefer exact (account_id, symbol) with latest ts <= fp_ts, then account_id, then nearest
+        for match_sym in (True, False):
+            best_le: Optional[Dict[str, Decimal]] = None
+            best_any: Optional[Tuple[int, Dict[str, Decimal]]] = None
+            for r_ts, r_acc, r_sym, w_map in parsed_regimes:
+                if r_acc != acc:
+                    continue
+                if match_sym and sym and r_sym and r_sym != sym:
+                    continue
+                if r_ts <= ts_ms:
+                    best_le = w_map
+                dist = abs(r_ts - ts_ms)
+                if best_any is None or dist < best_any[0]:
+                    best_any = (dist, w_map)
+            if best_le is not None:
+                return best_le
+            if best_any is not None:
+                return best_any[1]
+        return None
+
+    fallback_strats = sorted({s for s in known_strategies if s and s != "UNKNOWN"})
+
+    for fp in funding_payments:
+        pay = _parse_decimal(fp.get("payment_quote"))
+        if pay is None or pay == Decimal("0"):
+            continue
+        total_funding += pay
+        direct_sid = str(fp.get("strategy_id") or "").strip()
+        if direct_sid:
+            by_strategy[direct_sid] += pay
+            continue
+        fp_ts = int(fp.get("ts_ms") or 0)
+        fp_acc = str(fp.get("account_id") or "default")
+        fp_sym = str(fp.get("symbol") or "")
+        w_map = _lookup_weights(fp_ts, fp_acc, fp_sym)
+        if w_map:
+            total_w = sum(w_map.values(), Decimal("0"))
+            if total_w > Decimal("0"):
+                items = sorted(w_map.items())
+                allocated = Decimal("0")
+                for idx, (sid, w) in enumerate(items):
+                    if idx == len(items) - 1:
+                        share = pay - allocated
+                    else:
+                        share = pay * (w / total_w)
+                        allocated += share
+                    by_strategy[sid] += share
+                continue
+        if fallback_strats:
+            n_s = Decimal(len(fallback_strats))
+            allocated = Decimal("0")
+            for idx, sid in enumerate(fallback_strats):
+                if idx == len(fallback_strats) - 1:
+                    share = pay - allocated
+                else:
+                    share = pay / n_s
+                    allocated += share
+                by_strategy[sid] += share
+        else:
+            by_strategy["UNALLOCATED"] += pay
+
+    return total_funding, by_strategy
+
+
 def _build_model_section(
     *,
     trade_fills: Sequence[Dict[str, Any]],
@@ -2050,6 +2193,7 @@ def _build_model_section(
     window_ms: int,
     account_scope: str,
     alerts: List[ReviewAlert],
+    funding_payments: Sequence[Dict[str, Any]] = (),
 ) -> Dict[str, Any]:
     # 1. Portfolio + per-strategy closed trade performance
     # Group exit fills by (account_id, dry_run, intent_id) so partial TPs don't inflate trade count
@@ -2093,22 +2237,31 @@ def _build_model_section(
         all_trades.append(tup)
         trades_by_strategy[b["strategy_id"]].append(tup)
 
+    total_funding_quote, funding_by_strategy = _allocate_funding_by_strategy(
+        funding_payments,
+        regime_history,
+        list(trades_by_strategy.keys()),
+    )
+
     eq_metrics = _compute_equity_curve_metrics(daily_snapshots)
     portfolio_perf = {
         **eq_metrics,
         **_compute_trade_metrics(
             all_trades,
             baseline_win_rate_pct=_BASELINE_WIN_RATES_PCT.get("PORTFOLIO"),
+            funding_quote=total_funding_quote,
         ),
     }
 
     by_strategy_perf: Dict[str, Dict[str, Any]] = {}
-    for strat_id in sorted(trades_by_strategy.keys()):
+    all_strat_ids = sorted(set(trades_by_strategy.keys()) | set(funding_by_strategy.keys()))
+    for strat_id in all_strat_ids:
         upper_strat = strat_id.upper()
         baseline_wr = _BASELINE_WIN_RATES_PCT.get(upper_strat)
         by_strategy_perf[strat_id] = _compute_trade_metrics(
-            trades_by_strategy[strat_id],
+            trades_by_strategy.get(strat_id, ()),
             baseline_win_rate_pct=baseline_wr,
+            funding_quote=funding_by_strategy.get(strat_id, Decimal("0")),
         )
 
     # 2. Signal evaluations funnel & top 5 block reasons
@@ -2632,6 +2785,7 @@ def _filter_telemetry_by_dry_run(
     target = 1 if dry_run_val else 0
     filtered: Dict[str, List[Dict[str, Any]]] = {
         "system_health_samples": list(telemetry.get("system_health_samples", ())),
+        "account_transfers": list(telemetry.get("account_transfers", ())),
     }
     for tbl in _DRY_RUN_SCOPED_TABLES:
         rows = []
@@ -2679,6 +2833,7 @@ def _build_sections_for_mode(
         alerts=mode_alerts,
         exchange_order_pnl=telemetry.get("exchange_order_pnl", ()),
         signal_evaluations=telemetry.get("signal_evaluations", ()),
+        account_transfers=telemetry.get("account_transfers", ()),
         account_scope=effective_scope,
         signal_bar_timeframe_ms=signal_bar_timeframe_ms,
         signal_bar_lookup=signal_bar_lookup,
@@ -2693,6 +2848,7 @@ def _build_sections_for_mode(
         window_ms=window_ms,
         account_scope=effective_scope,
         alerts=mode_alerts,
+        funding_payments=telemetry["funding_payments"],
     )
     return (
         _sanitize_json(

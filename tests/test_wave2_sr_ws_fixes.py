@@ -594,6 +594,8 @@ async def test_aud_sr_p1_02_ws_timeout_recovers_half_open_socket() -> None:
 async def test_aud_sr_p1_02_private_ws_healthy_checks_freshness_and_timeout() -> None:
     now_clock = [10_000]
 
+    disconnect_flag = [False]
+
     class _HangingPrivateBackend:
         def __init__(self) -> None:
             self.calls = 0
@@ -617,12 +619,15 @@ async def test_aud_sr_p1_02_private_ws_healthy_checks_freshness_and_timeout() ->
                         symbol=symbol,
                     )
                 ]
-            await asyncio.sleep(10.0)  # simulate stalled/half-open connection
+            if disconnect_flag[0]:
+                raise ConnectionError("network drop")
+            await asyncio.sleep(10.0)  # simulate idle period without order events
             return []
 
+    backend = _HangingPrivateBackend()
     bridge = PrivateAccountWsBridge(
         "acc_priv",
-        _HangingPrivateBackend(),
+        backend,
         ["BTC/USDT:USDT"],
         stale_ms=1_000,
         reconnect_base_sec=0.01,
@@ -646,14 +651,25 @@ async def test_aud_sr_p1_02_private_ws_healthy_checks_freshness_and_timeout() ->
     # Stale timestamp -> healthy() must return False so caller falls back to REST
     assert bridge.healthy(now_ms=12_000) is False
 
-    # Wait for receive_timeout_sec to fire -> reconnect_count increments
+    # P1-06: idle TimeoutError on watch_orders must NOT increment reconnect_count or mark error
+    for _ in range(300):
+        if backend.calls >= 3:
+            break
+        await asyncio.sleep(0.01)
+    assert backend.calls >= 3
+    assert bridge.reconnect_count == 0
+    assert bridge.get_reconnect_count("BTC/USDT:USDT") == 0
+    assert bridge.healthy(now_ms=10_500) is True
+
+    # Real disconnect exception (ConnectionError) -> reconnect_count increments & healthy() is False
+    disconnect_flag[0] = True
     for _ in range(300):
         if bridge.reconnect_count >= 1:
             break
         await asyncio.sleep(0.01)
     assert bridge.reconnect_count >= 1
     assert bridge.get_reconnect_count("BTC/USDT:USDT") >= 1
-    assert bridge.healthy(now_ms=10_500) is False  # error recorded on timeout
+    assert bridge.healthy(now_ms=10_500) is False  # error recorded on real disconnect
 
     await bridge.stop()
 

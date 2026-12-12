@@ -461,8 +461,24 @@ class BTCTrendABreakoutStrategy:
         )
 
         bars_1h = snap.bars("1h", limit=168) or []
+        bars_1d = snap.bars("1d", limit=120) or []
+        persisted_peak_raw = getattr(pos, "peak_favorable_price", None)
+        persisted_peak: Optional[float] = None
+        if persisted_peak_raw is not None:
+            try:
+                _pf = float(persisted_peak_raw)
+                if math.isfinite(_pf) and _pf > 0.0:
+                    persisted_peak = _pf
+            except (TypeError, ValueError):
+                persisted_peak = None
+
         if side == "long":
             excursion_hi = max(entry_px, float(bar.high), px)
+            if persisted_peak is not None:
+                excursion_hi = max(excursion_hi, persisted_peak)
+            for b1d in bars_1d:
+                if b1d.ts >= since_ts:
+                    excursion_hi = max(excursion_hi, float(b1d.high))
             for b1h in bars_1h:
                 if b1h.ts >= since_ts:
                     excursion_hi = max(excursion_hi, float(b1h.high))
@@ -476,11 +492,21 @@ class BTCTrendABreakoutStrategy:
                         action="UPDATE_SL",
                         new_stop_loss=Decimal(f"{eff_sl:.8f}"),
                         reason="TRAIL_LONG",
+                        meta={"peak_favorable_price": f"{excursion_hi:.8f}"},
                     )
-            return PositionAction(action="HOLD", reason="HOLD_LONG")
+            return PositionAction(
+                action="HOLD",
+                reason="HOLD_LONG",
+                meta={"peak_favorable_price": f"{excursion_hi:.8f}"},
+            )
 
         # Short position management
         excursion_lo = min(entry_px if entry_px > 0 else px, float(bar.low), px)
+        if persisted_peak is not None:
+            excursion_lo = min(excursion_lo, persisted_peak)
+        for b1d in bars_1d:
+            if b1d.ts >= since_ts:
+                excursion_lo = min(excursion_lo, float(b1d.low))
         for b1h in bars_1h:
             if b1h.ts >= since_ts:
                 excursion_lo = min(excursion_lo, float(b1h.low))
@@ -494,8 +520,13 @@ class BTCTrendABreakoutStrategy:
                     action="UPDATE_SL",
                     new_stop_loss=Decimal(f"{eff_sl:.8f}"),
                     reason="TRAIL_SHORT",
+                    meta={"peak_favorable_price": f"{excursion_lo:.8f}"},
                 )
-        return PositionAction(action="HOLD", reason="HOLD_SHORT")
+        return PositionAction(
+            action="HOLD",
+            reason="HOLD_SHORT",
+            meta={"peak_favorable_price": f"{excursion_lo:.8f}"},
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -777,23 +808,24 @@ class BTCFlowDPerpCarryStrategy:
         if len(bars_4h) < 100:
             return None
 
-        # P0-5: strict Fail-Closed when taker_buy_volume is missing/invalid (NEVER CLV proxy)
+        # P0-5 + P1-07: strict real-time Fail-Closed on last 3 bars; historical single-point gaps
+        # (missing ratio <= 2% and outside the latest 3 bars) are skipped neutrally instead of poisoning
+        # the entire 14-day lookback window (NEVER CLV proxy).
+        def _tbv_is_valid(bar_obj: Any) -> bool:
+            raw_tbv = getattr(bar_obj, "taker_buy_volume", None)
+            if raw_tbv is None:
+                return False
+            try:
+                val = float(raw_tbv)
+            except (TypeError, ValueError):
+                return False
+            return math.isfinite(val) and val > 0.0
+
         recent_tbv_bars = bars_4h[-84:]
-        tbv_list: List[float] = []
-        missing_recent = 0
-        for b in recent_tbv_bars:
-            tbv = getattr(b, "taker_buy_volume", None)
-            if tbv is None or float(tbv) <= 0.0:
-                missing_recent += 1
-                tbv_list.append(0.0)
-            else:
-                tbv_list.append(float(tbv))
-        last3_missing = all(
-            getattr(b, "taker_buy_volume", None) is None
-            or float(getattr(b, "taker_buy_volume", ZERO) or ZERO) <= 0.0
-            for b in bars_4h[-3:]
-        )
-        if last3_missing or missing_recent > 0:
+        last3_has_missing = any(not _tbv_is_valid(b) for b in bars_4h[-3:])
+        missing_recent = sum(1 for b in recent_tbv_bars if not _tbv_is_valid(b))
+        missing_ratio = missing_recent / float(len(recent_tbv_bars)) if recent_tbv_bars else 1.0
+        if last3_has_missing or missing_ratio > 0.02:
             self.last_data_degraded = True
             return None
 
@@ -802,15 +834,20 @@ class BTCFlowDPerpCarryStrategy:
             return None
 
         _, h, l, c, v = _bars_to_arrays(bars_4h)
+        tb_valid_mask = np.array([_tbv_is_valid(b) for b in bars_4h], dtype=bool)
         tb = np.array(
-            [float(getattr(b, "taker_buy_volume", ZERO) or ZERO) for b in bars_4h],
+            [
+                float(getattr(b, "taker_buy_volume", ZERO) or ZERO) if ok else 0.0
+                for b, ok in zip(bars_4h, tb_valid_mask)
+            ],
             dtype=np.float64,
         )
+        v_eff = np.where(tb_valid_mask, v, 0.0)
         px = float(c[-1])
 
-        tbi_3d = _net_tbi(v, tb, 18)
-        tbi_7d = _net_tbi(v, tb, 42)
-        tbi_14d = _net_tbi(v, tb, 84)
+        tbi_3d = _net_tbi(v_eff, tb, 18)
+        tbi_7d = _net_tbi(v_eff, tb, 42)
+        tbi_14d = _net_tbi(v_eff, tb, 84)
         score = (
             0.45 * (tbi_3d / 0.025)
             + 0.35 * (tbi_7d / 0.020)

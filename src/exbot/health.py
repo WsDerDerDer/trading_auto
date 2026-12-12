@@ -1,8 +1,12 @@
-"""轻量级异步健康检查与 Prometheus 指标服务（P2-09）。
+"""轻量级异步健康检查与 Prometheus 指标服务（P2-09 / P1-03）。
 
 零额外第三方依赖，仅基于 Python 标准库 ``asyncio.start_server`` 实现：
-- ``GET /healthz``：返回 JSON 健康状态（``ok`` / ``degraded`` / ``unhealthy``），
-  异常、SQLite 断连、心跳超时或账号熔断时返回 HTTP ``503``。
+- ``GET /livez``：存活性探针，仅检测进程存活、主循环心跳未超时与主 ``state_db`` 连通；
+  人工 ``/pause`` 或 ``audit_draining`` 均返回 HTTP ``200``，避免 systemd/Docker 误杀重启。
+- ``GET /readyz``：就绪性探针，全量检测 WS 新鲜度（``<60s``）、近窗口 API 错误率、
+  4h 延迟 SLA（``<900s``）、账本无漂移以及 ``telemetry.db`` / ``self_audit.db`` 可用性，
+  任一不达标返回 HTTP ``503``。
+- ``GET /healthz``：保留兼容路由，返回结构化诊断字段。
 - ``GET /metrics``：返回标准 Prometheus 0.0.4 文本格式指标。
 """
 
@@ -17,9 +21,10 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger("exbot.health")
 
@@ -28,6 +33,11 @@ JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 
 DEFAULT_HEALTH_HOST = "127.0.0.1"
 DEFAULT_HEALTH_PORT = 9108
+
+DEFAULT_WS_FRESHNESS_THRESHOLD_SEC = 60.0
+DEFAULT_API_ERROR_RATE_THRESHOLD = 0.25
+DEFAULT_API_ERROR_WINDOW_SEC = 300.0
+DEFAULT_BAR_LAG_SLA_SEC = 900.0
 
 SqliteCheckFn = Callable[[], bool | Awaitable[bool]]
 
@@ -175,6 +185,17 @@ class MetricsRegistry:
             {"account_id": account_id, "symbol": symbol},
         )
 
+    def get_ws_freshness_samples(self) -> Dict[Tuple[str, str], float]:
+        with self._lock:
+            fam = self._families.get("exbot_ws_freshness_seconds")
+            if fam is None:
+                return {}
+            out: Dict[Tuple[str, str], float] = {}
+            for label_items, val in fam.samples.items():
+                d = dict(label_items)
+                out[(d.get("account_id", ""), d.get("symbol", ""))] = float(val)
+            return out
+
     def observe_reconcile_duration(self, account_id: str, duration_seconds: float) -> None:
         self.set_gauge(
             "exbot_reconcile_duration_seconds",
@@ -222,7 +243,7 @@ def check_sqlite_health(db_path: str | Path, timeout_sec: float = 1.0) -> bool:
 
 
 class HealthMetricsServer:
-    """基于 ``asyncio.start_server`` 的轻量级 ``/healthz`` 与 ``/metrics`` HTTP 服务。"""
+    """基于 ``asyncio.start_server`` 的轻量级 ``/livez``、``/readyz``、``/healthz`` 与 ``/metrics`` HTTP 服务。"""
 
     def __init__(
         self,
@@ -232,10 +253,18 @@ class HealthMetricsServer:
         registry: Optional[MetricsRegistry] = None,
         sqlite_path: Optional[str | Path] = None,
         sqlite_check: Optional[SqliteCheckFn] = None,
+        telemetry_db_path: Optional[str | Path] = None,
+        audit_db_path: Optional[str | Path] = None,
+        telemetry_db_check: Optional[SqliteCheckFn] = None,
+        audit_db_check: Optional[SqliteCheckFn] = None,
         heartbeat_timeout_sec: float = 60.0,
         degraded_heartbeat_sec: Optional[float] = None,
         startup_grace_sec: float = 60.0,
         check_timeout_sec: float = 2.0,
+        ws_freshness_threshold_sec: float = DEFAULT_WS_FRESHNESS_THRESHOLD_SEC,
+        api_error_rate_threshold: float = DEFAULT_API_ERROR_RATE_THRESHOLD,
+        api_error_window_sec: float = DEFAULT_API_ERROR_WINDOW_SEC,
+        bar_lag_sla_sec: float = DEFAULT_BAR_LAG_SLA_SEC,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self.host = host if host is not None else os.environ.get("EXBOT_HEALTH_HOST", DEFAULT_HEALTH_HOST)
@@ -247,18 +276,39 @@ class HealthMetricsServer:
         self.registry = registry if registry is not None else MetricsRegistry()
         self._sqlite_path = Path(sqlite_path) if sqlite_path is not None else None
         self._sqlite_check = sqlite_check
+        self._telemetry_db_path = (
+            Path(telemetry_db_path)
+            if telemetry_db_path is not None and str(telemetry_db_path).strip()
+            else None
+        )
+        self._audit_db_path = (
+            Path(audit_db_path)
+            if audit_db_path is not None and str(audit_db_path).strip()
+            else None
+        )
+        self._telemetry_db_check = telemetry_db_check
+        self._audit_db_check = audit_db_check
         self._heartbeat_timeout_sec = float(heartbeat_timeout_sec)
         self._degraded_heartbeat_sec = (
             float(degraded_heartbeat_sec) if degraded_heartbeat_sec is not None else None
         )
         self._startup_grace_sec = max(0.0, float(startup_grace_sec))
         self._check_timeout_sec = float(check_timeout_sec)
+        self._ws_freshness_threshold_sec = float(ws_freshness_threshold_sec)
+        self._api_error_rate_threshold = float(api_error_rate_threshold)
+        self._api_error_window_sec = max(1.0, float(api_error_window_sec))
+        self._bar_lag_sla_sec = float(bar_lag_sla_sec)
         self._clock = clock if clock is not None else time.time
 
         self._started_at: float = self._clock()
         self._last_heartbeat_ts: Optional[float] = None
         self._accounts: Dict[str, Dict[str, Any]] = {}
         self._audit_status: Dict[str, Dict[str, Any]] = {}
+        self._ws_freshness_sec: Dict[Tuple[str, str], float] = {}
+        self._api_call_events: Dict[str, Deque[Tuple[float, bool]]] = {}
+        self._api_error_rates: Dict[str, float] = {}
+        self._bar_lag_sec: Dict[str, float] = {}
+        self._ledger_drift: Dict[str, Dict[str, Any]] = {}
         self._state_lock = threading.Lock()
         self._server: Optional[asyncio.base_events.Server] = None
 
@@ -292,6 +342,66 @@ class HealthMetricsServer:
             self._last_heartbeat_ts = ts
         self.registry.set_heartbeat(ts)
         return ts
+
+    def set_ws_freshness(self, account_id: str, symbol: str, age_seconds: float) -> None:
+        age = max(0.0, float(age_seconds))
+        with self._state_lock:
+            self._ws_freshness_sec[(str(account_id), str(symbol))] = age
+        self.registry.set_ws_freshness(str(account_id), str(symbol), age)
+
+    def record_api_call(
+        self,
+        account_id: str,
+        *,
+        ok: bool,
+        timestamp_sec: Optional[float] = None,
+    ) -> None:
+        now = self._clock() if timestamp_sec is None else float(timestamp_sec)
+        acc = str(account_id)
+        with self._state_lock:
+            dq = self._api_call_events.setdefault(acc, deque())
+            dq.append((now, bool(ok)))
+            cutoff = now - self._api_error_window_sec
+            while dq and dq[0][0] < cutoff:
+                dq.popleft()
+
+    def set_api_error_rate(self, account_id: str, error_rate: float) -> None:
+        with self._state_lock:
+            self._api_error_rates[str(account_id)] = max(0.0, min(1.0, float(error_rate)))
+
+    def set_bar_lag_sec(
+        self,
+        account_id: str,
+        lag_sec: float,
+        *,
+        symbol: Optional[str] = None,
+    ) -> None:
+        key = f"{account_id}:{symbol}" if symbol else str(account_id)
+        val = max(0.0, float(lag_sec))
+        with self._state_lock:
+            self._bar_lag_sec[key] = val
+        labels = {"account_id": str(account_id)}
+        if symbol:
+            labels["symbol"] = str(symbol)
+        self.registry.set_gauge(
+            "exbot_signal_bar_lag_seconds",
+            val,
+            labels,
+            help_text="Observed 4h signal bar close to execution lag in seconds.",
+        )
+
+    def set_ledger_drift(
+        self,
+        account_id: str,
+        has_drift: bool,
+        *,
+        detail: Optional[str] = None,
+    ) -> None:
+        with self._state_lock:
+            self._ledger_drift[str(account_id)] = {
+                "has_drift": bool(has_drift),
+                "detail": detail,
+            }
 
     def set_account_status(
         self,
@@ -354,9 +464,37 @@ class HealthMetricsServer:
         )
 
     def remove_account(self, account_id: str) -> None:
+        acc = str(account_id)
         with self._state_lock:
-            self._accounts.pop(account_id, None)
-            self._audit_status.pop(account_id, None)
+            self._accounts.pop(acc, None)
+            self._audit_status.pop(acc, None)
+            self._api_call_events.pop(acc, None)
+            self._api_error_rates.pop(acc, None)
+            self._ledger_drift.pop(acc, None)
+
+    async def _run_single_sqlite_probe(
+        self,
+        db_path: Optional[Path],
+        check_fn: Optional[SqliteCheckFn],
+    ) -> Tuple[bool, Optional[str]]:
+        try:
+            if check_fn is not None:
+                result = check_fn()
+                if inspect.isawaitable(result):
+                    ok = bool(await asyncio.wait_for(result, timeout=self._check_timeout_sec))
+                else:
+                    ok = bool(result)
+                return ok, None
+            if db_path is not None:
+                ok = await asyncio.wait_for(
+                    asyncio.to_thread(check_sqlite_health, db_path, self._check_timeout_sec),
+                    timeout=self._check_timeout_sec,
+                )
+                return ok, None
+            return True, None
+        except (asyncio.TimeoutError, OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            logger.warning("Health check SQLite probe raised error (%s): %s", db_path, exc)
+            return False, f"{type(exc).__name__}: {exc}"
 
     async def _run_sqlite_check(self) -> bool:
         if self._sqlite_check is not None:
@@ -371,8 +509,219 @@ class HealthMetricsServer:
             )
         return True
 
+    async def evaluate_liveness(self) -> Tuple[int, Dict[str, Any]]:
+        """P1-03 ``GET /livez``：仅检进程存活、主循环心跳未超时与主 ``state_db`` 连通。
+
+        人工 ``/pause`` 或 ``audit_draining`` 均返回 ``200``，防止守护编排误重启。
+        """
+        now = self._clock()
+        with self._state_lock:
+            uptime_sec = round(max(0.0, now - self._started_at), 3)
+            last_hb = self._last_heartbeat_ts
+            accounts_snapshot = {k: dict(v) for k, v in self._accounts.items()}
+            audit_snapshot = {k: dict(v) for k, v in self._audit_status.items()}
+
+        last_heartbeat_age_sec: Optional[float] = (
+            round(max(0.0, now - last_hb), 3) if last_hb is not None else None
+        )
+
+        sqlite_ok, check_error = await self._run_single_sqlite_probe(
+            self._sqlite_path, self._sqlite_check
+        )
+
+        status = "ok"
+        reason: Optional[str] = None
+        if not sqlite_ok:
+            status = "unhealthy"
+            reason = "state_db_unavailable"
+        elif last_hb is None and (now - self._started_at) > self._startup_grace_sec:
+            status = "startup_stalled"
+            reason = "no_heartbeat_within_startup_grace"
+        elif last_heartbeat_age_sec is not None and last_heartbeat_age_sec > self._heartbeat_timeout_sec:
+            status = "unhealthy"
+            reason = "heartbeat_timeout"
+
+        paused_accounts = sorted(
+            acc_id
+            for acc_id, info in accounts_snapshot.items()
+            if str(info.get("status", "")).lower() in {"paused", "halted"}
+        )
+        draining_accounts = sorted(
+            acc_id
+            for acc_id, info in audit_snapshot.items()
+            if bool(info.get("draining_active", False))
+        )
+
+        alive = status == "ok"
+        http_code = 200 if alive else 503
+        payload: Dict[str, Any] = {
+            "probe": "livez",
+            "status": status,
+            "alive": alive,
+            "uptime_sec": uptime_sec,
+            "last_heartbeat_age_sec": last_heartbeat_age_sec,
+            "sqlite_ok": sqlite_ok,
+            "paused_accounts": paused_accounts,
+            "draining_accounts": draining_accounts,
+        }
+        if reason is not None:
+            payload["reason"] = reason
+        if check_error is not None:
+            payload["error"] = check_error
+        return http_code, payload
+
+    async def evaluate_readiness(self) -> Tuple[int, Dict[str, Any]]:
+        """P1-03 ``GET /readyz``：全检 WS 新鲜度、API 错误率、4h SLA、账本漂移与三库可用性。"""
+        now = self._clock()
+        live_code, live_payload = await self.evaluate_liveness()
+
+        with self._state_lock:
+            accounts_snapshot = {k: dict(v) for k, v in self._accounts.items()}
+            audit_snapshot = {k: dict(v) for k, v in self._audit_status.items()}
+            ws_samples = dict(self._ws_freshness_sec)
+            explicit_err_rates = dict(self._api_error_rates)
+            bar_lags = dict(self._bar_lag_sec)
+            ledger_drifts = {k: dict(v) for k, v in self._ledger_drift.items()}
+            cutoff = now - self._api_error_window_sec
+            computed_err_rates: Dict[str, float] = {}
+            for acc_id, dq in self._api_call_events.items():
+                while dq and dq[0][0] < cutoff:
+                    dq.popleft()
+                if dq:
+                    errs = sum(1 for _, ok in dq if not ok)
+                    computed_err_rates[acc_id] = errs / float(len(dq))
+
+        # 合并 MetricsRegistry 中上报的 WS 新鲜度样本（如 supervisor 直接写入 registry）
+        for key, age in self.registry.get_ws_freshness_samples().items():
+            ws_samples.setdefault(key, age)
+
+        telemetry_ok, telemetry_err = await self._run_single_sqlite_probe(
+            self._telemetry_db_path, self._telemetry_db_check
+        )
+        audit_db_ok, audit_db_err = await self._run_single_sqlite_probe(
+            self._audit_db_path, self._audit_db_check
+        )
+
+        reasons: List[str] = []
+        liveness_ok = live_code == 200
+        if not liveness_ok:
+            reasons.append(str(live_payload.get("reason") or "liveness_failed"))
+
+        # 1. Accounts & self-audit draining check
+        accounts_ok = True
+        for acc_id, info in accounts_snapshot.items():
+            acc_status = str(info.get("status", "ok")).lower()
+            cb_state = str(info.get("circuit_breaker", "closed")).lower()
+            if acc_status in {"unhealthy", "down", "error", "fatal", "degraded", "paused", "halted"}:
+                accounts_ok = False
+                reasons.append(f"account_{acc_id}_{acc_status}")
+            elif cb_state in {"open", "tripped"}:
+                accounts_ok = False
+                reasons.append(f"account_{acc_id}_circuit_breaker_{cb_state}")
+        for acc_id, ainfo in audit_snapshot.items():
+            if bool(ainfo.get("draining_active", False)):
+                accounts_ok = False
+                reasons.append(f"account_{acc_id}_audit_draining")
+
+        # 2. WS freshness (< 60s)
+        max_ws_age: Optional[float] = max(ws_samples.values()) if ws_samples else None
+        ws_ok = max_ws_age is None or max_ws_age < self._ws_freshness_threshold_sec
+        if not ws_ok:
+            reasons.append(
+                f"ws_stale:{round(max_ws_age or 0.0, 2)}s>={self._ws_freshness_threshold_sec}s"
+            )
+
+        # 3. Recent-window API error rate
+        merged_err_rates = dict(computed_err_rates)
+        merged_err_rates.update(explicit_err_rates)
+        max_err_rate: float = max(merged_err_rates.values()) if merged_err_rates else 0.0
+        api_err_ok = max_err_rate <= self._api_error_rate_threshold
+        if not api_err_ok:
+            reasons.append(
+                f"api_error_rate:{round(max_err_rate, 4)}>{self._api_error_rate_threshold}"
+            )
+
+        # 4. 4h signal bar lag SLA (< 900s)
+        max_bar_lag: Optional[float] = max(bar_lags.values()) if bar_lags else None
+        bar_lag_ok = max_bar_lag is None or max_bar_lag < self._bar_lag_sla_sec
+        if not bar_lag_ok:
+            reasons.append(
+                f"bar_lag_sla_breach:{round(max_bar_lag or 0.0, 1)}s>={self._bar_lag_sla_sec}s"
+            )
+
+        # 5. Ledger drift
+        drifted_accounts = sorted(
+            acc_id for acc_id, dinfo in ledger_drifts.items() if bool(dinfo.get("has_drift", False))
+        )
+        ledger_ok = len(drifted_accounts) == 0
+        if not ledger_ok:
+            reasons.append(f"ledger_drift:{','.join(drifted_accounts)}")
+
+        # 6. Secondary SQLite DBs (telemetry.db & self_audit.db)
+        if not telemetry_ok:
+            reasons.append("telemetry_db_unavailable")
+        if not audit_db_ok:
+            reasons.append("audit_db_unavailable")
+
+        ready = (
+            liveness_ok
+            and accounts_ok
+            and ws_ok
+            and api_err_ok
+            and bar_lag_ok
+            and ledger_ok
+            and telemetry_ok
+            and audit_db_ok
+        )
+        http_code = 200 if ready else 503
+        payload: Dict[str, Any] = {
+            "probe": "readyz",
+            "status": "ready" if ready else "not_ready",
+            "ready": ready,
+            "uptime_sec": live_payload["uptime_sec"],
+            "last_heartbeat_age_sec": live_payload["last_heartbeat_age_sec"],
+            "sqlite_ok": live_payload["sqlite_ok"],
+            "telemetry_db_ok": telemetry_ok,
+            "audit_db_ok": audit_db_ok,
+            "checks": {
+                "liveness": {"ok": liveness_ok, "status": live_payload["status"]},
+                "accounts": {"ok": accounts_ok},
+                "ws_freshness": {
+                    "ok": ws_ok,
+                    "max_age_sec": round(max_ws_age, 3) if max_ws_age is not None else None,
+                    "threshold_sec": self._ws_freshness_threshold_sec,
+                },
+                "api_error_rate": {
+                    "ok": api_err_ok,
+                    "max_rate": round(max_err_rate, 4),
+                    "threshold": self._api_error_rate_threshold,
+                },
+                "bar_lag_sla": {
+                    "ok": bar_lag_ok,
+                    "max_lag_sec": round(max_bar_lag, 3) if max_bar_lag is not None else None,
+                    "threshold_sec": self._bar_lag_sla_sec,
+                },
+                "ledger_drift": {
+                    "ok": ledger_ok,
+                    "drifted_accounts": drifted_accounts,
+                },
+                "telemetry_db": {
+                    "ok": telemetry_ok,
+                    **({"error": telemetry_err} if telemetry_err else {}),
+                },
+                "audit_db": {
+                    "ok": audit_db_ok,
+                    **({"error": audit_db_err} if audit_db_err else {}),
+                },
+            },
+            "reasons": reasons,
+            "accounts": accounts_snapshot,
+            "self_audit": audit_snapshot,
+        }
+        return http_code, payload
+
     async def evaluate_health(self) -> Tuple[int, Dict[str, Any]]:
-        """评估当前服务健康状态并返回 ``(http_status_code, payload_dict)``。"""
+        """兼容路由 ``GET /healthz``：评估服务健康状态并附带结构化诊断字段。"""
         now = self._clock()
         with self._state_lock:
             uptime_sec = round(max(0.0, now - self._started_at), 3)
@@ -392,6 +741,13 @@ class HealthMetricsServer:
             logger.warning("Health check SQLite probe raised error: %s", exc)
             sqlite_ok = False
             check_error = f"{type(exc).__name__}: {exc}"
+
+        telemetry_ok, _ = await self._run_single_sqlite_probe(
+            self._telemetry_db_path, self._telemetry_db_check
+        )
+        audit_db_ok, _ = await self._run_single_sqlite_probe(
+            self._audit_db_path, self._audit_db_check
+        )
 
         status = "ok"
         reason: Optional[str] = None
@@ -421,11 +777,20 @@ class HealthMetricsServer:
 
         self.registry.set_up(status == "ok")
         http_code = 200 if status == "ok" else 503
+        liveness_ok = bool(
+            sqlite_ok
+            and not (last_hb is None and (now - self._started_at) > self._startup_grace_sec)
+            and not (last_heartbeat_age_sec is not None and last_heartbeat_age_sec > self._heartbeat_timeout_sec)
+        )
         payload: Dict[str, Any] = {
+            "probe": "healthz",
             "status": status,
+            "liveness_ok": liveness_ok,
             "uptime_sec": uptime_sec,
             "last_heartbeat_age_sec": last_heartbeat_age_sec,
             "sqlite_ok": sqlite_ok,
+            "telemetry_db_ok": telemetry_ok,
+            "audit_db_ok": audit_db_ok,
             "accounts": accounts_snapshot,
             "self_audit": audit_snapshot,
         }
@@ -505,15 +870,21 @@ class HealthMetricsServer:
 
             head_only = method == "HEAD"
 
-            if path == "/healthz":
+            if path in {"/livez", "/readyz", "/healthz"}:
+                eval_fn = (
+                    self.evaluate_liveness
+                    if path == "/livez"
+                    else (self.evaluate_readiness if path == "/readyz" else self.evaluate_health)
+                )
                 try:
                     code, payload = await asyncio.wait_for(
-                        self.evaluate_health(),
+                        eval_fn(),
                         timeout=self._check_timeout_sec + 1.0,
                     )
                 except asyncio.TimeoutError:
                     code = 503
                     payload = {
+                        "probe": path.lstrip("/"),
                         "status": "unhealthy",
                         "uptime_sec": round(max(0.0, self._clock() - self._started_at), 3),
                         "last_heartbeat_age_sec": None,
@@ -586,8 +957,12 @@ class HealthMetricsServer:
 
 
 __all__ = [
+    "DEFAULT_API_ERROR_RATE_THRESHOLD",
+    "DEFAULT_API_ERROR_WINDOW_SEC",
+    "DEFAULT_BAR_LAG_SLA_SEC",
     "DEFAULT_HEALTH_HOST",
     "DEFAULT_HEALTH_PORT",
+    "DEFAULT_WS_FRESHNESS_THRESHOLD_SEC",
     "HealthMetricsServer",
     "JSON_CONTENT_TYPE",
     "MetricsRegistry",

@@ -21,14 +21,15 @@ P0-2 Time-Scale Invariance (TwelveData ~2 bars/day vs Binance 24x7 ~6 bars/day):
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
 from exbacktest.engine import BacktestContext
 from exbacktest.models import Bar
 
-from strategies.soxl_bear_short import Bear_BounceShort_30m
-from strategies.soxl_common import _EntryPlan
-from strategies.soxl_data import CausalMarketFeed, CausalSnapshot
+from strategies.soxl_bear_short import Bear_BounceShort_30m, _q
+from strategies.soxl_common import PositionAction, ZERO, _EntryPlan
+from strategies.soxl_data import CausalMarketFeed, CausalSnapshot, TF_MS
 
 __all__ = [
     "compute_causal_ema_series",
@@ -169,12 +170,16 @@ class BBSS_C1_4hEMA50_Gate(Bear_BounceShort_30m):
         consec_above_ema50: int = 2,
         require_ema20_rising: bool = True,
         auto_scale_24x7: bool = True,
+        max_hold_bars: int = 96,
+        enable_structural_exit: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(feed, **kwargs)
         self.consec_above_ema50 = int(consec_above_ema50)
         self.require_ema20_rising = bool(require_ema20_rising)
         self.auto_scale_24x7 = bool(auto_scale_24x7)
+        self.max_hold_bars = int(max_hold_bars)
+        self.enable_structural_exit = bool(enable_structural_exit)
         self.gate_blocks: int = 0
 
     def _is_bear_to_bull_blocked(self, snap: CausalSnapshot) -> bool:
@@ -197,3 +202,111 @@ class BBSS_C1_4hEMA50_Gate(Bear_BounceShort_30m):
             self.gate_blocks += 1
             return None
         return super().generate_entry(ctx, bar, snap)
+
+    def evaluate_open_position(
+        self,
+        ctx: Any,
+        bar: Bar,
+        snap: CausalSnapshot,
+        pos: Any,
+    ) -> PositionAction:
+        """Stateless live/shadow open-position lifecycle evaluator for BBSS_C1 (P1-07).
+
+        Adds:
+          1. 4h EMA50 structural bear-to-bull flip exit (``bbss_4h_ema50_bull_flip``).
+          2. Max hold duration time stop (``bbss_max_hold_time_exit``).
+          3. Stateless ATR trailing stop mirroring ``Bear_BounceShort_30m.manage_position``.
+        """
+        side_raw = str(getattr(pos, "side", "") or "").strip().lower()
+        qty_raw = getattr(pos, "qty", None)
+        is_short = side_raw in ("short", "sell") or (
+            side_raw == "" and qty_raw is not None and Decimal(str(qty_raw)) < ZERO
+        )
+        if not is_short:
+            return PositionAction(action="HOLD", reason="flat_or_non_short")
+
+        # 1. 4h EMA50 structural bull flip exit
+        if self.enable_structural_exit and self._is_bear_to_bull_blocked(snap):
+            return PositionAction(
+                action="EXIT",
+                reason="bbss_4h_ema50_bull_flip",
+            )
+
+        opened_ts = int(
+            getattr(pos, "opened_ts_ms", 0)
+            or getattr(pos, "entry_ts_ms", 0)
+            or getattr(pos, "updated_ts_ms", 0)
+            or 0
+        )
+        tf_ms = TF_MS.get(self.exec_timeframe, 1_800_000)
+
+        # 2. Max hold duration time stop
+        if opened_ts > 0 and self.max_hold_bars > 0:
+            bars_exec = snap.bars(self.exec_timeframe, limit=max(self.max_hold_bars + 8, 64)) or []
+            bars_since = [
+                b for b in bars_exec if (int(b.ts) + tf_ms) > opened_ts and int(b.ts) <= int(bar.ts)
+            ]
+            if bars_since:
+                bars_in_pos = len(bars_since)
+            else:
+                elapsed_ms = (int(bar.ts) + tf_ms) - opened_ts
+                bars_in_pos = max(0, int((elapsed_ms + 300_000) // tf_ms))
+            if bars_in_pos >= self.max_hold_bars:
+                return PositionAction(
+                    action="EXIT",
+                    reason="bbss_max_hold_time_exit",
+                    meta={"bars_in_pos": bars_in_pos, "max_hold_bars": self.max_hold_bars},
+                )
+        else:
+            bars_since = []
+
+        # 3. Stateless short ATR trailing stop
+        entry_px = Decimal(str(getattr(pos, "entry_price", ZERO) or ZERO))
+        cur_sl_raw = getattr(pos, "hard_sl", None)
+        if cur_sl_raw is None:
+            cur_sl_raw = getattr(pos, "stop_loss", None)
+        cur_sl: Optional[Decimal] = Decimal(str(cur_sl_raw)) if cur_sl_raw is not None else None
+
+        atr_dec: Optional[Decimal] = None
+        persisted_atr = getattr(pos, "entry_atr", None)
+        if persisted_atr is not None:
+            try:
+                _a = Decimal(str(persisted_atr))
+                if _a > ZERO:
+                    atr_dec = _a
+            except (ValueError, TypeError, ArithmeticError):
+                atr_dec = None
+        if atr_dec is None:
+            try:
+                t30 = snap.technicals("30m", groups=("volatility",))
+                raw_atr = (t30.get("volatility") or {}).get("atr14") if t30 else None
+                if raw_atr is not None and float(raw_atr) > 0:
+                    atr_dec = Decimal(str(float(raw_atr)))
+            except (ValueError, TypeError, ArithmeticError):
+                atr_dec = None
+
+        if entry_px > ZERO and atr_dec is not None and atr_dec > ZERO:
+            trough_px = min(entry_px, bar.low)
+            persisted_peak = getattr(pos, "peak_favorable_price", None)
+            if persisted_peak is not None:
+                try:
+                    _p = Decimal(str(persisted_peak))
+                    if _p > ZERO:
+                        trough_px = min(trough_px, _p)
+                except (ValueError, TypeError, ArithmeticError):
+                    _p = None
+            for b in bars_since:
+                if b.low < trough_px:
+                    trough_px = b.low
+            if entry_px - trough_px >= Decimal(str(self.trail_act_atr)) * atr_dec:
+                tick = self._precision(ctx).price_tick
+                new_sl = _q(trough_px + Decimal(str(self.trail_dist_atr)) * atr_dec, tick)
+                if (cur_sl is None or new_sl < cur_sl) and new_sl > bar.close:
+                    return PositionAction(
+                        action="UPDATE_SL",
+                        new_stop_loss=new_sl,
+                        reason="bbss_trailing_sl",
+                        meta={"peak_favorable_price": str(trough_px)},
+                    )
+
+        return PositionAction(action="HOLD", reason="hold_short")

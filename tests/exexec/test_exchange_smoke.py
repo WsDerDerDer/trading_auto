@@ -442,9 +442,9 @@ def test_okx_create_order_spot_uses_cash_tdmode_and_post_only():
     assert body["ordType"] == "post_only"
     assert body["clOrdId"] == "gb-test-1"
     assert body["instId"] == "BTC-USDT"
-    # 数量 floor 到 1e-08，价格 round 到 0.1
+    # 数量 floor 到 1e-08，买单价格按 P1-06 向下舍入到 0.1
     assert body["sz"] == "0.00123456"
-    assert body["px"] == "50000.1"
+    assert body["px"] == "50000"
     assert result.id == "777"
     assert result.status is OrderStatus.OPEN
     assert result.client_id == "gb-test-1"
@@ -569,7 +569,7 @@ def test_okx_create_order_quantizes_unadjusted_tick():
         _close_all(adapter)
 
     body = captured["request"][0]
-    assert body["px"] == "50000.1"      # 0.1 tick 半上进位
+    assert body["px"] == "50000"        # P1-06: 买单 0.1 tick 向下舍入
     assert body["sz"] == "0.00001999"   # 1e-08 step 向下取整（不是 0.00002）
     assert body["tdMode"] == "cash"
 
@@ -606,7 +606,7 @@ def test_binance_create_order_post_only_uses_gtx():
     assert body["type"] == "LIMIT_MAKER"
     assert body["newClientOrderId"] == "gb-b1"
     assert body["quantity"] == "0.00123"    # 1e-05 step 向下取整
-    assert body["price"] == "50000.06"      # 0.01 tick 半上进位
+    assert body["price"] == "50000.05"      # P1-06: 买单 0.01 tick 向下舍入
     assert result.id == "11"
     assert result.status is OrderStatus.OPEN
 
@@ -747,10 +747,10 @@ def test_binance_borrow_dispatch_isolated_vs_cross():
 
     # isolated 必须带 symbol；cross 不带（签名里就没有）
     assert iso_calls == [
-        ("BTC/USDT", "USDT", 10.5),
-        ("BTC/USDT", "USDT", 4.0),
+        ("BTC/USDT", "USDT", "10.5"),
+        ("BTC/USDT", "USDT", "4"),
     ]
-    assert cross_calls == [("USDT", 3.0), ("USDT", 1.0)]
+    assert cross_calls == [("USDT", "3"), ("USDT", "1")]
 
 
 def test_binance_isolated_borrow_requires_symbol():

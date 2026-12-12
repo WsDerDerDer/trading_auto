@@ -95,6 +95,8 @@ class VirtualStrategyPosition:
     contract_size: Decimal = Decimal("1")
     updated_ts_ms: int = 0
     opened_ts_ms: int = 0
+    entry_atr: Optional[Decimal] = None
+    peak_favorable_price: Optional[Decimal] = None
 
     @property
     def is_open(self) -> bool:
@@ -130,6 +132,10 @@ class VirtualStrategyPosition:
             "contract_size": str(self.contract_size),
             "updated_ts_ms": int(self.updated_ts_ms),
             "opened_ts_ms": int(self.opened_ts_ms),
+            "entry_atr": str(self.entry_atr) if self.entry_atr is not None else None,
+            "peak_favorable_price": (
+                str(self.peak_favorable_price) if self.peak_favorable_price is not None else None
+            ),
         }
 
     @classmethod
@@ -168,6 +174,8 @@ class VirtualStrategyPosition:
             ),
             updated_ts_ms=updated_ts,
             opened_ts_ms=opened_ts,
+            entry_atr=_opt_dec(raw.get("entry_atr")),
+            peak_favorable_price=_opt_dec(raw.get("peak_favorable_price")),
         )
 
 
@@ -472,6 +480,8 @@ class PersistentVirtualLedger:
         stop_order_id: Optional[str] = None,
         tp_order_ids: Optional[Sequence[str]] = None,
         contract_size: Optional[Union[Decimal, float, str]] = None,
+        entry_atr: Optional[Union[Decimal, float, str]] = None,
+        peak_favorable_price: Optional[Union[Decimal, float, str]] = None,
         ts_ms: Optional[int] = None,
         persist: bool = True,
     ) -> VirtualStrategyPosition:
@@ -507,10 +517,14 @@ class PersistentVirtualLedger:
                 pos.stop_order_id = None
                 pos.tp_order_ids = []
                 pos.opened_ts_ms = 0
+                pos.entry_atr = None
+                pos.peak_favorable_price = None
             elif (old_q > ZERO and new_q < ZERO) or (old_q < ZERO and new_q > ZERO):
                 pos.qty = new_q
                 pos.entry_price = px
                 pos.opened_ts_ms = now
+                pos.entry_atr = None
+                pos.peak_favorable_price = None
             else:
                 pos.qty = new_q
 
@@ -535,6 +549,14 @@ class PersistentVirtualLedger:
                 cs_val = _dec(contract_size, Decimal("1"))
                 if cs_val > ZERO:
                     pos.contract_size = cs_val
+            if entry_atr is not None:
+                atr_val = _opt_dec(entry_atr)
+                if atr_val is not None and atr_val > ZERO:
+                    pos.entry_atr = atr_val
+            if peak_favorable_price is not None:
+                peak_val = _opt_dec(peak_favorable_price)
+                if peak_val is not None and peak_val > ZERO:
+                    pos.peak_favorable_price = peak_val
 
         pos.updated_ts_ms = now
         if persist:
@@ -560,6 +582,8 @@ class PersistentVirtualLedger:
         pos.stop_order_id = None
         pos.tp_order_ids = []
         pos.opened_ts_ms = 0
+        pos.entry_atr = None
+        pos.peak_favorable_price = None
         pos.updated_ts_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
         if persist:
             self.save()

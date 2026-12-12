@@ -705,10 +705,14 @@ def _parse_binance_kline(r, inst, coinm, now):
     else:
         base_vol = _f(r[5])
         quote_vol = _f(r[7])
+    taker_buy_base = _f(r[9]) if len(r) > 9 else None
+    taker_buy_quote = _f(r[10]) if len(r) > 10 else None
     return {
         "ts": _i(r[0]), "datetime": _ms_to_iso(r[0]),
         "open": _f(r[1]), "high": _f(r[2]), "low": _f(r[3]), "close": _f(r[4]),
         "base_volume": base_vol, "quote_volume": quote_vol,
+        "taker_buy_base_volume": taker_buy_base,
+        "taker_buy_quote_volume": taker_buy_quote,
         "trades": _i(r[8]), "closed": (_i(r[6]) or 0) < now,
     }
 

@@ -29,7 +29,13 @@ import json
 import lzma
 import os
 from pathlib import Path
+import concurrent.futures
+import logging
+import math
 import sqlite3
+import threading
+
+logger = logging.getLogger(__name__)
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
@@ -205,6 +211,8 @@ _ARCHIVE_TABLE_SPECS: Dict[str, Dict[str, Any]] = {
             "close",
             "base_volume",
             "quote_volume",
+            "taker_buy_base_volume",
+            "taker_buy_quote_volume",
             "closed",
             "collected_ts",
         ),
@@ -409,6 +417,7 @@ class SOXLArchiveStore:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000;")
@@ -427,7 +436,7 @@ class SOXLArchiveStore:
         self._conn.close()
 
     def _init_schema(self) -> None:
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS klines (
@@ -442,6 +451,8 @@ class SOXLArchiveStore:
                     close REAL NOT NULL,
                     base_volume REAL NOT NULL,
                     quote_volume REAL,
+                    taker_buy_base_volume REAL,
+                    taker_buy_quote_volume REAL,
                     closed INTEGER NOT NULL,
                     collected_ts INTEGER NOT NULL,
                     PRIMARY KEY (exchange, symbol, timeframe, ts)
@@ -565,10 +576,113 @@ class SOXLArchiveStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_cold_chunks_lookup
                     ON cold_archive_chunks (table_name, exchange, symbol, timeframe, series, market_type, min_ts, max_ts);
+
+                CREATE TABLE IF NOT EXISTS checked_gaps (
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    gap_start_ms INTEGER NOT NULL,
+                    gap_end_ms INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'checked',
+                    retry_after_ms INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (symbol, timeframe, gap_start_ms)
+                );
                 """
             )
+            # P1-09: Idempotent column migrations for existing market_archive.sqlite files
+            kline_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(klines)").fetchall()
+            }
+            if "taker_buy_base_volume" not in kline_cols:
+                self._conn.execute("ALTER TABLE klines ADD COLUMN taker_buy_base_volume REAL")
+            if "taker_buy_quote_volume" not in kline_cols:
+                self._conn.execute("ALTER TABLE klines ADD COLUMN taker_buy_quote_volume REAL")
+            gap_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(checked_gaps)").fetchall()
+            }
+            if "attempts" not in gap_cols:
+                self._conn.execute(
+                    "ALTER TABLE checked_gaps ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1"
+                )
 
     # -- Upsert helpers -----------------------------------------------------
+
+    def should_skip_checked_gap(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        gap_start_ms: int,
+        now_ms: int,
+    ) -> bool:
+        """Return True when a gap was already checked and is still inside its retry backoff window."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT status, retry_after_ms
+                FROM checked_gaps
+                WHERE symbol = ? AND timeframe = ? AND gap_start_ms = ?
+                """,
+                (str(symbol), str(timeframe), int(gap_start_ms)),
+            ).fetchone()
+        if row is None:
+            return False
+        retry_after = int(row["retry_after_ms"] or 0)
+        return retry_after > int(now_ms)
+
+    def get_checked_gap_attempts(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        gap_start_ms: int,
+    ) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT attempts
+                FROM checked_gaps
+                WHERE symbol = ? AND timeframe = ? AND gap_start_ms = ?
+                """,
+                (str(symbol), str(timeframe), int(gap_start_ms)),
+            ).fetchone()
+        return int(row["attempts"] or 0) if row is not None else 0
+
+    def record_checked_gap(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        gap_start_ms: int,
+        gap_end_ms: int,
+        status: str,
+        retry_after_ms: int,
+    ) -> None:
+        """Persist gap-check state and retry backoff timestamp to SQLite (P1-09)."""
+        with self._lock:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO checked_gaps (
+                        symbol, timeframe, gap_start_ms, gap_end_ms, status, retry_after_ms, attempts
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(symbol, timeframe, gap_start_ms) DO UPDATE SET
+                        gap_end_ms = excluded.gap_end_ms,
+                        status = excluded.status,
+                        retry_after_ms = excluded.retry_after_ms,
+                        attempts = checked_gaps.attempts + 1
+                    """,
+                    (
+                        str(symbol),
+                        str(timeframe),
+                        int(gap_start_ms),
+                        int(gap_end_ms),
+                        str(status),
+                        int(retry_after_ms),
+                    ),
+                )
 
     def upsert_klines(
         self,
@@ -583,10 +697,80 @@ class SOXLArchiveStore:
         for r in rows:
             if r.get("closed") is not True or r.get("ts") is None:
                 continue
-            ts = int(r["ts"])
-            bv = r.get("base_volume")
-            if bv is None:
-                bv = r.get("volume")
+            try:
+                ts = int(r["ts"])
+                o = float(r["open"])
+                h = float(r["high"])
+                l = float(r["low"])
+                c = float(r["close"])
+                bv_raw = r.get("base_volume")
+                if bv_raw is None:
+                    bv_raw = r.get("volume")
+                bv = float(0.0 if bv_raw is None else bv_raw)
+            except (TypeError, ValueError, KeyError) as exc:
+                logger.warning(
+                    "upsert_klines 跳过格式异常 K 线行 (%s %s ts=%s): %s",
+                    symbol,
+                    timeframe,
+                    r.get("ts"),
+                    exc,
+                )
+                continue
+
+            # P1-09: Strict row-level OHLCV quality validation (finite positive OHLC, envelope, non-negative volume)
+            if not (
+                math.isfinite(o)
+                and math.isfinite(h)
+                and math.isfinite(l)
+                and math.isfinite(c)
+                and math.isfinite(bv)
+                and o > 0.0
+                and h > 0.0
+                and l > 0.0
+                and c > 0.0
+                and h >= max(o, c)
+                and l <= min(o, c)
+                and h >= l
+                and bv >= 0.0
+            ):
+                logger.warning(
+                    "upsert_klines 跳过质量校验失败 K 线行 (%s %s ts=%s): O=%s H=%s L=%s C=%s V=%s",
+                    symbol,
+                    timeframe,
+                    ts,
+                    o,
+                    h,
+                    l,
+                    c,
+                    bv,
+                )
+                continue
+
+            def _opt_nonneg_float(val: Any) -> Optional[float]:
+                if val is None:
+                    return None
+                fval = float(val)
+                if not math.isfinite(fval) or fval < 0.0:
+                    raise ValueError(f"invalid non-negative float: {val!r}")
+                return fval
+
+            try:
+                qv = _opt_nonneg_float(r.get("quote_volume"))
+                tb_raw = r.get("taker_buy_base_volume")
+                if tb_raw is None:
+                    tb_raw = r.get("taker_buy_volume")
+                tb_base = _opt_nonneg_float(tb_raw)
+                tb_quote = _opt_nonneg_float(r.get("taker_buy_quote_volume"))
+            except (TypeError, ValueError) as exc:
+                logger.warning(
+                    "upsert_klines 跳过衍生量能字段异常 K 线行 (%s %s ts=%s): %s",
+                    symbol,
+                    timeframe,
+                    ts,
+                    exc,
+                )
+                continue
+
             payload.append(
                 (
                     exchange,
@@ -594,38 +778,48 @@ class SOXLArchiveStore:
                     timeframe,
                     ts,
                     r.get("datetime") or ms_to_iso(ts),
-                    float(r["open"]),
-                    float(r["high"]),
-                    float(r["low"]),
-                    float(r["close"]),
-                    float(0.0 if bv is None else bv),
-                    None if r.get("quote_volume") is None else float(r["quote_volume"]),
+                    o,
+                    h,
+                    l,
+                    c,
+                    bv,
+                    qv,
+                    tb_base,
+                    tb_quote,
                     1,
                     int(collected_ts),
                 )
             )
         if not payload:
             return 0
-        with self._conn:
-            self._conn.executemany(
-                """
-                INSERT INTO klines (
-                    exchange, symbol, timeframe, ts, datetime,
-                    open, high, low, close, base_volume, quote_volume, closed, collected_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(exchange, symbol, timeframe, ts) DO UPDATE SET
-                    datetime = excluded.datetime,
-                    open = excluded.open,
-                    high = excluded.high,
-                    low = excluded.low,
-                    close = excluded.close,
-                    base_volume = excluded.base_volume,
-                    quote_volume = excluded.quote_volume,
-                    closed = excluded.closed,
-                    collected_ts = excluded.collected_ts
-                """,
-                payload,
-            )
+        with self._lock:
+            with self._lock, self._conn:
+                self._conn.executemany(
+                    """
+                    INSERT INTO klines (
+                        exchange, symbol, timeframe, ts, datetime,
+                        open, high, low, close, base_volume, quote_volume,
+                        taker_buy_base_volume, taker_buy_quote_volume, closed, collected_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(exchange, symbol, timeframe, ts) DO UPDATE SET
+                        datetime = excluded.datetime,
+                        open = excluded.open,
+                        high = excluded.high,
+                        low = excluded.low,
+                        close = excluded.close,
+                        base_volume = excluded.base_volume,
+                        quote_volume = excluded.quote_volume,
+                        taker_buy_base_volume = COALESCE(
+                            excluded.taker_buy_base_volume, klines.taker_buy_base_volume
+                        ),
+                        taker_buy_quote_volume = COALESCE(
+                            excluded.taker_buy_quote_volume, klines.taker_buy_quote_volume
+                        ),
+                        closed = excluded.closed,
+                        collected_ts = excluded.collected_ts
+                    """,
+                    payload,
+                )
         return len(payload)
 
     def upsert_funding_rates(
@@ -657,7 +851,7 @@ class SOXLArchiveStore:
             )
         if not payload:
             return 0
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executemany(
                 """
                 INSERT INTO funding_rates (
@@ -709,7 +903,7 @@ class SOXLArchiveStore:
             )
         if not payload:
             return 0
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executemany(
                 """
                 INSERT INTO open_interest (
@@ -758,7 +952,7 @@ class SOXLArchiveStore:
             )
         if not payload:
             return 0
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executemany(
                 """
                 INSERT INTO long_short_ratios (
@@ -810,7 +1004,7 @@ class SOXLArchiveStore:
             )
         if not payload:
             return 0
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executemany(
                 """
                 INSERT INTO taker_buy_sell (
@@ -863,7 +1057,7 @@ class SOXLArchiveStore:
             )
         if not payload:
             return 0
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executemany(
                 """
                 INSERT INTO market_snapshots (
@@ -889,7 +1083,7 @@ class SOXLArchiveStore:
     # -- Run Audit ----------------------------------------------------------
 
     def start_run(self, *, mode: str, started_ts: int) -> int:
-        with self._conn:
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 """
                 INSERT INTO collector_runs (started_ts, started_iso, status, mode)
@@ -910,7 +1104,7 @@ class SOXLArchiveStore:
         errors: Sequence[Mapping[str, Any]],
         summary: Mapping[str, Any],
     ) -> None:
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 UPDATE collector_runs
@@ -974,19 +1168,20 @@ class SOXLArchiveStore:
 
     def get_max_ts(self, table: str, **filters: Any) -> Optional[int]:
         where, params = self._where_clause(filters)
-        row = self._conn.execute(
-            f"SELECT MAX(ts) AS max_ts FROM {table} {where}", params
-        ).fetchone()
-        hot_max = int(row["max_ts"]) if (row is not None and row["max_ts"] is not None) else None
-        cold_max: Optional[int] = None
-        if table in _ARCHIVE_TABLE_SPECS:
-            c_where, c_params = self._cold_chunk_where(table, filters=filters)
-            c_row = self._conn.execute(
-                f"SELECT MAX(max_ts) AS max_ts FROM cold_archive_chunks {c_where}",
-                c_params,
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT MAX(ts) AS max_ts FROM {table} {where}", params
             ).fetchone()
-            if c_row is not None and c_row["max_ts"] is not None:
-                cold_max = int(c_row["max_ts"])
+            hot_max = int(row["max_ts"]) if (row is not None and row["max_ts"] is not None) else None
+            cold_max: Optional[int] = None
+            if table in _ARCHIVE_TABLE_SPECS:
+                c_where, c_params = self._cold_chunk_where(table, filters=filters)
+                c_row = self._conn.execute(
+                    f"SELECT MAX(max_ts) AS max_ts FROM cold_archive_chunks {c_where}",
+                    c_params,
+                ).fetchone()
+                if c_row is not None and c_row["max_ts"] is not None:
+                    cold_max = int(c_row["max_ts"])
         if hot_max is None:
             return cold_max
         if cold_max is None:
@@ -1017,15 +1212,12 @@ class SOXLArchiveStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         def _hot_ts_iter() -> Iterator[int]:
-            cur = self._conn.execute(
-                f"SELECT ts FROM {table} {where} ORDER BY ts ASC", params
-            )
-            while True:
-                batch = cur.fetchmany(batch_size)
-                if not batch:
-                    break
-                for r in batch:
-                    yield int(r["ts"])
+            with self._lock:
+                rows = self._conn.execute(
+                    f"SELECT ts FROM {table} {where} ORDER BY ts ASC", params
+                ).fetchall()
+            for r in rows:
+                yield int(r["ts"])
 
         if table not in _ARCHIVE_TABLE_SPECS:
             yield from _hot_ts_iter()
@@ -1654,7 +1846,7 @@ class SOXLArchiveStore:
                     ser_val = str(key_vals.get("series", ""))
                     mt_val = str(key_vals.get("market_type", ""))
 
-                    with self._conn:
+                    with self._lock, self._conn:
                         existing = self._conn.execute(
                             """
                             SELECT id, codec, sha256, row_count, payload
@@ -1839,7 +2031,7 @@ class SOXLArchiveStore:
                 cols_sql = ", ".join(all_cols)
                 placeholders = ", ".join("?" for _ in all_cols)
                 payload_tuples = [tuple(r[c] for c in all_cols) for r in rows]
-                with self._conn:
+                with self._lock, self._conn:
                     self._conn.executemany(
                         f"INSERT OR IGNORE INTO {tbl} ({cols_sql}) VALUES ({placeholders})",
                         payload_tuples,
@@ -1849,7 +2041,7 @@ class SOXLArchiveStore:
                         chunks_deleted += 1
                 rows_restored += len(rows)
             elif delete_chunks and start_ts is None and end_ts is None:
-                with self._conn:
+                with self._lock, self._conn:
                     self._conn.execute("DELETE FROM cold_archive_chunks WHERE id = ?", (cid,))
                     chunks_deleted += 1
             chunks_restored += 1
@@ -2571,6 +2763,7 @@ class SOXLDataCollector:
         include_market_snapshots: bool = True,
         auto_compress_hot_days: Optional[int] = None,
         compress_codec: str = "zlib",
+        max_workers: int = 4,
         # Dependency injection hooks for testing
         fetch_bn_klines_fn: Callable[..., List[Dict[str, Any]]] = fetch_binance_klines,
         fetch_funding_fn: Callable[[str, str, int, int], Tuple[Optional[float], List[Dict[str, Any]]]] = fetch_funding_history,
@@ -2593,6 +2786,7 @@ class SOXLDataCollector:
         self.include_market_snapshots = include_market_snapshots
         self.auto_compress_hot_days = auto_compress_hot_days
         self.compress_codec = compress_codec
+        self.max_workers = max(1, int(max_workers))
 
         self._fetch_bn_klines = fetch_bn_klines_fn
         self._fetch_funding = fetch_funding_fn
@@ -2643,12 +2837,59 @@ class SOXLDataCollector:
         )
         gaps = self.store.find_internal_gaps(ts_iter, step_ms, tolerance_ms=tolerance_ms)
         filled = 0
+        if table == "klines":
+            gap_symbol = str(filters.get("symbol") or stream_key[-2])
+            gap_tf = str(filters.get("timeframe") or stream_key[-1])
+        else:
+            gap_symbol = f"{table}:{filters.get('exchange', '')}:{filters.get('symbol', '')}"
+            gap_tf = str(filters.get("timeframe") or filters.get("series") or "default")
+
         for g_start, g_end in gaps:
             gap_id = (*stream_key, g_start, g_end)
             if gap_id in self._checked_gaps:
                 continue
-            filled += fetch_range_fn(g_start, g_end)
-            # Only remember as checked after fetch_range_fn succeeds so transient errors retry next cycle.
+            if self.store.should_skip_checked_gap(
+                symbol=gap_symbol,
+                timeframe=gap_tf,
+                gap_start_ms=g_start,
+                now_ms=now_ms,
+            ):
+                continue
+            prev_attempts = self.store.get_checked_gap_attempts(
+                symbol=gap_symbol,
+                timeframe=gap_tf,
+                gap_start_ms=g_start,
+            )
+            try:
+                n_got = fetch_range_fn(g_start, g_end)
+            except Exception:
+                # Transient error: record attempt in SQLite without blocking next-cycle retry
+                self.store.record_checked_gap(
+                    symbol=gap_symbol,
+                    timeframe=gap_tf,
+                    gap_start_ms=g_start,
+                    gap_end_ms=g_end,
+                    status="error",
+                    retry_after_ms=0,
+                )
+                raise
+            filled += n_got
+            # Persist checked state with exponential backoff (6h -> 12h -> ... -> 7d for unfillable holes)
+            if n_got > 0:
+                status = "filled"
+                retry_after_ms = int(now_ms) + 24 * HOUR_MS
+            else:
+                status = "unfillable"
+                backoff_ms = min(7 * 24 * HOUR_MS, 6 * HOUR_MS * (2 ** min(prev_attempts, 5)))
+                retry_after_ms = int(now_ms) + backoff_ms
+            self.store.record_checked_gap(
+                symbol=gap_symbol,
+                timeframe=gap_tf,
+                gap_start_ms=g_start,
+                gap_end_ms=g_end,
+                status=status,
+                retry_after_ms=retry_after_ms,
+            )
             self._checked_gaps.add(gap_id)
         return filled
 
@@ -2657,9 +2898,11 @@ class SOXLDataCollector:
         *,
         now_ms: Optional[int] = None,
         mode: str = "once",
+        max_workers: Optional[int] = None,
     ) -> Dict[str, Any]:
         started_ts = int(now_ms) if now_ms is not None else int(self._now_ms())
         run_id = self.store.start_run(mode=mode, started_ts=started_ts)
+        eff_workers = max(1, int(max_workers if max_workers is not None else self.max_workers))
 
         total_rows = 0
         total_gaps_filled = 0
@@ -2667,19 +2910,10 @@ class SOXLDataCollector:
         errors: List[Dict[str, str]] = []
         attempted_streams = 0
         succeeded_streams = 0
+        pending_tasks: List[Tuple[str, Callable[[], Tuple[int, int]]]] = []
 
         def _run_stream(name: str, fn: Callable[[], Tuple[int, int]]) -> None:
-            nonlocal total_rows, total_gaps_filled, attempted_streams, succeeded_streams
-            attempted_streams += 1
-            try:
-                upserted, gaps_n = fn()
-                total_rows += upserted
-                total_gaps_filled += gaps_n
-                succeeded_streams += 1
-                streams_summary[name] = {"ok": True, "rows": upserted, "gaps_filled": gaps_n}
-            except Exception as exc:
-                errors.append({"stream": name, "error": f"{type(exc).__name__}: {exc}"})
-                streams_summary[name] = {"ok": False, "error": str(exc)}
+            pending_tasks.append((name, fn))
 
         def _call_bn_klines(tf: str, s: int, e: int, bn_sym: str) -> List[Dict[str, Any]]:
             if _accepts_kwarg(self._fetch_bn_klines, "symbol"):
@@ -3061,6 +3295,34 @@ class SOXLDataCollector:
                 return snap_count, 0
 
             _run_stream("market_snapshots", _snapshots_task)
+
+        # P1-09: Execute queued streams with bounded concurrency (max_workers controllable)
+        attempted_streams = len(pending_tasks)
+        if eff_workers <= 1 or len(pending_tasks) <= 1:
+            for name, fn in pending_tasks:
+                try:
+                    upserted, gaps_n = fn()
+                    total_rows += upserted
+                    total_gaps_filled += gaps_n
+                    succeeded_streams += 1
+                    streams_summary[name] = {"ok": True, "rows": upserted, "gaps_filled": gaps_n}
+                except Exception as exc:
+                    errors.append({"stream": name, "error": f"{type(exc).__name__}: {exc}"})
+                    streams_summary[name] = {"ok": False, "error": str(exc)}
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                fut_to_name = {pool.submit(fn): name for name, fn in pending_tasks}
+                for fut in concurrent.futures.as_completed(fut_to_name):
+                    name = fut_to_name[fut]
+                    try:
+                        upserted, gaps_n = fut.result()
+                        total_rows += upserted
+                        total_gaps_filled += gaps_n
+                        succeeded_streams += 1
+                        streams_summary[name] = {"ok": True, "rows": upserted, "gaps_filled": gaps_n}
+                    except Exception as exc:
+                        errors.append({"stream": name, "error": f"{type(exc).__name__}: {exc}"})
+                        streams_summary[name] = {"ok": False, "error": str(exc)}
 
         compression_summary: Optional[Dict[str, Any]] = None
         if self.auto_compress_hot_days is not None:

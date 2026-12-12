@@ -79,7 +79,7 @@ def test_bars_from_ohlcv_rows_filters_unclosed_and_dedups() -> None:
         [b1_ts, 30.0, 31.2, 29.5, 30.8, 90.0],  # duplicate ts
         [unclosed_ts, 31.5, 33.0, 31.0, 32.5, 50.0],  # unclosed
     ]
-    bars = bars_from_ohlcv_rows(rows, symbol="SOXL/USDT:USDT", timeframe="30m", now_ms=now_ms)
+    bars = bars_from_ohlcv_rows(rows, symbol="SOXL/USDT:USDT", timeframe="30m", now_ms=now_ms, clock_buffer_ms=0)
     assert [b.ts for b in bars] == [b1_ts, b2_ts]
     assert bars[0].close == Decimal("30.8")
     assert all(b.closed for b in bars)
@@ -144,6 +144,7 @@ async def test_scanner_end_to_end_real_feed_and_signal_submission(
             market_type=MarginMode.ISOLATED,
             live=False,
             scan_interval_sec=60.0,
+            clock_buffer_ms=0,
         ),
         ohlcv_fn=ohlcv_fn,
         balance_fn=balance_fn,
@@ -1228,8 +1229,8 @@ async def test_scanner_enforces_cooldown_bars_from_store_closed_positions(
     assert res_mid.status == "no_signal"
 
     # Advance time past cooldown (9 bars >= 9 bars) -> submitted
-    later_now_ms = now_ms + 7 * tf_ms
-    end_ms_ref[0] = later_now_ms
+    later_now_ms = now_ms + 7 * tf_ms + 2_000
+    end_ms_ref[0] = now_ms + 7 * tf_ms
     res_ok = await scanner.scan_and_submit(runner, now_ms=later_now_ms)
     assert res_ok.status == "submitted"
     store.close()

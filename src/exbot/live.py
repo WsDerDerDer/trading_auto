@@ -19,7 +19,9 @@ import logging
 import math
 import os
 import signal
+import socket
 import time
+import urllib.request
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,6 +71,9 @@ __all__ = [
     "StateFileLockGroup",
     "ensure_shadow_isolated_path",
     "emit_multi_account_startup_warnings",
+    "sd_notify",
+    "ping_external_heartbeat",
+    "DeadManHeartbeatManager",
     "run_live_daemon",
     "run_multi_account_daemon",
 ]
@@ -1195,6 +1200,8 @@ def runner_config_from_profile(
         )
     if raw.get("max_signal_bar_lag_sec") is not None:
         kw["max_signal_bar_lag_sec"] = int(raw["max_signal_bar_lag_sec"])
+    if raw.get("shutdown_cancel_entering") is not None:
+        kw["shutdown_cancel_entering"] = _parse_bool_extra(raw["shutdown_cancel_entering"])
     return RunnerConfig(**kw)
 
 
@@ -1761,6 +1768,190 @@ def emit_multi_account_startup_warnings(profiles: Sequence[AccountProfile]) -> L
     return warnings
 
 
+
+def sd_notify(state: str, *, notify_socket: Optional[str] = None) -> bool:
+    """P1-04: 纯标准库 systemd ``sd_notify`` 实现（读取 ``NOTIFY_SOCKET``，非 systemd 环境静默跳过）。"""
+    addr = notify_socket if notify_socket is not None else os.environ.get("NOTIFY_SOCKET", "")
+    addr = str(addr or "").strip()
+    if not addr or not hasattr(socket, "AF_UNIX"):
+        return False
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.settimeout(0.5)
+        sock.sendto(state.encode("utf-8"), addr)
+        return True
+    except OSError as exc:
+        logger.warning("sd_notify(%r) 发送失败: %s", state, exc)
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError as close_exc:
+                logger.debug("关闭 sd_notify socket 忽略错误: %s", close_exc)
+
+
+def _sync_http_ping(url: str, timeout_sec: float) -> int:
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "exbot-heartbeat/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        return int(getattr(resp, "status", 200))
+
+
+async def ping_external_heartbeat(url: str, *, timeout_sec: float = 5.0) -> bool:
+    """P1-04: 异步外部死人开关心跳 ping（带超时与异常降级日志，绝不阻塞或中断主循环）。"""
+    try:
+        status = await asyncio.wait_for(
+            asyncio.to_thread(_sync_http_ping, url, float(timeout_sec)),
+            timeout=float(timeout_sec) + 0.5,
+        )
+        if 200 <= status < 400:
+            return True
+        logger.warning("外部心跳 ping 返回非 2xx 状态码: status=%s", status)
+        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("外部心跳 ping 失败（已降级忽略）: %s", exc)
+        return False
+
+
+class DeadManHeartbeatManager:
+    """P1-04: 协调 systemd Watchdog 心跳与可选 ``EXBOT_HEARTBEAT_URL`` 60s 外部心跳。"""
+
+    def __init__(
+        self,
+        *,
+        heartbeat_url: Optional[str] = None,
+        external_interval_sec: float = 60.0,
+        ping_timeout_sec: float = 5.0,
+        notify_socket: Optional[str] = None,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        raw_url = (
+            heartbeat_url
+            if heartbeat_url is not None
+            else os.environ.get("EXBOT_HEARTBEAT_URL", "")
+        )
+        self.heartbeat_url: Optional[str] = str(raw_url).strip() or None
+        self.external_interval_sec = max(1.0, float(external_interval_sec))
+        self.ping_timeout_sec = max(0.5, float(ping_timeout_sec))
+        self._notify_socket = notify_socket
+        self._clock = clock if clock is not None else time.monotonic
+        self._last_external_ping_ts: Optional[float] = None
+        self._inflight_task: Optional[asyncio.Task[Any]] = None
+
+    def notify_ready(self) -> bool:
+        return sd_notify("READY=1", notify_socket=self._notify_socket)
+
+    def notify_stopping(self) -> bool:
+        return sd_notify("STOPPING=1", notify_socket=self._notify_socket)
+
+    def on_reconcile_completed(self) -> bool:
+        """每轮真实对账完成后调用：发 ``WATCHDOG=1`` 并按 60s 节流异步触发外部心跳 ping。"""
+        wd_ok = sd_notify("WATCHDOG=1", notify_socket=self._notify_socket)
+        if self.heartbeat_url:
+            now = self._clock()
+            due = (
+                self._last_external_ping_ts is None
+                or (now - self._last_external_ping_ts) >= self.external_interval_sec
+            )
+            if due and (self._inflight_task is None or self._inflight_task.done()):
+                self._last_external_ping_ts = now
+                try:
+                    loop = asyncio.get_running_loop()
+                    self._inflight_task = loop.create_task(
+                        ping_external_heartbeat(
+                            self.heartbeat_url,
+                            timeout_sec=self.ping_timeout_sec,
+                        )
+                    )
+                except RuntimeError as exc:
+                    logger.warning("调度外部心跳任务失败（无运行中事件循环）: %s", exc)
+        return wd_ok
+
+    async def close(self) -> None:
+        if self._inflight_task is not None and not self._inflight_task.done():
+            self._inflight_task.cancel()
+            await asyncio.gather(self._inflight_task, return_exceptions=True)
+        self._inflight_task = None
+
+
+def _wal_checkpoint_truncate(db_obj: Any, label: str) -> None:
+    """P1-03: 优雅停机关闭前执行 ``PRAGMA wal_checkpoint(TRUNCATE)`` 回收 WAL。
+
+    优先调用存储对象公开的线程安全 ``wal_checkpoint("TRUNCATE")`` 方法（内置锁与连接校验），
+    若仅支持无参签名则回退调用 ``wal_checkpoint()``；仅当对象无该方法时回退访问 ``_conn``。
+    """
+    if db_obj is None:
+        return
+    wal_fn = getattr(db_obj, "wal_checkpoint", None)
+    if callable(wal_fn):
+        try:
+            try:
+                wal_fn("TRUNCATE")
+            except TypeError:
+                wal_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("停机 WAL checkpoint(TRUNCATE) 失败 (%s): %s", label, exc)
+        return
+    conn = getattr(db_obj, "_conn", None)
+    if conn is None:
+        conn = getattr(db_obj, "conn", None)
+    if conn is None:
+        return
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("停机 WAL checkpoint(TRUNCATE) 失败 (%s): %s", label, exc)
+
+
+async def _cancel_unfilled_entering_on_shutdown(
+    contexts: Mapping[str, AccountContext],
+    *,
+    global_enabled: bool = True,
+) -> List[str]:
+    """P1-03: SIGTERM 优雅停机时撤销所有 ``entering`` 且 ``filled_qty == 0`` 的在途挂单。"""
+    if not global_enabled:
+        return []
+    from .intent import IntentStatus
+
+    canceled: List[str] = []
+    for acc_id, ctx in contexts.items():
+        runner = getattr(ctx, "runner", None)
+        if runner is None:
+            continue
+        if not bool(getattr(getattr(runner, "config", None), "shutdown_cancel_entering", True)):
+            continue
+        store = getattr(runner, "store", None)
+        if store is None:
+            continue
+        entering_recs = store.list_intents(status=IntentStatus.ENTERING, account_id=acc_id)
+        for rec in entering_recs:
+            try:
+                if Decimal(str(rec.filled_qty or "0")) > Decimal("0"):
+                    continue
+                await asyncio.wait_for(runner.cancel_intent(rec.intent_id), timeout=10.0)
+                canceled.append(rec.intent_id)
+                store.record_event(
+                    rec.intent_id,
+                    "shutdown_entering_canceled",
+                    {"account_id": acc_id, "reason": "graceful_shutdown"},
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "优雅停机撤销未成交 entering 意图失败 (%s / %s): %s",
+                    acc_id,
+                    rec.intent_id,
+                    exc,
+                )
+    return canceled
+
+
 async def run_multi_account_daemon(
     *,
     accounts_source: Optional[Union[str, Path, AccountRegistry]] = None,
@@ -1791,6 +1982,8 @@ async def run_multi_account_daemon(
     telemetry_db: Optional[Union[str, Path]] = None,
     paper_digest_interval_sec: float = 0.0,
     default_policy: Optional[AccountRiskPolicy] = None,
+    shutdown_cancel_entering: bool = True,
+    heartbeat_url: Optional[str] = None,
 ) -> Dict[str, List[ReconcileSummary]]:
     """多账号多策略并发守护入口（P2-04 / P2-05 / P2-06 / P2-09）。"""
     resolved_accounts = accounts_source if accounts_source is not None else accounts_config
@@ -1895,6 +2088,8 @@ async def run_multi_account_daemon(
                 host=health_host,
                 port=resolved_health_port,
                 sqlite_path=state_db,
+                telemetry_db_path=telemetry_db,
+                audit_db_path=resolved_audit_db,
             )
             await health_server.start()
             health_server.record_heartbeat()
@@ -2491,12 +2686,34 @@ async def run_multi_account_daemon(
             except Exception:  # noqa: BLE001
                 pass
 
-        return await supervisor.run(
-            poll_interval_sec=poll_interval_sec,
-            max_iterations=max_iterations,
-            stop_event=eff_stop,
-        )
+        deadman_hb = DeadManHeartbeatManager(heartbeat_url=heartbeat_url)
+        _orig_step_account = getattr(supervisor, "step_account", None)
+        if callable(_orig_step_account):
+            async def _step_account_with_watchdog(*args: Any, **kwargs: Any) -> Any:
+                step_res = await _orig_step_account(*args, **kwargs)
+                deadman_hb.on_reconcile_completed()
+                return step_res
+
+            supervisor.step_account = _step_account_with_watchdog  # type: ignore[method-assign]
+        deadman_hb.notify_ready()
+
+        try:
+            return await supervisor.run(
+                poll_interval_sec=poll_interval_sec,
+                max_iterations=max_iterations,
+                stop_event=eff_stop,
+            )
+        finally:
+            deadman_hb.notify_stopping()
+            await deadman_hb.close()
     finally:
+        # P1-03: SIGTERM 优雅停机先撤销所有未成交（filled_qty == 0）的 entering 挂单
+        if eff_stop.is_set() and shutdown_cancel_entering and contexts:
+            await _cancel_unfilled_entering_on_shutdown(
+                contexts,
+                global_enabled=bool(shutdown_cancel_entering),
+            )
+        # P1-03: 停机 Telegram 通知设置 3.0s 硬超时，防止网络阻塞导致 SIGKILL
         if notifier is not None and eff_stop.is_set() and callable(getattr(notifier, "notify", None)):
             try:
                 res = notifier.notify(
@@ -2505,9 +2722,11 @@ async def run_multi_account_daemon(
                     {"accounts": ", ".join(target_account_ids)},
                 )
                 if inspect.isawaitable(res):
-                    await res
-            except Exception:  # noqa: BLE001
-                pass
+                    await asyncio.wait_for(res, timeout=3.0)
+            except asyncio.TimeoutError:
+                logger.warning("停机 Telegram 通知超过 3.0s 硬上限，已中止等待继续优雅停机")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("停机 Telegram 通知发送失败（已忽略继续停机）: %s", exc)
         if tg_task is not None:
             tg_stop_event.set()
             tg_task.cancel()
@@ -2530,8 +2749,12 @@ async def run_multi_account_daemon(
                             exc,
                         )
         await router.close_all()
+        # P1-03: 关闭 SQLite 前执行 wal_checkpoint(TRUNCATE)
         if telemetry_store is not None:
+            _wal_checkpoint_truncate(telemetry_store, "telemetry_store")
             telemetry_store.close()
+        _wal_checkpoint_truncate(audit_journal, "audit_journal")
         audit_journal.close()
+        _wal_checkpoint_truncate(store, "state_store")
         store.close()
         file_locks.release_all()

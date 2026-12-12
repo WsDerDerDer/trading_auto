@@ -37,6 +37,7 @@ __all__ = [
     "PortfolioRiskAllocatorConfig",
     "PortfolioAllocationSnapshot",
     "PortfolioRiskAllocator",
+    "generate_seed_sleeve_returns_file",
 ]
 
 
@@ -110,11 +111,14 @@ class PortfolioRiskAllocatorConfig:
     vol_mult_max: float = 1.00
     vol_mult_step: float = 0.05
 
-    # Daily 60d BTC/ETH sleeve correlation de-risking
+    # Daily dual-window (15d/60d) BTC/ETH sleeve correlation de-risking (P1-08)
     corr_window_days: int = 60
     corr_min_periods_days: int = 20
+    corr_short_window_days: int = 15
+    corr_short_min_periods_days: int = 10
     corr_threshold: float = 0.55
     corr_high_mult: float = 0.85
+    overlay_mult_floor: float = 0.50
 
     trading_days_per_year: int = 365
     refresh_utc_hhmm: str = "00:00"
@@ -170,10 +174,14 @@ class PortfolioRiskAllocatorConfig:
             raise ValueError("vol_mult_step must be in (0, 1]")
         if self.corr_window_days < 2 or self.corr_min_periods_days < 2:
             raise ValueError("corr_window_days/min_periods_days must be >= 2")
+        if self.corr_short_window_days < 2 or self.corr_short_min_periods_days < 2:
+            raise ValueError("corr_short_window_days/corr_short_min_periods_days must be >= 2")
         if not (-1.0 <= self.corr_threshold <= 1.0):
             raise ValueError("corr_threshold must be in [-1, 1]")
         if not (0.0 < self.corr_high_mult <= 1.0):
             raise ValueError("corr_high_mult must be in (0, 1]")
+        if not (0.0 < self.overlay_mult_floor <= 1.0):
+            raise ValueError("overlay_mult_floor must be in (0, 1]")
         if self.trading_days_per_year < 1:
             raise ValueError("trading_days_per_year must be >= 1")
 
@@ -249,8 +257,13 @@ class PortfolioRiskAllocatorConfig:
             vol_mult_step=float(_pick("vol_mult_step", vol_cfg, "step", 0.05)),
             corr_window_days=int(_pick("corr_window_days", corr_cfg, "window_days", 60)),
             corr_min_periods_days=int(_pick("corr_min_periods_days", corr_cfg, "min_periods_days", 20)),
+            corr_short_window_days=int(_pick("corr_short_window_days", corr_cfg, "short_window_days", 15)),
+            corr_short_min_periods_days=int(
+                _pick("corr_short_min_periods_days", corr_cfg, "short_min_periods_days", 10)
+            ),
             corr_threshold=float(_pick("corr_threshold", corr_cfg, "threshold", 0.55)),
             corr_high_mult=float(_pick("corr_high_mult", corr_cfg, "high_corr_mult", 0.85)),
+            overlay_mult_floor=float(_pick("overlay_mult_floor", vol_cfg, "overlay_mult_floor", 0.50)),
             trading_days_per_year=int(raw.get("trading_days_per_year", 365)),
             refresh_utc_hhmm=str(raw.get("refresh_utc_hhmm") or "00:00"),
             seed_sleeve_returns_path=seed_path,
@@ -273,6 +286,7 @@ class PortfolioAllocationSnapshot:
     weights: Dict[str, float] = field(default_factory=dict)
     rv_20d: Optional[float] = None
     rho_60d: Optional[float] = None
+    rho_15d: Optional[float] = None
     last_rebalance_date: Optional[str] = None
     is_cold_start: bool = False
     history_days: int = 0
@@ -291,6 +305,7 @@ class PortfolioAllocationSnapshot:
             "weights": {k: round(float(v), 8) for k, v in self.weights.items()},
             "rv_20d": round(float(self.rv_20d), 8) if self.rv_20d is not None else None,
             "rho_60d": round(float(self.rho_60d), 8) if self.rho_60d is not None else None,
+            "rho_15d": round(float(self.rho_15d), 8) if self.rho_15d is not None else None,
             "last_rebalance_date": self.last_rebalance_date,
             "is_cold_start": bool(self.is_cold_start),
             "history_days": int(self.history_days),
@@ -312,6 +327,7 @@ class PortfolioAllocationSnapshot:
             weights={str(k): float(v) for k, v in raw_w.items()},
             rv_20d=float(raw["rv_20d"]) if raw.get("rv_20d") is not None else None,
             rho_60d=float(raw["rho_60d"]) if raw.get("rho_60d") is not None else None,
+            rho_15d=float(raw["rho_15d"]) if raw.get("rho_15d") is not None else None,
             last_rebalance_date=(
                 str(raw["last_rebalance_date"])
                 if raw.get("last_rebalance_date") is not None
@@ -470,6 +486,52 @@ class PortfolioRiskAllocator:
         self._seed_loaded_count += loaded
         return loaded
 
+    def validate_seed_file(self, *, strict: bool = False) -> bool:
+        """Validate cold-start ``seed_sleeve_returns_path`` before startup (P1-08).
+
+        Logs a clear ``WARNING`` when the seed file is missing or contains no valid
+        return rows. When ``strict=True``, raises ``FileNotFoundError`` / ``ValueError``.
+        """
+        raw_path = self.config.seed_sleeve_returns_path
+        if not raw_path:
+            msg = (
+                "PortfolioRiskAllocator seed_sleeve_returns_path 未配置，"
+                "将使用冷启动固定权重兜底直至积累足够实盘日收益"
+            )
+            logger.warning(msg)
+            if strict:
+                raise ValueError(msg)
+            return False
+        p = Path(raw_path)
+        if not p.is_file():
+            msg = (
+                f"PortfolioRiskAllocator seed_sleeve_returns_path 不存在 ({p})，"
+                "将使用冷启动固定权重兜底；可通过 generate_seed_sleeve_returns_file 生成种子文件"
+            )
+            logger.warning(msg)
+            if strict:
+                raise FileNotFoundError(msg)
+            return False
+        probe = PortfolioRiskAllocator(
+            PortfolioRiskAllocatorConfig(
+                enabled=self.config.enabled,
+                account_id=self.config.account_id,
+                btc_symbol=self.config.btc_symbol,
+                eth_symbol=self.config.eth_symbol,
+                seed_sleeve_returns_path=None,
+                state_path=None,
+            ),
+            auto_load=False,
+        )
+        n_loaded = probe.load_seed_sleeve_returns(p)
+        if n_loaded <= 0:
+            msg = f"PortfolioRiskAllocator 种子文件无有效收益记录 ({p})"
+            logger.warning(msg)
+            if strict:
+                raise ValueError(msg)
+            return False
+        return True
+
     def record_daily_sleeve_returns(
         self,
         utc_date: str,
@@ -552,8 +614,10 @@ class PortfolioRiskAllocator:
             if self._last_pnl_date == d_str:
                 self._last_sleeve_unrealized[sym] = unreal
                 if total_equity is not None and float(total_equity) > 1e-9:
-                    w_cur, ov_cur = self.get_allocation(sym)
-                    self._last_sleeve_equity[sym] = max(1e-9, float(total_equity) * w_cur * ov_cur)
+                    w_cur, _ov_cur = self.get_allocation(sym)
+                    # P1-08: Fix nominal sleeve equity denominator to total_equity * w_cur
+                    # (exclude overlay_mult to eliminate de-risking denominator positive feedback).
+                    self._last_sleeve_equity[sym] = max(1e-9, float(total_equity) * w_cur)
 
             if prev_eq is None or prev_eq <= 1e-9:
                 return 0.0
@@ -674,9 +738,18 @@ class PortfolioRiskAllocator:
         else:
             reasons.append(f"rv20_warmup({hist_n}<{cfg.portfolio_vol_min_periods_days})")
 
-        # 3. Daily 60d BTC/ETH sleeve correlation de-risking
+        # 3. Daily dual-window (15d / 60d) BTC/ETH sleeve correlation de-risking (P1-08)
         rho_60d: Optional[float] = None
+        rho_15d: Optional[float] = None
         corr_mult = 1.0
+        if hist_n >= cfg.corr_short_min_periods_days:
+            short_dates = common_dates[-cfg.corr_short_window_days :]
+            rb_s = [self._btc_daily_returns[d] for d in short_dates]
+            re_s = [self._eth_daily_returns[d] for d in short_dates]
+            rho_s = _pearson_corr(rb_s, re_s)
+            if rho_s is not None and math.isfinite(rho_s):
+                rho_15d = rho_s
+
         if hist_n >= cfg.corr_min_periods_days:
             corr_dates = common_dates[-cfg.corr_window_days :]
             rb_c = [self._btc_daily_returns[d] for d in corr_dates]
@@ -684,14 +757,22 @@ class PortfolioRiskAllocator:
             rho = _pearson_corr(rb_c, re_c)
             if rho is not None and math.isfinite(rho):
                 rho_60d = rho
-                corr_mult = cfg.corr_high_mult if rho_60d > cfg.corr_threshold else 1.0
-                reasons.append(f"rho60={rho_60d:.3f}->m_corr={corr_mult:.2f}")
-            else:
-                reasons.append("rho60=warmup")
-        else:
-            reasons.append(f"rho60_warmup({hist_n}<{cfg.corr_min_periods_days})")
 
-        overlay_mult = min(1.0, min(vol_mult, corr_mult))
+        rho_candidates = [r for r in (rho_15d, rho_60d) if r is not None]
+        if rho_candidates:
+            eff_rho = max(rho_candidates)
+            corr_mult = cfg.corr_high_mult if eff_rho > cfg.corr_threshold else 1.0
+            r15_s = f"{rho_15d:.3f}" if rho_15d is not None else "na"
+            r60_s = f"{rho_60d:.3f}" if rho_60d is not None else "na"
+            reasons.append(f"rho15={r15_s},rho60={r60_s}->m_corr={corr_mult:.2f}")
+        else:
+            reasons.append(f"rho_warmup({hist_n}<{min(cfg.corr_short_min_periods_days, cfg.corr_min_periods_days)})")
+
+        # P1-08: Floored product overlay_mult = max(overlay_mult_floor, vol_mult * corr_mult)
+        overlay_mult = round(
+            min(1.0, max(cfg.overlay_mult_floor, vol_mult * corr_mult)),
+            10,
+        )
 
         if is_cold_start:
             source = "cold_start_fallback"
@@ -716,6 +797,7 @@ class PortfolioRiskAllocator:
             },
             rv_20d=rv_20d,
             rho_60d=rho_60d,
+            rho_15d=rho_15d,
             last_rebalance_date=self._last_rebalance_date,
             is_cold_start=is_cold_start,
             history_days=hist_n,
@@ -912,3 +994,51 @@ class PortfolioRiskAllocator:
         if isinstance(raw_snap, Mapping):
             self._snapshot = PortfolioAllocationSnapshot.from_dict(raw_snap)
         return True
+
+
+def generate_seed_sleeve_returns_file(
+    btc_returns: Mapping[str, float],
+    eth_returns: Mapping[str, float],
+    output_path: Union[str, Path],
+) -> Path:
+    """Generate a validated cold-start seed JSON file from historical sleeve daily returns (P1-08)."""
+    common_dates = sorted(
+        d
+        for d in (set(btc_returns.keys()) & set(eth_returns.keys()))
+        if _is_valid_date_str(str(d))
+    )
+    records: List[Dict[str, Any]] = []
+    for d_str in common_dates:
+        rb = float(btc_returns[d_str])
+        re = float(eth_returns[d_str])
+        if math.isfinite(rb) and math.isfinite(re):
+            records.append({"date": str(d_str), "btc_ret": rb, "eth_ret": re})
+    if not records:
+        raise ValueError("No valid overlapping finite daily returns to write to seed file")
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"version": 1, "records": records}, ensure_ascii=False, indent=2)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(str(tmp_path), str(out_path))
+        return out_path
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                logger.debug("清理临时种子文件失败: %s", tmp_path)
+        raise

@@ -209,7 +209,7 @@ def test_systemd_service_template_valid() -> None:
 
     svc = parser["Service"]
     assert svc.get("KillSignal") == "SIGTERM"
-    assert svc.get("TimeoutStopSec") == "30"
+    assert svc.get("TimeoutStopSec") == "60"
     assert svc.get("Restart") == "on-failure"
     assert svc.get("RestartSec") == "5"
     assert svc.get("EnvironmentFile")
@@ -222,7 +222,7 @@ def test_dockerfile_valid() -> None:
     assert "requirements.lock" in dockerfile
     assert re.search(r"^\s*USER\s+(?!root\b)\S+", dockerfile, flags=re.MULTILINE)
     assert "HEALTHCHECK" in dockerfile
-    assert "/healthz" in dockerfile
+    assert "/livez" in dockerfile
 
 
 def test_env_example_complete_and_safe() -> None:

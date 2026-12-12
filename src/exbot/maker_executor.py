@@ -304,8 +304,22 @@ class MakerEntryExecutor:
                                 reason="maker_reprice_out_of_bounds",
                             )
                         new_price = clamped_px
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "MakerEntryExecutor reprice fetch_ticker failed for %s: %s",
+                        intent.symbol,
+                        exc,
+                    )
+                    return MakerPlaceOutcome(
+                        status=MakerPlaceStatus.POST_ONLY_REJECTED,
+                        used_price=None,
+                        used_client_id=None,
+                        repriced=False,
+                        fallback_taker=False,
+                        attempts_used=attempts,
+                        reason=f"reprice_ticker_failed:{exc}",
+                        error=exc,
+                    )
 
             retry_cid = self.derive_entry_client_id(intent, attempt_seq, "r")
             retry_req = replace(ord_req, price=new_price, client_id=retry_cid)

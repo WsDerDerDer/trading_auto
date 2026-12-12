@@ -97,6 +97,8 @@ class ETHCausalRegimeRouter:
         crash_dd30: float = -0.25,
         crash_rv20: float = 0.85,
         crash_vol_ratio: float = 1.30,
+        fast_path_min_bars: int = 21,
+        bear_exit_confirm_days: int = 3,
     ) -> None:
         by_date: Dict[date, DailyBar] = {}
         for bar in daily_bars or ():
@@ -114,6 +116,8 @@ class ETHCausalRegimeRouter:
         self.crash_dd30: float = float(crash_dd30)
         self.crash_rv20: float = float(crash_rv20)
         self.crash_vol_ratio: float = float(crash_vol_ratio)
+        self.fast_path_min_bars: int = max(21, int(fast_path_min_bars))
+        self.bear_exit_confirm_days: int = max(1, int(bear_exit_confirm_days))
 
     def evaluate(self, decision_ts: int) -> AllocationDecision:
         """Deterministically evaluate causal regime at ``decision_ts`` (ms UTC)."""
@@ -150,6 +154,7 @@ class ETHCausalRegimeRouter:
 
         state = RegimeState.NORMAL
         dwell_days = 0
+        bear_exit_streak = 0
         ema20 = float(closes[0])
         ema60 = float(closes[0])
         alpha20 = 2.0 / 21.0
@@ -176,8 +181,38 @@ class ETHCausalRegimeRouter:
             nd = i + 1
             last_fast_path = False
 
+            # P1-08: Enable fast-path crash protection once >= 21 closed bars are available
             if nd < self.min_warmup_bars:
-                last_reason = f"warmup_bars_{nd}_of_{self.min_warmup_bars}"
+                if nd >= self.fast_path_min_bars:
+                    px = c
+                    seg21 = closes[i - 20 : i + 1]
+                    rets20 = np.diff(seg21) / np.maximum(seg21[:-1], 1e-12)
+                    rv20 = float(np.std(rets20, ddof=1)) * ann_scale if len(rets20) > 1 else 0.0
+                    seg61 = closes[max(0, i - 60) : i + 1]
+                    rets60 = np.diff(seg61) / np.maximum(seg61[:-1], 1e-12)
+                    rv60 = float(np.std(rets60, ddof=1)) * ann_scale if len(rets60) > 1 else rv20
+                    vol_ratio = rv20 / max(rv60, 1e-6)
+                    peak30 = float(np.max(closes[max(0, i - 29) : i + 1]))
+                    dd30 = px / max(peak30, 1e-12) - 1.0
+                    last_rv20 = rv20
+                    last_rv60 = rv60
+                    last_vol_ratio = vol_ratio
+                    last_dd30 = dd30
+                    if dd30 <= self.crash_dd30 and (rv20 >= self.crash_rv20 or vol_ratio >= self.crash_vol_ratio):
+                        last_fast_path = True
+                        dwell_days = 0
+                        bear_exit_streak = 0
+                        if state != RegimeState.BEAR_CRASH:
+                            state = RegimeState.BEAR_CRASH
+                            switch_dates.append(dates[i])
+                            last_reason = "fast_path_crash_switch_cold_start"
+                        else:
+                            last_reason = "fast_path_crash_hold_cold_start"
+                        continue
+                if state == RegimeState.NORMAL:
+                    last_reason = f"warmup_bars_{nd}_of_{self.min_warmup_bars}"
+                else:
+                    last_reason = f"warmup_hold_{state.value}"
                 continue
 
             px = c
@@ -202,12 +237,13 @@ class ETHCausalRegimeRouter:
             last_r30 = r30
             last_ema_gap = ema_gap
 
-            # 0-day fast-path crash protection
+            # 0-day fast-path crash protection (P1-08: reset dwell_days on sustained hits)
             if dd30 <= self.crash_dd30 and (rv20 >= self.crash_rv20 or vol_ratio >= self.crash_vol_ratio):
                 last_fast_path = True
+                dwell_days = 0
+                bear_exit_streak = 0
                 if state != RegimeState.BEAR_CRASH:
                     state = RegimeState.BEAR_CRASH
-                    dwell_days = 0
                     switch_dates.append(dates[i])
                     last_reason = "fast_path_crash_switch"
                 else:
@@ -221,13 +257,25 @@ class ETHCausalRegimeRouter:
             else:
                 cand = RegimeState.RANGE_CHOP
 
-            if cand != state and dwell_days >= self.min_dwell_days:
-                state = cand
-                dwell_days = 0
-                switch_dates.append(dates[i])
-                last_reason = f"causal_switch_to_{cand.value}"
+            if state == RegimeState.BEAR_CRASH and cand != RegimeState.BEAR_CRASH:
+                bear_exit_streak += 1
+                if dwell_days >= self.min_dwell_days and bear_exit_streak >= self.bear_exit_confirm_days:
+                    state = cand
+                    dwell_days = 0
+                    bear_exit_streak = 0
+                    switch_dates.append(dates[i])
+                    last_reason = f"causal_switch_to_{cand.value}"
+                else:
+                    last_reason = f"causal_hold_{state.value}"
             else:
-                last_reason = f"causal_hold_{state.value}"
+                bear_exit_streak = 0
+                if cand != state and dwell_days >= self.min_dwell_days:
+                    state = cand
+                    dwell_days = 0
+                    switch_dates.append(dates[i])
+                    last_reason = f"causal_switch_to_{cand.value}"
+                else:
+                    last_reason = f"causal_hold_{state.value}"
 
         last_bar_date = dates[-1]
         cutoff_14d = last_bar_date - timedelta(days=14)

@@ -18,6 +18,7 @@ from .soxl_common import (
     RangeStrategy,
     RiskBudget,
     SOXLBaseStrategy,
+    PositionAction,
     _EntryPlan,
     compute_dynamic_sizing,
 )
@@ -1128,6 +1129,123 @@ class Regime_Breakout_OI_Trend(SOXLBaseStrategy):
             if rev is not None and rev.side is not side:
                 return ("reverse", "opposite_breakout", rev)
         return None
+
+    def evaluate_open_position(
+        self,
+        ctx: Any,
+        bar: Bar,
+        snap: CausalSnapshot,
+        pos: Any,
+    ) -> PositionAction:
+        """Stateless live/shadow open-position lifecycle evaluator for RBOT (P1-07).
+
+        Ports ``manage_position()``'s 4h opposite-breakout ``REVERSE`` and 1h ATR
+        Chandelier trailing stop (``UPDATE_SL``) without relying on in-memory
+        ``self._peak_price`` / ``self._trough_price``.
+        """
+        side_raw = str(getattr(pos, "side", "") or "").strip().lower()
+        qty_raw = getattr(pos, "qty", None)
+        if side_raw in ("long", "buy"):
+            side_str = "long"
+            side_enum = Side.BUY
+        elif side_raw in ("short", "sell"):
+            side_str = "short"
+            side_enum = Side.SELL
+        elif qty_raw is not None:
+            q_dec = Decimal(str(qty_raw))
+            if q_dec > ZERO:
+                side_str = "long"
+                side_enum = Side.BUY
+            elif q_dec < ZERO:
+                side_str = "short"
+                side_enum = Side.SELL
+            else:
+                return PositionAction(action="HOLD", reason="flat_position")
+        else:
+            return PositionAction(action="HOLD", reason="flat_position")
+
+        entry_px = Decimal(str(getattr(pos, "entry_price", ZERO) or ZERO))
+        cur_sl_raw = getattr(pos, "hard_sl", None)
+        if cur_sl_raw is None:
+            cur_sl_raw = getattr(pos, "stop_loss", None)
+        cur_sl: Optional[Decimal] = Decimal(str(cur_sl_raw)) if cur_sl_raw is not None else None
+
+        opened_ts = int(
+            getattr(pos, "opened_ts_ms", 0)
+            or getattr(pos, "entry_ts_ms", 0)
+            or getattr(pos, "updated_ts_ms", 0)
+            or 0
+        )
+
+        # 1. 4h opposite breakout reversal (matches manage_position >= 4h gate)
+        if opened_ts > 0 and (int(bar.ts) - opened_ts) >= 4 * 3_600_000:
+            rev = self._eval_breakout(ctx, bar, snap)
+            if rev is not None and rev.side is not side_enum:
+                return PositionAction(
+                    action="REVERSE",
+                    reverse_plan=rev,
+                    reason="opposite_breakout",
+                )
+
+        # 2. Hard SL check on close
+        if not self.pessimistic_sl_first and cur_sl is not None:
+            hit = (bar.close <= cur_sl) if side_str == "long" else (bar.close >= cur_sl)
+            if hit:
+                return PositionAction(action="EXIT", reason="hard_sl")
+
+        # 3. Stateless 1h ATR Chandelier trailing stop (activate at 1.2x ATR, trail 2.0x ATR)
+        t1 = snap.technicals("1h", groups=["trend", "volatility"])
+        atr_1h = ((t1 or {}).get("volatility") or {}).get("atr14")
+        if atr_1h is not None and atr_1h > 0 and entry_px > ZERO:
+            atr_dec = Decimal(str(atr_1h))
+            tick = self._precision(ctx).price_tick
+            bars_1h = snap.bars("1h", limit=168) or []
+            persisted_peak_raw = getattr(pos, "peak_favorable_price", None)
+            persisted_peak: Optional[Decimal] = None
+            if persisted_peak_raw is not None:
+                try:
+                    _p = Decimal(str(persisted_peak_raw))
+                    if _p > ZERO:
+                        persisted_peak = _p
+                except (ValueError, TypeError, ArithmeticError):
+                    persisted_peak = None
+
+            if side_str == "long":
+                peak_px = max(entry_px, bar.high)
+                if persisted_peak is not None:
+                    peak_px = max(peak_px, persisted_peak)
+                for b1 in bars_1h:
+                    if opened_ts <= 0 or int(b1.ts) >= opened_ts:
+                        if b1.high > peak_px:
+                            peak_px = b1.high
+                if peak_px - entry_px >= Decimal("1.2") * atr_dec:
+                    trail = _q(peak_px - Decimal("2.0") * atr_dec, tick)
+                    if (cur_sl is None or trail > cur_sl) and trail < bar.close:
+                        return PositionAction(
+                            action="UPDATE_SL",
+                            new_stop_loss=trail,
+                            reason="trailing_sl",
+                            meta={"peak_favorable_price": str(peak_px)},
+                        )
+            else:
+                trough_px = min(entry_px, bar.low)
+                if persisted_peak is not None:
+                    trough_px = min(trough_px, persisted_peak)
+                for b1 in bars_1h:
+                    if opened_ts <= 0 or int(b1.ts) >= opened_ts:
+                        if b1.low < trough_px:
+                            trough_px = b1.low
+                if entry_px - trough_px >= Decimal("1.2") * atr_dec:
+                    trail = _q(trough_px + Decimal("2.0") * atr_dec, tick)
+                    if (cur_sl is None or trail < cur_sl) and trail > bar.close:
+                        return PositionAction(
+                            action="UPDATE_SL",
+                            new_stop_loss=trail,
+                            reason="trailing_sl",
+                            meta={"peak_favorable_price": str(trough_px)},
+                        )
+
+        return PositionAction(action="HOLD", reason=f"hold_{side_str}")
 
 
 # ---------------------------------------------------------------------------
