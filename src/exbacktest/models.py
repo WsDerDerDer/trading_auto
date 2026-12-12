@@ -81,6 +81,7 @@ class Bar:
     timeframe: str = ""
     quote_volume: Optional[Decimal] = None
     taker_buy_volume: Optional[Decimal] = None
+    taker_buy_quote_volume: Optional[Decimal] = None
 
     def __post_init__(self) -> None:
         if isinstance(self.ts, bool) or not isinstance(self.ts, int) or self.ts < 0:
@@ -113,6 +114,11 @@ class Bar:
             if tbv is not None and tbv < ZERO:
                 raise ValueError(f"Bar.taker_buy_volume 不能为负: {tbv}")
             object.__setattr__(self, "taker_buy_volume", tbv)
+        if self.taker_buy_quote_volume is not None:
+            tbqv = to_decimal(self.taker_buy_quote_volume)
+            if tbqv is not None and tbqv < ZERO:
+                raise ValueError(f"Bar.taker_buy_quote_volume 不能为负: {tbqv}")
+            object.__setattr__(self, "taker_buy_quote_volume", tbqv)
 
 
 @dataclass(frozen=True)

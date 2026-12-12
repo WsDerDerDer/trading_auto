@@ -373,9 +373,25 @@ class ExchangeAdapter(abc.ABC):
     async def watch_ticker(self, symbol: str) -> Ticker:
         """``ccxt.pro`` 行情推送（一次一条）。不支持时抛 :class:`GridNotSupported`。"""
 
+    async def watch_book_ticker(self, symbol: str) -> Ticker:
+        """``ccxt.pro`` 真实 L1 最优买卖盘（BBO）推送。不支持时抛 :class:`GridNotSupported`。"""
+        raise GridNotSupported(
+            self.id,
+            "watch_book_ticker",
+            f"{self.id} 适配器未实现 watch_book_ticker",
+        )
+
     @abc.abstractmethod
     async def watch_orders(self, symbol: str) -> List[OrderResult]:
         """``ccxt.pro`` 订单推送（一次一批）。不支持时抛 :class:`GridNotSupported`。"""
+
+    async def watch_my_trades(self, symbol: str) -> List[Fill]:
+        """``ccxt.pro`` 私有成交回报推送（一次一批）。不支持时抛 :class:`GridNotSupported`。"""
+        raise GridNotSupported(
+            self.id,
+            "watch_my_trades",
+            f"{self.id} 适配器未实现 watch_my_trades",
+        )
 
     def supports_ws(self) -> bool:
         """是否具备 WS 能力（同步判定，不发网络请求）。"""

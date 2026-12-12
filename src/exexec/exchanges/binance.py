@@ -567,6 +567,113 @@ class BinanceAdapter(ExchangeAdapter):
             raw=dict(data) if isinstance(data, Mapping) else {},
         )
 
+    @staticmethod
+    def _extract_book_ticker_entry(payload: Any, symbol: str) -> Optional[Mapping[str, Any]]:
+        if not isinstance(payload, Mapping):
+            return None
+        direct = payload.get(symbol)
+        if isinstance(direct, Mapping):
+            return direct
+        if any(k in payload for k in ("bid", "ask", "bidPrice", "askPrice", "b", "a")):
+            return payload
+        if len(payload) == 1:
+            sole = next(iter(payload.values()))
+            if isinstance(sole, Mapping):
+                return sole
+        return None
+
+    @staticmethod
+    def _book_ticker_from_ccxt(data: Mapping[str, Any], symbol: str) -> Ticker:
+        info = data.get("info") if isinstance(data.get("info"), Mapping) else {}
+        bid = decimal_str(first_present(data, "bid", "bidPrice", "b"))
+        if bid is None and info:
+            bid = decimal_str(first_present(info, "b", "bidPrice", "bid"))
+        ask = decimal_str(first_present(data, "ask", "askPrice", "a"))
+        if ask is None and info:
+            ask = decimal_str(first_present(info, "a", "askPrice", "ask"))
+        bid_size = decimal_str(first_present(data, "bidVolume", "bid_size", "bidQty", "B"))
+        if bid_size is None and info:
+            bid_size = decimal_str(first_present(info, "B", "bidQty", "bidSize"))
+        ask_size = decimal_str(first_present(data, "askVolume", "ask_size", "askQty", "A"))
+        if ask_size is None and info:
+            ask_size = decimal_str(first_present(info, "A", "askQty", "askSize"))
+        last = decimal_str(first_present(data, "last", "close"))
+        if (last is None or last <= ZERO) and (
+            bid is not None and bid > ZERO and ask is not None and ask > ZERO
+        ):
+            last = (bid + ask) / Decimal("2")
+        ts = coerce_int_ts(
+            first_present(data, "timestamp", "E", "T")
+            or (first_present(info, "E", "T", "ts", "timestamp") if info else None)
+        )
+        raw_dict = dict(data) if isinstance(data, Mapping) else {}
+        if bid_size is not None:
+            raw_dict["bid_size"] = bid_size
+            raw_dict.setdefault("bidVolume", bid_size)
+        if ask_size is not None:
+            raw_dict["ask_size"] = ask_size
+            raw_dict.setdefault("askVolume", ask_size)
+        return Ticker(
+            symbol=str(data.get("symbol") or symbol),
+            last=last,
+            bid=bid,
+            ask=ask,
+            timestamp=ts,
+            raw=raw_dict,
+        )
+
+    async def _fetch_book_ticker_supplement(self, symbol: str) -> Optional[Ticker]:
+        """当 Binance 24h ticker 缺失 bid/ask 时，尝试通过 bookTicker 补齐真实 L1 BBO。"""
+        has_map = getattr(self._ex, "has", None)
+        fetch_ba = getattr(self._ex, "fetch_bids_asks", None)
+        if callable(fetch_ba) and not (
+            isinstance(has_map, Mapping) and has_map.get("fetchBidsAsks") is False
+        ):
+            try:
+                await self._acquire_limit()
+                try:
+                    raw = await self._call_read_with_time_sync(
+                        "fetch_bids_asks", lambda: fetch_ba([symbol])
+                    )
+                finally:
+                    self._report_rate_headers()
+                entry = self._extract_book_ticker_entry(raw, symbol)
+                if entry is not None:
+                    return self._book_ticker_from_ccxt(entry, symbol)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.debug("binance.fetch_ticker(%s) fetch_bids_asks 补齐失败（忽略）: %s", symbol, exc)
+
+        market_id: Optional[str] = None
+        try:
+            market = self._ex.market(symbol)
+            if isinstance(market, Mapping) and market.get("id"):
+                market_id = str(market["id"])
+        except Exception:  # noqa: BLE001
+            market_id = None
+        if not market_id:
+            return None
+
+        bt_fn = (
+            getattr(self._ex, "fapiPublicGetTickerBookTicker", None)
+            if self._is_contract_market(symbol)
+            else getattr(self._ex, "publicGetTickerBookTicker", None)
+        )
+        if callable(bt_fn):
+            try:
+                await self._acquire_limit()
+                try:
+                    raw = await self._call_read_with_time_sync(
+                        "fetch_book_ticker", lambda: bt_fn({"symbol": market_id})
+                    )
+                finally:
+                    self._report_rate_headers()
+                entry = self._extract_book_ticker_entry(raw, symbol)
+                if entry is not None:
+                    return self._book_ticker_from_ccxt(entry, symbol)
+            except Exception as exc:  # noqa: BLE001
+                _LOG.debug("binance.fetch_ticker(%s) bookTicker 端点补齐失败（忽略）: %s", symbol, exc)
+        return None
+
     async def fetch_ticker(self, symbol: str) -> Ticker:
         self._require_markets("fetch_ticker")
         await self._acquire_limit()
@@ -580,7 +687,41 @@ class BinanceAdapter(ExchangeAdapter):
             self._report_rate_headers()
         if not isinstance(data, Mapping):
             raise GridExchangeError(self.id, "fetch_ticker", f"{symbol} 行情响应不是对象")
-        return self._ticker_from_ccxt(data, symbol)
+        ticker = self._ticker_from_ccxt(data, symbol)
+        if (
+            ticker.bid is None
+            or ticker.bid <= ZERO
+            or ticker.ask is None
+            or ticker.ask <= ZERO
+        ):
+            bt = await self._fetch_book_ticker_supplement(symbol)
+            if bt is not None:
+                merged_bid = bt.bid if (bt.bid is not None and bt.bid > ZERO) else ticker.bid
+                merged_ask = bt.ask if (bt.ask is not None and bt.ask > ZERO) else ticker.ask
+                merged_last = ticker.last
+                if (merged_last is None or merged_last <= ZERO) and (
+                    merged_bid is not None
+                    and merged_bid > ZERO
+                    and merged_ask is not None
+                    and merged_ask > ZERO
+                ):
+                    merged_last = (merged_bid + merged_ask) / Decimal("2")
+                merged_raw = dict(ticker.raw)
+                if "bid_size" in bt.raw:
+                    merged_raw["bid_size"] = bt.raw["bid_size"]
+                    merged_raw.setdefault("bidVolume", bt.raw["bid_size"])
+                if "ask_size" in bt.raw:
+                    merged_raw["ask_size"] = bt.raw["ask_size"]
+                    merged_raw.setdefault("askVolume", bt.raw["ask_size"])
+                ticker = replace(
+                    ticker,
+                    last=merged_last,
+                    bid=merged_bid,
+                    ask=merged_ask,
+                    timestamp=ticker.timestamp or bt.timestamp,
+                    raw=merged_raw,
+                )
+        return ticker
 
     async def fetch_balance(self, currency: Optional[str] = None) -> Dict[str, Balance]:
         self._require_markets("fetch_balance")
@@ -2849,6 +2990,10 @@ class BinanceAdapter(ExchangeAdapter):
         except Exception:  # pragma: no cover
             return False
 
+    @staticmethod
+    def _is_not_supported_error(exc: BaseException) -> bool:
+        return isinstance(exc, NotImplementedError) or type(exc).__name__ == "NotSupported"
+
     async def watch_ticker(self, symbol: str) -> Ticker:
         if not self.supports_ws():
             raise GridNotSupported(self.id, "watch_ticker", "当前实例不支持 WebSocket")
@@ -2860,6 +3005,44 @@ class BinanceAdapter(ExchangeAdapter):
         if not isinstance(data, Mapping):
             raise GridExchangeError(self.id, "watch_ticker", "WS 行情响应不是对象")
         return self._ticker_from_ccxt(data, symbol)
+
+    async def watch_book_ticker(self, symbol: str) -> Ticker:
+        if not self.supports_ws():
+            raise GridNotSupported(self.id, "watch_book_ticker", "当前实例不支持 WebSocket")
+        self._require_markets("watch_book_ticker")
+        has_map = getattr(self._ex, "has", None)
+        watch_ba = getattr(self._ex, "watch_bids_asks", None)
+        use_ba = callable(watch_ba) and not (
+            isinstance(has_map, Mapping) and has_map.get("watchBidsAsks") is False
+        )
+        data: Any = None
+        if use_ba:
+            try:
+                raw = await watch_ba([symbol])
+                data = self._extract_book_ticker_entry(raw, symbol)
+            except Exception as exc:  # noqa: BLE001
+                if not self._is_not_supported_error(exc):
+                    raise self._fail("watch_book_ticker", exc) from exc
+                use_ba = False
+        if data is None and not use_ba:
+            watch_tk = getattr(self._ex, "watch_ticker", None)
+            if not callable(watch_tk):
+                raise GridNotSupported(
+                    self.id,
+                    "watch_book_ticker",
+                    "底层 ccxt.pro 实例不支持 watch_bids_asks / watch_ticker(bookTicker)",
+                )
+            try:
+                data = await watch_tk(symbol, {"name": "bookTicker"})
+            except Exception as exc:  # noqa: BLE001
+                if self._is_not_supported_error(exc):
+                    raise GridNotSupported(
+                        self.id, "watch_book_ticker", f"底层不支持 bookTicker: {exc}"
+                    ) from exc
+                raise self._fail("watch_book_ticker", exc) from exc
+        if not isinstance(data, Mapping):
+            raise GridExchangeError(self.id, "watch_book_ticker", "WS bookTicker 响应不是对象")
+        return self._book_ticker_from_ccxt(data, symbol)
 
     async def watch_orders(self, symbol: str) -> List[OrderResult]:
         if not self.supports_ws():
@@ -2892,6 +3075,51 @@ class BinanceAdapter(ExchangeAdapter):
                 )
             )
         return results
+
+    async def watch_my_trades(self, symbol: str) -> List[Fill]:
+        if not self.supports_ws():
+            raise GridNotSupported(self.id, "watch_my_trades", "当前实例不支持 WebSocket")
+        self._require_markets("watch_my_trades")
+        has_map = getattr(self._ex, "has", None)
+        watch_fn = getattr(self._ex, "watch_my_trades", None)
+        if not callable(watch_fn) or (
+            isinstance(has_map, Mapping) and has_map.get("watchMyTrades") is False
+        ):
+            raise GridNotSupported(
+                self.id, "watch_my_trades", "底层 ccxt.pro 实例不支持 watch_my_trades"
+            )
+        try:
+            payload = await watch_fn(symbol)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_not_supported_error(exc):
+                raise GridNotSupported(
+                    self.id, "watch_my_trades", f"底层不支持 watch_my_trades: {exc}"
+                ) from exc
+            raise self._fail("watch_my_trades", exc) from exc
+        if payload is None:
+            return []
+        if not isinstance(payload, (list, tuple)):
+            raise GridExchangeError(self.id, "watch_my_trades", "WS 成交响应不是数组")
+        fills: List[Fill] = []
+        seen_ids: set[str] = set()
+        for entry in payload:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                parsed = parse_fill(
+                    entry,
+                    exchange=self.id,
+                    operation="watch_my_trades",
+                    fallback_symbol=symbol,
+                )
+            except ValueError as exc:
+                raise GridExchangeError(
+                    self.id, "watch_my_trades", f"WS 成交记录无法解析: {exc}"
+                ) from exc
+            if parsed.trade_id not in seen_ids:
+                seen_ids.add(parsed.trade_id)
+                fills.append(parsed)
+        return fills
 
     # -- P2-07A: 盘中分层 MMR / Leverage Bracket 缓存 ----------------------- #
 

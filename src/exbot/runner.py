@@ -859,8 +859,20 @@ class AdapterBackend:
     async def watch_ticker(self, symbol: str) -> Ticker:
         return await self._adapter.watch_ticker(symbol)
 
+    async def watch_book_ticker(self, symbol: str) -> Ticker:
+        fn = getattr(self._adapter, "watch_book_ticker", None)
+        if callable(fn):
+            return await fn(symbol)
+        raise GridNotSupported(getattr(self._adapter, "id", "adapter"), "watch_book_ticker", "adapter does not support watch_book_ticker")
+
     async def watch_orders(self, symbol: str) -> List[OrderResult]:
         return await self._adapter.watch_orders(symbol)
+
+    async def watch_my_trades(self, symbol: str) -> List[Any]:
+        fn = getattr(self._adapter, "watch_my_trades", None)
+        if callable(fn):
+            return list(await fn(symbol))
+        raise GridNotSupported(getattr(self._adapter, "id", "adapter"), "watch_my_trades", "adapter does not support watch_my_trades")
 
 
 
@@ -1339,6 +1351,7 @@ class ExecutionRunner:
             self.config,
             client_id_prefix=self.client_id_prefix,
         )
+        self._maker_executor.ticker_fn = self._fetch_ws_ticker_only
         self._strategy_scanner: Optional[Any] = None
         self._data_collector: Optional[Any] = None
         self._collect_lock: Optional[asyncio.Lock] = None
@@ -1478,17 +1491,55 @@ class ExecutionRunner:
         except Exception:  # noqa: BLE001 - WS 缓存读取异常直接回退 REST
             return None
 
-    async def _fetch_ticker_prefer_ws(
-        self, symbol: str, *, now_ms: Optional[int] = None
+    def _bridge_ws_ticker(
+        self, symbol: str, now_ms: Optional[int] = None
     ) -> Optional[Ticker]:
-        """AUD-SR-P1-01: Prefer healthy fresh ``self._public_ws_pool`` ticker before REST."""
+        """单账号 ``self._ws_bridge`` 新鲜 Ticker 读取（过期或未启用门控时返回 ``None``）。"""
+        if not self._ws_price_gate:
+            return None
+        bridge = self._ws_bridge
+        if bridge is None:
+            return None
+        try:
+            is_stale_fn = getattr(bridge, "is_ticker_stale", None)
+            if callable(is_stale_fn):
+                if is_stale_fn(symbol, now_ms):
+                    return None
+            else:
+                healthy_fn = getattr(bridge, "healthy", None)
+                if callable(healthy_fn) and not healthy_fn(now_ms):
+                    return None
+            latest_tk_fn = getattr(bridge, "latest_ticker", None)
+            if callable(latest_tk_fn):
+                return latest_tk_fn(symbol)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    async def _fetch_ticker_prefer_ws(
+        self,
+        symbol: str,
+        *,
+        now_ms: Optional[int] = None,
+        allow_rest_fallback: bool = True,
+    ) -> Optional[Ticker]:
+        """AUD-SR-P1-01: 优先读取共享 ``_public_ws_pool`` 或单账号 ``_ws_bridge`` 新鲜 Ticker，按需回退 REST。"""
         ws_tk = self._public_ws_ticker(symbol, now_ms=now_ms)
         if ws_tk is not None:
             return ws_tk
+        bridge_tk = self._bridge_ws_ticker(symbol, now_ms=now_ms)
+        if bridge_tk is not None:
+            return bridge_tk
+        if not allow_rest_fallback:
+            return None
         fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
         if callable(fetch_ticker_fn):
             return await fetch_ticker_fn(symbol)
         return None
+
+    async def _fetch_ws_ticker_only(self, symbol: str) -> Optional[Ticker]:
+        """纯 WS 缓存 Ticker 查询（不触发 REST 回退，供 MakerEntryExecutor 避免双重 REST 请求）。"""
+        return await self._fetch_ticker_prefer_ws(symbol, allow_rest_fallback=False)
 
     def _private_ws_cached_order(
         self, order_id: str, now_ms: Optional[int] = None
@@ -5911,440 +5962,19 @@ class ExecutionRunner:
                             )
 
         # 2.2 v3.2 Stop-Limit 失灵兜底：标记价击穿 hard_sl 超过 stop_limit_failsafe_pct 且原生 SL 未成交时紧急市价平仓
-        if (
-            rec.status == IntentStatus.ACTIVE
-            and rec.stop_order_id
-            and (sl_ord is None or sl_ord.status != OrderStatus.CLOSED)
-            and self.config.stop_limit_failsafe_pct > ZERO
-            and rec.intent.stop_loss > ZERO
-        ):
-            cur_mark_px: Optional[Decimal] = self._ws_price(rec.intent.symbol, now_ms)
-            if cur_mark_px is None:
-                try:
-                    tkr = await self._fetch_ticker_prefer_ws(rec.intent.symbol)
-                    t_last = getattr(tkr, "last", None) if tkr is not None else None
-                    if t_last is not None and t_last > ZERO:
-                        cur_mark_px = t_last
-                except Exception:  # noqa: BLE001
-                    cur_mark_px = None
-            if cur_mark_px is not None and cur_mark_px > ZERO:
-                hard_sl_px = rec.intent.stop_loss
-                fs_pct = self.config.stop_limit_failsafe_pct
-                breached = (
-                    cur_mark_px <= hard_sl_px * (ONE - fs_pct)
-                    if rec.intent.direction == TradeDirection.LONG
-                    else cur_mark_px >= hard_sl_px * (ONE + fs_pct)
-                )
-                if breached:
-                    tp_filled_qty = sum((o.filled for o in tp_ords), ZERO)
-                    rem_close_qty = floor_to_step(
-                        max(ZERO, effective_filled - tp_filled_qty),
-                        precision.amount_step,
-                    )
-                    if rem_close_qty > ZERO:
-                        # P0-4(1): Paper 模式在 PaperBackend 上真实执行模拟兜底平仓；intercept / dry_run 严格拦截
-                        if self._is_paper_mode():
-                            if not bool(getattr(self.backend, "is_paper_backend", False)):
-                                raise RuntimeError("shadow_execution='paper' 必须配合 PaperBackend 使用，禁止挂载实盘后端")
-                            paper_fs_payload = {
-                                "ts_ms": now_ms,
-                                "event": "sl_failsafe_paper_executed",
-                                "intent_id": intent_id,
-                                "account_id": rec.intent.account_id,
-                                "strategy_id": rec.intent.strategy_id,
-                                "symbol": rec.intent.symbol,
-                                "direction": str(rec.intent.direction),
-                                "mark_price": str(cur_mark_px),
-                                "hard_sl": str(hard_sl_px),
-                                "failsafe_pct": str(fs_pct),
-                                "qty": str(rem_close_qty),
-                                "shadow_mode": bool(self.config.shadow_mode),
-                                "shadow_execution": self.config.shadow_execution,
-                                "dry_run": bool(rec.dry_run),
-                            }
-                            self.store.record_event(
-                                intent_id,
-                                "sl_failsafe_paper_executed",
-                                paper_fs_payload,
-                                ts_ms=now_ms,
-                            )
-                            self._write_shadow_audit(paper_fs_payload)
-                        elif self.config.shadow_mode or rec.dry_run:
-                            audit_payload = {
-                                "ts_ms": now_ms,
-                                "event": "sl_failsafe_shadow_intercepted",
-                                "intent_id": intent_id,
-                                "account_id": rec.intent.account_id,
-                                "strategy_id": rec.intent.strategy_id,
-                                "symbol": rec.intent.symbol,
-                                "direction": str(rec.intent.direction),
-                                "mark_price": str(cur_mark_px),
-                                "hard_sl": str(hard_sl_px),
-                                "failsafe_pct": str(fs_pct),
-                                "qty": str(rem_close_qty),
-                                "shadow_mode": bool(self.config.shadow_mode),
-                                "dry_run": bool(rec.dry_run),
-                            }
-                            self.store.record_event(
-                                intent_id,
-                                "sl_failsafe_shadow_intercepted",
-                                audit_payload,
-                                ts_ms=now_ms,
-                            )
-                            self._write_shadow_audit(audit_payload)
-                            return rec
-
-                        # P0-4(2): 撤销原生止损并核验终态，防竞态重复平仓/裸发市价单
-                        sl_filled_during_cancel: Optional[OrderResult] = None
-                        sl_cancel_failed_reason: Optional[str] = None
-                        try:
-                            cancel_res = await self.backend.cancel_order(
-                                rec.stop_order_id, rec.intent.symbol
-                            )
-                            if cancel_res is not None and cancel_res.status == OrderStatus.CLOSED:
-                                sl_filled_during_cancel = cancel_res
-                            elif cancel_res is not None and cancel_res.status == OrderStatus.OPEN:
-                                sl_cancel_failed_reason = "cancel_returned_open"
-                        except Exception as exc:  # noqa: BLE001
-                            self.store.record_event(
-                                intent_id,
-                                "close_cancel_failed",
-                                {"order_id": rec.stop_order_id, "role": "stop_loss", "error": str(exc)},
-                                ts_ms=now_ms,
-                            )
-                            verify_sl = await self._safe_fetch_order(
-                                rec.stop_order_id,
-                                rec.intent.symbol,
-                                intent_id=intent_id,
-                                role="stop_loss",
-                                now_ms=now_ms,
-                                rec=rec,
-                            )
-                            if verify_sl is not None and verify_sl.status == OrderStatus.CLOSED:
-                                sl_filled_during_cancel = verify_sl
-                            else:
-                                sl_cancel_failed_reason = f"cancel_failed:{exc}"
-
-                        # 原生止损已成交 -> 走正常止损结案路径，严禁再发市价平仓
-                        if sl_filled_during_cancel is not None:
-                            for tp_id, tp_ord in tp_ord_by_id.items():
-                                if tp_ord is None or tp_ord.status == OrderStatus.OPEN:
-                                    try:
-                                        await self.backend.cancel_order(tp_id, rec.intent.symbol)
-                                    except Exception as exc:  # noqa: BLE001
-                                        self.store.record_event(
-                                            intent_id,
-                                            "close_cancel_failed",
-                                            {"order_id": tp_id, "role": "take_profit", "error": str(exc)},
-                                            ts_ms=now_ms,
-                                        )
-                            for oid, e_ord in entry_ords:
-                                if not e_ord.is_terminal:
-                                    try:
-                                        await self.backend.cancel_order(oid, rec.intent.symbol)
-                                    except Exception as exc:  # noqa: BLE001
-                                        self.store.record_event(
-                                            intent_id,
-                                            "close_cancel_failed",
-                                            {"order_id": oid, "role": "entry", "error": str(exc)},
-                                            ts_ms=now_ms,
-                                        )
-                            _cs_sl_fc = precision.contract_size or ONE
-                            realized = self._calc_realized_pnl(
-                                rec.intent.direction,
-                                rec.avg_entry_price,
-                                [*tp_ords, sl_filled_during_cancel],
-                                _cs_sl_fc,
-                            )
-                            rec.realized_pnl = str(realized)
-                            self._set_status(rec, IntentStatus.CLOSED)
-                            rec.updated_ts_ms = now_ms
-                            for _tp_idx, _tp_ord in enumerate(tp_ords):
-                                if _tp_ord.filled > ZERO:
-                                    await self._record_telemetry_fill(
-                                        rec,
-                                        _tp_ord,
-                                        fill_role="TP",
-                                        ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
-                                        ts_ms=now_ms,
-                                        contract_size=_cs_sl_fc,
-                                        realized_pnl_gross=self._calc_realized_pnl(
-                                            rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_sl_fc
-                                        ),
-                                        extra={"path": "stop_loss_filled_failsafe_prior_tp"},
-                                    )
-                            _sl_fc_gross = self._calc_realized_pnl(
-                                rec.intent.direction,
-                                rec.avg_entry_price,
-                                [sl_filled_during_cancel],
-                                _cs_sl_fc,
-                            )
-                            await self._record_telemetry_fill(
-                                rec,
-                                sl_filled_during_cancel,
-                                fill_role=self._resolve_sl_fill_role(rec, sl_filled_during_cancel),
-                                ref_price=sl_filled_during_cancel.stop_price or rec.intent.stop_loss,
-                                ts_ms=now_ms,
-                                contract_size=_cs_sl_fc,
-                                realized_pnl_gross=_sl_fc_gross,
-                                extra={"path": "stop_loss_filled", "verified_during_failsafe": True},
-                            )
-                            await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
-                            self.store.upsert_intent_with_event(
-                                rec,
-                                "stop_loss_filled",
-                                {
-                                    "stop_order_id": rec.stop_order_id,
-                                    "avg_price": str(sl_filled_during_cancel.avg_price),
-                                    "realized_pnl": rec.realized_pnl,
-                                    "verified_during_failsafe": True,
-                                },
-                                ts_ms=now_ms,
-                            )
-                            self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
-                            self._cleanup_terminal_intent_state(intent_id)
-                            await self._notify(
-                                "intent_closed",
-                                "止损单触发平仓",
-                                {
-                                    "intent_id": intent_id,
-                                    "symbol": rec.intent.symbol,
-                                    "direction": str(rec.intent.direction),
-                                    "stop_order_id": rec.stop_order_id,
-                                    "avg_entry_price": rec.avg_entry_price,
-                                    "realized_pnl": rec.realized_pnl,
-                                    "reason": "stop_loss_filled",
-                                },
-                            )
-                            return rec
-
-                        # 原生止损仍 OPEN 且撤单失败 -> 写告警并 pause() 中止，严禁裸发市价单
-                        if sl_cancel_failed_reason is not None:
-                            self.store.record_event(
-                                intent_id,
-                                "sl_failsafe_cancel_failed_paused",
-                                {
-                                    "stop_order_id": rec.stop_order_id,
-                                    "reason": sl_cancel_failed_reason,
-                                    "mark_price": str(cur_mark_px),
-                                    "hard_sl": str(hard_sl_px),
-                                },
-                                ts_ms=now_ms,
-                            )
-                            self.pause(reason=f"sl_failsafe_cancel_failed:{rec.stop_order_id}")
-                            _v32_on = (
-                                self.regime_bridge is not None
-                                or self.virtual_ledger is not None
-                                or self.leverage_controller is not None
-                            )
-                            _sl_cancel_details: Dict[str, Any] = {
-                                "intent_id": intent_id,
-                                "symbol": rec.intent.symbol,
-                                "stop_order_id": rec.stop_order_id,
-                                "mark_price": str(cur_mark_px),
-                                "stop_loss": str(hard_sl_px),
-                                "event": "sl_failsafe_cancel_failed",
-                                "reason": sl_cancel_failed_reason,
-                            }
-                            if getattr(rec.intent, "strategy_id", None):
-                                _sl_cancel_details["strategy_id"] = rec.intent.strategy_id
-                            if _v32_on:
-                                _sl_cancel_details["mode"] = (
-                                    self._mode_tag()
-                                )
-                            await self._notify(
-                                "runner_paused",
-                                "Stop-Limit 兜底撤单失败，已暂停执行以防重复平仓",
-                                _sl_cancel_details,
-                            )
-                            return rec
-
-                        for tp_id, tp_ord in tp_ord_by_id.items():
-                            if tp_ord is None or tp_ord.status == OrderStatus.OPEN:
-                                try:
-                                    await self.backend.cancel_order(tp_id, rec.intent.symbol)
-                                except Exception as exc:  # noqa: BLE001
-                                    self.store.record_event(
-                                        intent_id,
-                                        "close_cancel_failed",
-                                        {"order_id": tp_id, "role": "take_profit", "error": str(exc)},
-                                        ts_ms=now_ms,
-                                    )
-                        for oid, e_ord in entry_ords:
-                            if not e_ord.is_terminal:
-                                try:
-                                    await self.backend.cancel_order(oid, rec.intent.symbol)
-                                except Exception as exc:  # noqa: BLE001
-                                    self.store.record_event(
-                                        intent_id,
-                                        "close_cancel_failed",
-                                        {"order_id": oid, "role": "entry", "error": str(exc)},
-                                        ts_ms=now_ms,
-                                    )
-                        exit_side = (
-                            Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
-                        )
-                        pos_side: Optional[str] = self._effective_position_side(rec.intent)
-                        close_fn = getattr(self.backend, "close_position_market", None)
-                        fs_cid = self._next_close_client_id(rec, "sl_failsafe")
-                        _t0_fs = time.perf_counter()
-                        if callable(close_fn):
-                            close_kw: Dict[str, Any] = {"client_id": fs_cid}
-                            if pos_side is not None:
-                                try:
-                                    c_sig = inspect.signature(close_fn)
-                                    if "position_side" in c_sig.parameters or any(
-                                        p.kind == inspect.Parameter.VAR_KEYWORD
-                                        for p in c_sig.parameters.values()
-                                    ):
-                                        close_kw["position_side"] = pos_side
-                                except (TypeError, ValueError):
-                                    close_kw["position_side"] = pos_side
-                            fs_ord = await close_fn(
-                                rec.intent.symbol,
-                                exit_side,
-                                rem_close_qty,
-                                **close_kw,
-                            )
-                        else:
-                            fs_ord = await self.backend.place_order(
-                                PlannedOrder(
-                                    role="emergency_close",
-                                    symbol=rec.intent.symbol,
-                                    side=exit_side,
-                                    order_type="market",
-                                    qty=rem_close_qty,
-                                    price=cur_mark_px,
-                                    reduce_only=True,
-                                    margin=rec.intent.market_type.is_margin,
-                                    client_id=fs_cid,
-                                    position_side=pos_side,
-                                )
-                            )
-                        _fs_latency_ms = (time.perf_counter() - _t0_fs) * 1000.0
-                        self._observe_order_latency(_fs_latency_ms)
-                        rec.close_order_id = fs_ord.id
-                        rec.updated_ts_ms = now_ms
-                        # P0-4(4): 仅在兜底市价单 CLOSED 且成交量覆盖剩余持仓时置 CLOSED，否则置 CLOSING
-                        fully_closed = (
-                            fs_ord.status == OrderStatus.CLOSED
-                            and fs_ord.filled >= max(ZERO, rem_close_qty - precision.amount_step)
-                        )
-                        if fully_closed:
-                            _cs_fs = precision.contract_size or ONE
-                            realized = self._calc_realized_pnl(
-                                rec.intent.direction,
-                                rec.avg_entry_price,
-                                [*tp_ords, fs_ord],
-                                _cs_fs,
-                            )
-                            rec.realized_pnl = str(realized)
-                            self._set_status(rec, IntentStatus.CLOSED)
-                            for _tp_idx, _tp_ord in enumerate(tp_ords):
-                                if _tp_ord.filled > ZERO:
-                                    await self._record_telemetry_fill(
-                                        rec,
-                                        _tp_ord,
-                                        fill_role="TP",
-                                        ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
-                                        ts_ms=now_ms,
-                                        contract_size=_cs_fs,
-                                        realized_pnl_gross=self._calc_realized_pnl(
-                                            rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_fs
-                                        ),
-                                        extra={"path": "sl_failsafe_prior_tp"},
-                                    )
-                            _fs_leg_gross = self._calc_realized_pnl(
-                                rec.intent.direction, rec.avg_entry_price, [fs_ord], _cs_fs
-                            )
-                            await self._record_telemetry_fill(
-                                rec,
-                                fs_ord,
-                                fill_role="SL_FAILSAFE",
-                                ref_price=hard_sl_px,
-                                ts_ms=now_ms,
-                                contract_size=_cs_fs,
-                                realized_pnl_gross=_fs_leg_gross,
-                                order_latency_ms=_fs_latency_ms,
-                                extra={
-                                    "path": "sl_failsafe_market_triggered",
-                                    "mark_price": str(cur_mark_px),
-                                    "hard_sl": str(hard_sl_px),
-                                },
-                            )
-                            await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
-                            self.store.upsert_intent_with_event(
-                                rec,
-                                "sl_failsafe_market_triggered",
-                                {
-                                    "stop_order_id": rec.stop_order_id,
-                                    "close_order_id": fs_ord.id,
-                                    "mark_price": str(cur_mark_px),
-                                    "hard_sl": str(hard_sl_px),
-                                    "failsafe_pct": str(fs_pct),
-                                    "qty": str(rem_close_qty),
-                                    "position_side": pos_side,
-                                    "realized_pnl": rec.realized_pnl,
-                                },
-                                ts_ms=now_ms,
-                            )
-                            self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
-                            self._cleanup_terminal_intent_state(intent_id)
-                            _v32_on = (
-                                self.regime_bridge is not None
-                                or self.virtual_ledger is not None
-                                or self.leverage_controller is not None
-                            )
-                            _sl_mkt_details: Dict[str, Any] = {
-                                "intent_id": intent_id,
-                                "symbol": rec.intent.symbol,
-                                "direction": str(rec.intent.direction),
-                                "mark_price": str(cur_mark_px),
-                                "stop_loss": str(hard_sl_px),
-                                "realized_pnl": rec.realized_pnl,
-                                "reason": "sl_failsafe_market_triggered",
-                            }
-                            if getattr(rec.intent, "strategy_id", None):
-                                _sl_mkt_details["strategy_id"] = rec.intent.strategy_id
-                            if _v32_on:
-                                _sl_mkt_details["mode"] = (
-                                    self._mode_tag()
-                                )
-                            await self._notify(
-                                "intent_closed",
-                                "Stop-Limit 击穿兜底触发紧急市价平仓",
-                                _sl_mkt_details,
-                            )
-                        else:
-                            self._set_status(rec, IntentStatus.CLOSING)
-                            self.store.upsert_intent_with_event(
-                                rec,
-                                "sl_failsafe_market_pending",
-                                {
-                                    "stop_order_id": rec.stop_order_id,
-                                    "close_order_id": fs_ord.id,
-                                    "status": str(fs_ord.status),
-                                    "filled": str(fs_ord.filled),
-                                    "expected_qty": str(rem_close_qty),
-                                    "position_side": pos_side,
-                                },
-                                ts_ms=now_ms,
-                            )
-                            await self._notify(
-                                "reconcile_issues",
-                                "Stop-Limit 击穿兜底紧急市价平仓单挂起待成交",
-                                {
-                                    "intent_id": intent_id,
-                                    "symbol": rec.intent.symbol,
-                                    "direction": str(rec.intent.direction),
-                                    "close_order_id": fs_ord.id,
-                                    "status": str(fs_ord.status),
-                                    "filled": str(fs_ord.filled),
-                                    "expected_qty": str(rem_close_qty),
-                                    "reason": "sl_failsafe_market_pending",
-                                },
-                            )
-                        return rec
+        rec, fs_handled = await self._check_stop_limit_failsafe_for_intent(
+            rec,
+            precision=precision,
+            now_ms=now_ms,
+            sl_ord=sl_ord,
+            tp_ords=tp_ords,
+            tp_ord_by_id=tp_ord_by_id,
+            entry_ords=entry_ords,
+            effective_filled=effective_filled,
+            allow_rest_price_fallback=True,
+        )
+        if fs_handled:
+            return rec
 
         # 2.5 检查独立限价强平单（P0-07: close_order_id 不再污染 tp_order_ids）
         if prev_status == IntentStatus.CLOSING and rec.close_order_id:
@@ -7595,6 +7225,7 @@ class ExecutionRunner:
                 self.config,
                 client_id_prefix=self.client_id_prefix,
             )
+            self._maker_executor.ticker_fn = self._fetch_ws_ticker_only
         return self._maker_executor
 
     def _record_entry_reconciliation_required(
@@ -8723,6 +8354,597 @@ class ExecutionRunner:
 
         return auto_exited, exit_errors, kill_active
 
+    async def _check_stop_limit_failsafe_for_intent(
+        self,
+        rec: IntentRecord,
+        *,
+        precision: MarketPrecision,
+        now_ms: int,
+        sl_ord: Optional[OrderResult] = None,
+        tp_ords: Optional[Sequence[OrderResult]] = None,
+        tp_ord_by_id: Optional[Mapping[str, Optional[OrderResult]]] = None,
+        entry_ords: Optional[Sequence[Tuple[str, OrderResult]]] = None,
+        effective_filled: Optional[Decimal] = None,
+        allow_rest_price_fallback: bool = True,
+    ) -> Tuple[IntentRecord, bool]:
+        """P0-2: 检查单条 ACTIVE 意图是否击穿 Stop-Limit 失灵兜底阈值并执行完整四道安全阀。
+
+        返回 ``(rec, handled)``：``handled=True`` 表示已触发兜底/拦截/止损结案/暂停。
+        当 ``allow_rest_price_fallback=False``（快速巡检路径）且价格未击穿时，严格零 REST 调用。
+        """
+        if (
+            rec.status != IntentStatus.ACTIVE
+            or not rec.stop_order_id
+            or (sl_ord is not None and sl_ord.status == OrderStatus.CLOSED)
+            or self.config.stop_limit_failsafe_pct <= ZERO
+            or rec.intent.stop_loss <= ZERO
+        ):
+            return rec, False
+
+        cur_mark_px: Optional[Decimal] = self._ws_price(rec.intent.symbol, now_ms)
+        if cur_mark_px is None:
+            if not allow_rest_price_fallback:
+                return rec, False
+            try:
+                tkr = await self._fetch_ticker_prefer_ws(rec.intent.symbol)
+                t_last = getattr(tkr, "last", None) if tkr is not None else None
+                if t_last is not None and t_last > ZERO:
+                    cur_mark_px = t_last
+            except Exception:  # noqa: BLE001
+                cur_mark_px = None
+
+        if cur_mark_px is None or cur_mark_px <= ZERO:
+            return rec, False
+
+        hard_sl_px = rec.intent.stop_loss
+        fs_pct = self.config.stop_limit_failsafe_pct
+        breached = (
+            cur_mark_px <= hard_sl_px * (ONE - fs_pct)
+            if rec.intent.direction == TradeDirection.LONG
+            else cur_mark_px >= hard_sl_px * (ONE + fs_pct)
+        )
+        if not breached:
+            return rec, False
+
+        intent_id = rec.intent_id
+        fresh_rec = self.store.get_intent(intent_id)
+        if fresh_rec is not None:
+            rec = fresh_rec
+        if rec.status != IntentStatus.ACTIVE or not rec.stop_order_id:
+            return rec, False
+
+        # 快路径未预先拉取 SL/TP/Entry 订单时，仅在击穿后按需拉取
+        resolved_sl_ord = sl_ord
+        if resolved_sl_ord is None:
+            resolved_sl_ord = await self._safe_fetch_order(
+                rec.stop_order_id,
+                rec.intent.symbol,
+                intent_id=intent_id,
+                role="stop_loss",
+                now_ms=now_ms,
+                rec=rec,
+            )
+
+        resolved_tp_ords: List[OrderResult] = []
+        resolved_tp_by_id: Dict[str, Optional[OrderResult]] = {}
+        if tp_ords is not None:
+            resolved_tp_ords = list(tp_ords)
+            if tp_ord_by_id is not None:
+                resolved_tp_by_id = dict(tp_ord_by_id)
+            else:
+                for o in resolved_tp_ords:
+                    if getattr(o, "id", None):
+                        resolved_tp_by_id[o.id] = o
+                for tp_id in rec.tp_order_ids:
+                    resolved_tp_by_id.setdefault(tp_id, None)
+        else:
+            for tp_id in rec.tp_order_ids:
+                tp_ord = await self._safe_fetch_order(
+                    tp_id,
+                    rec.intent.symbol,
+                    intent_id=intent_id,
+                    role="take_profit",
+                    now_ms=now_ms,
+                    rec=rec,
+                )
+                resolved_tp_by_id[tp_id] = tp_ord
+                if tp_ord is not None:
+                    resolved_tp_ords.append(tp_ord)
+
+        resolved_entry_ords: List[Tuple[str, OrderResult]] = []
+        if entry_ords is not None:
+            resolved_entry_ords = list(entry_ords)
+        else:
+            for e_oid in rec.get_entry_order_ids():
+                e_ord = await self._safe_fetch_order(
+                    e_oid,
+                    rec.intent.symbol,
+                    intent_id=intent_id,
+                    role="entry",
+                    now_ms=now_ms,
+                    rec=rec,
+                )
+                if e_ord is not None:
+                    resolved_entry_ords.append((e_oid, e_ord))
+
+        eff_filled_val = (
+            effective_filled
+            if effective_filled is not None
+            else (to_decimal(rec.filled_qty) or ZERO)
+        )
+        tp_filled_qty = sum((o.filled for o in resolved_tp_ords), ZERO)
+        rem_close_qty = floor_to_step(
+            max(ZERO, eff_filled_val - tp_filled_qty),
+            precision.amount_step,
+        )
+        if rem_close_qty <= ZERO:
+            return rec, False
+
+        sl_filled_during_cancel: Optional[OrderResult] = None
+        sl_cancel_failed_reason: Optional[str] = None
+
+        if resolved_sl_ord is not None and resolved_sl_ord.status == OrderStatus.CLOSED:
+            sl_filled_during_cancel = resolved_sl_ord
+        else:
+            # P0-4(1): Paper 模式在 PaperBackend 上真实执行模拟兜底平仓；intercept / dry_run 严格拦截
+            if self._is_paper_mode():
+                if not bool(getattr(self.backend, "is_paper_backend", False)):
+                    raise RuntimeError("shadow_execution='paper' 必须配合 PaperBackend 使用，禁止挂载实盘后端")
+                paper_fs_payload = {
+                    "ts_ms": now_ms,
+                    "event": "sl_failsafe_paper_executed",
+                    "intent_id": intent_id,
+                    "account_id": rec.intent.account_id,
+                    "strategy_id": rec.intent.strategy_id,
+                    "symbol": rec.intent.symbol,
+                    "direction": str(rec.intent.direction),
+                    "mark_price": str(cur_mark_px),
+                    "hard_sl": str(hard_sl_px),
+                    "failsafe_pct": str(fs_pct),
+                    "qty": str(rem_close_qty),
+                    "shadow_mode": bool(self.config.shadow_mode),
+                    "shadow_execution": self.config.shadow_execution,
+                    "dry_run": bool(rec.dry_run),
+                }
+                self.store.record_event(
+                    intent_id,
+                    "sl_failsafe_paper_executed",
+                    paper_fs_payload,
+                    ts_ms=now_ms,
+                )
+                self._write_shadow_audit(paper_fs_payload)
+            elif self.config.shadow_mode or rec.dry_run:
+                audit_payload = {
+                    "ts_ms": now_ms,
+                    "event": "sl_failsafe_shadow_intercepted",
+                    "intent_id": intent_id,
+                    "account_id": rec.intent.account_id,
+                    "strategy_id": rec.intent.strategy_id,
+                    "symbol": rec.intent.symbol,
+                    "direction": str(rec.intent.direction),
+                    "mark_price": str(cur_mark_px),
+                    "hard_sl": str(hard_sl_px),
+                    "failsafe_pct": str(fs_pct),
+                    "qty": str(rem_close_qty),
+                    "shadow_mode": bool(self.config.shadow_mode),
+                    "dry_run": bool(rec.dry_run),
+                }
+                self.store.record_event(
+                    intent_id,
+                    "sl_failsafe_shadow_intercepted",
+                    audit_payload,
+                    ts_ms=now_ms,
+                )
+                self._write_shadow_audit(audit_payload)
+                return rec, True
+
+            # P0-4(2): 若原生止损已确认处于无成交终态（CANCELED/EXPIRED/REJECTED 且 filled<=0），
+            # 跳过 cancel_order 直接进入紧急市价平仓，避免对已终态订单发撤单被拒而误触发 pause()。
+            sl_already_dead_unfilled = (
+                resolved_sl_ord is not None
+                and resolved_sl_ord.status
+                in (OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED)
+                and (resolved_sl_ord.filled is None or resolved_sl_ord.filled <= ZERO)
+            )
+            if not sl_already_dead_unfilled:
+                # 撤销原生止损并核验终态，防竞态重复平仓/裸发市价单
+                try:
+                    cancel_res = await self.backend.cancel_order(
+                        rec.stop_order_id, rec.intent.symbol
+                    )
+                    if cancel_res is not None and cancel_res.status == OrderStatus.CLOSED:
+                        sl_filled_during_cancel = cancel_res
+                    elif cancel_res is not None and cancel_res.status == OrderStatus.OPEN:
+                        sl_cancel_failed_reason = "cancel_returned_open"
+                except Exception as exc:  # noqa: BLE001
+                    self.store.record_event(
+                        intent_id,
+                        "close_cancel_failed",
+                        {"order_id": rec.stop_order_id, "role": "stop_loss", "error": str(exc)},
+                        ts_ms=now_ms,
+                    )
+                    verify_sl = await self._safe_fetch_order(
+                        rec.stop_order_id,
+                        rec.intent.symbol,
+                        intent_id=intent_id,
+                        role="stop_loss",
+                        now_ms=now_ms,
+                        rec=rec,
+                    )
+                    if verify_sl is not None and verify_sl.status == OrderStatus.CLOSED:
+                        sl_filled_during_cancel = verify_sl
+                    else:
+                        sl_cancel_failed_reason = f"cancel_failed:{exc}"
+
+        # 原生止损已成交 -> 走正常止损结案路径，严禁再发市价平仓
+        if sl_filled_during_cancel is not None:
+            for tp_id, tp_ord in resolved_tp_by_id.items():
+                if tp_ord is None or tp_ord.status == OrderStatus.OPEN:
+                    try:
+                        await self.backend.cancel_order(tp_id, rec.intent.symbol)
+                    except Exception as exc:  # noqa: BLE001
+                        self.store.record_event(
+                            intent_id,
+                            "close_cancel_failed",
+                            {"order_id": tp_id, "role": "take_profit", "error": str(exc)},
+                            ts_ms=now_ms,
+                        )
+            for oid, e_ord in resolved_entry_ords:
+                if not e_ord.is_terminal:
+                    try:
+                        await self.backend.cancel_order(oid, rec.intent.symbol)
+                    except Exception as exc:  # noqa: BLE001
+                        self.store.record_event(
+                            intent_id,
+                            "close_cancel_failed",
+                            {"order_id": oid, "role": "entry", "error": str(exc)},
+                            ts_ms=now_ms,
+                        )
+            _cs_sl_fc = precision.contract_size or ONE
+            realized = self._calc_realized_pnl(
+                rec.intent.direction,
+                rec.avg_entry_price,
+                [*resolved_tp_ords, sl_filled_during_cancel],
+                _cs_sl_fc,
+            )
+            rec.realized_pnl = str(realized)
+            self._set_status(rec, IntentStatus.CLOSED)
+            rec.updated_ts_ms = now_ms
+            for _tp_idx, _tp_ord in enumerate(resolved_tp_ords):
+                if _tp_ord.filled > ZERO:
+                    await self._record_telemetry_fill(
+                        rec,
+                        _tp_ord,
+                        fill_role="TP",
+                        ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                        ts_ms=now_ms,
+                        contract_size=_cs_sl_fc,
+                        realized_pnl_gross=self._calc_realized_pnl(
+                            rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_sl_fc
+                        ),
+                        extra={"path": "stop_loss_filled_failsafe_prior_tp"},
+                    )
+            _sl_fc_gross = self._calc_realized_pnl(
+                rec.intent.direction,
+                rec.avg_entry_price,
+                [sl_filled_during_cancel],
+                _cs_sl_fc,
+            )
+            await self._record_telemetry_fill(
+                rec,
+                sl_filled_during_cancel,
+                fill_role=self._resolve_sl_fill_role(rec, sl_filled_during_cancel),
+                ref_price=sl_filled_during_cancel.stop_price or rec.intent.stop_loss,
+                ts_ms=now_ms,
+                contract_size=_cs_sl_fc,
+                realized_pnl_gross=_sl_fc_gross,
+                extra={"path": "stop_loss_filled", "verified_during_failsafe": True},
+            )
+            await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
+            self.store.upsert_intent_with_event(
+                rec,
+                "stop_loss_filled",
+                {
+                    "stop_order_id": rec.stop_order_id,
+                    "avg_price": str(sl_filled_during_cancel.avg_price),
+                    "realized_pnl": rec.realized_pnl,
+                    "verified_during_failsafe": True,
+                },
+                ts_ms=now_ms,
+            )
+            self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
+            self._cleanup_terminal_intent_state(intent_id)
+            await self._notify(
+                "intent_closed",
+                "止损单触发平仓",
+                {
+                    "intent_id": intent_id,
+                    "symbol": rec.intent.symbol,
+                    "direction": str(rec.intent.direction),
+                    "stop_order_id": rec.stop_order_id,
+                    "avg_entry_price": rec.avg_entry_price,
+                    "realized_pnl": rec.realized_pnl,
+                    "reason": "stop_loss_filled",
+                },
+            )
+            return rec, True
+
+        # 原生止损仍 OPEN 且撤单失败 -> 写告警并 pause() 中止，严禁裸发市价单
+        if sl_cancel_failed_reason is not None:
+            self.store.record_event(
+                intent_id,
+                "sl_failsafe_cancel_failed_paused",
+                {
+                    "stop_order_id": rec.stop_order_id,
+                    "reason": sl_cancel_failed_reason,
+                    "mark_price": str(cur_mark_px),
+                    "hard_sl": str(hard_sl_px),
+                },
+                ts_ms=now_ms,
+            )
+            self.pause(reason=f"sl_failsafe_cancel_failed:{rec.stop_order_id}")
+            _v32_on = (
+                self.regime_bridge is not None
+                or self.virtual_ledger is not None
+                or self.leverage_controller is not None
+            )
+            _sl_cancel_details: Dict[str, Any] = {
+                "intent_id": intent_id,
+                "symbol": rec.intent.symbol,
+                "stop_order_id": rec.stop_order_id,
+                "mark_price": str(cur_mark_px),
+                "stop_loss": str(hard_sl_px),
+                "event": "sl_failsafe_cancel_failed",
+                "reason": sl_cancel_failed_reason,
+            }
+            if getattr(rec.intent, "strategy_id", None):
+                _sl_cancel_details["strategy_id"] = rec.intent.strategy_id
+            if _v32_on:
+                _sl_cancel_details["mode"] = self._mode_tag()
+            await self._notify(
+                "runner_paused",
+                "Stop-Limit 兜底撤单失败，已暂停执行以防重复平仓",
+                _sl_cancel_details,
+            )
+            return rec, True
+
+        for tp_id, tp_ord in resolved_tp_by_id.items():
+            if tp_ord is None or tp_ord.status == OrderStatus.OPEN:
+                try:
+                    await self.backend.cancel_order(tp_id, rec.intent.symbol)
+                except Exception as exc:  # noqa: BLE001
+                    self.store.record_event(
+                        intent_id,
+                        "close_cancel_failed",
+                        {"order_id": tp_id, "role": "take_profit", "error": str(exc)},
+                        ts_ms=now_ms,
+                    )
+        for oid, e_ord in resolved_entry_ords:
+            if not e_ord.is_terminal:
+                try:
+                    await self.backend.cancel_order(oid, rec.intent.symbol)
+                except Exception as exc:  # noqa: BLE001
+                    self.store.record_event(
+                        intent_id,
+                        "close_cancel_failed",
+                        {"order_id": oid, "role": "entry", "error": str(exc)},
+                        ts_ms=now_ms,
+                    )
+        exit_side = (
+            Side.SELL if rec.intent.direction == TradeDirection.LONG else Side.BUY
+        )
+        pos_side: Optional[str] = self._effective_position_side(rec.intent)
+        close_fn = getattr(self.backend, "close_position_market", None)
+        fs_cid = self._next_close_client_id(rec, "sl_failsafe")
+        _t0_fs = time.perf_counter()
+        if callable(close_fn):
+            close_kw: Dict[str, Any] = {"client_id": fs_cid}
+            if pos_side is not None:
+                try:
+                    c_sig = inspect.signature(close_fn)
+                    if "position_side" in c_sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in c_sig.parameters.values()
+                    ):
+                        close_kw["position_side"] = pos_side
+                except (TypeError, ValueError):
+                    close_kw["position_side"] = pos_side
+            fs_ord = await close_fn(
+                rec.intent.symbol,
+                exit_side,
+                rem_close_qty,
+                **close_kw,
+            )
+        else:
+            fs_ord = await self.backend.place_order(
+                PlannedOrder(
+                    role="emergency_close",
+                    symbol=rec.intent.symbol,
+                    side=exit_side,
+                    order_type="market",
+                    qty=rem_close_qty,
+                    price=cur_mark_px,
+                    reduce_only=True,
+                    margin=rec.intent.market_type.is_margin,
+                    client_id=fs_cid,
+                    position_side=pos_side,
+                )
+            )
+        _fs_latency_ms = (time.perf_counter() - _t0_fs) * 1000.0
+        self._observe_order_latency(_fs_latency_ms)
+        rec.close_order_id = fs_ord.id
+        rec.updated_ts_ms = now_ms
+        # P0-4(4): 仅在兜底市价单 CLOSED 且成交量覆盖剩余持仓时置 CLOSED，否则置 CLOSING
+        fully_closed = (
+            fs_ord.status == OrderStatus.CLOSED
+            and fs_ord.filled >= max(ZERO, rem_close_qty - precision.amount_step)
+        )
+        if fully_closed:
+            _cs_fs = precision.contract_size or ONE
+            realized = self._calc_realized_pnl(
+                rec.intent.direction,
+                rec.avg_entry_price,
+                [*resolved_tp_ords, fs_ord],
+                _cs_fs,
+            )
+            rec.realized_pnl = str(realized)
+            self._set_status(rec, IntentStatus.CLOSED)
+            for _tp_idx, _tp_ord in enumerate(resolved_tp_ords):
+                if _tp_ord.filled > ZERO:
+                    await self._record_telemetry_fill(
+                        rec,
+                        _tp_ord,
+                        fill_role="TP",
+                        ref_price=self._resolve_tp_ref_price(rec, _tp_ord, _tp_idx),
+                        ts_ms=now_ms,
+                        contract_size=_cs_fs,
+                        realized_pnl_gross=self._calc_realized_pnl(
+                            rec.intent.direction, rec.avg_entry_price, [_tp_ord], _cs_fs
+                        ),
+                        extra={"path": "sl_failsafe_prior_tp"},
+                    )
+            _fs_leg_gross = self._calc_realized_pnl(
+                rec.intent.direction, rec.avg_entry_price, [fs_ord], _cs_fs
+            )
+            await self._record_telemetry_fill(
+                rec,
+                fs_ord,
+                fill_role="SL_FAILSAFE",
+                ref_price=hard_sl_px,
+                ts_ms=now_ms,
+                contract_size=_cs_fs,
+                realized_pnl_gross=_fs_leg_gross,
+                order_latency_ms=_fs_latency_ms,
+                extra={
+                    "path": "sl_failsafe_market_triggered",
+                    "mark_price": str(cur_mark_px),
+                    "hard_sl": str(hard_sl_px),
+                },
+            )
+            await self._notify_audit_trade_closed(rec, realized_pnl=realized, ts_ms=now_ms)
+            self.store.upsert_intent_with_event(
+                rec,
+                "sl_failsafe_market_triggered",
+                {
+                    "stop_order_id": rec.stop_order_id,
+                    "close_order_id": fs_ord.id,
+                    "mark_price": str(cur_mark_px),
+                    "hard_sl": str(hard_sl_px),
+                    "failsafe_pct": str(fs_pct),
+                    "qty": str(rem_close_qty),
+                    "position_side": pos_side,
+                    "realized_pnl": rec.realized_pnl,
+                },
+                ts_ms=now_ms,
+            )
+            self._sync_virtual_ledger_close(rec, ts_ms=now_ms)
+            self._cleanup_terminal_intent_state(intent_id)
+            _v32_on = (
+                self.regime_bridge is not None
+                or self.virtual_ledger is not None
+                or self.leverage_controller is not None
+            )
+            _sl_mkt_details: Dict[str, Any] = {
+                "intent_id": intent_id,
+                "symbol": rec.intent.symbol,
+                "direction": str(rec.intent.direction),
+                "mark_price": str(cur_mark_px),
+                "stop_loss": str(hard_sl_px),
+                "realized_pnl": rec.realized_pnl,
+                "reason": "sl_failsafe_market_triggered",
+            }
+            if getattr(rec.intent, "strategy_id", None):
+                _sl_mkt_details["strategy_id"] = rec.intent.strategy_id
+            if _v32_on:
+                _sl_mkt_details["mode"] = self._mode_tag()
+            await self._notify(
+                "intent_closed",
+                "Stop-Limit 击穿兜底触发紧急市价平仓",
+                _sl_mkt_details,
+            )
+        else:
+            self._set_status(rec, IntentStatus.CLOSING)
+            self.store.upsert_intent_with_event(
+                rec,
+                "sl_failsafe_market_pending",
+                {
+                    "stop_order_id": rec.stop_order_id,
+                    "close_order_id": fs_ord.id,
+                    "status": str(fs_ord.status),
+                    "filled": str(fs_ord.filled),
+                    "expected_qty": str(rem_close_qty),
+                    "position_side": pos_side,
+                },
+                ts_ms=now_ms,
+            )
+            await self._notify(
+                "reconcile_issues",
+                "Stop-Limit 击穿兜底紧急市价平仓单挂起待成交",
+                {
+                    "intent_id": intent_id,
+                    "symbol": rec.intent.symbol,
+                    "direction": str(rec.intent.direction),
+                    "close_order_id": fs_ord.id,
+                    "status": str(fs_ord.status),
+                    "filled": str(fs_ord.filled),
+                    "expected_qty": str(rem_close_qty),
+                    "reason": "sl_failsafe_market_pending",
+                },
+            )
+        return rec, True
+
+    async def _evaluate_stop_limit_failsafe(
+        self,
+        now_ms: int,
+        *,
+        precision_by_symbol: Optional[Mapping[str, MarketPrecision]] = None,
+        default_precision: Optional[MarketPrecision] = None,
+    ) -> List[Dict[str, Any]]:
+        """P0-2: 独立于 30s WS 降频对账的高频 Stop-Limit 击穿兜底巡检。
+
+        按 ``poll_interval_sec``（默认 5s）巡检 ACTIVE 持仓：
+        * 未击穿时优先使用 WS / 内存价，严格零 REST 开销；
+        * 击穿时执行完整 P0-4 四道安全阀与防重入保护。
+        """
+        errors: List[Dict[str, Any]] = []
+        if self.config.stop_limit_failsafe_pct <= ZERO:
+            return errors
+        for rec in self._list_account_non_terminal_intents():
+            if self._paused:
+                break
+            if rec.status != IntentStatus.ACTIVE or not rec.stop_order_id:
+                continue
+            if rec.intent.stop_loss <= ZERO:
+                continue
+            if rec.intent_id in self._inflight_intents:
+                continue
+            prec = (
+                (precision_by_symbol or {}).get(rec.intent.symbol)
+                or default_precision
+                or self._cached_precision_by_symbol.get(rec.intent.symbol)
+                or default_precision_for_symbol(rec.intent.symbol)
+            )
+            self._inflight_intents.add(rec.intent_id)
+            try:
+                await self._check_stop_limit_failsafe_for_intent(
+                    rec,
+                    precision=prec,
+                    now_ms=now_ms,
+                    allow_rest_price_fallback=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(
+                    {
+                        "intent_id": rec.intent_id,
+                        "symbol": rec.intent.symbol,
+                        "stage": "stop_limit_failsafe",
+                        "error": str(exc),
+                    }
+                )
+            finally:
+                self._inflight_intents.discard(rec.intent_id)
+        return errors
+
     async def _evaluate_trailing_stops(
         self,
         now_ms: int,
@@ -8909,6 +9131,15 @@ class ExecutionRunner:
                             reconciled_intents=0,
                             closed_intents=0,
                         )
+                    failsafe_errors: List[Dict[str, Any]] = []
+                    if not reconcile_due:
+                        async with self._exclusive():
+                            if not self._paused:
+                                failsafe_errors = await self._evaluate_stop_limit_failsafe(
+                                    now_ms,
+                                    precision_by_symbol=precision_by_symbol,
+                                    default_precision=default_precision,
+                                )
                     chase_errors: List[Dict[str, Any]] = []
                     async with self._exclusive():
                         if not self._paused:
@@ -8964,7 +9195,7 @@ class ExecutionRunner:
                                     "error": str(exc),
                                 }
                             )
-                    all_errors = list(chase_errors) + list(exit_errors) + list(trail_errors) + scan_errors
+                    all_errors = list(failsafe_errors) + list(chase_errors) + list(exit_errors) + list(trail_errors) + scan_errors
                     if auto_exited or all_errors:
                         summary = replace(
                             summary,

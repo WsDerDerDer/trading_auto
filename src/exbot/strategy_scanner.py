@@ -1565,6 +1565,28 @@ class StrategyScanner:
                     continue
         return 0
 
+    @staticmethod
+    def _compute_bar_close_window(
+        now_ms: int,
+        exec_tf_ms: int,
+        *,
+        clock_offset_ms: int = 0,
+    ) -> Tuple[int, int, int, int]:
+        """使用交易所时钟偏移校准 K 线收线桶切点（P0-3）。
+
+        返回 ``(aligned_now_ms, cur_bucket_ts, expected_closed_bar_ts, elapsed_since_close_ms)``：
+        - ``aligned_now_ms = int(now_ms) + int(clock_offset_ms)``
+        - ``cur_bucket_ts = (aligned_now_ms // exec_tf_ms) * exec_tf_ms``
+        - ``expected_closed_bar_ts = cur_bucket_ts - exec_tf_ms``
+        - ``elapsed_since_close_ms = aligned_now_ms - cur_bucket_ts``
+        """
+        aligned_now_ms = int(now_ms) + int(clock_offset_ms)
+        tf_ms = max(1, int(exec_tf_ms))
+        cur_bucket_ts = (aligned_now_ms // tf_ms) * tf_ms
+        expected_closed_bar_ts = cur_bucket_ts - tf_ms
+        elapsed_since_close_ms = aligned_now_ms - cur_bucket_ts
+        return aligned_now_ms, cur_bucket_ts, expected_closed_bar_ts, elapsed_since_close_ms
+
     async def refresh_signal_snapshot(
         self,
         runner: Any,
@@ -2581,9 +2603,17 @@ class StrategyScanner:
 
         if self.config.bar_close_align_enabled:
             exec_tf_ms = TF_MS.get(self.exec_timeframe, 3_600_000)
-            cur_bucket_ts = (now_ms // exec_tf_ms) * exec_tf_ms
-            expected_closed_bar_ts = cur_bucket_ts - exec_tf_ms
-            elapsed_since_close_ms = now_ms - cur_bucket_ts
+            _align_clock_offset_ms = self._resolve_exchange_time_offset_ms(runner)
+            (
+                _aligned_now_ms,
+                cur_bucket_ts,
+                expected_closed_bar_ts,
+                elapsed_since_close_ms,
+            ) = self._compute_bar_close_window(
+                now_ms,
+                exec_tf_ms,
+                clock_offset_ms=_align_clock_offset_ms,
+            )
             if self._last_eval_bar_ts is not None:
                 if self._last_eval_bar_ts >= expected_closed_bar_ts:
                     return ScanResult(status="throttled", **base_kw)

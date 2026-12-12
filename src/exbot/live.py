@@ -64,6 +64,7 @@ __all__ = [
     "make_live_atr_fn",
     "install_graceful_shutdown_handlers",
     "runner_config_from_profile",
+    "resolve_virtual_ledger_backend",
     "build_routing_v32_components",
     "HedgeModeConfigError",
     "validate_account_hedge_mode_bindings",
@@ -530,10 +531,18 @@ def _parse_bool_extra(val: Any) -> bool:
     return bool(val)
 
 
-def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
-    """将 StrategyBinding.extra 中合法的 StrategyScannerConfig 可选字段安全透传。"""
-    if not extra:
-        return {}
+def _scanner_kwargs_from_extra(
+    extra: Mapping[str, Any],
+    *,
+    strategy_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """将 StrategyBinding.extra 中合法的 StrategyScannerConfig 可选字段安全透传。
+
+    P0-3: 当 ``strategy_name`` 的主执行周期为 ``4h`` 且未显式指定
+    ``bar_close_align_enabled`` 时，在 live 装配层默认启用收线对齐
+    （``bar_close_align_enabled=True``）；显式配置 ``false`` 时严格尊重。
+    """
+    extra = extra or {}
     merged: Dict[str, Any] = {}
     nested = extra.get("extra")
     if isinstance(nested, Mapping):
@@ -577,6 +586,15 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
         out["execution_mode"] = (
             raw_mode if isinstance(raw_mode, ExecutionMode) else ExecutionMode(str(raw_mode).strip().lower())
         )
+    if "bar_close_align_enabled" not in out and strategy_name:
+        try:
+            from .strategy_scanner import _strategy_registry
+
+            reg_entry = _strategy_registry().get(str(strategy_name))
+            if isinstance(reg_entry, Mapping) and str(reg_entry.get("exec_timeframe") or "").strip().lower() == "4h":
+                out["bar_close_align_enabled"] = True
+        except Exception:  # noqa: BLE001
+            pass
     return out
 
 
@@ -1303,6 +1321,57 @@ def _scope_v32_state_path(
     return text
 
 
+def resolve_virtual_ledger_backend(
+    raw: Mapping[str, Any],
+    routing_cfg: Mapping[str, Any],
+    sym_routing_cfg: Mapping[str, Any],
+    *,
+    virtual_ledger_backend: Optional[str] = None,
+    store: Optional[Any] = None,
+    default_backend: Optional[str] = None,
+) -> Tuple[str, Optional[Any]]:
+    """解析虚拟账本存储后端，返回 ``(resolved_backend, vl_store)``。
+
+    优先级：显式函数参数 > symbol 级配置 > routing_v32 配置 > 顶层配置 > ``default_backend``。
+    - 显式传入 ``virtual_ledger_backend='sqlite'`` 但未传 ``store`` 时严格抛 ``ValueError``；
+    - 仅配置文件声明 ``virtual_ledger_backend: sqlite`` 但离线加载未传 ``store``（``store is None``）时，
+      记录告警并优雅回退 ``json``，避免阻塞无 DB 的配置校验；
+    - ``default_backend`` 未指定时默认 ``"json"``（兼容既有单测），``run_multi_watch`` 生产/影子
+      装配入口在 ``store is not None`` 时传入 ``default_backend="sqlite"`` 实现默认 SQLite 主源。
+    """
+    explicit_param = virtual_ledger_backend is not None
+    cfg_val = (
+        sym_routing_cfg.get("virtual_ledger_backend")
+        or routing_cfg.get("virtual_ledger_backend")
+        or raw.get("virtual_ledger_backend")
+    )
+    if explicit_param:
+        raw_vl_backend = virtual_ledger_backend
+    elif cfg_val is not None and str(cfg_val).strip() != "":
+        raw_vl_backend = cfg_val
+    elif default_backend is not None:
+        raw_vl_backend = default_backend
+    else:
+        raw_vl_backend = "json"
+
+    resolved_vl_backend = str(raw_vl_backend or "json").strip().lower()
+    if resolved_vl_backend not in ("json", "sqlite"):
+        raise ValueError(
+            f"不支持的 virtual_ledger_backend={raw_vl_backend!r}，仅支持 'json' 或 'sqlite'"
+        )
+    if resolved_vl_backend == "sqlite" and store is None:
+        if explicit_param:
+            raise ValueError(
+                "virtual_ledger_backend='sqlite' 需要显式传入 SQLite store 实例"
+            )
+        logger.warning(
+            "配置声明 virtual_ledger_backend='sqlite' 但未传入 SQLite store（离线/校验模式），优雅回退为 'json'"
+        )
+        return "json", None
+    vl_store = store if resolved_vl_backend == "sqlite" else None
+    return resolved_vl_backend, vl_store
+
+
 def build_routing_v32_components(
     strategies_source: Union[str, Path, Mapping[str, Any]],
     *,
@@ -1315,6 +1384,7 @@ def build_routing_v32_components(
     on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = None,
     store: Optional[Any] = None,
     virtual_ledger_backend: Optional[str] = None,
+    default_virtual_ledger_backend: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
     """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。
 
@@ -1440,26 +1510,14 @@ def build_routing_v32_components(
         min_dwell_days=min_dwell_days,
         on_snapshot_recorded=on_snapshot_recorded,
     )
-    raw_vl_backend = (
-        virtual_ledger_backend
-        if virtual_ledger_backend is not None
-        else (
-            sym_routing_cfg.get("virtual_ledger_backend")
-            or routing_cfg.get("virtual_ledger_backend")
-            or raw.get("virtual_ledger_backend")
-            or "json"
-        )
+    _resolved_vl_backend, vl_store = resolve_virtual_ledger_backend(
+        raw,
+        routing_cfg,
+        sym_routing_cfg,
+        virtual_ledger_backend=virtual_ledger_backend,
+        store=store,
+        default_backend=default_virtual_ledger_backend,
     )
-    resolved_vl_backend = str(raw_vl_backend or "json").strip().lower()
-    if resolved_vl_backend not in ("json", "sqlite"):
-        raise ValueError(
-            f"不支持的 virtual_ledger_backend={raw_vl_backend!r}，仅支持 'json' 或 'sqlite'"
-        )
-    if resolved_vl_backend == "sqlite" and store is None:
-        raise ValueError(
-            "virtual_ledger_backend='sqlite' 需要显式传入 SQLite store 实例"
-        )
-    vl_store = store if resolved_vl_backend == "sqlite" else None
     virtual_ledger = PersistentVirtualLedger(
         state_path=vl_path,
         symbol=symbol,
@@ -2395,6 +2453,7 @@ async def run_multi_account_daemon(
                         shadow_mode=shadow_only,
                         on_snapshot_recorded=acc_regime_cb,
                         store=store,
+                        default_virtual_ledger_backend="sqlite" if store is not None else "json",
                     )
                     if sym_vl is not None:
                         _vl_state_path = getattr(sym_vl, "state_path", None)
@@ -2637,7 +2696,7 @@ async def run_multi_account_daemon(
                 scan_interval_sec=b.scan_interval_sec,
                 max_capital_quote=b.max_capital_quote,
                 asset_profile=b_asset_profile,
-                **_scanner_kwargs_from_extra(b.extra),
+                **_scanner_kwargs_from_extra(b.extra, strategy_name=b.strategy_name),
             )
             _notify_cb = getattr(notifier, "notify", None) if notifier is not None else None
             scanners.append(

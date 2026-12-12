@@ -25,7 +25,7 @@ from decimal import Decimal
 from enum import Enum
 import hashlib
 import re
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 import inspect
 import logging
@@ -38,7 +38,7 @@ from exexec.exchanges.base import (
 
 logger = logging.getLogger(__name__)
 from exexec.exchanges.common import is_post_only_rejection
-from exexec.models import ZERO, MarketPrecision, OrderResult, OrderStatus
+from exexec.models import ZERO, MarketPrecision, OrderResult, OrderStatus, Ticker, to_decimal
 
 from .chaser import clamp_chase_price, maker_chase_target_price, taker_chase_target_price
 from .intent import TradeIntent
@@ -85,10 +85,52 @@ class MakerEntryExecutor:
         config: Any,
         *,
         client_id_prefix: Optional[str] = None,
+        ticker_fn: Optional[Callable[[str], Awaitable[Optional[Ticker]]]] = None,
     ) -> None:
         self.backend = backend
         self.config = config
         self.client_id_prefix = client_id_prefix
+        self.ticker_fn = ticker_fn
+
+    @staticmethod
+    def _has_valid_bbo(ticker: Any) -> bool:
+        """检查行情快照是否包含有效的 L1 买卖盘报价（bid > 0 且 ask > 0，全 Decimal）。"""
+        if ticker is None:
+            return False
+        bid_raw = ticker.get("bid") if isinstance(ticker, Mapping) else getattr(ticker, "bid", None)
+        ask_raw = ticker.get("ask") if isinstance(ticker, Mapping) else getattr(ticker, "ask", None)
+        try:
+            bid = to_decimal(bid_raw) if bid_raw is not None else None
+            ask = to_decimal(ask_raw) if ask_raw is not None else None
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(bid is not None and bid > ZERO and ask is not None and ask > ZERO)
+
+    async def _fetch_reprice_ticker(self, symbol: str) -> Optional[Ticker]:
+        """P1-1: 优先通过 ``self.ticker_fn`` 获取 WS 实时 BBO，异常或缺失有效 bid/ask 时自动回退 REST。"""
+        rest_fetch = getattr(self.backend, "fetch_ticker", None)
+        ws_fn = self.ticker_fn
+        if callable(ws_fn):
+            try:
+                ws_ticker = await ws_fn(symbol)
+            except Exception as ws_exc:  # noqa: BLE001
+                logger.warning(
+                    "MakerEntryExecutor ticker_fn failed for %s, falling back to REST fetch_ticker: %s",
+                    symbol,
+                    ws_exc,
+                )
+                if callable(rest_fetch):
+                    return await rest_fetch(symbol)
+                raise
+            if self._has_valid_bbo(ws_ticker):
+                return ws_ticker
+            if callable(rest_fetch):
+                rest_ticker = await rest_fetch(symbol)
+                return rest_ticker if rest_ticker is not None else ws_ticker
+            return ws_ticker
+        if callable(rest_fetch):
+            return await rest_fetch(symbol)
+        return None
 
     @staticmethod
     def is_silent_post_only_cancel(ord_req: PlannedOrder, res: OrderResult) -> bool:
@@ -272,15 +314,21 @@ class MakerEntryExecutor:
         retry_req = ord_req
         did_reprice_attempt = False
         if allow_immediate_reprice:
-            fetch_ticker_fn = getattr(self.backend, "fetch_ticker", None)
+            has_ticker_source = callable(self.ticker_fn) or callable(
+                getattr(self.backend, "fetch_ticker", None)
+            )
             new_price = ord_req.price
-            if callable(fetch_ticker_fn):
+            if has_ticker_source:
                 try:
-                    ticker = await fetch_ticker_fn(intent.symbol)
-                    target_px = maker_chase_target_price(
-                        intent.direction,
-                        ticker,
-                        precision.price_tick,
+                    ticker = await self._fetch_reprice_ticker(intent.symbol)
+                    target_px = (
+                        maker_chase_target_price(
+                            intent.direction,
+                            ticker,
+                            precision.price_tick,
+                        )
+                        if ticker is not None
+                        else None
                     )
                     if target_px is not None:
                         base_px = intent.entry_price or ord_req.price or target_px

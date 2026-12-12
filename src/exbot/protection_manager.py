@@ -16,7 +16,7 @@ from decimal import Decimal
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from exexec.exchanges.common import floor_to_step, quantize_to_step
-from exexec.models import ZERO, MarketPrecision, OrderResult, OrderStatus, Side
+from exexec.models import ZERO, MarketPrecision, OrderResult, OrderStatus, Side, to_decimal
 
 from .virtual_ledger import compute_safe_close_qty
 from .intent import TradeDirection
@@ -59,6 +59,47 @@ def _is_reduce_only_no_position_error(
 
 def _scoped_prefix(*args: Any, **kwargs: Any) -> str:
     return _runner_mod()._scoped_prefix(*args, **kwargs)
+
+
+
+def _parse_bool_flag(val: Any) -> bool:
+    """将交易所 raw 字段中的布尔标记安全归一化。"""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    if isinstance(val, (int, Decimal)):
+        return val != 0
+    return False
+
+
+def _is_close_position_order(ord_res: Optional[OrderResult]) -> bool:
+    """识别交易所 closePosition=True 形态的止损单（如 Binance 返回 origQty=0）。"""
+    if ord_res is None:
+        return False
+    raw = getattr(ord_res, "raw", None)
+    if isinstance(raw, Mapping):
+        if _parse_bool_flag(raw.get("closePosition")) or _parse_bool_flag(raw.get("close_position")):
+            return True
+        info = raw.get("info")
+        if isinstance(info, Mapping):
+            if _parse_bool_flag(info.get("closePosition")) or _parse_bool_flag(info.get("close_position")):
+                return True
+    stop_px = getattr(ord_res, "stop_price", None)
+    amt = getattr(ord_res, "amount", None)
+    if stop_px is not None and stop_px > ZERO and (amt is None or amt <= ZERO):
+        return True
+    return False
+
+
+def _safe_decimal(val: Any) -> Decimal:
+    if val is None or val == "":
+        return ZERO
+    try:
+        d = to_decimal(val)
+        return d if d is not None else ZERO
+    except Exception:  # noqa: BLE001
+        return ZERO
 
 
 class ProtectionManager:
@@ -439,6 +480,82 @@ class ProtectionManager:
         )
         return rec
 
+    async def _resolve_trailing_sl_qty(
+        self,
+        rec: IntentRecord,
+        sl_ord: OrderResult,
+        precision: MarketPrecision,
+    ) -> Tuple[Decimal, str]:
+        """解析追踪止损/止损改价的有效保护数量（P0-2）。
+
+        * 普通止损单（非 closePosition 且 ``sl_ord.amount > 0``）：沿用
+          ``min(sl_ord.amount, rec.remaining_qty)``（``rec_rem <= 0`` 时取 ``sl_ord.amount``）；
+        * ``closePosition=True`` 或 ``sl_ord.amount <= 0`` 止损单：按优先级回退
+          ``rec.remaining_qty`` → ``rec.sl_covered_qty`` → ``rec.filled_qty`` → 交易所实盘同向持仓量
+          （若 ``backend.fetch_positions`` 可用），每级均经 ``floor_to_step`` 校验 > 0；
+        * 全部回退仍 ``<= 0`` 时返回 ``(ZERO, "zero_qty")``，由调用方记录审计事件并安全返回。
+        """
+        runner = self.runner
+        step = precision.amount_step
+        rec_rem = rec.remaining_qty
+        is_close_pos = _is_close_position_order(sl_ord)
+        sl_amt = getattr(sl_ord, "amount", None)
+
+        if not is_close_pos and sl_amt is not None and sl_amt > ZERO:
+            raw_rem = min(sl_amt, rec_rem) if rec_rem > ZERO else sl_amt
+            qty = floor_to_step(raw_rem, step)
+            if qty > ZERO:
+                return qty, "sl_order_amount"
+            return ZERO, "zero_qty"
+
+        # closePosition=True 或 sl_ord.amount <= 0：多级有效仓位回退
+        candidates: List[Tuple[Decimal, str]] = [
+            (rec_rem, "rec_remaining_qty"),
+            (_safe_decimal(getattr(rec, "sl_covered_qty", None)), "sl_covered_qty"),
+            (_safe_decimal(getattr(rec, "filled_qty", None)), "filled_qty"),
+        ]
+        for raw_val, source in candidates:
+            if raw_val > ZERO:
+                q = floor_to_step(raw_val, step)
+                if q > ZERO:
+                    return q, source
+
+        # 交易所真实持仓兜底
+        fetch_pos_fn = getattr(runner.backend, "fetch_positions", None)
+        if callable(fetch_pos_fn):
+            expected_side = "long" if rec.intent.direction == TradeDirection.LONG else "short"
+            positions: Any = None
+            try:
+                positions = await fetch_pos_fn(rec.intent.symbol)
+            except TypeError:
+                try:
+                    positions = await fetch_pos_fn()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "_resolve_trailing_sl_qty fetch_positions 兜底失败 (%s): %s",
+                        rec.intent.symbol,
+                        exc,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "_resolve_trailing_sl_qty fetch_positions 兜底失败 (%s): %s",
+                    rec.intent.symbol,
+                    exc,
+                )
+            if positions:
+                ex_leg_qty = _extract_leg_position_qty(positions, rec.intent.symbol, expected_side)
+                if ex_leg_qty > ZERO:
+                    q = floor_to_step(ex_leg_qty, step)
+                    if q > ZERO:
+                        return q, "exchange_position"
+
+        if sl_amt is not None and sl_amt > ZERO:
+            q = floor_to_step(sl_amt, step)
+            if q > ZERO:
+                return q, "sl_order_amount_fallback"
+
+        return ZERO, "zero_qty"
+
     async def update_trailing_stop_impl(
         self,
         intent_id: str,
@@ -483,13 +600,24 @@ class ProtectionManager:
         if q_trail is None:
             return rec
 
-        rec_rem = rec.remaining_qty
-        if sl_ord.amount is not None and sl_ord.amount > ZERO:
-            raw_rem = min(sl_ord.amount, rec_rem) if rec_rem > ZERO else sl_ord.amount
-        else:
-            raw_rem = rec_rem
-        rem_qty = floor_to_step(raw_rem, prec.amount_step)
+        is_close_pos = _is_close_position_order(sl_ord)
+        rem_qty, qty_source = await self._resolve_trailing_sl_qty(rec, sl_ord, prec)
         if rem_qty <= ZERO:
+            runner.store.record_event(
+                intent_id,
+                "trailing_stop_skipped_zero_qty",
+                {
+                    "stop_order_id": rec.stop_order_id,
+                    "is_close_position": is_close_pos,
+                    "sl_amount": str(sl_ord.amount) if sl_ord.amount is not None else "None",
+                    "rec_remaining_qty": str(rec.remaining_qty),
+                    "rec_sl_covered_qty": str(getattr(rec, "sl_covered_qty", "0") or "0"),
+                    "rec_filled_qty": str(getattr(rec, "filled_qty", "0") or "0"),
+                    "qty_source": qty_source,
+                    "path": "update_trailing_stop",
+                },
+                ts_ms=now_ms,
+            )
             return rec
 
         old_sl_id = rec.stop_order_id
@@ -537,6 +665,8 @@ class ProtectionManager:
         rec.stop_order_id = new_sl.id
         if getattr(new_sl, "amount", None) is not None and new_sl.amount > ZERO:
             rec.sl_covered_qty = str(new_sl.amount)
+        else:
+            rec.sl_covered_qty = str(rem_qty)
         if isinstance(rec.client_order_ids, dict):
             rec.client_order_ids["current_stop_price"] = str(q_trail)
         rec.updated_ts_ms = now_ms
@@ -573,6 +703,8 @@ class ProtectionManager:
                 "old_stop_price": str(cur_sl),
                 "new_stop_price": str(q_trail),
                 "remaining_qty": str(rem_qty),
+                "is_close_position": is_close_pos,
+                "qty_source": qty_source,
                 "old_stop_canceled": cancel_error is None,
             },
             ts_ms=now_ms,
@@ -627,13 +759,24 @@ class ProtectionManager:
         if rec.intent.direction == TradeDirection.SHORT and q_new >= cur_sl:
             return rec
 
-        rec_rem = rec.remaining_qty
-        if sl_ord.amount is not None and sl_ord.amount > ZERO:
-            raw_rem = min(sl_ord.amount, rec_rem) if rec_rem > ZERO else sl_ord.amount
-        else:
-            raw_rem = rec_rem
-        rem_qty = floor_to_step(raw_rem, prec.amount_step)
+        is_close_pos = _is_close_position_order(sl_ord)
+        rem_qty, qty_source = await self._resolve_trailing_sl_qty(rec, sl_ord, prec)
         if rem_qty <= ZERO:
+            runner.store.record_event(
+                intent_id,
+                "trailing_stop_skipped_zero_qty",
+                {
+                    "stop_order_id": rec.stop_order_id,
+                    "is_close_position": is_close_pos,
+                    "sl_amount": str(sl_ord.amount) if sl_ord.amount is not None else "None",
+                    "rec_remaining_qty": str(rec.remaining_qty),
+                    "rec_sl_covered_qty": str(getattr(rec, "sl_covered_qty", "0") or "0"),
+                    "rec_filled_qty": str(getattr(rec, "filled_qty", "0") or "0"),
+                    "qty_source": qty_source,
+                    "path": "update_stop_loss_price",
+                },
+                ts_ms=now_ms,
+            )
             return rec
 
         old_sl_id = rec.stop_order_id
@@ -681,6 +824,8 @@ class ProtectionManager:
         rec.stop_order_id = new_sl.id
         if getattr(new_sl, "amount", None) is not None and new_sl.amount > ZERO:
             rec.sl_covered_qty = str(new_sl.amount)
+        else:
+            rec.sl_covered_qty = str(rem_qty)
         if isinstance(rec.client_order_ids, dict):
             rec.client_order_ids["current_stop_price"] = str(q_new)
         rec.updated_ts_ms = now_ms
@@ -718,6 +863,8 @@ class ProtectionManager:
                 "new_stop_price": str(q_new),
                 "remaining_qty": str(rem_qty),
                 "reason": reason,
+                "is_close_position": is_close_pos,
+                "qty_source": qty_source,
                 "old_stop_canceled": cancel_error is None,
             },
             ts_ms=now_ms,

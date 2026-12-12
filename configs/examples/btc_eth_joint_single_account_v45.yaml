@@ -224,6 +224,7 @@ routing_v32:
   refresh_utc_hhmm: "00:00"
   snapshot_path: "state/btc_eth_joint_prod/regime_snapshot.json"
   virtual_ledger_path: "state/btc_eth_joint_prod/virtual_ledger.json"
+  virtual_ledger_backend: sqlite
   by_symbol:
     "BTC/USDT:USDT":
       router_type: "btc_causal_3state"
@@ -342,6 +343,7 @@ strategies:
     strategy_name: "BTC_Asym_Macro_Breakout"
     symbol: "BTC/USDT:USDT"
     scan_interval_sec: 60
+    bar_close_align_enabled: true
     enable_funding: true
     max_leverage: 3.0
     max_risk_per_trade: 0.12
@@ -353,6 +355,7 @@ strategies:
     strategy_name: "BTC_Crisis_VolExpansion_Short"
     symbol: "BTC/USDT:USDT"
     scan_interval_sec: 60
+    bar_close_align_enabled: true
     enable_funding: true
     max_leverage: 3.0
 
@@ -363,6 +366,7 @@ strategies:
     strategy_name: "Perp_Flow_Carry_Adaptive"
     symbol: "BTC/USDT:USDT"
     scan_interval_sec: 60
+    bar_close_align_enabled: true
     enable_funding: true
     max_leverage: 3.0
 
@@ -374,6 +378,7 @@ strategies:
     strategy_name: "ETH_4h_Asym_Keltner_EthBtcTilt_TailCap"
     symbol: "ETH/USDT:USDT"
     scan_interval_sec: 60
+    bar_close_align_enabled: true
     kline_limit: 400
     enable_funding: false
     max_leverage: 2.5
@@ -385,6 +390,7 @@ strategies:
     strategy_name: "ETH_Crash_Cascade_Short"
     symbol: "ETH/USDT:USDT"
     scan_interval_sec: 60
+    bar_close_align_enabled: true
     kline_limit: 200
     enable_funding: false
     max_leverage: 2.5
@@ -396,6 +402,7 @@ strategies:
     strategy_name: "ETH_Orderflow_Funding_Crowding"
     symbol: "ETH/USDT:USDT"
     scan_interval_sec: 60
+    bar_close_align_enabled: true
     kline_limit: 250
     enable_funding: true
     max_leverage: 2.5

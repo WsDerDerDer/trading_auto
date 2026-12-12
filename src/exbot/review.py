@@ -32,12 +32,13 @@ import sqlite3
 import time
 from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
-from .telemetry_store import TelemetryStore
+from .telemetry_store import TelemetryStore, compute_markout_bps
 
 __all__ = [
     "ReviewAlert",
     "ReviewConfig",
     "ReviewReport",
+    "compute_markout_bps",
     "compute_signal_bar_slippage_bps",
     "generate_review_report",
     "parse_window_to_ms",
@@ -147,6 +148,17 @@ _SELL_SIDES = frozenset({"sell", "s", "open_short", "add_short", "close_long", "
 _HMM_SWITCH_14D_WARN = 5
 _HMM_SWITCH_30D_WARN = 7
 
+# P1-2: Go / No-Go Empirical Gate Thresholds
+_GONOGO_MIN_WINDOW_DAYS = 30.0
+_GONOGO_MIN_ENTRY_FILLS = 30
+_GONOGO_MAX_P95_LATENCY_SEC = 300.0
+_GONOGO_TRIGGER_SLIPPAGE_P95_BPS = 25.0
+_GONOGO_TRIGGER_MISSED_RATE_PCT = 15.0
+_GONOGO_TRIGGER_MAKER_RATIO_PCT = 70.0
+_GONOGO_TRIGGER_MARKOUT_MEAN_BPS = -5.0
+_MARKOUT_1M_MS = 60_000
+_MARKOUT_5M_MS = 300_000
+
 
 # ---------------------------------------------------------------------------
 # Public Data Structures & Window Parser
@@ -187,6 +199,7 @@ class ReviewConfig:
     signal_bar_timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS
     signal_bar_lookup: Optional[Callable[..., Any]] = None
     signal_bar_cache_dir: Optional[Union[str, Path]] = None
+    markout_price_lookup: Optional[Callable[[str, int], Optional[Any]]] = None
 
 
 @dataclass
@@ -487,6 +500,8 @@ def _load_telemetry_data(
         "system_health_samples": [],
         "exchange_order_pnl": [],
         "account_transfers": [],
+        "intent_execution_outcomes": [],
+        "fill_markouts": [],
     }
     conn = _open_readonly_sqlite(telemetry_db)
     if conn is None:
@@ -548,6 +563,18 @@ def _load_telemetry_data(
                 "ts_ms",
                 "ts_ms ASC, transfer_id ASC",
                 has_dry_run=False,
+            )
+        if _table_exists(conn, "intent_execution_outcomes"):
+            data["intent_execution_outcomes"] = _build_query(
+                "intent_execution_outcomes",
+                "ts_ms",
+                "ts_ms ASC, id ASC",
+            )
+        if _table_exists(conn, "fill_markouts"):
+            data["fill_markouts"] = _build_query(
+                "fill_markouts",
+                "ts_ms",
+                "ts_ms ASC, id ASC",
             )
     finally:
         conn.close()
@@ -1584,6 +1611,469 @@ def _build_signal_bar_deviation(
     }
 
 
+def _summarize_intent_funnel_bucket(
+    records: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    submitted = len(records)
+    first_order_filled = 0
+    chased_filled = 0
+    partial_filled = 0
+    terminated_unfilled = 0
+    expired_canceled = 0
+    canceled_or_rejected = 0
+    pending_or_untracked = 0
+    chase_attempts_vals: List[float] = []
+
+    for r in records:
+        cat = str(r.get("category") or "")
+        ch = int(r.get("chase_attempts") or 0)
+        if cat == "first_order_filled":
+            first_order_filled += 1
+            chase_attempts_vals.append(float(ch))
+        elif cat == "chased_filled":
+            chased_filled += 1
+            chase_attempts_vals.append(float(ch))
+        elif cat == "partial_filled":
+            partial_filled += 1
+            chase_attempts_vals.append(float(ch))
+        elif cat == "entries_terminated_unfilled":
+            terminated_unfilled += 1
+            chase_attempts_vals.append(float(ch))
+        elif cat == "expired_canceled":
+            expired_canceled += 1
+            chase_attempts_vals.append(float(ch))
+        elif cat == "canceled_or_rejected":
+            canceled_or_rejected += 1
+            chase_attempts_vals.append(float(ch))
+        else:
+            pending_or_untracked += 1
+
+    filled_total = first_order_filled + chased_filled
+    any_filled = filled_total + partial_filled
+    missed_total = terminated_unfilled + expired_canceled
+
+    fill_rate_pct: Optional[float] = (any_filled / submitted) * 100.0 if submitted > 0 else None
+    first_order_fill_rate_pct: Optional[float] = (
+        (first_order_filled / submitted) * 100.0 if submitted > 0 else None
+    )
+    missed_rate_pct: Optional[float] = (missed_total / submitted) * 100.0 if submitted > 0 else None
+
+    return {
+        "submitted_intents": submitted,
+        "filled_intents": filled_total,
+        "first_order_filled_intents": first_order_filled,
+        "chased_filled_intents": chased_filled,
+        "partial_filled_intents": partial_filled,
+        "entries_terminated_unfilled": terminated_unfilled,
+        "expired_canceled": expired_canceled,
+        "missed_oob_intents": terminated_unfilled,
+        "missed_expired_intents": expired_canceled,
+        "missed_intents": missed_total,
+        "canceled_or_rejected_intents": canceled_or_rejected,
+        "pending_or_untracked_intents": pending_or_untracked,
+        "fill_rate_pct": _round_opt(fill_rate_pct, 2),
+        "first_order_fill_rate_pct": _round_opt(first_order_fill_rate_pct, 2),
+        "missed_rate_pct": _round_opt(missed_rate_pct, 2),
+        "avg_chase_attempts": _round_opt(_mean(chase_attempts_vals), 2),
+    }
+
+
+def _build_intent_funnel(
+    *,
+    intent_execution_outcomes: Sequence[Dict[str, Any]] = (),
+    signal_evaluations: Sequence[Dict[str, Any]] = (),
+    trade_fills: Sequence[Dict[str, Any]] = (),
+    audit_events: Sequence[Dict[str, Any]] = (),
+) -> Dict[str, Any]:
+    """Build intent-level execution funnel (submitted -> first/chased fill -> missed)."""
+    # Index explicit outcomes by (account_id, intent_id)
+    explicit_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for row in intent_execution_outcomes:
+        iid = str(row.get("intent_id") or "").strip()
+        if not iid:
+            continue
+        acc = str(row.get("account_id") or "default").strip() or "default"
+        explicit_by_key[(acc, iid)] = row
+
+    # Collect fallback signals, ENTRY fills, and terminal miss audit events
+    eval_meta_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    eval_acc_by_iid: Dict[str, str] = {}
+    for ev in signal_evaluations:
+        st = str(ev.get("status") or "").strip().lower()
+        iid = str(ev.get("intent_id") or "").strip()
+        if st != "submitted" or not iid:
+            continue
+        acc = str(ev.get("account_id") or "default").strip() or "default"
+        strat = str(ev.get("strategy_id") or "UNKNOWN").strip() or "UNKNOWN"
+        eval_meta_by_key[(acc, iid)] = {"account_id": acc, "strategy_id": strat}
+        eval_acc_by_iid.setdefault(iid, acc)
+
+    entry_fills_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    fill_acc_by_iid: Dict[str, str] = {}
+    for f in trade_fills:
+        if str(f.get("fill_role") or "").strip().upper() != "ENTRY":
+            continue
+        iid = str(f.get("intent_id") or "").strip()
+        if not iid:
+            continue
+        acc = str(f.get("account_id") or "default").strip() or "default"
+        entry_fills_by_key[(acc, iid)].append(f)
+        fill_acc_by_iid.setdefault(iid, acc)
+
+    audit_events_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for ev in audit_events:
+        ev_type = str(ev.get("event_type") or "").strip()
+        if ev_type not in (
+            "entries_terminated_unfilled",
+            "expired_canceled",
+            "entry_chased",
+            "entry_chase_failed",
+        ):
+            continue
+        iid = str(ev.get("intent_id") or "").strip()
+        if not iid:
+            continue
+        raw_acc = str(ev.get("account_id") or "").strip()
+        if not raw_acc or raw_acc in ("__runner__", "default"):
+            acc = eval_acc_by_iid.get(iid) or fill_acc_by_iid.get(iid) or (raw_acc or "default")
+        else:
+            acc = raw_acc
+        audit_events_by_key[(acc, iid)].append(ev)
+
+    all_keys = sorted(
+        set(explicit_by_key.keys())
+        | set(eval_meta_by_key.keys())
+        | set(entry_fills_by_key.keys())
+        | set(audit_events_by_key.keys())
+    )
+
+    resolved: List[Dict[str, Any]] = []
+    explicit_used = 0
+    inferred_used = 0
+
+    for acc, iid in all_keys:
+        if (acc, iid) in explicit_by_key:
+            explicit_used += 1
+            row = explicit_by_key[(acc, iid)]
+            out = str(row.get("outcome") or "").strip().lower()
+            chase_att = max(0, int(row.get("chase_attempts") or 0))
+            strat = (
+                str(row.get("strategy_id") or "").strip()
+                or eval_meta_by_key.get((acc, iid), {}).get("strategy_id")
+                or "UNKNOWN"
+            )
+            if out == "filled":
+                cat = "first_order_filled" if chase_att == 0 else "chased_filled"
+            elif out == "partial_filled":
+                cat = "partial_filled"
+            elif out in ("expired_missed", "expired_canceled"):
+                cat = "expired_canceled"
+            elif out in ("oob_missed", "entries_terminated_unfilled"):
+                cat = "entries_terminated_unfilled"
+            elif out in ("canceled", "rejected"):
+                cat = "canceled_or_rejected"
+            else:
+                cat = "pending_or_untracked"
+            resolved.append(
+                {
+                    "account_id": acc,
+                    "strategy_id": strat,
+                    "intent_id": iid,
+                    "category": cat,
+                    "chase_attempts": chase_att,
+                }
+            )
+            continue
+
+        inferred_used += 1
+        fills = entry_fills_by_key.get((acc, iid), [])
+        evs = audit_events_by_key.get((acc, iid), [])
+        strat = eval_meta_by_key.get((acc, iid), {}).get("strategy_id") or "UNKNOWN"
+        if strat == "UNKNOWN" and fills:
+            strat = str(fills[0].get("strategy_id") or "UNKNOWN").strip() or "UNKNOWN"
+
+        ev_types = {str(e.get("event_type") or "").strip() for e in evs}
+        ev_chased_count = sum(1 for e in evs if str(e.get("event_type") or "").strip() == "entry_chased")
+
+        if fills:
+            max_chase = max(int(f.get("chase_attempts") or 0) for f in fills)
+            if max_chase == 0 and ev_chased_count > 0:
+                max_chase = ev_chased_count
+            cat = "first_order_filled" if max_chase == 0 else "chased_filled"
+            resolved.append(
+                {
+                    "account_id": acc,
+                    "strategy_id": strat,
+                    "intent_id": iid,
+                    "category": cat,
+                    "chase_attempts": max_chase,
+                }
+            )
+        elif "expired_canceled" in ev_types:
+            resolved.append(
+                {
+                    "account_id": acc,
+                    "strategy_id": strat,
+                    "intent_id": iid,
+                    "category": "expired_canceled",
+                    "chase_attempts": ev_chased_count,
+                }
+            )
+        elif "entries_terminated_unfilled" in ev_types:
+            resolved.append(
+                {
+                    "account_id": acc,
+                    "strategy_id": strat,
+                    "intent_id": iid,
+                    "category": "entries_terminated_unfilled",
+                    "chase_attempts": ev_chased_count,
+                }
+            )
+        else:
+            resolved.append(
+                {
+                    "account_id": acc,
+                    "strategy_id": strat,
+                    "intent_id": iid,
+                    "category": "pending_or_untracked",
+                    "chase_attempts": ev_chased_count,
+                }
+            )
+
+    if explicit_used > 0 and inferred_used > 0:
+        source = "mixed"
+    elif explicit_used > 0:
+        source = "intent_execution_outcomes"
+    elif inferred_used > 0:
+        source = "inferred"
+    else:
+        source = "no_data"
+
+    by_account_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_strategy_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for rec in resolved:
+        by_account_groups[rec["account_id"]].append(rec)
+        by_strategy_groups[rec["strategy_id"]].append(rec)
+
+    summary = _summarize_intent_funnel_bucket(resolved)
+    summary["by_account"] = {
+        acc: _summarize_intent_funnel_bucket(recs)
+        for acc, recs in sorted(by_account_groups.items())
+    }
+    summary["by_strategy"] = {
+        strat: _summarize_intent_funnel_bucket(recs)
+        for strat, recs in sorted(by_strategy_groups.items())
+    }
+    summary["source"] = source
+    return summary
+
+
+def _summarize_markout_horizon(bps_values: Sequence[Decimal]) -> Dict[str, Any]:
+    n = len(bps_values)
+    if n == 0:
+        return {
+            "samples": 0,
+            "mean_bps": None,
+            "median_bps": None,
+            "adverse_count": 0,
+            "adverse_ratio_pct": None,
+        }
+    total = sum(bps_values, Decimal("0"))
+    mean_dec = total / Decimal(n)
+    ordered = sorted(bps_values)
+    if n % 2 == 1:
+        median_dec = ordered[n // 2]
+    else:
+        median_dec = (ordered[n // 2 - 1] + ordered[n // 2]) / Decimal("2")
+    adverse_cnt = sum(1 for v in bps_values if v < Decimal("0"))
+    adverse_ratio = (Decimal(adverse_cnt) / Decimal(n)) * Decimal("100")
+    return {
+        "samples": n,
+        "mean_bps": _round_opt(float(mean_dec), 3),
+        "median_bps": _round_opt(float(median_dec), 3),
+        "adverse_count": adverse_cnt,
+        "adverse_ratio_pct": _round_opt(float(adverse_ratio), 2),
+    }
+
+
+def _select_bar_at_or_after(
+    indexed_bars: Sequence[Tuple[int, Decimal]],
+    target_ts_ms: int,
+    max_skew_ms: int = 60_000,
+) -> Optional[Decimal]:
+    """Find bar close price nearest at/after ``target_ts_ms`` within ``max_skew_ms``."""
+    if not indexed_bars:
+        return None
+    ts_list = [item[0] for item in indexed_bars]
+    pos = bisect_right(ts_list, int(target_ts_ms) - 1)
+    if pos < len(indexed_bars):
+        bar_ts, bar_px = indexed_bars[pos]
+        if 0 <= (bar_ts - int(target_ts_ms)) <= max_skew_ms:
+            return bar_px
+    if pos > 0:
+        prev_ts, prev_px = indexed_bars[pos - 1]
+        if 0 <= (int(target_ts_ms) - prev_ts) <= max_skew_ms:
+            return prev_px
+    return None
+
+
+def _build_markout_section(
+    *,
+    trade_fills: Sequence[Dict[str, Any]],
+    fill_markouts: Sequence[Dict[str, Any]] = (),
+    markout_price_lookup: Optional[Callable[[str, int], Optional[Any]]] = None,
+    cache_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Compute direction-normalized 1m/5m post-fill markout (Decimal-only, offline-safe)."""
+    persisted_by_key: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
+    for row in fill_markouts:
+        key = (
+            str(row.get("account_id") or "default"),
+            1 if row.get("dry_run") else 0,
+            str(row.get("order_id") or ""),
+            str(row.get("fill_role") or "ENTRY").strip().upper(),
+        )
+        persisted_by_key[key] = row
+
+    local_1m_cache = (
+        _load_local_bar_cache(cache_dir, _MARKOUT_1M_MS)
+        if markout_price_lookup is None and cache_dir is not None
+        else {}
+    )
+
+    all_1m: List[Decimal] = []
+    all_5m: List[Decimal] = []
+    entry_1m: List[Decimal] = []
+    entry_5m: List[Decimal] = []
+    exit_1m: List[Decimal] = []
+    exit_5m: List[Decimal] = []
+
+    def _safe_lookup_price(symbol: str, target_ts: int) -> Optional[Decimal]:
+        if markout_price_lookup is not None:
+            try:
+                raw = markout_price_lookup(symbol, int(target_ts))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("markout_price_lookup failed for %s @ %s: %s", symbol, target_ts, exc)
+                return None
+            px = _parse_decimal(raw)
+            return px if (px is not None and px > Decimal("0")) else None
+        if local_1m_cache:
+            for sk in (symbol.upper(), _normalize_symbol_key(symbol)):
+                if sk in local_1m_cache:
+                    px = _select_bar_at_or_after(local_1m_cache[sk], target_ts)
+                    if px is not None and px > Decimal("0"):
+                        return px
+        return None
+
+    def _record_pair(role: str, bps_1m: Optional[Decimal], bps_5m: Optional[Decimal]) -> None:
+        is_entry = role == "ENTRY"
+        if bps_1m is not None:
+            all_1m.append(bps_1m)
+            if is_entry:
+                entry_1m.append(bps_1m)
+            else:
+                exit_1m.append(bps_1m)
+        if bps_5m is not None:
+            all_5m.append(bps_5m)
+            if is_entry:
+                entry_5m.append(bps_5m)
+            else:
+                exit_5m.append(bps_5m)
+
+    if trade_fills:
+        for fill in trade_fills:
+            role = str(fill.get("fill_role") or "UNKNOWN").strip().upper()
+            side = str(fill.get("side") or "").strip().lower()
+            symbol = str(fill.get("symbol") or "").strip()
+            fill_ts = _normalize_ts_ms(fill.get("ts_ms"))
+            fill_px = _parse_decimal(fill.get("fill_price"))
+            if not symbol or fill_px is None or fill_px <= Decimal("0"):
+                continue
+
+            bps_1m: Optional[Decimal] = None
+            bps_5m: Optional[Decimal] = None
+
+            # 1. Pluggable offline lookup (highest priority when injected)
+            if markout_price_lookup is not None and fill_ts is not None:
+                px_1m = _safe_lookup_price(symbol, fill_ts + _MARKOUT_1M_MS)
+                if px_1m is not None:
+                    bps_1m = compute_markout_bps(side, fill_px, px_1m)
+                px_5m = _safe_lookup_price(symbol, fill_ts + _MARKOUT_5M_MS)
+                if px_5m is not None:
+                    bps_5m = compute_markout_bps(side, fill_px, px_5m)
+
+            # 2. Persisted fill_markouts table
+            if bps_1m is None or bps_5m is None:
+                pkey = (
+                    str(fill.get("account_id") or "default"),
+                    1 if fill.get("dry_run") else 0,
+                    str(fill.get("order_id") or ""),
+                    role,
+                )
+                pm = persisted_by_key.get(pkey)
+                if pm is not None:
+                    if bps_1m is None:
+                        bps_1m = _parse_decimal(pm.get("markout_1m_bps"))
+                        if bps_1m is None and pm.get("markout_1m_price") is not None:
+                            bps_1m = compute_markout_bps(side, fill_px, pm.get("markout_1m_price"))
+                    if bps_5m is None:
+                        bps_5m = _parse_decimal(pm.get("markout_5m_bps"))
+                        if bps_5m is None and pm.get("markout_5m_price") is not None:
+                            bps_5m = compute_markout_bps(side, fill_px, pm.get("markout_5m_price"))
+
+            # 3. Inline trade_fills columns
+            if bps_1m is None:
+                bps_1m = _parse_decimal(fill.get("markout_1m_bps"))
+                if bps_1m is None and fill.get("markout_1m_price") is not None:
+                    bps_1m = compute_markout_bps(side, fill_px, fill.get("markout_1m_price"))
+            if bps_5m is None:
+                bps_5m = _parse_decimal(fill.get("markout_5m_bps"))
+                if bps_5m is None and fill.get("markout_5m_price") is not None:
+                    bps_5m = compute_markout_bps(side, fill_px, fill.get("markout_5m_price"))
+
+            # 4. Local 1m bar cache fallback
+            if markout_price_lookup is None and local_1m_cache and fill_ts is not None:
+                if bps_1m is None:
+                    px_1m = _safe_lookup_price(symbol, fill_ts + _MARKOUT_1M_MS)
+                    if px_1m is not None:
+                        bps_1m = compute_markout_bps(side, fill_px, px_1m)
+                if bps_5m is None:
+                    px_5m = _safe_lookup_price(symbol, fill_ts + _MARKOUT_5M_MS)
+                    if px_5m is not None:
+                        bps_5m = compute_markout_bps(side, fill_px, px_5m)
+
+            _record_pair(role, bps_1m, bps_5m)
+    elif fill_markouts:
+        for pm in fill_markouts:
+            role = str(pm.get("fill_role") or "ENTRY").strip().upper()
+            side = str(pm.get("side") or "").strip().lower()
+            fill_px = _parse_decimal(pm.get("fill_price"))
+            bps_1m = _parse_decimal(pm.get("markout_1m_bps"))
+            if bps_1m is None and fill_px is not None and pm.get("markout_1m_price") is not None:
+                bps_1m = compute_markout_bps(side, fill_px, pm.get("markout_1m_price"))
+            bps_5m = _parse_decimal(pm.get("markout_5m_bps"))
+            if bps_5m is None and fill_px is not None and pm.get("markout_5m_price") is not None:
+                bps_5m = compute_markout_bps(side, fill_px, pm.get("markout_5m_price"))
+            _record_pair(role, bps_1m, bps_5m)
+
+    return {
+        "total_fills": len(trade_fills) if trade_fills else len(fill_markouts),
+        "markout_1m_bps": _summarize_markout_horizon(all_1m),
+        "markout_5m_bps": _summarize_markout_horizon(all_5m),
+        "by_role_group": {
+            "ENTRY": {
+                "markout_1m_bps": _summarize_markout_horizon(entry_1m),
+                "markout_5m_bps": _summarize_markout_horizon(entry_5m),
+            },
+            "EXIT": {
+                "markout_1m_bps": _summarize_markout_horizon(exit_1m),
+                "markout_5m_bps": _summarize_markout_horizon(exit_5m),
+            },
+        },
+        "status": "OK" if (all_1m or all_5m) else "NO_DATA",
+    }
+
+
 def _build_execution_section(
     *,
     trade_fills: Sequence[Dict[str, Any]],
@@ -1594,10 +2084,13 @@ def _build_execution_section(
     exchange_order_pnl: Sequence[Dict[str, Any]] = (),
     signal_evaluations: Sequence[Dict[str, Any]] = (),
     account_transfers: Sequence[Dict[str, Any]] = (),
+    intent_execution_outcomes: Sequence[Dict[str, Any]] = (),
+    fill_markouts: Sequence[Dict[str, Any]] = (),
     account_scope: str = "all",
     signal_bar_timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS,
     signal_bar_lookup: Optional[Callable[..., Any]] = None,
     signal_bar_cache_dir: Optional[Union[str, Path]] = None,
+    markout_price_lookup: Optional[Callable[[str, int], Optional[Any]]] = None,
 ) -> Dict[str, Any]:
     # 1. Slippage grouped by fill_role
     fills_by_role: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -1897,6 +2390,18 @@ def _build_execution_section(
             account_scope=account_scope,
             timeframe_ms=signal_bar_timeframe_ms,
             bar_lookup=signal_bar_lookup,
+            cache_dir=signal_bar_cache_dir,
+        ),
+        "intent_funnel": _build_intent_funnel(
+            intent_execution_outcomes=intent_execution_outcomes,
+            signal_evaluations=signal_evaluations,
+            trade_fills=trade_fills,
+            audit_events=audit_events,
+        ),
+        "markout": _build_markout_section(
+            trade_fills=trade_fills,
+            fill_markouts=fill_markouts,
+            markout_price_lookup=markout_price_lookup,
             cache_dir=signal_bar_cache_dir,
         ),
     }
@@ -2442,6 +2947,246 @@ def _build_model_section(
 
 
 # ---------------------------------------------------------------------------
+# P1-2: Empirical Go / No-Go Release Gate
+# ---------------------------------------------------------------------------
+
+
+def _build_go_no_go_section(
+    *,
+    stability: Mapping[str, Any],
+    execution: Mapping[str, Any],
+    model: Mapping[str, Any],
+    alerts: Sequence[ReviewAlert],
+    window_ms: int,
+    mode_dry_run: bool,
+    trade_fills: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Evaluate empirical Go / No-Go gate with hard prerequisites & 4 trigger indicators."""
+    window_days = round(window_ms / 86_400_000.0, 2)
+    entry_fills_count = sum(
+        1 for f in trade_fills if str(f.get("fill_role") or "").strip().upper() == "ENTRY"
+    )
+    unhealed_incidents = int(
+        (stability.get("incident_events") or {}).get("self_heal_failed_or_manual_count") or 0
+    )
+    sig_dev = execution.get("signal_bar_deviation") or {}
+    p95_latency_sec = _opt_float(sig_dev.get("p95_latency_sec"))
+    criticals_count = sum(1 for a in alerts if a.level == "CRITICAL")
+    warnings_count = sum(1 for a in alerts if a.level == "WARN")
+
+    # --- Hard Prerequisites (5 items; any failure vetoes GO) ---
+    prereq_live_30d_pass = (not mode_dry_run) and (window_days >= _GONOGO_MIN_WINDOW_DAYS)
+    prereq_entry_pass = entry_fills_count >= _GONOGO_MIN_ENTRY_FILLS
+    prereq_incidents_pass = unhealed_incidents == 0
+    prereq_criticals_pass = criticals_count == 0
+    prereq_latency_pass = (
+        True if p95_latency_sec is None else (p95_latency_sec <= _GONOGO_MAX_P95_LATENCY_SEC)
+    )
+
+    hard_prerequisites: List[Dict[str, Any]] = [
+        {
+            "id": "live_30d_window",
+            "label": "实盘模式且窗口满 30 天",
+            "passed": prereq_live_30d_pass,
+            "status": "PASS" if prereq_live_30d_pass else "FAIL",
+            "observed": {
+                "dry_run": bool(mode_dry_run),
+                "window_days": window_days,
+            },
+            "observed_display": f"{'DRY_RUN' if mode_dry_run else 'LIVE'} / {window_days:.1f}d",
+            "threshold": "dry_run=0 且 window >= 30d",
+        },
+        {
+            "id": "min_entry_fills",
+            "label": "ENTRY 成交样本数达标",
+            "passed": prereq_entry_pass,
+            "status": "PASS" if prereq_entry_pass else "FAIL",
+            "observed": entry_fills_count,
+            "observed_display": f"{entry_fills_count} 笔",
+            "threshold": f">= {_GONOGO_MIN_ENTRY_FILLS} 笔",
+        },
+        {
+            "id": "zero_unhealed_incidents",
+            "label": "零未自愈事故 / 人工介入事件",
+            "passed": prereq_incidents_pass,
+            "status": "PASS" if prereq_incidents_pass else "FAIL",
+            "observed": unhealed_incidents,
+            "observed_display": f"{unhealed_incidents} 次",
+            "threshold": "== 0 次",
+        },
+        {
+            "id": "zero_critical_alerts",
+            "label": "零 CRITICAL 严重告警",
+            "passed": prereq_criticals_pass,
+            "status": "PASS" if prereq_criticals_pass else "FAIL",
+            "observed": criticals_count,
+            "observed_display": f"{criticals_count} 条",
+            "threshold": "== 0 条",
+        },
+        {
+            "id": "p95_latency_sla",
+            "label": "信号 K 线执行延迟 P95 <= 300s",
+            "passed": prereq_latency_pass,
+            "status": (
+                "NO_DATA"
+                if p95_latency_sec is None
+                else ("PASS" if prereq_latency_pass else "FAIL")
+            ),
+            "observed": _round_opt(p95_latency_sec, 2),
+            "observed_display": "N/A" if p95_latency_sec is None else f"{p95_latency_sec:.1f}s",
+            "threshold": f"<= {_GONOGO_MAX_P95_LATENCY_SEC:.0f}s",
+        },
+    ]
+
+    failed_prerequisites = [p["id"] for p in hard_prerequisites if not p["passed"]]
+    prerequisites_passed = len(failed_prerequisites) == 0
+
+    # --- 4 Empirical Trigger Indicators (hit-count verdict) ---
+    p95_slip_bps = _opt_float(sig_dev.get("p95_slippage_bps"))
+    trig_slip = p95_slip_bps is not None and p95_slip_bps > _GONOGO_TRIGGER_SLIPPAGE_P95_BPS
+
+    funnel = execution.get("intent_funnel") or {}
+    missed_rate_pct = _opt_float(funnel.get("missed_rate_pct"))
+    trig_missed = missed_rate_pct is not None and missed_rate_pct > _GONOGO_TRIGGER_MISSED_RATE_PCT
+
+    maker_info = execution.get("maker_ratio") or {}
+    maker_pct = _opt_float(maker_info.get("maker_volume_pct"))
+    if maker_pct is None:
+        maker_pct = _opt_float(maker_info.get("maker_fill_pct"))
+    trig_maker = maker_pct is not None and maker_pct < _GONOGO_TRIGGER_MAKER_RATIO_PCT
+
+    markout_info = execution.get("markout") or {}
+    m1_mean = _opt_float((markout_info.get("markout_1m_bps") or {}).get("mean_bps"))
+    m5_mean = _opt_float((markout_info.get("markout_5m_bps") or {}).get("mean_bps"))
+    m1_triggered = m1_mean is not None and m1_mean < _GONOGO_TRIGGER_MARKOUT_MEAN_BPS
+    m5_triggered = m5_mean is not None and m5_mean < _GONOGO_TRIGGER_MARKOUT_MEAN_BPS
+    trig_markout = m1_triggered or m5_triggered
+    available_markouts = [v for v in (m1_mean, m5_mean) if v is not None]
+    eff_markout_mean: Optional[float] = min(available_markouts) if available_markouts else None
+
+    if m1_triggered and m5_triggered:
+        triggered_horizon: Optional[str] = "1m&5m"
+    elif m1_triggered:
+        triggered_horizon = "1m"
+    elif m5_triggered:
+        triggered_horizon = "5m"
+    else:
+        triggered_horizon = None
+
+    if m1_mean is not None and m5_mean is not None:
+        markout_horizon = triggered_horizon or "1m/5m"
+        markout_obs_display = f"1m={m1_mean:.2f} bp, 5m={m5_mean:.2f} bp (worst={eff_markout_mean:.2f} bp)"
+        if triggered_horizon is not None:
+            markout_obs_display += f" [触发: {triggered_horizon}]"
+    elif m1_mean is not None:
+        markout_horizon = "1m"
+        markout_obs_display = f"1m={m1_mean:.2f} bp"
+    elif m5_mean is not None:
+        markout_horizon = "5m"
+        markout_obs_display = f"5m={m5_mean:.2f} bp"
+    else:
+        markout_horizon = "1m/5m"
+        markout_obs_display = "N/A"
+
+    trigger_checks: List[Dict[str, Any]] = [
+        {
+            "id": "signal_bar_slippage_p95_bps",
+            "label": "信号 K 线滑点 P95 (bp)",
+            "triggered": trig_slip,
+            "passed": not trig_slip,
+            "status": (
+                "NO_DATA" if p95_slip_bps is None else ("TRIGGERED" if trig_slip else "OK")
+            ),
+            "observed": _round_opt(p95_slip_bps, 3),
+            "observed_display": "N/A" if p95_slip_bps is None else f"{p95_slip_bps:.2f} bp",
+            "threshold": f"> {_GONOGO_TRIGGER_SLIPPAGE_P95_BPS:.1f} bp 触发",
+        },
+        {
+            "id": "intent_missed_rate_pct",
+            "label": "意图级踏空率 (%)",
+            "triggered": trig_missed,
+            "passed": not trig_missed,
+            "status": (
+                "NO_DATA" if missed_rate_pct is None else ("TRIGGERED" if trig_missed else "OK")
+            ),
+            "observed": _round_opt(missed_rate_pct, 2),
+            "observed_display": _fmt_pct(missed_rate_pct),
+            "threshold": f"> {_GONOGO_TRIGGER_MISSED_RATE_PCT:.1f}% 触发",
+        },
+        {
+            "id": "maker_fill_ratio_pct",
+            "label": "Post-Only (Maker) 占比 (%)",
+            "triggered": trig_maker,
+            "passed": not trig_maker,
+            "status": (
+                "NO_DATA" if maker_pct is None else ("TRIGGERED" if trig_maker else "OK")
+            ),
+            "observed": _round_opt(maker_pct, 2),
+            "observed_display": _fmt_pct(maker_pct),
+            "threshold": f"< {_GONOGO_TRIGGER_MAKER_RATIO_PCT:.1f}% 触发",
+        },
+        {
+            "id": "markout_adverse_selection_bps",
+            "label": f"{markout_horizon} 方向归一化 Markout 均值 (bp)",
+            "triggered": trig_markout,
+            "passed": not trig_markout,
+            "status": (
+                "NO_DATA"
+                if eff_markout_mean is None
+                else ("TRIGGERED" if trig_markout else "OK")
+            ),
+            "observed": _round_opt(eff_markout_mean, 3),
+            "observed_by_horizon": {
+                "1m": _round_opt(m1_mean, 3),
+                "5m": _round_opt(m5_mean, 3),
+            },
+            "triggered_horizon": triggered_horizon,
+            "observed_display": markout_obs_display,
+            "threshold": f"min(1m, 5m) < {_GONOGO_TRIGGER_MARKOUT_MEAN_BPS:.1f} bp 触发",
+        },
+    ]
+
+    triggered_metrics = [c["id"] for c in trigger_checks if c["triggered"]]
+    triggered_count = len(triggered_metrics)
+
+    if not prerequisites_passed:
+        verdict = "NO_GO"
+        reason = f"前置硬门禁未通过: {', '.join(failed_prerequisites)}"
+    elif triggered_count == 0:
+        verdict = "GO"
+        reason = "全部前置硬门禁通过且 4 项实证触发指标命中 0 项，允许放量。"
+    elif triggered_count == 1:
+        verdict = "CONDITIONAL"
+        reason = f"前置硬门禁通过，命中 1/4 项触发指标 ({triggered_metrics[0]})，需有条件观察或小步调优。"
+    else:
+        verdict = "NO_GO"
+        reason = (
+            f"命中 {triggered_count}/4 项实证触发指标 ({', '.join(triggered_metrics)})，"
+            "禁止放量，需优先优化执行微结构。"
+        )
+
+    return {
+        "verdict": verdict,
+        "reason": reason,
+        "dry_run": bool(mode_dry_run),
+        "window_days": window_days,
+        "entry_fills_count": entry_fills_count,
+        "unhealed_incidents_count": unhealed_incidents,
+        "p95_latency_sec": _round_opt(p95_latency_sec, 2),
+        "criticals_count": criticals_count,
+        "warnings_count": warnings_count,
+        "prerequisites_passed": prerequisites_passed,
+        "failed_prerequisites": failed_prerequisites,
+        "hard_prerequisites": hard_prerequisites,
+        "triggered_count": triggered_count,
+        "total_trigger_checks": len(trigger_checks),
+        "triggered_metrics": triggered_metrics,
+        "trigger_checks": trigger_checks,
+        "checks": hard_prerequisites + trigger_checks,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Markdown Renderer
 # ---------------------------------------------------------------------------
 
@@ -2452,12 +3197,45 @@ def _render_sections_markdown_body(
     exe: Mapping[str, Any],
     mod: Mapping[str, Any],
     alerts: Sequence[Any],
+    go_no_go: Optional[Mapping[str, Any]] = None,
     h_prefix: str = "",
 ) -> List[str]:
     """Render the 3 review sections (plus optional alerts table) at heading level ``h_prefix``."""
     h2 = f"{h_prefix}##"
     h3 = f"{h_prefix}###"
     lines: List[str] = []
+
+    if isinstance(go_no_go, Mapping):
+        verdict = str(go_no_go.get("verdict") or "NO_GO")
+        badge = "✅ GO" if verdict == "GO" else ("⚠️ CONDITIONAL" if verdict == "CONDITIONAL" else "🛑 NO_GO")
+        lines.extend([
+            f"{h2} Go / No-Go 放量实证门禁裁决 (`{verdict}`)",
+            "",
+            f"- **裁决结论**：**{badge}** | **触发命中**：`{go_no_go.get('triggered_count', 0)}/{go_no_go.get('total_trigger_checks', 4)}` | **说明**：{go_no_go.get('reason', '')}",
+            "",
+            f"{h3} 前置硬门禁 (`hard_prerequisites`)",
+            "",
+            "| 门禁项 | 实测值 | 阈值要求 | 状态 |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for item in go_no_go.get("hard_prerequisites") or ():
+            lines.append(
+                f"| `{item.get('id')}` ({item.get('label')}) | {item.get('observed_display')} | "
+                f"{item.get('threshold')} | **{item.get('status')}** |"
+            )
+        lines.extend([
+            "",
+            f"{h3} 实证触发指标 (`trigger_checks`)",
+            "",
+            "| 触发指标 | 实测值 | 触发阈值 | 状态 |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for item in go_no_go.get("trigger_checks") or ():
+            lines.append(
+                f"| `{item.get('id')}` ({item.get('label')}) | {item.get('observed_display')} | "
+                f"{item.get('threshold')} | **{item.get('status')}** |"
+            )
+        lines.append("")
 
     if alerts:
         lines.append(f"{h2} 0. 预警与异常摘要")
@@ -2605,6 +3383,50 @@ def _render_sections_markdown_body(
             lines.append(f"- 当前窗口内无匹配信号 K 线记录（`matched=0/{total_cnt}`），跳过偏差归因。")
         lines.append("")
 
+    intent_funnel = exe.get("intent_funnel")
+    if isinstance(intent_funnel, Mapping):
+        lines.extend([
+            f"{h3} 2.6 意图级执行漏斗与踏空率 (`intent_funnel`)",
+            "",
+        ])
+        sub_cnt = int(intent_funnel.get("submitted_intents") or 0)
+        if sub_cnt > 0:
+            lines.append(
+                f"- **意图汇总**：提交 `{sub_cnt}` | 首单成 `{intent_funnel.get('first_order_filled_intents', 0)}` | "
+                f"追单成 `{intent_funnel.get('chased_filled_intents', 0)}` | "
+                f"部分成 `{intent_funnel.get('partial_filled_intents', 0)}` | "
+                f"越界/未成终止 (`entries_terminated_unfilled`) `{intent_funnel.get('entries_terminated_unfilled', 0)}` | "
+                f"超时撤单 (`expired_canceled`) `{intent_funnel.get('expired_canceled', 0)}`"
+            )
+            lines.append(
+                f"- **成交与踏空率**：意图成交率 `{_fmt_pct(intent_funnel.get('fill_rate_pct'))}` | "
+                f"首单成交率 `{_fmt_pct(intent_funnel.get('first_order_fill_rate_pct'))}` | "
+                f"意图踏空率 `{_fmt_pct(intent_funnel.get('missed_rate_pct'))}` | "
+                f"平均追价次数 `{_fmt_num(intent_funnel.get('avg_chase_attempts'), 2)}`"
+            )
+        else:
+            lines.append("- 当前窗口内无意图执行漏斗记录。")
+        lines.append("")
+
+    markout = exe.get("markout")
+    if isinstance(markout, Mapping):
+        lines.extend([
+            f"{h3} 2.7 离线 1m / 5m 方向归一化 Markout (`markout`)",
+            "",
+        ])
+        m1 = markout.get("markout_1m_bps") or {}
+        m5 = markout.get("markout_5m_bps") or {}
+        if int(m1.get("samples") or 0) > 0 or int(m5.get("samples") or 0) > 0:
+            lines.extend([
+                "| 窗口 | 样本数 | 均值 (bp) | 中位数 (bp) | 逆向选择占比 (<0) |",
+                "| :--- | ---: | ---: | ---: | ---: |",
+                f"| `1m` | {m1.get('samples', 0)} | {_fmt_num(m1.get('mean_bps'), 2)} | {_fmt_num(m1.get('median_bps'), 2)} | {_fmt_pct(m1.get('adverse_ratio_pct'))} |",
+                f"| `5m` | {m5.get('samples', 0)} | {_fmt_num(m5.get('mean_bps'), 2)} | {_fmt_num(m5.get('median_bps'), 2)} | {_fmt_pct(m5.get('adverse_ratio_pct'))} |",
+            ])
+        else:
+            lines.append("- 当前窗口内无离线 1m/5m Markout 参考价数据（`N/A`）。")
+        lines.append("")
+
     # §4.3 Model & Routing
     port = mod["performance"]["portfolio"]
     by_strat = mod["performance"]["by_strategy"]
@@ -2734,6 +3556,7 @@ def _render_markdown(
                     exe=mode_sec["execution"],
                     mod=mode_sec["model"],
                     alerts=mode_sec.get("alerts") or (),
+                    go_no_go=mode_sec.get("go_no_go"),
                     h_prefix="#",
                 )
             )
@@ -2744,6 +3567,7 @@ def _render_markdown(
                 exe=sections["execution"],
                 mod=sections["model"],
                 alerts=alerts,
+                go_no_go=sections.get("go_no_go"),
                 h_prefix="",
             )
         )
@@ -2762,6 +3586,8 @@ _DRY_RUN_SCOPED_TABLES: Tuple[str, ...] = (
     "regime_allocation_history",
     "signal_evaluations",
     "exchange_order_pnl",
+    "intent_execution_outcomes",
+    "fill_markouts",
 )
 
 
@@ -2811,9 +3637,11 @@ def _build_sections_for_mode(
     window_ms: int,
     effective_scope: str,
     account_filter: Optional[str],
+    mode_dry_run: bool = False,
     signal_bar_timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS,
     signal_bar_lookup: Optional[Callable[..., Any]] = None,
     signal_bar_cache_dir: Optional[Union[str, Path]] = None,
+    markout_price_lookup: Optional[Callable[[str, int], Optional[Any]]] = None,
 ) -> Tuple[Dict[str, Any], List[ReviewAlert]]:
     mode_alerts: List[ReviewAlert] = []
     stability_section = _build_stability_section(
@@ -2834,10 +3662,13 @@ def _build_sections_for_mode(
         exchange_order_pnl=telemetry.get("exchange_order_pnl", ()),
         signal_evaluations=telemetry.get("signal_evaluations", ()),
         account_transfers=telemetry.get("account_transfers", ()),
+        intent_execution_outcomes=telemetry.get("intent_execution_outcomes", ()),
+        fill_markouts=telemetry.get("fill_markouts", ()),
         account_scope=effective_scope,
         signal_bar_timeframe_ms=signal_bar_timeframe_ms,
         signal_bar_lookup=signal_bar_lookup,
         signal_bar_cache_dir=signal_bar_cache_dir,
+        markout_price_lookup=markout_price_lookup,
     )
     model_section = _build_model_section(
         trade_fills=telemetry["trade_fills"],
@@ -2850,12 +3681,22 @@ def _build_sections_for_mode(
         alerts=mode_alerts,
         funding_payments=telemetry["funding_payments"],
     )
+    go_no_go_section = _build_go_no_go_section(
+        stability=stability_section,
+        execution=execution_section,
+        model=model_section,
+        alerts=mode_alerts,
+        window_ms=window_ms,
+        mode_dry_run=mode_dry_run,
+        trade_fills=telemetry["trade_fills"],
+    )
     return (
         _sanitize_json(
             {
                 "stability": stability_section,
                 "execution": execution_section,
                 "model": model_section,
+                "go_no_go": go_no_go_section,
             }
         ),
         mode_alerts,
@@ -2882,6 +3723,8 @@ def _build_kpi_summary(
             "max_drawdown_pct": mode_sections["model"]["performance"]["portfolio"]["max_drawdown_pct"],
             "win_rate_pct": mode_sections["model"]["performance"]["portfolio"]["win_rate_pct"],
             "profit_factor": mode_sections["model"]["performance"]["portfolio"]["profit_factor"],
+            "go_no_go_verdict": (mode_sections.get("go_no_go") or {}).get("verdict"),
+            "go_no_go_triggered_count": (mode_sections.get("go_no_go") or {}).get("triggered_count"),
         }
     )
 
@@ -2932,9 +3775,11 @@ def generate_review_report(
             window_ms=window_ms,
             effective_scope=effective_scope,
             account_filter=account_filter,
+            mode_dry_run=mode_dry,
             signal_bar_timeframe_ms=config.signal_bar_timeframe_ms,
             signal_bar_lookup=config.signal_bar_lookup,
             signal_bar_cache_dir=config.signal_bar_cache_dir,
+            markout_price_lookup=config.markout_price_lookup,
         )
         mode_records.append((mode_dry, sections, alerts))
     else:
@@ -2967,9 +3812,11 @@ def generate_review_report(
                 window_ms=window_ms,
                 effective_scope=effective_scope,
                 account_filter=account_filter,
+                mode_dry_run=m_dry,
                 signal_bar_timeframe_ms=config.signal_bar_timeframe_ms,
                 signal_bar_lookup=config.signal_bar_lookup,
                 signal_bar_cache_dir=config.signal_bar_cache_dir,
+                markout_price_lookup=config.markout_price_lookup,
             )
             by_dry_run[m_key] = _sanitize_json(
                 {
@@ -2977,6 +3824,7 @@ def generate_review_report(
                     "stability": m_sections["stability"],
                     "execution": m_sections["execution"],
                     "model": m_sections["model"],
+                    "go_no_go": m_sections["go_no_go"],
                     "warnings_count": sum(1 for a in m_alerts if a.level == "WARN"),
                     "criticals_count": sum(1 for a in m_alerts if a.level == "CRITICAL"),
                     "alerts": [a.to_dict() for a in m_alerts],
@@ -2991,6 +3839,7 @@ def generate_review_report(
                 "stability": by_dry_run["live"]["stability"],
                 "execution": by_dry_run["live"]["execution"],
                 "model": by_dry_run["live"]["model"],
+                "go_no_go": by_dry_run["live"]["go_no_go"],
                 "by_dry_run": by_dry_run,
             }
             alerts = mode_alerts_map["live"]
@@ -2999,6 +3848,7 @@ def generate_review_report(
                 "stability": by_dry_run["sandbox"]["stability"],
                 "execution": by_dry_run["sandbox"]["execution"],
                 "model": by_dry_run["sandbox"]["model"],
+                "go_no_go": by_dry_run["sandbox"]["go_no_go"],
                 "by_dry_run": by_dry_run,
             }
             alerts = mode_alerts_map["sandbox"]
@@ -3017,9 +3867,11 @@ def generate_review_report(
                 window_ms=window_ms,
                 effective_scope=effective_scope,
                 account_filter=account_filter,
+                mode_dry_run=False,
                 signal_bar_timeframe_ms=config.signal_bar_timeframe_ms,
                 signal_bar_lookup=config.signal_bar_lookup,
                 signal_bar_cache_dir=config.signal_bar_cache_dir,
+                markout_price_lookup=config.markout_price_lookup,
             )
             sections["by_dry_run"] = {}
 

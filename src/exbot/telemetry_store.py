@@ -31,6 +31,7 @@ __all__ = [
     "DEFAULT_TELEMETRY_DB_PATH",
     "TelemetryStore",
     "allocate_entry_fee",
+    "compute_markout_bps",
     "compute_slippage_bps",
 ]
 
@@ -279,6 +280,63 @@ _SCHEMA_DDL_STATEMENTS: Tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_transfers_acc_ts ON account_transfers(account_id, ts_ms)",
 )
 
+# P1-2: Lazy idempotent microstructure tables (created on-demand on write or explicit migration
+# so legacy schema init checks remain 100% backward compatible).
+_MICROSTRUCTURE_DDL_STATEMENTS: Tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS intent_execution_outcomes (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts_ms               INTEGER NOT NULL,
+        account_id          TEXT NOT NULL,
+        dry_run             INTEGER NOT NULL,
+        exchange            TEXT NOT NULL DEFAULT '',
+        symbol              TEXT NOT NULL,
+        strategy_id         TEXT,
+        intent_id           TEXT NOT NULL,
+        direction           TEXT,
+        signal_price        TEXT,
+        limit_price         TEXT,
+        outcome             TEXT NOT NULL,
+        chase_attempts      INTEGER NOT NULL DEFAULT 0,
+        filled_qty          TEXT NOT NULL DEFAULT '0',
+        target_qty          TEXT NOT NULL DEFAULT '0',
+        fill_ratio          REAL,
+        detail              TEXT,
+        UNIQUE(account_id, dry_run, intent_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_intent_exec_outcomes_acc_ts ON intent_execution_outcomes(account_id, dry_run, ts_ms)",
+    """
+    CREATE TABLE IF NOT EXISTS fill_markouts (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts_ms               INTEGER NOT NULL,
+        account_id          TEXT NOT NULL,
+        dry_run             INTEGER NOT NULL,
+        exchange            TEXT NOT NULL DEFAULT '',
+        symbol              TEXT NOT NULL,
+        strategy_id         TEXT,
+        intent_id           TEXT NOT NULL DEFAULT '',
+        order_id            TEXT NOT NULL,
+        fill_role           TEXT NOT NULL DEFAULT 'ENTRY',
+        side                TEXT NOT NULL,
+        fill_price          TEXT NOT NULL,
+        markout_1m_price    TEXT,
+        markout_1m_bps      TEXT,
+        markout_5m_price    TEXT,
+        markout_5m_bps      TEXT,
+        source              TEXT NOT NULL DEFAULT 'offline',
+        computed_ts_ms      INTEGER NOT NULL,
+        UNIQUE(account_id, dry_run, order_id, fill_role)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fill_markouts_acc_ts ON fill_markouts(account_id, dry_run, ts_ms)",
+)
+
+_LAZY_TABLES: frozenset[str] = frozenset({
+    "intent_execution_outcomes",
+    "fill_markouts",
+})
+
 # Table metadata for safe generic querying (whitelist against SQL injection)
 _TABLE_META: Dict[str, Dict[str, Any]] = {
     "trade_fills": {
@@ -294,6 +352,7 @@ _TABLE_META: Dict[str, Dict[str, Any]] = {
             "fee_cost", "fee_currency", "fee_quote", "realized_pnl_gross",
             "realized_pnl_net", "order_latency_ms", "chase_attempts", "extra_json",
             "trade_id",
+            "markout_1m_bps", "markout_5m_bps", "markout_1m_price", "markout_5m_price",
         }),
     },
     "funding_payments": {
@@ -395,6 +454,30 @@ _TABLE_META: Dict[str, Dict[str, Any]] = {
         "order_cols": ("ts_ms", "transfer_id"),
         "columns": frozenset({
             "transfer_id", "account_id", "asset", "amount", "direction", "ts_ms",
+        }),
+    },
+    "intent_execution_outcomes": {
+        "time_col": "ts_ms",
+        "account_col": "account_id",
+        "has_dry_run": True,
+        "order_cols": ("ts_ms", "id"),
+        "columns": frozenset({
+            "id", "ts_ms", "account_id", "dry_run", "exchange", "symbol",
+            "strategy_id", "intent_id", "direction", "signal_price", "limit_price",
+            "outcome", "chase_attempts", "filled_qty", "target_qty", "fill_ratio",
+            "detail",
+        }),
+    },
+    "fill_markouts": {
+        "time_col": "ts_ms",
+        "account_col": "account_id",
+        "has_dry_run": True,
+        "order_cols": ("ts_ms", "id"),
+        "columns": frozenset({
+            "id", "ts_ms", "account_id", "dry_run", "exchange", "symbol",
+            "strategy_id", "intent_id", "order_id", "fill_role", "side",
+            "fill_price", "markout_1m_price", "markout_1m_bps",
+            "markout_5m_price", "markout_5m_bps", "source", "computed_ts_ms",
         }),
     },
 }
@@ -537,6 +620,39 @@ def compute_slippage_bps(
     return float(bps)
 
 
+_MARKOUT_BUY_SIDES = frozenset({
+    "buy", "b", "long", "open_long", "add_long", "close_short", "reduce_short",
+})
+_MARKOUT_SELL_SIDES = frozenset({
+    "sell", "s", "short", "open_short", "add_short", "close_long", "reduce_long",
+})
+
+
+def compute_markout_bps(
+    side: str,
+    fill_price: Union[Decimal, str, int, float],
+    future_price: Union[Decimal, str, int, float],
+) -> Optional[Decimal]:
+    """Compute direction-normalized post-fill markout in bps using pure Decimal.
+
+    Positive value = favorable price drift after fill; negative value = adverse selection:
+    - buy / long:  ``(future_price - fill_price) / fill_price * 10000``
+    - sell / short: ``(fill_price - future_price) / fill_price * 10000``
+
+    Returns ``None`` if inputs are missing, non-positive, or side is unrecognized.
+    """
+    fill = _parse_decimal(fill_price)
+    fut = _parse_decimal(future_price)
+    if fill is None or fut is None or fill <= Decimal("0") or fut <= Decimal("0"):
+        return None
+    side_norm = str(side or "").strip().lower()
+    if side_norm in _MARKOUT_BUY_SIDES:
+        return ((fut - fill) / fill) * Decimal("10000")
+    if side_norm in _MARKOUT_SELL_SIDES:
+        return ((fill - fut) / fill) * Decimal("10000")
+    return None
+
+
 def allocate_entry_fee(
     total_entry_fee_quote: Union[Decimal, str],
     exit_qty: Union[Decimal, str],
@@ -636,11 +752,28 @@ class TelemetryStore:
             "WHERE trade_id IS NOT NULL AND trade_id != ''"
         )
 
+        for col_name in ("markout_1m_bps", "markout_5m_bps", "markout_1m_price", "markout_5m_price"):
+            if col_name not in fill_cols:
+                conn.execute(f"ALTER TABLE trade_fills ADD COLUMN {col_name} TEXT")
+
         funding_cols = _cols("funding_payments")
         if "strategy_id" not in funding_cols:
             conn.execute("ALTER TABLE funding_payments ADD COLUMN strategy_id TEXT DEFAULT ''")
         if "allocation_weight" not in funding_cols:
             conn.execute("ALTER TABLE funding_payments ADD COLUMN allocation_weight TEXT DEFAULT '1'")
+
+    @staticmethod
+    def _ensure_microstructure_tables(conn: sqlite3.Connection) -> None:
+        """P1-2: Idempotently create intent_execution_outcomes and fill_markouts tables."""
+        for stmt in _MICROSTRUCTURE_DDL_STATEMENTS:
+            conn.execute(stmt)
+
+    def ensure_microstructure_schema(self) -> bool:
+        """Idempotently ensure P1-2 microstructure tables/indexes exist (exception-isolated)."""
+        return self._run_write(
+            "ensure_microstructure_schema",
+            lambda conn: self._ensure_microstructure_tables(conn),
+        )
 
     def _ensure_conn_locked(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -1552,6 +1685,226 @@ class TelemetryStore:
 
         return self._run_write("record_exchange_order_pnl", _upsert_with_cache_check)
 
+    def record_intent_execution_outcome(
+        self,
+        *,
+        ts_ms: Optional[int] = None,
+        account_id: str,
+        dry_run: Union[bool, int],
+        symbol: str,
+        intent_id: str,
+        outcome: str,
+        exchange: str = "",
+        strategy_id: Optional[str] = None,
+        direction: Optional[str] = None,
+        signal_price: Optional[DecimalLike] = None,
+        limit_price: Optional[DecimalLike] = None,
+        chase_attempts: int = 0,
+        filled_qty: DecimalLike = Decimal("0"),
+        target_qty: DecimalLike = Decimal("0"),
+        fill_ratio: Optional[float] = None,
+        detail: Optional[str] = None,
+    ) -> bool:
+        """Idempotently upsert an intent-level execution funnel outcome (P1-2)."""
+        try:
+            acc = str(account_id or "").strip()
+            iid = str(intent_id or "").strip()
+            sym = str(symbol or "").strip()
+            out_norm = str(outcome or "").strip().lower()
+            if not acc or not iid or not out_norm:
+                raise ValueError("account_id, intent_id, and outcome must be non-empty")
+            ts = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+            filled_dec = _parse_decimal(filled_qty)
+            if filled_dec is None:
+                filled_dec = Decimal("0")
+            target_dec = _parse_decimal(target_qty)
+            if target_dec is None:
+                target_dec = Decimal("0")
+
+            ratio_val = _opt_float(fill_ratio)
+            if ratio_val is None and target_dec > Decimal("0"):
+                ratio_val = _opt_float(filled_dec / target_dec)
+
+            params = (
+                ts,
+                acc,
+                1 if dry_run else 0,
+                str(exchange or ""),
+                sym,
+                str(strategy_id) if strategy_id is not None else None,
+                iid,
+                str(direction).strip().lower() if direction is not None else None,
+                _opt_dec_str(signal_price),
+                _opt_dec_str(limit_price),
+                out_norm,
+                max(0, int(chase_attempts or 0)),
+                str(filled_dec),
+                str(target_dec),
+                ratio_val,
+                str(detail) if detail is not None else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TelemetryStore record_intent_execution_outcome param error (isolated): %s", exc)
+            return False
+
+        def _upsert_outcome(conn: sqlite3.Connection) -> None:
+            self._ensure_microstructure_tables(conn)
+            conn.execute(
+                """
+                INSERT INTO intent_execution_outcomes (
+                    ts_ms, account_id, dry_run, exchange, symbol,
+                    strategy_id, intent_id, direction, signal_price, limit_price,
+                    outcome, chase_attempts, filled_qty, target_qty, fill_ratio,
+                    detail
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?
+                )
+                ON CONFLICT(account_id, dry_run, intent_id) DO UPDATE SET
+                    ts_ms = excluded.ts_ms,
+                    exchange = CASE WHEN excluded.exchange != '' THEN excluded.exchange ELSE intent_execution_outcomes.exchange END,
+                    symbol = CASE WHEN excluded.symbol != '' THEN excluded.symbol ELSE intent_execution_outcomes.symbol END,
+                    strategy_id = COALESCE(excluded.strategy_id, intent_execution_outcomes.strategy_id),
+                    direction = COALESCE(excluded.direction, intent_execution_outcomes.direction),
+                    signal_price = COALESCE(excluded.signal_price, intent_execution_outcomes.signal_price),
+                    limit_price = COALESCE(excluded.limit_price, intent_execution_outcomes.limit_price),
+                    outcome = excluded.outcome,
+                    chase_attempts = excluded.chase_attempts,
+                    filled_qty = excluded.filled_qty,
+                    target_qty = excluded.target_qty,
+                    fill_ratio = COALESCE(excluded.fill_ratio, intent_execution_outcomes.fill_ratio),
+                    detail = COALESCE(excluded.detail, intent_execution_outcomes.detail)
+                """,
+                params,
+            )
+
+        return self._run_write("record_intent_execution_outcome", _upsert_outcome)
+
+    def upsert_fill_markout(
+        self,
+        *,
+        account_id: str,
+        dry_run: Union[bool, int],
+        order_id: str,
+        symbol: str,
+        side: str,
+        fill_price: DecimalLike,
+        ts_ms: Optional[int] = None,
+        exchange: str = "",
+        strategy_id: Optional[str] = None,
+        intent_id: str = "",
+        fill_role: str = "ENTRY",
+        markout_1m_price: Optional[DecimalLike] = None,
+        markout_1m_bps: Optional[DecimalLike] = None,
+        markout_5m_price: Optional[DecimalLike] = None,
+        markout_5m_bps: Optional[DecimalLike] = None,
+        source: str = "offline",
+        computed_ts_ms: Optional[int] = None,
+    ) -> bool:
+        """Idempotently upsert 1m/5m post-fill markout metrics (Decimal-as-TEXT, P1-2)."""
+        try:
+            acc = str(account_id or "").strip()
+            oid = str(order_id or "").strip()
+            sym = str(symbol or "").strip()
+            side_norm = str(side or "").strip().lower()
+            role_norm = str(fill_role or "ENTRY").strip().upper()
+            if not acc or not oid or not sym:
+                raise ValueError("account_id, order_id, and symbol must be non-empty")
+            fill_dec = _parse_decimal(fill_price)
+            if fill_dec is None or fill_dec <= Decimal("0"):
+                raise ValueError("fill_price must be a positive Decimal")
+
+            ts = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+            comp_ts = int(computed_ts_ms) if computed_ts_ms is not None else int(time.time() * 1000)
+
+            px_1m = _parse_decimal(markout_1m_price)
+            bps_1m = _parse_decimal(markout_1m_bps)
+            if bps_1m is None and px_1m is not None:
+                bps_1m = compute_markout_bps(side_norm, fill_dec, px_1m)
+
+            px_5m = _parse_decimal(markout_5m_price)
+            bps_5m = _parse_decimal(markout_5m_bps)
+            if bps_5m is None and px_5m is not None:
+                bps_5m = compute_markout_bps(side_norm, fill_dec, px_5m)
+
+            dry_int = 1 if dry_run else 0
+            px_1m_str = str(px_1m) if px_1m is not None else None
+            bps_1m_str = str(bps_1m) if bps_1m is not None else None
+            px_5m_str = str(px_5m) if px_5m is not None else None
+            bps_5m_str = str(bps_5m) if bps_5m is not None else None
+
+            params = (
+                ts,
+                acc,
+                dry_int,
+                str(exchange or ""),
+                sym,
+                str(strategy_id) if strategy_id is not None else None,
+                str(intent_id or ""),
+                oid,
+                role_norm,
+                side_norm,
+                str(fill_dec),
+                px_1m_str,
+                bps_1m_str,
+                px_5m_str,
+                bps_5m_str,
+                str(source or "offline"),
+                comp_ts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TelemetryStore upsert_fill_markout param error (isolated): %s", exc)
+            return False
+
+        def _upsert_markout(conn: sqlite3.Connection) -> None:
+            self._ensure_microstructure_tables(conn)
+            conn.execute(
+                """
+                INSERT INTO fill_markouts (
+                    ts_ms, account_id, dry_run, exchange, symbol,
+                    strategy_id, intent_id, order_id, fill_role, side,
+                    fill_price, markout_1m_price, markout_1m_bps,
+                    markout_5m_price, markout_5m_bps, source, computed_ts_ms
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?
+                )
+                ON CONFLICT(account_id, dry_run, order_id, fill_role) DO UPDATE SET
+                    ts_ms = excluded.ts_ms,
+                    exchange = CASE WHEN excluded.exchange != '' THEN excluded.exchange ELSE fill_markouts.exchange END,
+                    symbol = excluded.symbol,
+                    strategy_id = COALESCE(excluded.strategy_id, fill_markouts.strategy_id),
+                    intent_id = CASE WHEN excluded.intent_id != '' THEN excluded.intent_id ELSE fill_markouts.intent_id END,
+                    side = excluded.side,
+                    fill_price = excluded.fill_price,
+                    markout_1m_price = COALESCE(excluded.markout_1m_price, fill_markouts.markout_1m_price),
+                    markout_1m_bps = COALESCE(excluded.markout_1m_bps, fill_markouts.markout_1m_bps),
+                    markout_5m_price = COALESCE(excluded.markout_5m_price, fill_markouts.markout_5m_price),
+                    markout_5m_bps = COALESCE(excluded.markout_5m_bps, fill_markouts.markout_5m_bps),
+                    source = excluded.source,
+                    computed_ts_ms = excluded.computed_ts_ms
+                """,
+                params,
+            )
+            # Best-effort mirror onto trade_fills markout columns if matching fill exists
+            conn.execute(
+                """
+                UPDATE trade_fills
+                SET markout_1m_price = COALESCE(?, markout_1m_price),
+                    markout_1m_bps = COALESCE(?, markout_1m_bps),
+                    markout_5m_price = COALESCE(?, markout_5m_price),
+                    markout_5m_bps = COALESCE(?, markout_5m_bps)
+                WHERE account_id = ? AND dry_run = ? AND order_id = ? AND fill_role = ?
+                """,
+                (px_1m_str, bps_1m_str, px_5m_str, bps_5m_str, acc, dry_int, oid, role_norm),
+            )
+
+        return self._run_write("upsert_fill_markout", _upsert_markout)
+
     # ------------------------------------------------------------------
     # Aggregation & Query Methods
     # ------------------------------------------------------------------
@@ -1730,6 +2083,13 @@ class TelemetryStore:
         sql = f"SELECT * FROM {table} {where_sql} ORDER BY {order_sql}{limit_sql}"
 
         def _query(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+            if table in _LAZY_TABLES:
+                exists = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+                    (table,),
+                ).fetchone()
+                if exists is None:
+                    return []
             rows = conn.execute(sql, tuple(args)).fetchall()
             return [dict(r) for r in rows]
 
@@ -1967,6 +2327,70 @@ class TelemetryStore:
                 "strategy_id": strategy_id,
                 "exchange_order_id": exchange_order_id,
                 "source": source,
+            },
+            limit=limit,
+            order_desc=order_desc,
+        )
+
+    def list_intent_execution_outcomes(
+        self,
+        *,
+        start_ts_ms: Optional[int] = None,
+        end_ts_ms: Optional[int] = None,
+        account_id: Optional[str] = None,
+        dry_run: Optional[Union[bool, int]] = None,
+        strategy_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        intent_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        limit: Optional[int] = None,
+        order_desc: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Query intent-level execution funnel outcomes from ``intent_execution_outcomes`` (P1-2)."""
+        return self.query_table(
+            "intent_execution_outcomes",
+            start_ts_ms=start_ts_ms,
+            end_ts_ms=end_ts_ms,
+            account_id=account_id,
+            dry_run=dry_run,
+            extra_filters={
+                "strategy_id": strategy_id,
+                "symbol": symbol,
+                "intent_id": intent_id,
+                "outcome": str(outcome).strip().lower() if outcome is not None else None,
+            },
+            limit=limit,
+            order_desc=order_desc,
+        )
+
+    def list_fill_markouts(
+        self,
+        *,
+        start_ts_ms: Optional[int] = None,
+        end_ts_ms: Optional[int] = None,
+        account_id: Optional[str] = None,
+        dry_run: Optional[Union[bool, int]] = None,
+        strategy_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        fill_role: Optional[str] = None,
+        order_id: Optional[str] = None,
+        intent_id: Optional[str] = None,
+        limit: Optional[int] = None,
+        order_desc: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Query 1m/5m post-fill markout records from ``fill_markouts`` (P1-2)."""
+        return self.query_table(
+            "fill_markouts",
+            start_ts_ms=start_ts_ms,
+            end_ts_ms=end_ts_ms,
+            account_id=account_id,
+            dry_run=dry_run,
+            extra_filters={
+                "strategy_id": strategy_id,
+                "symbol": symbol,
+                "fill_role": str(fill_role).strip().upper() if fill_role is not None else None,
+                "order_id": order_id,
+                "intent_id": intent_id,
             },
             limit=limit,
             order_desc=order_desc,

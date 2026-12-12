@@ -60,6 +60,11 @@ def bars_from_exdata(
         vol = to_decimal(raw_vol)
         if vol is None:
             vol = Decimal("0")
+        tbv_raw = row.get("taker_buy_volume")
+        if tbv_raw is None or (isinstance(tbv_raw, str) and not tbv_raw.strip()):
+            tbv_raw = row.get("taker_buy_base_volume")
+        tbv = to_decimal(tbv_raw)
+        tbqv = to_decimal(row.get("taker_buy_quote_volume"))
         bar = Bar(
             ts=ts,
             open=to_decimal(row["open"]),  # type: ignore[arg-type]
@@ -71,6 +76,8 @@ def bars_from_exdata(
             symbol=str(row.get("symbol") or symbol),
             timeframe=str(row.get("timeframe") or timeframe),
             quote_volume=to_decimal(row.get("quote_volume")),
+            taker_buy_volume=tbv,
+            taker_buy_quote_volume=tbqv,
         )
         by_ts[ts] = bar
     return [by_ts[t] for t in sorted(by_ts.keys())]
@@ -272,6 +279,8 @@ def align_bars_cross_exchange(
             symbol=src.symbol or sym,
             timeframe=src.timeframe,
             quote_volume=Decimal("0") if src.quote_volume is not None else None,
+            taker_buy_volume=Decimal("0") if src.taker_buy_volume is not None else None,
+            taker_buy_quote_volume=Decimal("0") if src.taker_buy_quote_volume is not None else None,
         )
 
     if norm_mode == "union":
@@ -339,6 +348,12 @@ def bars_from_csv(
             vol_raw = r.get("volume")
             if vol_raw is None or vol_raw == "":
                 vol_raw = r.get("base_volume", "0")
+            tbv_raw = r.get("taker_buy_volume")
+            if tbv_raw is None or tbv_raw.strip() == "":
+                tbv_raw = r.get("taker_buy_base_volume")
+            tbv_val = tbv_raw if (tbv_raw is not None and tbv_raw.strip() != "") else None
+            tbqv_raw = r.get("taker_buy_quote_volume")
+            tbqv_val = tbqv_raw if (tbqv_raw is not None and tbqv_raw.strip() != "") else None
             rows.append({
                 "ts": int(r["ts"]),
                 "open": r["open"],
@@ -347,6 +362,8 @@ def bars_from_csv(
                 "close": r["close"],
                 "volume": vol_raw,
                 "quote_volume": r.get("quote_volume") or None,
+                "taker_buy_volume": tbv_val,
+                "taker_buy_quote_volume": tbqv_val,
                 "closed": closed,
                 "symbol": r.get("symbol") or symbol,
                 "timeframe": r.get("timeframe") or timeframe,
@@ -379,6 +396,10 @@ def bars_to_json(bars: Sequence[Bar], path: str | Path) -> None:
             "close": str(b.close),
             "volume": str(b.volume),
             "quote_volume": str(b.quote_volume) if b.quote_volume is not None else None,
+            "taker_buy_volume": str(b.taker_buy_volume) if b.taker_buy_volume is not None else None,
+            "taker_buy_quote_volume": (
+                str(b.taker_buy_quote_volume) if b.taker_buy_quote_volume is not None else None
+            ),
             "closed": b.closed,
             "symbol": b.symbol,
             "timeframe": b.timeframe,

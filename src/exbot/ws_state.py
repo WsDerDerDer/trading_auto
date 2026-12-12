@@ -21,6 +21,7 @@ from collections import OrderedDict
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from exexec.exchanges.base import GridNotSupported
 from exexec.models import OrderResult, Ticker
 
 __all__ = [
@@ -256,13 +257,36 @@ class WsStateBridge:
     async def _ticker_loop(self, symbol: str) -> None:
         key = f"ticker:{symbol}"
         attempt = 0
+        watch_bt = getattr(self._backend, "watch_book_ticker", None)
+        use_book_ticker = callable(watch_bt)
+        downgraded_logged = False
         while self._running and symbol in self._symbols:
             started = time.monotonic()
             try:
-                ticker = await asyncio.wait_for(
-                    self._backend.watch_ticker(symbol),
-                    timeout=self._receive_timeout_sec,
-                )
+                if use_book_ticker:
+                    try:
+                        ticker = await asyncio.wait_for(
+                            watch_bt(symbol),
+                            timeout=self._receive_timeout_sec,
+                        )
+                    except (GridNotSupported, NotImplementedError, AttributeError) as bt_exc:
+                        use_book_ticker = False
+                        if not downgraded_logged:
+                            downgraded_logged = True
+                            logger.warning(
+                                "WS bookTicker 不支持 (%s)，已自动降级回 watch_ticker: %s",
+                                symbol,
+                                bt_exc,
+                            )
+                        ticker = await asyncio.wait_for(
+                            self._backend.watch_ticker(symbol),
+                            timeout=self._receive_timeout_sec,
+                        )
+                else:
+                    ticker = await asyncio.wait_for(
+                        self._backend.watch_ticker(symbol),
+                        timeout=self._receive_timeout_sec,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -612,13 +636,38 @@ class PublicMarketWsPool:
         key = (exchange, sandbox, symbol)
         env = "sandbox" if sandbox else "live"
         attempt = 0
+        watch_bt = getattr(backend, "watch_book_ticker", None)
+        use_book_ticker = callable(watch_bt)
+        downgraded_logged = False
         while self._running and key in self._subscriptions:
             started = time.monotonic()
             try:
-                ticker = await asyncio.wait_for(
-                    backend.watch_ticker(symbol),
-                    timeout=self._receive_timeout_sec,
-                )
+                if use_book_ticker:
+                    try:
+                        ticker = await asyncio.wait_for(
+                            watch_bt(symbol),
+                            timeout=self._receive_timeout_sec,
+                        )
+                    except (GridNotSupported, NotImplementedError, AttributeError) as bt_exc:
+                        use_book_ticker = False
+                        if not downgraded_logged:
+                            downgraded_logged = True
+                            logger.warning(
+                                "PublicMarketWsPool (%s:%s:%s) bookTicker 不支持，已自动降级回 watch_ticker: %s",
+                                exchange,
+                                env,
+                                symbol,
+                                bt_exc,
+                            )
+                        ticker = await asyncio.wait_for(
+                            backend.watch_ticker(symbol),
+                            timeout=self._receive_timeout_sec,
+                        )
+                else:
+                    ticker = await asyncio.wait_for(
+                        backend.watch_ticker(symbol),
+                        timeout=self._receive_timeout_sec,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -1442,6 +1491,15 @@ class PrivateAccountWsBridge:
             except (asyncio.TimeoutError, TimeoutError):
                 self._last_heartbeat_ts_ms = self._now_ms()
                 continue
+            except (GridNotSupported, NotImplementedError) as unsup_exc:
+                self._errors.pop(err_key, None)
+                logger.info(
+                    "PrivateAccountWsBridge [%s] my_trades(%s) 后端不支持，已优雅降级: %s",
+                    self.account_id,
+                    symbol,
+                    unsup_exc,
+                )
+                return
             except Exception as exc:  # noqa: BLE001
                 self._errors[err_key] = f"{type(exc).__name__}: {exc}"
                 self._reconnect_count += 1

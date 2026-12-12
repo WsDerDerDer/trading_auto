@@ -2508,6 +2508,109 @@ class OkxAdapter(ExchangeAdapter):
         except Exception:  # pragma: no cover
             return False
 
+    @staticmethod
+    def _is_not_supported_error(exc: BaseException) -> bool:
+        return isinstance(exc, NotImplementedError) or type(exc).__name__ == "NotSupported"
+
+    @staticmethod
+    def _extract_book_ticker_entry(payload: Any, symbol: str) -> Optional[Mapping[str, Any]]:
+        if not isinstance(payload, Mapping):
+            return None
+        direct = payload.get(symbol)
+        if isinstance(direct, Mapping):
+            return direct
+        if any(k in payload for k in ("bid", "ask", "bidPx", "askPx", "bidPrice", "askPrice")):
+            return payload
+        if len(payload) == 1:
+            sole = next(iter(payload.values()))
+            if isinstance(sole, Mapping):
+                return sole
+        return None
+
+    @staticmethod
+    def _book_ticker_from_ccxt(data: Mapping[str, Any], symbol: str) -> Ticker:
+        info = data.get("info") if isinstance(data.get("info"), Mapping) else {}
+        bid = decimal_str(first_present(data, "bid", "bidPx", "bidPrice"))
+        if bid is None and info:
+            bid = decimal_str(first_present(info, "bidPx", "bid", "bidPrice"))
+        ask = decimal_str(first_present(data, "ask", "askPx", "askPrice"))
+        if ask is None and info:
+            ask = decimal_str(first_present(info, "askPx", "ask", "askPrice"))
+        bid_size = decimal_str(first_present(data, "bidVolume", "bid_size", "bidSz"))
+        if bid_size is None and info:
+            bid_size = decimal_str(first_present(info, "bidSz", "bidVolume", "bidSize"))
+        ask_size = decimal_str(first_present(data, "askVolume", "ask_size", "askSz"))
+        if ask_size is None and info:
+            ask_size = decimal_str(first_present(info, "askSz", "askVolume", "askSize"))
+        last = decimal_str(first_present(data, "last", "close"))
+        if (last is None or last <= ZERO) and (
+            bid is not None and bid > ZERO and ask is not None and ask > ZERO
+        ):
+            last = (bid + ask) / Decimal("2")
+        ts = coerce_int_ts(
+            first_present(data, "timestamp", "ts")
+            or (first_present(info, "ts", "timestamp") if info else None)
+        )
+        raw_dict = dict(data) if isinstance(data, Mapping) else {}
+        if bid_size is not None:
+            raw_dict["bid_size"] = bid_size
+            raw_dict.setdefault("bidVolume", bid_size)
+        if ask_size is not None:
+            raw_dict["ask_size"] = ask_size
+            raw_dict.setdefault("askVolume", ask_size)
+        return Ticker(
+            symbol=str(data.get("symbol") or symbol),
+            last=last,
+            bid=bid,
+            ask=ask,
+            timestamp=ts,
+            raw=raw_dict,
+        )
+
+    @staticmethod
+    def _book_ticker_from_orderbook(ob: Mapping[str, Any], symbol: str) -> Ticker:
+        bids = ob.get("bids") or ()
+        asks = ob.get("asks") or ()
+        bid: Optional[Decimal] = None
+        bid_size: Optional[Decimal] = None
+        ask: Optional[Decimal] = None
+        ask_size: Optional[Decimal] = None
+        if isinstance(bids, (list, tuple)) and bids:
+            top_bid = bids[0]
+            if isinstance(top_bid, (list, tuple)) and len(top_bid) >= 1:
+                bid = decimal_str(top_bid[0])
+                if len(top_bid) >= 2:
+                    bid_size = decimal_str(top_bid[1])
+        if isinstance(asks, (list, tuple)) and asks:
+            top_ask = asks[0]
+            if isinstance(top_ask, (list, tuple)) and len(top_ask) >= 1:
+                ask = decimal_str(top_ask[0])
+                if len(top_ask) >= 2:
+                    ask_size = decimal_str(top_ask[1])
+        last: Optional[Decimal] = None
+        if bid is not None and bid > ZERO and ask is not None and ask > ZERO:
+            last = (bid + ask) / Decimal("2")
+        elif bid is not None and bid > ZERO:
+            last = bid
+        elif ask is not None and ask > ZERO:
+            last = ask
+        ts = coerce_int_ts(first_present(ob, "timestamp", "ts"))
+        raw_dict = dict(ob)
+        if bid_size is not None:
+            raw_dict["bid_size"] = bid_size
+            raw_dict.setdefault("bidVolume", bid_size)
+        if ask_size is not None:
+            raw_dict["ask_size"] = ask_size
+            raw_dict.setdefault("askVolume", ask_size)
+        return Ticker(
+            symbol=str(ob.get("symbol") or symbol),
+            last=last,
+            bid=bid,
+            ask=ask,
+            timestamp=ts,
+            raw=raw_dict,
+        )
+
     async def watch_ticker(self, symbol: str) -> Ticker:
         if not self.supports_ws():
             raise GridNotSupported(self.id, "watch_ticker", "当前实例不支持 WebSocket")
@@ -2519,6 +2622,63 @@ class OkxAdapter(ExchangeAdapter):
         if not isinstance(data, Mapping):
             raise GridExchangeError(self.id, "watch_ticker", "WS 行情响应不是对象")
         return self._ticker_from_ccxt(data, symbol)
+
+    async def watch_book_ticker(self, symbol: str) -> Ticker:
+        if not self.supports_ws():
+            raise GridNotSupported(self.id, "watch_book_ticker", "当前实例不支持 WebSocket")
+        self._require_markets("watch_book_ticker")
+        has_map = getattr(self._ex, "has", None)
+
+        # 1. 优先 watch_bids_asks([symbol])
+        watch_ba = getattr(self._ex, "watch_bids_asks", None)
+        if callable(watch_ba) and not (
+            isinstance(has_map, Mapping) and has_map.get("watchBidsAsks") is False
+        ):
+            try:
+                raw = await watch_ba([symbol])
+                entry = self._extract_book_ticker_entry(raw, symbol)
+                if entry is not None:
+                    return self._book_ticker_from_ccxt(entry, symbol)
+            except Exception as exc:  # noqa: BLE001
+                if not self._is_not_supported_error(exc):
+                    raise self._fail("watch_book_ticker", exc) from exc
+
+        # 2. 次选 watch_order_book(symbol, limit=1)
+        watch_ob = getattr(self._ex, "watch_order_book", None)
+        if callable(watch_ob) and not (
+            isinstance(has_map, Mapping) and has_map.get("watchOrderBook") is False
+        ):
+            try:
+                try:
+                    ob = await watch_ob(symbol, limit=1)
+                except TypeError:
+                    ob = await watch_ob(symbol, 1)
+                if isinstance(ob, Mapping):
+                    return self._book_ticker_from_orderbook(ob, symbol)
+            except Exception as exc:  # noqa: BLE001
+                if not self._is_not_supported_error(exc):
+                    raise self._fail("watch_book_ticker", exc) from exc
+
+        # 3. 兜底 watch_ticker(symbol)
+        watch_tk = getattr(self._ex, "watch_ticker", None)
+        if callable(watch_tk):
+            try:
+                data = await watch_tk(symbol)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_not_supported_error(exc):
+                    raise GridNotSupported(
+                        self.id, "watch_book_ticker", f"底层不支持 watch_book_ticker: {exc}"
+                    ) from exc
+                raise self._fail("watch_book_ticker", exc) from exc
+            if not isinstance(data, Mapping):
+                raise GridExchangeError(self.id, "watch_book_ticker", "WS 行情响应不是对象")
+            return self._book_ticker_from_ccxt(data, symbol)
+
+        raise GridNotSupported(
+            self.id,
+            "watch_book_ticker",
+            "底层 ccxt.pro 实例不支持 watch_bids_asks / watch_order_book / watch_ticker",
+        )
 
     async def watch_orders(self, symbol: str) -> List[OrderResult]:
         if not self.supports_ws():
@@ -2551,3 +2711,48 @@ class OkxAdapter(ExchangeAdapter):
                 )
             )
         return results
+
+    async def watch_my_trades(self, symbol: str) -> List[Fill]:
+        if not self.supports_ws():
+            raise GridNotSupported(self.id, "watch_my_trades", "当前实例不支持 WebSocket")
+        self._require_markets("watch_my_trades")
+        has_map = getattr(self._ex, "has", None)
+        watch_fn = getattr(self._ex, "watch_my_trades", None)
+        if not callable(watch_fn) or (
+            isinstance(has_map, Mapping) and has_map.get("watchMyTrades") is False
+        ):
+            raise GridNotSupported(
+                self.id, "watch_my_trades", "底层 ccxt.pro 实例不支持 watch_my_trades"
+            )
+        try:
+            payload = await watch_fn(symbol)
+        except Exception as exc:  # noqa: BLE001
+            if self._is_not_supported_error(exc):
+                raise GridNotSupported(
+                    self.id, "watch_my_trades", f"底层不支持 watch_my_trades: {exc}"
+                ) from exc
+            raise self._fail("watch_my_trades", exc) from exc
+        if payload is None:
+            return []
+        if not isinstance(payload, (list, tuple)):
+            raise GridExchangeError(self.id, "watch_my_trades", "WS 成交响应不是数组")
+        fills: List[Fill] = []
+        seen_ids: set[str] = set()
+        for entry in payload:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                parsed = parse_fill(
+                    entry,
+                    exchange=self.id,
+                    operation="watch_my_trades",
+                    fallback_symbol=symbol,
+                )
+            except ValueError as exc:
+                raise GridExchangeError(
+                    self.id, "watch_my_trades", f"WS 成交记录无法解析: {exc}"
+                ) from exc
+            if parsed.trade_id not in seen_ids:
+                seen_ids.add(parsed.trade_id)
+                fills.append(parsed)
+        return fills

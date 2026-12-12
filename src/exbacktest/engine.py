@@ -142,6 +142,8 @@ def _clean_bars_map(
                 symbol=b.symbol or sym,
                 timeframe=b.timeframe,
                 quote_volume=b.quote_volume,
+                taker_buy_volume=b.taker_buy_volume,
+                taker_buy_quote_volume=b.taker_buy_quote_volume,
             )
             for b in ordered
             if b.closed
