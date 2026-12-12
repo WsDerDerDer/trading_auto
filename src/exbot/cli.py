@@ -1139,6 +1139,8 @@ def _cmd_multi_watch(args: argparse.Namespace) -> int:
                     "notifier": notifier,
                     "install_signals": True,
                     "telemetry_db": effective_telemetry_db,
+                    "audit_db": getattr(args, "audit_db", None),
+                    "audit_state_dir": getattr(args, "audit_state_dir", None),
                     "paper_digest_interval_sec": paper_digest_hours * 3600.0,
                     "default_policy": default_policy,
                 },
@@ -1780,6 +1782,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-telemetry",
         action="store_true",
         help="关闭全部遥测落盘（优先级高于 --telemetry-db）",
+    )
+    sp_multi_watch.add_argument(
+        "--audit-db",
+        default=None,
+        help="可选：显式指定自审计 SQLite 路径（如 /opt/trading_auto/state/self_audit.db）",
+    )
+    sp_multi_watch.add_argument(
+        "--audit-state-dir",
+        default=None,
+        help="可选：显式指定自审计状态目录（默认按 state_db 文件名隔离为 audit_<stem>）",
     )
     sp_multi_watch.add_argument("--tg-enable", action="store_true", help="显式启用 Telegram 通知与指令控制")
     sp_multi_watch.add_argument("--no-telegram", action="store_true", help="禁用 Telegram 通知与指令控制")

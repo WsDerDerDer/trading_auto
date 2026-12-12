@@ -12,6 +12,7 @@ from . import common
 from .base import (
     ExchangeAdapter,
     GridAuthError,
+    GridDuplicateOrderError,
     GridExchangeError,
     GridNetworkTimeoutError,
     GridNotSupported,
@@ -38,6 +39,7 @@ from .common import (
     resolve_exchange_name,
     scrub_secrets,
     translate_error,
+    validate_client_id,
 )
 from .okx import OkxAdapter
 
@@ -56,6 +58,7 @@ __all__ = [
     "GridNetworkTimeoutError",
     "GridTemporaryNetworkError",
     "GridOrderNotFoundError",
+    "GridDuplicateOrderError",
     "OkxAdapter",
     "BinanceAdapter",
     "ADAPTERS",
@@ -79,6 +82,7 @@ __all__ = [
     "derive_fallback_client_id",
     "scrub_secrets",
     "translate_error",
+    "validate_client_id",
 ]
 
 #: 交易所名 -> 适配器类。键是小写，与 ``exchange.name`` 一致。

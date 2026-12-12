@@ -208,6 +208,7 @@ class MultiAccountSupervisor:
         daily_briefing_scheduler: Optional[DailyBriefingScheduler] = None,
         daily_briefing_config_path: Optional[Union[str, Path]] = None,
         enable_daily_briefing: bool = True,
+        auto_deleverage_on_margin_l2: bool = True,
     ) -> None:
         if not contexts:
             raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
@@ -225,6 +226,27 @@ class MultiAccountSupervisor:
 
         first_ctx = next(iter(self._contexts.values()))
         self.store: IntentStore = store if store is not None else first_ctx.runner.store
+        _get_flag = getattr(self.store, "get_runtime_flag", None)
+        if callable(_get_flag):
+            try:
+                _global_flag = _get_flag("global")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Supervisor 读取全局 runtime_flags 失败: %s", exc)
+                _global_flag = None
+            for _acc_id, _ctx in self._contexts.items():
+                _flag = None
+                try:
+                    _flag = _get_flag(_acc_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Supervisor 读取账号 %s runtime_flags 失败: %s", _acc_id, exc)
+                _eff_flag = _flag if (isinstance(_flag, Mapping) and _flag.get("paused")) else (
+                    _global_flag if (isinstance(_global_flag, Mapping) and _global_flag.get("paused")) else None
+                )
+                if _eff_flag is not None:
+                    _ctx.paused = True
+                    if not _ctx.runner.paused:
+                        _ctx.runner._paused = True
+                        _ctx.runner._pause_reason = str(_eff_flag.get("pause_reason") or "runtime_flag_paused")
         self.portfolio_risk_guard: Optional[PortfolioRiskGuard] = portfolio_risk_guard
         self.public_ws_pool: Optional[PublicMarketWsPool] = public_ws_pool
         self.regime_bridge: Optional[Any] = regime_bridge
@@ -238,7 +260,9 @@ class MultiAccountSupervisor:
         self._last_audit_daily_date: Dict[str, str] = {}
         self._last_allocator_daily_date: Dict[str, str] = {}
         self._last_margin_sample_ts_ms: Dict[str, int] = {}
+        self._last_intraday_equity_sample_ts_ms: Dict[str, int] = {}
         self._margin_sample_interval_ms: int = 30_000
+        self.auto_deleverage_on_margin_l2: bool = bool(auto_deleverage_on_margin_l2)
         self._last_margin_metrics: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
         self._last_funding_sync_ts_ms: Dict[str, int] = {}
         self._funding_sync_interval_ms: int = 3_600_000
@@ -508,21 +532,29 @@ class MultiAccountSupervisor:
 
     # -- 按账号精准控制（pause / resume / panic）--------------------------- #
 
-    def pause_account(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
-        """仅暂停指定账号（支持 ``account_id="all"`` 暂停全部账号）。"""
+    def pause_account(
+        self, account_id: str, *, reason: str = "manual", operator: str = ""
+    ) -> Dict[str, Any]:
+        """仅暂停指定账号（支持 ``account_id="all"`` 暂停全部账号）并持久化 ``runtime_flags``（P0-08）。"""
         target_ids = (
             self.list_account_ids()
             if str(account_id).strip().lower() == "all"
             else [self.get_context(account_id).account_id]
         )
+        _set_flag = getattr(self.store, "set_runtime_flag", None)
         for acc_id in target_ids:
             ctx = self._contexts[acc_id]
             ctx.pause(reason=reason)
+            if callable(_set_flag):
+                try:
+                    _set_flag(acc_id, paused=True, pause_reason=reason, operator=operator or reason)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Supervisor 持久化 pause runtime_flags 失败 (%s): %s", acc_id, exc)
             self._sync_health_audit_state(ctx)
         return {"action": "pause", "account_ids": target_ids, "paused": True, "reason": reason}
 
-    def pause(self, account_id: str, *, reason: str = "manual") -> Dict[str, Any]:
-        return self.pause_account(account_id, reason=reason)
+    def pause(self, account_id: str, *, reason: str = "manual", operator: str = "") -> Dict[str, Any]:
+        return self.pause_account(account_id, reason=reason, operator=operator)
 
     def resume_account(
         self,
@@ -530,21 +562,34 @@ class MultiAccountSupervisor:
         *,
         reason: str = "manual",
         clear_audit_draining: bool = False,
+        operator: str = "",
     ) -> Dict[str, Any]:
-        """仅恢复指定账号（支持 ``account_id="all"``）。默认不静默解除 L2 自审保护。"""
+        """仅恢复指定账号（支持 ``account_id="all"``）并更新 ``runtime_flags``。默认不静默解除 L2 自审保护。"""
+        is_all = str(account_id).strip().lower() == "all"
         target_ids = (
             self.list_account_ids()
-            if str(account_id).strip().lower() == "all"
+            if is_all
             else [self.get_context(account_id).account_id]
         )
         still_audit_draining: Dict[str, bool] = {}
         audit_draining_reasons: Dict[str, Optional[str]] = {}
+        _set_flag = getattr(self.store, "set_runtime_flag", None)
         for acc_id in target_ids:
             ctx = self._contexts[acc_id]
             ctx.resume(reason=reason, clear_audit_draining=clear_audit_draining)
+            if callable(_set_flag):
+                try:
+                    _set_flag(acc_id, paused=False, pause_reason=reason, operator=operator or reason)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Supervisor 持久化 resume runtime_flags 失败 (%s): %s", acc_id, exc)
             still_audit_draining[acc_id] = bool(ctx.audit_draining)
             audit_draining_reasons[acc_id] = ctx.audit_draining_reason
             self._sync_health_audit_state(ctx)
+        if is_all and callable(_set_flag):
+            try:
+                _set_flag("global", paused=False, pause_reason=reason, operator=operator or reason)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Supervisor 清理全局 runtime_flags 失败: %s", exc)
         return {
             "action": "resume",
             "account_ids": target_ids,
@@ -900,15 +945,149 @@ class MultiAccountSupervisor:
         except Exception as exc:  # noqa: BLE001
             logger.warning("self_audit telegram 通知异常已隔离: %s", exc)
 
+    async def _auto_deleverage_margin_l2(
+        self,
+        ctx: AccountContext,
+        *,
+        margin_ratio_pct: Decimal,
+        ts_ms: int,
+    ) -> List[Dict[str, Any]]:
+        """P0-03: 当 EXEC_MARGIN_RATIO_PROTECT 触发且 Eq/MM < 5x (<500%) 时按风险贡献 50% reduceOnly 减仓。"""
+        from exexec.exchanges.common import floor_to_step
+        from exexec.models import ZERO, OrderRequest, Side
+        from .reconciler import default_precision_for_symbol
+
+        actions: List[Dict[str, Any]] = []
+        backend = ctx.runner.backend
+        fetch_pos_fn = getattr(backend, "fetch_positions", None)
+        if not callable(fetch_pos_fn):
+            return actions
+        try:
+            positions = await fetch_pos_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("账号 %s 保证金 L2 自动减仓拉取持仓失败: %s", ctx.account_id, exc)
+            return actions
+
+        ranked: List[Tuple[Decimal, Any, Decimal, Decimal]] = []
+        for pos in positions or ():
+            try:
+                contracts = abs(Decimal(str(getattr(pos, "contracts", 0) or 0)))
+                if contracts <= ZERO:
+                    continue
+                sym = str(getattr(pos, "symbol", "") or "")
+                if not sym:
+                    continue
+                mark = Decimal(str(getattr(pos, "mark_price", None) or getattr(pos, "entry_price", None) or "1"))
+                raw_cs = getattr(pos, "contract_size", None)
+                cs = Decimal(str(raw_cs)) if raw_cs is not None and Decimal(str(raw_cs)) > ZERO else Decimal("1")
+                risk_notional = contracts * (mark if mark > ZERO else Decimal("1")) * cs
+                ranked.append((risk_notional, pos, contracts, cs))
+            except Exception:  # noqa: BLE001
+                continue
+
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        close_fn = getattr(backend, "close_position_market", None)
+        place_fn = getattr(backend, "place_order", None)
+        for idx, (risk_notional, pos, contracts, _cs) in enumerate(ranked):
+            sym = str(getattr(pos, "symbol", ""))
+            prec = (
+                getattr(ctx.runner, "_cached_precision_by_symbol", {}).get(sym)
+                or default_precision_for_symbol(sym)
+            )
+            step = prec.amount_step if prec is not None else Decimal("0.001")
+            reduce_qty = floor_to_step(contracts * Decimal("0.5"), step)
+            if reduce_qty <= ZERO:
+                continue
+            raw_side = str(getattr(pos, "side", "") or "").lower()
+            if raw_side == "short" or (raw_side not in ("long", "short") and Decimal(str(getattr(pos, "contracts", 0) or 0)) < ZERO):
+                exit_side = Side.BUY
+                pos_side = "short" if ctx.runner.hedge_mode else None
+            else:
+                exit_side = Side.SELL
+                pos_side = "long" if ctx.runner.hedge_mode else None
+            cid = f"{ctx.runner.client_id_prefix or 'exb'}dlv{ts_ms % 1000000}{idx}"
+            try:
+                if callable(close_fn):
+                    try:
+                        res = await close_fn(sym, exit_side, reduce_qty, position_side=pos_side, client_id=cid)
+                    except TypeError:
+                        res = await close_fn(sym, exit_side, reduce_qty)
+                elif callable(place_fn):
+                    _pos_mark = Decimal(str(getattr(pos, "mark_price", None) or getattr(pos, "entry_price", None) or "0"))
+                    req = OrderRequest(
+                        symbol=sym,
+                        side=exit_side,
+                        qty=reduce_qty,
+                        price=_pos_mark if _pos_mark > ZERO else ZERO,
+                        post_only=False,
+                        reduce_only=True,
+                        order_type="market",
+                        position_side=pos_side,
+                        client_id=cid,
+                    )
+                    res = await place_fn(req)
+                else:
+                    continue
+                action = {
+                    "symbol": sym,
+                    "side": str(exit_side),
+                    "reduce_qty": str(reduce_qty),
+                    "orig_contracts": str(contracts),
+                    "risk_notional": str(risk_notional),
+                    "margin_ratio_pct": str(margin_ratio_pct),
+                    "order_id": getattr(res, "id", None),
+                }
+                actions.append(action)
+                ctx.runner.store.record_event(
+                    "__audit__",
+                    "margin_l2_auto_deleverage",
+                    action,
+                    ts_ms=ts_ms,
+                    account_id=ctx.account_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("账号 %s 保证金 L2 自动减仓 %s 失败: %s", ctx.account_id, sym, exc)
+        return actions
+
     async def _apply_audit_result(self, ctx: AccountContext, result: Optional[Any]) -> None:
         if result is None:
             return
-        for ev in getattr(result, "emitted_events", ()) or ():
+        from .audit_monitor import AuditLevel
+
+        events = tuple(getattr(result, "emitted_events", ()) or ())
+        for ev in events:
             await self._notify_audit_event(ctx, ev)
-        if getattr(result, "should_enter_draining", False) and not ctx.audit_draining:
+        should_drain = bool(getattr(result, "should_enter_draining", False))
+        has_l2_event = any(getattr(ev, "level", None) == AuditLevel.L2_PROTECT for ev in events)
+        if should_drain and not ctx.audit_draining:
             ctx.enter_audit_draining(
                 reason=str(getattr(result, "draining_reason", None) or "audit_l2_protect")
             )
+        if should_drain or has_l2_event:
+            cancel_entering_fn = getattr(ctx.runner, "cancel_entering_intents", None)
+            if callable(cancel_entering_fn):
+                try:
+                    await cancel_entering_fn(
+                        reason=str(getattr(result, "draining_reason", None) or "audit_l2_protect")
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("账号 %s L2 自动撤在途单异常: %s", ctx.account_id, exc)
+            if self.auto_deleverage_on_margin_l2:
+                for ev in events:
+                    if getattr(ev, "rule_id", None) == "EXEC_MARGIN_RATIO_PROTECT":
+                        raw_mr = (getattr(ev, "metrics", None) or {}).get("margin_ratio_pct")
+                        if raw_mr is not None:
+                            try:
+                                mr_dec = Decimal(str(raw_mr))
+                            except Exception:  # noqa: BLE001
+                                mr_dec = None
+                            if mr_dec is not None and mr_dec < Decimal("500"):
+                                await self._auto_deleverage_margin_l2(
+                                    ctx,
+                                    margin_ratio_pct=mr_dec,
+                                    ts_ms=int(getattr(ev, "ts_ms", 0) or int(time.time() * 1000)),
+                                )
+                                break
         self._sync_health_audit_state(ctx)
 
     async def _sample_account_margin_audit(self, ctx: AccountContext, mon: Any, ts_ms: int) -> None:
@@ -934,6 +1113,7 @@ class MultiAccountSupervisor:
                 has_open_position=False,
             )
             await self._apply_audit_result(ctx, res)
+            await self._sample_account_intraday_equity_audit(ctx, mon, ts_ms)
             return
 
         last_ts = self._last_margin_sample_ts_ms.get(ctx.account_id, 0)
@@ -995,6 +1175,56 @@ class MultiAccountSupervisor:
             has_open_position=True,
         )
         await self._apply_audit_result(ctx, res)
+        # P0-01 红线 #4: 复用 margin_sample_interval 进行分钟级日内净值回撤采样
+        await self._sample_account_intraday_equity_audit(ctx, mon, ts_ms, margin_info=locals().get("minfo"))
+
+    async def _sample_account_intraday_equity_audit(
+        self,
+        ctx: AccountContext,
+        mon: Any,
+        ts_ms: int,
+        *,
+        margin_info: Optional[Any] = None,
+    ) -> None:
+        """P0-01 红线 #4: 复用 margin_sample_interval 采样日内净值回撤，实时触发 dd_protect_pct L2。"""
+        from .audit_monitor import safe_audit_invoke
+
+        last_ts = self._last_intraday_equity_sample_ts_ms.get(ctx.account_id, 0)
+        if last_ts > 0 and (ts_ms - last_ts) < self._margin_sample_interval_ms:
+            return
+        self._last_intraday_equity_sample_ts_ms[ctx.account_id] = ts_ms
+
+        equity_val: Optional[float] = None
+        if margin_info is not None:
+            raw_eq = getattr(margin_info, "equity", None)
+            if raw_eq is not None:
+                try:
+                    v = float(raw_eq)
+                    if v > 0.0:
+                        equity_val = v
+                except (TypeError, ValueError):
+                    equity_val = None
+        if equity_val is None:
+            fetch_bal_fn = getattr(ctx.runner.backend, "fetch_balance", None)
+            if callable(fetch_bal_fn):
+                try:
+                    bal = await fetch_bal_fn()
+                    raw_eq = getattr(bal, "total_equity", None) or getattr(bal, "equity", None) or getattr(bal, "total", None)
+                    if raw_eq is not None:
+                        v = float(raw_eq)
+                        if v > 0.0:
+                            equity_val = v
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("账号 %s 日内净值采样 fetch_balance 异常: %s", ctx.account_id, exc)
+        if equity_val is None:
+            return
+        eq_res = await safe_audit_invoke(
+            mon,
+            "record_intraday_equity_snapshot",
+            ts_ms=ts_ms,
+            equity=equity_val,
+        )
+        await self._apply_audit_result(ctx, eq_res)
 
     async def _sample_account_daily_audit(self, ctx: AccountContext, mon: Any, ts_ms: int) -> None:
         """Blocker-4: 每日 UTC00 采样当前账号净值与市场公共特征。"""
@@ -1655,11 +1885,19 @@ class MultiAccountSupervisor:
         results: Dict[str, Any] = {}
         total_canceled = 0
         total_exited = 0
+        total_orphan_canceled = 0
+        total_orphan_flattened = 0
         top_errors: List[str] = []
+        _set_flag = getattr(self.store, "set_runtime_flag", None)
         for acc_id in target_ids:
             ctx = self._contexts[acc_id]
             async with ctx.op_lock:  # type: ignore[union-attr]
                 ctx.pause(reason=reason)
+                if callable(_set_flag):
+                    try:
+                        _set_flag(acc_id, paused=True, pause_reason=reason, operator=reason)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("panic_account 持久化 runtime_flags 失败 (%s): %s", acc_id, exc)
                 self._sync_health_audit_state(ctx)
                 non_term = ctx.runner.store.list_non_terminal_intents(account_id=acc_id)
                 closed_ids: List[str] = []
@@ -1688,12 +1926,41 @@ class MultiAccountSupervisor:
                         err_text = str(exc)
                         errors.append({"intent_id": rec.intent_id, "error": err_text})
                         top_errors.append(f"{acc_id}/{rec.intent_id}: {err_text}")
+
+                # P0-08 Exchange-Truth Sweep：清理完本地非终态意图后，全量清扫交易所孤儿挂单与孤儿仓位
+                acc_orphan_canceled = 0
+                acc_orphan_flattened = 0
+                sweep_fn = getattr(ctx.runner, "exchange_truth_sweep", None)
+                if callable(sweep_fn):
+                    try:
+                        sweep_res = await sweep_fn(
+                            reason=reason,
+                            ts_ms=ts,
+                            symbols=ctx.symbols,
+                        )
+                        if isinstance(sweep_res, Mapping):
+                            acc_orphan_canceled = int(sweep_res.get("orphan_canceled", 0) or 0)
+                            acc_orphan_flattened = int(sweep_res.get("orphan_flattened", 0) or 0)
+                            for s_err in sweep_res.get("errors") or ():
+                                err_str = str(s_err)
+                                errors.append({"intent_id": "__exchange_sweep__", "error": err_str})
+                                top_errors.append(f"{acc_id}/sweep: {err_str}")
+                    except Exception as exc:  # noqa: BLE001
+                        err_text = str(exc)
+                        logger.warning("panic_account Exchange-Truth Sweep 异常 (%s): %s", acc_id, exc)
+                        errors.append({"intent_id": "__exchange_sweep__", "error": err_text})
+                        top_errors.append(f"{acc_id}/sweep: {err_text}")
+
                 total_canceled += acc_canceled
                 total_exited += acc_exited
+                total_orphan_canceled += acc_orphan_canceled
+                total_orphan_flattened += acc_orphan_flattened
                 results[acc_id] = {
                     "paused": True,
                     "canceled": acc_canceled,
                     "exited": acc_exited,
+                    "orphan_canceled": acc_orphan_canceled,
+                    "orphan_flattened": acc_orphan_flattened,
                     "handled_intents": closed_ids,
                     "errors": errors,
                 }
@@ -1702,6 +1969,8 @@ class MultiAccountSupervisor:
             "account_ids": target_ids,
             "canceled": total_canceled,
             "exited": total_exited,
+            "orphan_canceled": total_orphan_canceled,
+            "orphan_flattened": total_orphan_flattened,
             "errors": top_errors,
             "results": results,
         }
@@ -1910,11 +2179,16 @@ class MultiAccountSupervisor:
                 if getattr(scanner, "_ohlcv_cache", None) is None:
                     scanner._ohlcv_cache = acc_ohlcv_cache
                 if mon is not None and getattr(mon, "draining_active", False) and not ctx.audit_draining:
-                    ctx.enter_audit_draining(
-                        reason=str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
-                    )
+                    _drain_reason = str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
+                    ctx.enter_audit_draining(reason=_drain_reason)
+                    _cancel_entering_fn = getattr(ctx.runner, "cancel_entering_intents", None)
+                    if callable(_cancel_entering_fn):
+                        try:
+                            await _cancel_entering_fn(reason=_drain_reason)
+                        except Exception as _ce_exc:  # noqa: BLE001
+                            logger.warning("账号 %s audit_draining 撤在途单异常: %s", ctx.account_id, _ce_exc)
                     self._sync_health_audit_state(ctx)
-                if not scanner.enabled or ctx.paused or ctx.runner.paused or ctx.audit_draining:
+                if not scanner.enabled or ctx.paused or ctx.runner.paused:
                     continue
                 # P0-1 / Module 2 (§3.2.2): 统一委托 runner.check_entry_gate(...)
                 # 仅在无持仓时前置短路；有持仓交由 scanner.scan_and_submit 维护退出与止损。
@@ -1978,11 +2252,15 @@ class MultiAccountSupervisor:
                                 sync_fn(shared_peak)
                 if mon is not None and getattr(mon, "draining_active", False):
                     if not ctx.audit_draining:
-                        ctx.enter_audit_draining(
-                            reason=str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
-                        )
+                        _drain_reason = str(getattr(mon, "draining_reason", None) or "audit_l2_protect")
+                        ctx.enter_audit_draining(reason=_drain_reason)
+                        _cancel_entering_fn = getattr(ctx.runner, "cancel_entering_intents", None)
+                        if callable(_cancel_entering_fn):
+                            try:
+                                await _cancel_entering_fn(reason=_drain_reason)
+                            except Exception as _ce_exc:  # noqa: BLE001
+                                logger.warning("账号 %s audit_draining 撤在途单异常: %s", ctx.account_id, _ce_exc)
                     self._sync_health_audit_state(ctx)
-                    break
             self._sample_system_health(ts, max(0.0, (time.perf_counter() - loop_t0) * 1000.0))
             await self._maybe_emit_paper_digest(now_sec=ts / 1000.0)
             return summary

@@ -242,7 +242,15 @@ async def test_telegram_multi_account_status_positions_pause_resume_and_panic(tm
         assert sup.get_context("okx_sbx").paused is False
         assert sup.pause_calls == [("bn_live", "telegram")]
 
-        resume_reply = await ctrl.handle_command(sup, "1001", "/resume bn_live", user_id=9001)
+        resume_confirm = await ctrl.handle_command(sup, "1001", "/resume bn_live", user_id=9001)
+        assert resume_confirm is not None
+        assert "确认恢复" in resume_confirm
+        assert sup.get_context("bn_live").paused is True  # P0-10: 未点确认前不得恢复
+        rc_cb = sent[-1][2]["inline_keyboard"][0][0]["callback_data"]
+        assert rc_cb.startswith("rc:")
+        resume_reply = await ctrl.handle_callback(
+            sup, "1001", 41, rc_cb, callback_query_id="cb-resume-1", user_id=9001
+        )
         assert resume_reply is not None
         assert "bn_live [LIVE]" in resume_reply
         assert sup.get_context("bn_live").paused is False

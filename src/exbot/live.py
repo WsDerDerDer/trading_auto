@@ -10,6 +10,10 @@
 from __future__ import annotations
 
 import asyncio
+try:  # POSIX 专用；Windows 开发/CI 环境无 fcntl，降级为 msvcrt 文件锁
+    import fcntl
+except ImportError:  # pragma: no cover - Windows only
+    fcntl = None  # type: ignore[assignment]
 import inspect
 import logging
 import math
@@ -62,6 +66,8 @@ __all__ = [
     "HedgeModeConfigError",
     "validate_account_hedge_mode_bindings",
     "resolve_default_audit_state_dir",
+    "StateFileLockGroup",
+    "ensure_shadow_isolated_path",
     "emit_multi_account_startup_warnings",
     "run_live_daemon",
     "run_multi_account_daemon",
@@ -542,6 +548,8 @@ def _scanner_kwargs_from_extra(extra: Mapping[str, Any]) -> Dict[str, Any]:
         "enable_funding",
         "bar_close_align_enabled",
         "shadow",
+        "forbid_spot_ohlcv_fallback",
+        "require_tbv",
     )
     for k in decimal_fields:
         if k in extra and extra[k] is not None:
@@ -1177,6 +1185,16 @@ def runner_config_from_profile(
         kw["chase_max_oob_checks"] = int(raw["chase_max_oob_checks"])
     if raw.get("allow_oneway_multi_strategy") is not None:
         kw["allow_oneway_multi_strategy"] = _parse_bool_extra(raw["allow_oneway_multi_strategy"])
+    if raw.get("allow_external_surplus_positions") is not None:
+        kw["allow_external_surplus_positions"] = _parse_bool_extra(
+            raw["allow_external_surplus_positions"]
+        )
+    if raw.get("max_consecutive_tbv_degraded_bars") is not None:
+        kw["max_consecutive_tbv_degraded_bars"] = int(
+            raw["max_consecutive_tbv_degraded_bars"]
+        )
+    if raw.get("max_signal_bar_lag_sec") is not None:
+        kw["max_signal_bar_lag_sec"] = int(raw["max_signal_bar_lag_sec"])
     return RunnerConfig(**kw)
 
 
@@ -1238,6 +1256,25 @@ def _parse_routing_v32_enabled_accounts(
     return (text,) if text else ()
 
 
+def ensure_shadow_isolated_path(
+    raw_path: Optional[Any],
+    *,
+    shadow_mode: bool,
+) -> Optional[str]:
+    """P0-09: shadow_mode=True 且路径文件名不含 shadow 标识时自动追加 _shadow 后缀防止误覆盖实盘状态。"""
+    if raw_path in (None, ""):
+        return None
+    text = str(raw_path).strip()
+    if not text or text == ":memory:":
+        return text or None
+    if not shadow_mode:
+        return text
+    p = Path(text)
+    if "shadow" in p.name.lower() or "shadow" in p.parent.name.lower():
+        return text
+    return str(p.with_name(f"{p.stem}_shadow{p.suffix}"))
+
+
 def _scope_v32_state_path(
     raw_path: Optional[Any],
     account_id: str,
@@ -1267,6 +1304,7 @@ def build_routing_v32_components(
     daily_bars: Optional[Sequence[Any]] = None,
     daily_bars_provider: Optional[Callable[..., Any]] = None,
     multi_symbol_scoped: bool = False,
+    shadow_mode: bool = False,
     on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
     """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。
@@ -1328,6 +1366,9 @@ def build_routing_v32_components(
         norm_account_id,
         multi_account_scoped=multi_account_scoped,
     )
+    if shadow_mode:
+        snap_path = ensure_shadow_isolated_path(snap_path, shadow_mode=True)
+        vl_path = ensure_shadow_isolated_path(vl_path, shadow_mode=True)
     seen_mig_dirs: set[str] = set()
     for _p_str in (snap_path, vl_path):
         if _p_str:
@@ -1582,13 +1623,91 @@ def resolve_default_audit_state_dir(
     state_db: str | Path,
     audit_state_dir: Optional[Union[str, Path]] = None,
 ) -> Path:
-    """AUD-SR-P2-03: 解析自审状态目录；未显式传入时锚定到 ``state_db`` 同级 ``audit/``，避免受 CWD 影响。"""
+    """P0-09: 解析自审状态目录；未显式传入时按 ``state_db`` 文件名物理隔离为 ``audit_<stem>``。"""
     if audit_state_dir is not None:
         return Path(audit_state_dir)
     raw_db = str(state_db or "").strip()
     if raw_db and raw_db != ":memory:":
-        return Path(raw_db).resolve().parent / "audit"
+        resolved = Path(raw_db).resolve()
+        return resolved.parent / f"audit_{resolved.stem}"
     return Path("state").resolve()
+
+
+def _lock_file_nonblocking(handle: Any) -> None:
+    """非阻塞排他锁；POSIX 用 ``fcntl.flock``，Windows 用 ``msvcrt.locking``（锁首字节）。"""
+    if fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    import msvcrt  # pragma: no cover - Windows only
+
+    handle.seek(0)
+    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+def _unlock_file(handle: Any) -> None:
+    """释放 :func:`_lock_file_nonblocking` 获取的排他锁。"""
+    if fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return
+    import msvcrt  # pragma: no cover - Windows only
+
+    handle.seek(0)
+    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+class StateFileLockGroup:
+    """P0-09: 基于 ``fcntl.flock(LOCK_EX | LOCK_NB)`` 的状态库排他文件锁组。"""
+    def __init__(self) -> None:
+        self._handles: Dict[Path, Any] = {}
+
+    @property
+    def locked_paths(self) -> Tuple[Path, ...]:
+        return tuple(self._handles.keys())
+
+    def acquire(self, target_path: Optional[Union[str, Path]]) -> Optional[Path]:
+        if target_path is None:
+            return None
+        raw = str(target_path).strip()
+        if not raw or raw == ":memory:":
+            return None
+        resolved = Path(raw).resolve()
+        lock_path = Path(f"{resolved}.lock")
+        if lock_path in self._handles:
+            return lock_path
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            _lock_file_nonblocking(fh)
+        except OSError as exc:
+            try:
+                fh.close()
+            except OSError as close_exc:
+                logger.warning("关闭冲突锁文件句柄失败 (%s): %s", lock_path, close_exc)
+            raise RuntimeError(
+                f"状态文件排他锁冲突，疑似另一 exbot 进程正在占用: {lock_path} ({exc})"
+            ) from exc
+        self._handles[lock_path] = fh
+        return lock_path
+
+    def acquire_many(self, paths: Sequence[Optional[Union[str, Path]]]) -> None:
+        try:
+            for item in paths:
+                self.acquire(item)
+        except Exception:
+            self.release_all()
+            raise
+
+    def release_all(self) -> None:
+        for lock_path, fh in list(self._handles.items()):
+            try:
+                _unlock_file(fh)
+            except OSError as exc:
+                logger.warning("释放排他锁失败 (%s): %s", lock_path, exc)
+            try:
+                fh.close()
+            except OSError as exc:
+                logger.warning("关闭锁文件失败 (%s): %s", lock_path, exc)
+        self._handles.clear()
 
 
 def _is_default_root_env_file(env_file: Optional[str]) -> bool:
@@ -1667,6 +1786,7 @@ async def run_multi_account_daemon(
     health_host: Optional[str] = None,
     install_signals: bool = True,
     audit_state_dir: Optional[Union[str, Path]] = None,
+    audit_db: Optional[Union[str, Path]] = None,
     audit_config: Optional[Any] = None,
     telemetry_db: Optional[Union[str, Path]] = None,
     paper_digest_interval_sec: float = 0.0,
@@ -1698,10 +1818,30 @@ async def run_multi_account_daemon(
 
     emit_multi_account_startup_warnings([registry.get(acc_id) for acc_id in target_account_ids])
 
+    if audit_db is not None and str(audit_db).strip():
+        resolved_audit_db = Path(str(audit_db).strip())
+        state_dir = (
+            Path(audit_state_dir)
+            if audit_state_dir is not None
+            else resolved_audit_db.parent
+        )
+        resolved_audit_jsonl = state_dir / "self_audit_journal.jsonl"
+    else:
+        state_dir = resolve_default_audit_state_dir(state_db, audit_state_dir)
+        resolved_audit_db = state_dir / "self_audit.db"
+        resolved_audit_jsonl = state_dir / "self_audit_journal.jsonl"
+
+    file_locks = StateFileLockGroup()
+    file_locks.acquire_many([state_db, telemetry_db, resolved_audit_db])
+
     portfolio_guard = PortfolioRiskGuard(portfolio_policy)
     router = router_override or AccountBackendRouter(registry, secret_provider=secret_provider)
-    store = IntentStore(state_db)
-    telemetry_store = _open_optional_telemetry_store(telemetry_db)
+    try:
+        store = IntentStore(state_db)
+        telemetry_store = _open_optional_telemetry_store(telemetry_db)
+    except Exception:
+        file_locks.release_all()
+        raise
 
     eff_stop = stop_event if stop_event is not None else asyncio.Event()
     cleanup_signals: Optional[Callable[[], None]] = None
@@ -1738,10 +1878,9 @@ async def run_multi_account_daemon(
         routing_by_symbol=routing_by_symbol_cfg,
     )
 
-    state_dir = resolve_default_audit_state_dir(state_db, audit_state_dir)
     audit_journal = SelfAuditJournal(
-        sqlite_path=state_dir / "self_audit.db",
-        jsonl_path=state_dir / "self_audit_journal.jsonl",
+        sqlite_path=resolved_audit_db,
+        jsonl_path=resolved_audit_jsonl,
     )
     eff_audit_cfg = audit_config if isinstance(audit_config, SelfAuditConfig) else SelfAuditConfig()
     audit_monitors: Dict[str, SelfAuditMonitor] = {}
@@ -1765,6 +1904,42 @@ async def run_multi_account_daemon(
                 symbols_by_acc[b.account_id].append(b.symbol)
 
         failed_accounts: Dict[str, str] = {}
+
+        async def _report_startup_failure(
+            account_id: str,
+            reason: str,
+            exc: BaseException,
+            *,
+            profile_ref: Optional[Any],
+        ) -> None:
+            """统一上报账号启动失败：健康端点标记 unhealthy + Telegram/通知器告警（幂等）。"""
+            if health_server is not None and hasattr(health_server, "set_account_status"):
+                try:
+                    health_server.set_account_status(
+                        account_id,
+                        "unhealthy",
+                        exchange=getattr(profile_ref, "exchange", None) if profile_ref is not None else None,
+                        detail=f"startup_failed: {reason}",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if notifier is not None and callable(getattr(notifier, "notify", None)):
+                try:
+                    res = notifier.notify(
+                        "account_startup_failed",
+                        f"账号 {account_id} 启动初始化失败（已标记 unhealthy）",
+                        {
+                            "account_id": account_id,
+                            "status": "unhealthy",
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:  # noqa: BLE001
+                    pass
+
         for acc_id in target_account_ids:
             profile: Optional[Any] = None
             try:
@@ -1847,10 +2022,20 @@ async def run_multi_account_daemon(
                         if _se is not None:
                             fallback_shadow_eq = _se
                             break
+                    _raw_paper_map = (profile.runner or {}).get("paper")
+                    _paper_map = dict(_raw_paper_map) if isinstance(_raw_paper_map, Mapping) else {}
+                    if shadow_only and _paper_map.get("state_path"):
+                        _paper_map["state_path"] = ensure_shadow_isolated_path(
+                            _paper_map["state_path"], shadow_mode=True
+                        )
+                    _def_paper_state = ensure_shadow_isolated_path(
+                        str(state_dir / f"paper_exchange_{acc_id}.json"),
+                        shadow_mode=shadow_only,
+                    ) or str(state_dir / f"paper_exchange_{acc_id}_shadow.json")
                     paper_cfg = PaperConfig.from_mapping(
-                        (profile.runner or {}).get("paper"),
+                        _paper_map or None,
                         fallback_equity=fallback_shadow_eq,
-                        default_state_path=str(state_dir / f"paper_exchange_{acc_id}.json"),
+                        default_state_path=_def_paper_state,
                         default_audit_path=acc_runner_cfg.shadow_audit_path,
                         default_leverage=profile.leverage,
                     )
@@ -1988,8 +2173,13 @@ async def run_multi_account_daemon(
                         account_id=acc_id,
                         symbol=sym,
                         multi_symbol_scoped=is_multi_sym_acc,
+                        shadow_mode=shadow_only,
                         on_snapshot_recorded=acc_regime_cb,
                     )
+                    if sym_vl is not None:
+                        _vl_state_path = getattr(sym_vl, "state_path", None)
+                        if _vl_state_path is not None:
+                            file_locks.acquire(_vl_state_path)
                     if sym_rb is not None:
                         if acc_regime_cb is not None and getattr(sym_rb, "_on_snapshot_recorded", None) is None:
                             sym_rb._on_snapshot_recorded = acc_regime_cb
@@ -2135,6 +2325,20 @@ async def run_multi_account_daemon(
                     health_server.set_account_status(acc_id, "ok", **_hs_kwargs)
             except PermissionError:
                 raise
+            except RuntimeError as rt_exc:
+                if "排他锁冲突" in str(rt_exc):
+                    raise
+                err_reason = f"{type(rt_exc).__name__}: {rt_exc}"
+                failed_accounts[acc_id] = err_reason
+                logger.warning(
+                    "账号 %s 启动初始化失败（已标记 unhealthy 并隔离，其余健康账号继续启动）: %s",
+                    acc_id,
+                    err_reason,
+                )
+                await _report_startup_failure(
+                    acc_id, err_reason, rt_exc, profile_ref=profile
+                )
+                continue
             except Exception as exc:  # noqa: BLE001
                 err_reason = f"{type(exc).__name__}: {exc}"
                 failed_accounts[acc_id] = err_reason
@@ -2143,32 +2347,7 @@ async def run_multi_account_daemon(
                     acc_id,
                     err_reason,
                 )
-                if health_server is not None and hasattr(health_server, "set_account_status"):
-                    try:
-                        health_server.set_account_status(
-                            acc_id,
-                            "unhealthy",
-                            exchange=getattr(profile, "exchange", None) if profile is not None else None,
-                            detail=f"startup_failed: {err_reason}",
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                if notifier is not None and callable(getattr(notifier, "notify", None)):
-                    try:
-                        res = notifier.notify(
-                            "account_startup_failed",
-                            f"账号 {acc_id} 启动初始化失败（已标记 unhealthy）",
-                            {
-                                "account_id": acc_id,
-                                "status": "unhealthy",
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                            },
-                        )
-                        if inspect.isawaitable(res):
-                            await res
-                    except Exception:  # noqa: BLE001
-                        pass
+                await _report_startup_failure(acc_id, err_reason, exc, profile_ref=profile)
                 continue
 
         if not contexts:
@@ -2355,3 +2534,4 @@ async def run_multi_account_daemon(
             telemetry_store.close()
         audit_journal.close()
         store.close()
+        file_locks.release_all()

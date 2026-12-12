@@ -50,11 +50,13 @@ from .common import (
     parse_fill,
     parse_order_result,
     quantize_order,
+    quantize_to_step,
     resolve_default_symbol,
     resolve_leverage,
     resolve_margin_mode,
     split_symbol,
     translate_error,
+    validate_client_id,
 )
 
 if TYPE_CHECKING:
@@ -565,8 +567,9 @@ class BinanceAdapter(ExchangeAdapter):
                 params["postOnly"] = True
         else:
             params["timeInForce"] = req.time_in_force or "GTC"
-        if req.client_id:
-            params["clientOrderId"] = req.client_id
+        cid = validate_client_id(req.client_id, exchange=self.id, operation="create_order")
+        params["clientOrderId"] = cid
+        params["newClientOrderId"] = cid
         # P0-09: 合约市场按单/双向持仓模式传递 positionSide 或 reduceOnly
         self._apply_position_mode_params(
             params,
@@ -648,11 +651,13 @@ class BinanceAdapter(ExchangeAdapter):
             )
 
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
+        validate_client_id(req.client_id, exchange=self.id, operation="create_order")
         precision = await self.market_precision(req.symbol)
         price, qty = quantize_order(req.price, req.qty, precision)
 
         min_amount = self.min_order_amount(req.symbol)
-        if min_amount is not None and qty < min_amount:
+        # P0-06: reduce_only=True 放行本地 < min_amount 拦截以允许清理残余粉尘仓位（qty <= 0 仍由 quantize_order 拦截）
+        if not req.reduce_only and min_amount is not None and qty < min_amount:
             raise GridOrderRejected(
                 self.id, "create_order",
                 f"数量 {qty} 小于交易所最小下单量 {min_amount}",
@@ -723,6 +728,25 @@ class BinanceAdapter(ExchangeAdapter):
                 raise
             return await self._place(self._fallback_request(req), post_only=False)
 
+    def _resolve_working_type(
+        self,
+        working_type: Optional[str],
+        *,
+        operation: str,
+    ) -> str:
+        """P0-06: Binance 合约条件单默认使用 MARK_PRICE 防插针，支持显式覆写 CONTRACT_PRICE。"""
+        if working_type is None:
+            return "MARK_PRICE"
+        wt = str(working_type).strip().upper()
+        if wt not in ("MARK_PRICE", "CONTRACT_PRICE"):
+            raise GridOrderRejected(
+                self.id,
+                operation,
+                f"不支持的 working_type: {working_type!r}（仅支持 MARK_PRICE / CONTRACT_PRICE）",
+                payload={"working_type": working_type},
+            )
+        return wt
+
     async def create_stop_market_order(
         self,
         symbol: str,
@@ -734,8 +758,10 @@ class BinanceAdapter(ExchangeAdapter):
         margin: bool = False,
         client_id: Optional[str] = None,
         position_side: Optional[str] = None,
+        working_type: Optional[str] = None,
+        close_position: bool = False,
     ) -> OrderResult:
-        """提交 Binance 原生 Stop-Market 条件止损单（仅合约支持 ``STOP_MARKET``，现货抛 ``GridNotSupported``，P0-09）。"""
+        """提交 Binance 原生 Stop-Market 条件止损单（仅合约支持 ``STOP_MARKET``，现货抛 ``GridNotSupported``，P0-05/P0-06/P0-09）。"""
         is_contract = self._is_contract_market(symbol)
         if not is_contract:
             raise GridNotSupported(
@@ -745,8 +771,13 @@ class BinanceAdapter(ExchangeAdapter):
                 "请改用 create_stop_limit_order（STOP_LOSS_LIMIT）",
                 payload={"symbol": symbol},
             )
+        cid = validate_client_id(client_id, exchange=self.id, operation="create_stop_market_order")
         precision = await self.market_precision(symbol)
-        q_stop, q_qty = quantize_order(stop_price, qty, precision)
+        if close_position:
+            q_stop = quantize_to_step(stop_price, precision.price_tick)
+            q_qty = floor_to_step(qty, precision.amount_step) if (qty is not None and to_decimal(qty) > ZERO) else ZERO
+        else:
+            q_stop, q_qty = quantize_order(stop_price, qty, precision)
         if q_stop <= ZERO:
             raise GridOrderRejected(
                 self.id,
@@ -755,7 +786,7 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"stop_price": str(q_stop), "symbol": symbol},
             )
         min_amount = self.min_order_amount(symbol)
-        if min_amount is not None and q_qty < min_amount:
+        if not reduce_only and not close_position and min_amount is not None and q_qty < min_amount:
             raise GridOrderRejected(
                 self.id,
                 "create_stop_market_order",
@@ -770,6 +801,9 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
+        params["workingType"] = self._resolve_working_type(
+            working_type, operation="create_stop_market_order"
+        )
         await self._check_min_notional_precheck(
             operation="create_stop_market_order",
             symbol=symbol,
@@ -777,24 +811,30 @@ class BinanceAdapter(ExchangeAdapter):
             qty=q_qty,
             precision=precision,
             reduce_only=bool(reduce_only),
-            close_position=bool(params.get("closePosition")),
+            close_position=bool(close_position or params.get("closePosition")),
             price=q_stop,
         )
         params["stopPrice"] = format_decimal(q_stop)
         self._apply_position_mode_params(
             params,
             is_contract=is_contract,
-            reduce_only=bool(reduce_only),
+            reduce_only=bool(reduce_only or close_position),
             position_side=position_side,
             side=side,
             operation="create_stop_market_order",
         )
-        if client_id:
-            params["clientOrderId"] = client_id
+        if close_position:
+            # P0-06: Binance closePosition=True 与 reduceOnly 严格互斥
+            params.pop("reduceOnly", None)
+            params["closePosition"] = True
+        params["clientOrderId"] = cid
+        params["newClientOrderId"] = cid
+        params["clientAlgoId"] = cid
+        order_amount = None if close_position else format_decimal(q_qty)
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
-                symbol, "STOP_MARKET", str(side), format_decimal(q_qty), None, params
+                symbol, "STOP_MARKET", str(side), order_amount, None, params
             )
         except Exception as exc:  # noqa: BLE001
             raise self._fail("create_stop_market_order", exc) from exc
@@ -828,11 +868,19 @@ class BinanceAdapter(ExchangeAdapter):
         margin: bool = False,
         client_id: Optional[str] = None,
         position_side: Optional[str] = None,
+        working_type: Optional[str] = None,
+        close_position: bool = False,
     ) -> OrderResult:
         """提交 Binance 原生 Stop-Limit 条件止损限价单（合约 ``STOP`` / 现货 ``STOP_LOSS_LIMIT``）。"""
+        cid = validate_client_id(client_id, exchange=self.id, operation="create_stop_limit_order")
         precision = await self.market_precision(symbol)
-        q_price, q_qty = quantize_order(price, qty, precision)
-        q_stop, _ = quantize_order(stop_price, qty, precision)
+        if close_position:
+            q_price = quantize_to_step(price, precision.price_tick)
+            q_stop = quantize_to_step(stop_price, precision.price_tick)
+            q_qty = floor_to_step(qty, precision.amount_step) if (qty is not None and to_decimal(qty) > ZERO) else ZERO
+        else:
+            q_price, q_qty = quantize_order(price, qty, precision)
+            q_stop, _ = quantize_order(stop_price, qty, precision)
         if q_price <= ZERO:
             raise GridOrderRejected(
                 self.id,
@@ -848,7 +896,7 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"stop_price": str(q_stop), "symbol": symbol},
             )
         min_amount = self.min_order_amount(symbol)
-        if min_amount is not None and q_qty < min_amount:
+        if not reduce_only and not close_position and min_amount is not None and q_qty < min_amount:
             raise GridOrderRejected(
                 self.id,
                 "create_stop_limit_order",
@@ -871,6 +919,10 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"margin_mode": str(self._margin_mode), "symbol": symbol},
             )
         params = self._margin_params(symbol=symbol)
+        if is_contract:
+            params["workingType"] = self._resolve_working_type(
+                working_type, operation="create_stop_limit_order"
+            )
         await self._check_min_notional_precheck(
             operation="create_stop_limit_order",
             symbol=symbol,
@@ -878,7 +930,7 @@ class BinanceAdapter(ExchangeAdapter):
             qty=q_qty,
             precision=precision,
             reduce_only=bool(reduce_only),
-            close_position=bool(params.get("closePosition")),
+            close_position=bool(close_position or params.get("closePosition")),
             price=q_price,
         )
         params["stopPrice"] = format_decimal(q_stop)
@@ -887,21 +939,28 @@ class BinanceAdapter(ExchangeAdapter):
         self._apply_position_mode_params(
             params,
             is_contract=is_contract,
-            reduce_only=bool(reduce_only),
+            reduce_only=bool(reduce_only or close_position),
             position_side=position_side,
             side=side,
             operation="create_stop_limit_order",
         )
-        if client_id:
-            params["clientOrderId"] = client_id
+        if is_contract and close_position:
+            # P0-06: Binance closePosition=True 与 reduceOnly 严格互斥
+            params.pop("reduceOnly", None)
+            params["closePosition"] = True
+        params["clientOrderId"] = cid
+        params["newClientOrderId"] = cid
+        if is_contract:
+            params["clientAlgoId"] = cid
         ccxt_type = "STOP" if is_contract else "STOP_LOSS_LIMIT"
+        order_amount = None if (is_contract and close_position) else format_decimal(q_qty)
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol,
                 ccxt_type,
                 str(side),
-                format_decimal(q_qty),
+                order_amount,
                 format_decimal(q_price),
                 params,
             )
@@ -936,7 +995,8 @@ class BinanceAdapter(ExchangeAdapter):
         position_side: Optional[str] = None,
         reference_price: Optional[Decimal] = None,
     ) -> OrderResult:
-        """提交市价单（用于紧急平仓）；仅合约市场传递 ``reduceOnly``（P0-09）。"""
+        """提交市价单（用于紧急平仓）；仅合约市场传递 ``reduceOnly``（P0-05/P0-06/P0-09）。"""
+        cid = validate_client_id(client_id, exchange=self.id, operation="create_market_order")
         precision = await self.market_precision(symbol)
         q_qty = floor_to_step(qty, precision.amount_step)
         if q_qty <= ZERO:
@@ -947,7 +1007,9 @@ class BinanceAdapter(ExchangeAdapter):
                 payload={"qty": str(qty), "symbol": symbol},
             )
         min_amount = self.min_order_amount(symbol)
-        if min_amount is not None and q_qty < min_amount:
+        is_dust_reduce_only = bool(reduce_only and min_amount is not None and q_qty < min_amount)
+        # P0-06: reduce_only=True 放行本地 < min_amount 拦截以允许清理粉尘仓位（保留 q_qty <= 0 拦截）
+        if not reduce_only and min_amount is not None and q_qty < min_amount:
             raise GridOrderRejected(
                 self.id,
                 "create_market_order",
@@ -983,15 +1045,59 @@ class BinanceAdapter(ExchangeAdapter):
             side=side,
             operation="create_market_order",
         )
-        if client_id:
-            params["clientOrderId"] = client_id
+        params["clientOrderId"] = cid
+        params["newClientOrderId"] = cid
+        used_close_position_fallback = False
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), format_decimal(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
-            raise self._fail("create_market_order", exc) from exc
+            translated = self._fail("create_market_order", exc)
+            err_lower = str(translated).lower()
+            is_dust_err = any(
+                marker in err_lower
+                for marker in (
+                    "-4164",
+                    "min_notional",
+                    "min notional",
+                    "lot_size",
+                    "notional must be no smaller",
+                    "less than the minimum",
+                )
+            )
+            if (
+                reduce_only
+                and is_contract
+                and isinstance(translated, GridOrderRejected)
+                and (is_dust_reduce_only or is_dust_err)
+            ):
+                _LOG.warning(
+                    "binance.create_market_order(%s) 粉尘平仓 qty=%s 被拒，改走 closePosition=True 兜底: %s",
+                    symbol,
+                    q_qty,
+                    translated,
+                )
+                cp_params = dict(params)
+                cp_params.pop("reduceOnly", None)
+                cp_params.pop("quantity", None)
+                cp_params["closePosition"] = True
+                cp_cid = derive_fallback_client_id(cid, suffix="cp") or cid
+                cp_params["clientOrderId"] = cp_cid
+                cp_params["newClientOrderId"] = cp_cid
+                await self._acquire_limit(is_order=True)
+                try:
+                    payload = await self._ex.create_order(
+                        symbol, "market", str(side), None, None, cp_params
+                    )
+                except Exception as cp_exc:  # noqa: BLE001
+                    raise self._fail("create_market_order", cp_exc) from cp_exc
+                finally:
+                    self._report_rate_headers()
+                used_close_position_fallback = True
+            else:
+                raise translated from exc
         finally:
             self._report_rate_headers()
         if not isinstance(payload, Mapping):
@@ -1007,6 +1113,12 @@ class BinanceAdapter(ExchangeAdapter):
             fallback_side=side,
             fallback_amount=q_qty,
         )
+        if used_close_position_fallback:
+            raw_copy = dict(result.raw) if isinstance(result.raw, Mapping) else {}
+            raw_copy["closePosition"] = True
+            raw_copy["close_position"] = True
+            raw_copy["close_position_fallback"] = True
+            result.raw = raw_copy
         return self._cache_order(result)
 
     async def _fetch_order_quiet(
@@ -2350,18 +2462,78 @@ class BinanceAdapter(ExchangeAdapter):
             )
         return results
 
+    def _assert_contract_market_for_ohlcv(
+        self,
+        symbol: str,
+        *,
+        operation: str,
+    ) -> Mapping[str, Any]:
+        """P0-07: 当 forbid_spot_fallback=True 时强制验证标的属于合约市场。"""
+        market = self._market(symbol, operation)
+        if market.get("contract") is not True:
+            raise GridExchangeError(
+                self.id,
+                operation,
+                f"spot_ohlcv_fallback_forbidden: {symbol!r} 非合约市场（contract={market.get('contract')!r}）",
+                payload={
+                    "reason": "spot_ohlcv_fallback_forbidden",
+                    "symbol": symbol,
+                    "contract": market.get("contract"),
+                    "market_type": market.get("type"),
+                },
+            )
+        return market
+
+    async def fetch_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str = "4h",
+        limit: int = 200,
+        *,
+        since: Optional[int] = None,
+        forbid_spot_fallback: bool = False,
+    ) -> List[List[Any]]:
+        """拉取标准 OHLCV K 线；``forbid_spot_fallback=True`` 时强制校验合约市场（P0-07）。"""
+        self._require_markets("fetch_ohlcv")
+        if forbid_spot_fallback:
+            self._assert_contract_market_for_ohlcv(symbol, operation="fetch_ohlcv")
+        lim = max(1, int(limit))
+        ex_fetch = getattr(self._ex, "fetch_ohlcv", None)
+        if not callable(ex_fetch):
+            raise GridNotSupported(self.id, "fetch_ohlcv", "底层 ccxt 实例不支持 fetch_ohlcv")
+        await self._acquire_limit()
+        try:
+            if since is not None:
+                rows = await ex_fetch(symbol, timeframe=timeframe, since=coerce_int_ts(since), limit=lim)
+            else:
+                rows = await ex_fetch(symbol, timeframe=timeframe, limit=lim)
+        except Exception as exc:  # noqa: BLE001
+            raise self._fail("fetch_ohlcv", exc) from exc
+        finally:
+            self._report_rate_headers()
+        return [list(r) for r in (rows or ())]
+
     async def fetch_ohlcv_extended(
         self,
         symbol: str,
         timeframe: str = "4h",
         limit: int = 200,
+        *,
+        forbid_spot_fallback: bool = False,
+        require_tbv: bool = False,
     ) -> List[List[Any]]:
-        """拉取含第 7 列 taker_buy_base_asset_volume 的扩展 K 线（USDT-M 合约原生 1 weight）。
+        """拉取含第 7 列 taker_buy_base_asset_volume 的扩展 K 线（USDT-M 合约原生 1 weight，P0-07）。
 
-        若底层不支持 ``fapiPublicGetKlines`` 或处于非合约市场，安全回退至标准 ``fetch_ohlcv``。
+        * ``forbid_spot_fallback=True`` 时，拉取前必须验证 ``market.get("contract") is True``，
+          否则抛出 ``GridExchangeError("spot_ohlcv_fallback_forbidden")``；
+        * ``fapiPublicGetKlines`` 失败时严禁静默 ``pass``：记录 ``WARNING``/``ERROR`` 日志，
+          且在 ``require_tbv=True`` 或 ``forbid_spot_fallback=True`` 时显式抛出 ``GridExchangeError``。
         """
         self._require_markets("fetch_ohlcv_extended")
+        if forbid_spot_fallback:
+            self._assert_contract_market_for_ohlcv(symbol, operation="fetch_ohlcv_extended")
         lim = max(1, int(limit))
+        strict_tbv = bool(require_tbv or forbid_spot_fallback)
         fapi_fn = getattr(self._ex, "fapiPublicGetKlines", None)
         if callable(fapi_fn):
             try:
@@ -2379,10 +2551,10 @@ class BinanceAdapter(ExchangeAdapter):
                     )
                 finally:
                     self._report_rate_headers()
-                if isinstance(raw_rows, Sequence) and raw_rows:
+                if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)) and raw_rows:
                     out: List[List[Any]] = []
                     for r in raw_rows:
-                        if not isinstance(r, Sequence) or len(r) < 10:
+                        if not isinstance(r, Sequence) or isinstance(r, (str, bytes)) or len(r) < 10:
                             continue
                         out.append(
                             [
@@ -2397,8 +2569,61 @@ class BinanceAdapter(ExchangeAdapter):
                         )
                     if out:
                         return out
-            except Exception:  # noqa: BLE001 - 优雅回退标准 fetch_ohlcv
-                pass
+                if strict_tbv:
+                    _LOG.error(
+                        "binance.fetch_ohlcv_extended(%s, %s) fapiPublicGetKlines 返回空或缺少 TBV 列，禁止静默降级",
+                        symbol,
+                        timeframe,
+                    )
+                    raise GridExchangeError(
+                        self.id,
+                        "fetch_ohlcv_extended",
+                        f"fapiPublicGetKlines 返回空或缺少 TBV 列（symbol={symbol!r}）",
+                        payload={
+                            "reason": "tbv_unavailable",
+                            "symbol": symbol,
+                            "timeframe": timeframe,
+                        },
+                    )
+                _LOG.warning(
+                    "binance.fetch_ohlcv_extended(%s, %s) fapiPublicGetKlines 返回空，回退标准 fetch_ohlcv",
+                    symbol,
+                    timeframe,
+                )
+            except GridExchangeError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                translated = self._fail("fetch_ohlcv_extended", exc)
+                if strict_tbv:
+                    _LOG.error(
+                        "binance.fetch_ohlcv_extended(%s, %s) fapiPublicGetKlines 失败（strict 模式禁止降级）: %s",
+                        symbol,
+                        timeframe,
+                        translated,
+                    )
+                    raise translated from exc
+                _LOG.warning(
+                    "binance.fetch_ohlcv_extended(%s, %s) fapiPublicGetKlines 失败，回退标准 fetch_ohlcv: %s",
+                    symbol,
+                    timeframe,
+                    translated,
+                )
+        elif require_tbv:
+            _LOG.error(
+                "binance.fetch_ohlcv_extended(%s, %s) 缺少 fapiPublicGetKlines 且 require_tbv=True",
+                symbol,
+                timeframe,
+            )
+            raise GridExchangeError(
+                self.id,
+                "fetch_ohlcv_extended",
+                f"fapiPublicGetKlines 不可用，无法获取原生 TBV（symbol={symbol!r}）",
+                payload={
+                    "reason": "tbv_unavailable",
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                },
+            )
 
         ex_fetch = getattr(self._ex, "fetch_ohlcv", None)
         if not callable(ex_fetch):

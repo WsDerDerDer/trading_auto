@@ -189,6 +189,7 @@ async def test_aud_ex_p0_05_hedge_mode_derives_position_side_for_limit_orders(
         post_only=False,
         reduce_only=reduce_only,
         position_side=raw_ps,
+        client_id="testwave1limitcid",
     )
     await adapter.create_order(req)
 
@@ -224,6 +225,7 @@ async def test_aud_ex_p0_05_hedge_mode_derives_position_side_for_market_and_stop
         Decimal("0.01"),
         reduce_only=reduce_only,
         position_side=raw_ps,
+        client_id="testwave1mktcid",
     )
     await adapter.create_stop_limit_order(
         "BTC/USDT:USDT",
@@ -233,6 +235,7 @@ async def test_aud_ex_p0_05_hedge_mode_derives_position_side_for_market_and_stop
         Decimal("89600"),
         reduce_only=reduce_only,
         position_side=raw_ps,
+        client_id="testwave1sltpcid",
     )
     await adapter.create_stop_market_order(
         "BTC/USDT:USDT",
@@ -241,6 +244,7 @@ async def test_aud_ex_p0_05_hedge_mode_derives_position_side_for_market_and_stop
         Decimal("89600"),
         reduce_only=reduce_only,
         position_side=raw_ps,
+        client_id="testwave1smslcid",
     )
 
     assert len(mock_ccxt.created_orders) == 3

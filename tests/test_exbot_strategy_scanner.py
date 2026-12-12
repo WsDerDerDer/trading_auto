@@ -280,7 +280,7 @@ async def test_run_loop_stays_alive_with_scanner_and_telegram_controls(tmp_path:
     async def _send_fn(_cid: str, txt: str) -> None:
         sent.append(txt)
 
-    tg_cfg = TelegramConfig(bot_token="123:abc", chat_id="1001")
+    tg_cfg = TelegramConfig(bot_token="123:abc", chat_id="1001", allowed_user_ids={1001})
     notifier = TelegramNotifier(tg_cfg, send_fn=_send_fn)
     ctrl = TelegramBotController(tg_cfg, notifier=notifier)
 
@@ -289,11 +289,11 @@ async def test_run_loop_stays_alive_with_scanner_and_telegram_controls(tmp_path:
     flat_cbs = [b["callback_data"] for row in menu_markup["inline_keyboard"] for b in row]
     assert "action:toggle_scan" in flat_cbs
 
-    out_off = await ctrl.handle_command(runner, "1001", "/autoscan off")
+    out_off = await ctrl.handle_command(runner, "1001", "/autoscan off", user_id=1001)
     assert out_off is not None and "OFF" in out_off
     assert scanner.enabled is False
 
-    out_cb = await ctrl.handle_callback(runner, "1001", None, "action:toggle_scan")
+    out_cb = await ctrl.handle_callback(runner, "1001", None, "action:toggle_scan", user_id=1001)
     assert out_cb is not None and "🟢 ON" in out_cb
     assert scanner.enabled is True
 

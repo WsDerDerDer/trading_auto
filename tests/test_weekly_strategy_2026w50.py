@@ -568,6 +568,7 @@ async def test_partial_fill_tp_and_binance_reduce_only_min_notional_exempt(tmp_p
                     qty=Decimal("0.08"),
                     price=Decimal("42.40"),
                     reduce_only=False,
+                    client_id="testwk50minnotional",
                 )
             )
 
@@ -578,6 +579,7 @@ async def test_partial_fill_tp_and_binance_reduce_only_min_notional_exempt(tmp_p
                 qty=Decimal("0.08"),
                 price=Decimal("48.80"),
                 reduce_only=True,
+                client_id="testwk50reduceonly",
             )
         )
         assert ro_res.id == "bn-ro-1"

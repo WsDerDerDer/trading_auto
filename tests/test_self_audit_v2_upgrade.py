@@ -520,14 +520,23 @@ class TestEndToEndWiringAndGovernance(unittest.TestCase):
             mk = build_notification_reply_markup("self_audit_l2_protect", {})
             self.assertIsNotNone(mk)
 
-            ctrl = TelegramBotController(tg_cfg, notifier=notifier)
+            ctrl = TelegramBotController(
+                tg_cfg,
+                notifier=notifier,
+                send_markup_fn=lambda cid, txt, mk: sent_messages.append((cid, txt, mk)),
+                edit_fn=lambda cid, mid, txt, mk: sent_messages.append((cid, txt, mk)),
+            )
             # Unauthorized user cannot execute /audit_ack
             unauth = await ctrl.handle_command(sup, "1001", "/audit_ack bn_sub_trackc hack", user_id="999")
             self.assertIsNone(unauth)
             self.assertTrue(ctx.audit_draining)
 
-            # /resume warns about L2
-            res_tg_resume = await ctrl.handle_command(sup, "1001", "/resume bn_sub_trackc", user_id="42")
+            # /resume requires 60s nonce confirmation (rc:<nonce>) and warns about L2
+            res_tg_resume_prompt = await ctrl.handle_command(sup, "1001", "/resume bn_sub_trackc", user_id="42")
+            self.assertIn("确认恢复", res_tg_resume_prompt or "")
+            rc_cb = sent_messages[-1][2]["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(rc_cb.startswith("rc:"))
+            res_tg_resume = await ctrl.handle_callback(sup, "1001", 1, rc_cb, user_id="42")
             self.assertIn("/audit_ack", res_tg_resume or "")
             self.assertTrue(ctx.audit_draining)
 
@@ -535,8 +544,13 @@ class TestEndToEndWiringAndGovernance(unittest.TestCase):
             res_tg_audit = await ctrl.handle_command(sup, "1001", "/audit bn_sub_trackc", user_id="42")
             self.assertIn("L2_PROTECT", res_tg_audit or "")
 
-            # Authorized /audit_ack clears both monitor & ctx atomically
-            res_tg_ack = await ctrl.handle_command(sup, "1001", "/audit_ack bn_sub_trackc reviewed_ok", user_id="42")
+            # Authorized /audit_ack requires 60s nonce confirmation (ac:<nonce>) and clears both monitor & ctx atomically
+            res_tg_ack_prompt = await ctrl.handle_command(sup, "1001", "/audit_ack bn_sub_trackc reviewed_ok", user_id="42")
+            self.assertIn("确认解除", res_tg_ack_prompt or "")
+            self.assertTrue(ctx.audit_draining)
+            ac_cb = sent_messages[-1][2]["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(ac_cb.startswith("ac:"))
+            res_tg_ack = await ctrl.handle_callback(sup, "1001", 2, ac_cb, user_id="42")
             self.assertIn("已解除", res_tg_ack or "")
             self.assertFalse(ctx.audit_draining)
             self.assertFalse(mon.draining_active)

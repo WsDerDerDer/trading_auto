@@ -16,7 +16,7 @@ Type=oneshot
 User=exbot
 Group=exbot
 WorkingDirectory=/opt/trading_auto
-EnvironmentFile=/opt/trading_auto/.env
+EnvironmentFile=/opt/trading_auto/.secrets/notify_ai.env
 Environment=PYTHONUNBUFFERED=1
 
 # Monthly 30-day live-only full-account review across state, telemetry, and self-audit SQLite databases

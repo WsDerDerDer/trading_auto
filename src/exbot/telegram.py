@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import time
 import urllib.parse
 from collections import OrderedDict
@@ -151,7 +152,7 @@ class TelegramConfig:
     allowed_user_ids: Any = field(default_factory=frozenset)
     poll_timeout_sec: int = 15
     request_timeout_sec: float = 10.0
-    allowed_updates: Tuple[str, ...] = ("message", "edited_message", "callback_query")
+    allowed_updates: Tuple[str, ...] = ("message", "callback_query")
     auto_sync_menu: bool = True
 
     def __post_init__(self) -> None:
@@ -177,9 +178,15 @@ class TelegramConfig:
 
     __str__ = __repr__
 
-    def is_user_authorized(self, user_id: Optional[str | int]) -> bool:
+    def is_user_authorized(
+        self,
+        user_id: Optional[str | int],
+        *,
+        read_only: bool = False,
+    ) -> bool:
+        """P0-10: allowed_user_ids 为空时对非只读操作强制 Fail-Closed 返回 False。"""
         if not self.allowed_user_ids:
-            return True
+            return bool(read_only)
         if user_id is None:
             return False
         try:
@@ -197,8 +204,10 @@ class TelegramConfig:
         cid = str(chat_id).strip()
         if cid not in self.allowed_chat_ids:
             return False
-        if self.allowed_user_ids and (require_user or user_id is not None):
-            return self.is_user_authorized(user_id)
+        if require_user:
+            return self.is_user_authorized(user_id, read_only=False)
+        if self.allowed_user_ids and user_id is not None:
+            return self.is_user_authorized(user_id, read_only=True)
         return True
 
 
@@ -1334,7 +1343,165 @@ class TelegramBotController:
         self._max_intent_tokens: int = 2_000
         self._intent_id_by_token: "OrderedDict[str, str]" = OrderedDict()
         self._strategy_id_by_token: "OrderedDict[str, str]" = OrderedDict()
+        self._confirm_nonces: Dict[str, Dict[str, Any]] = {}
+        self._confirm_nonce_ttl_sec: float = 60.0
         self._poll_session: requests.Session = requests.Session()
+        if not self.config.allowed_user_ids:
+            logger.error(
+                "TelegramConfig.allowed_user_ids 为空（未配置 TELEGRAM_ALLOWED_USER_IDS）："
+                "控制面所有写操作与敏感指令将强制 Fail-Closed 拒绝，仅允许只读查询。"
+            )
+
+    def _issue_confirm_nonce(
+        self,
+        action: str,
+        payload: Dict[str, Any],
+        *,
+        now_sec: Optional[float] = None,
+    ) -> str:
+        """P0-10: 签发 60s 过期的一次性 inline 二次确认 nonce。"""
+        now = float(now_sec) if now_sec is not None else time.time()
+        expired_keys = [
+            k for k, v in self._confirm_nonces.items() if float(v.get("expires_at", 0.0)) < now
+        ]
+        for k in expired_keys:
+            self._confirm_nonces.pop(k, None)
+        nonce = secrets.token_hex(6)
+        self._confirm_nonces[nonce] = {
+            "action": str(action),
+            "payload": dict(payload),
+            "expires_at": now + self._confirm_nonce_ttl_sec,
+        }
+        return nonce
+
+    def _consume_confirm_nonce(
+        self,
+        action: str,
+        nonce: str,
+        *,
+        now_sec: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """P0-10: 校验并一次性消费二次确认 nonce；不存在、动作不匹配或超时返回 None。"""
+        now = float(now_sec) if now_sec is not None else time.time()
+        entry = self._confirm_nonces.pop(str(nonce or "").strip(), None)
+        if not isinstance(entry, Mapping):
+            return None
+        if str(entry.get("action") or "") != str(action):
+            return None
+        if now > float(entry.get("expires_at", 0.0)):
+            return None
+        raw_payload = entry.get("payload")
+        return dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+
+    def _resolve_audit_store(self, runner: Any) -> Optional[Any]:
+        store = getattr(runner, "store", None)
+        if store is not None:
+            return store
+        sup = self._resolve_supervisor(runner)
+        if sup is not None and getattr(sup, "store", None) is not None:
+            return sup.store
+        for aid in self._list_account_ids(runner):
+            _ctx, acct_runner = self._get_account_ctx_and_runner(runner, aid)
+            st = getattr(acct_runner, "store", None)
+            if st is not None:
+                return st
+        return None
+
+    def _record_operator_audit(
+        self,
+        runner: Any,
+        *,
+        user_id: Optional[str | int],
+        chat_id: str | int,
+        command: str,
+        target: Optional[str],
+        result: str,
+        account_id: Optional[str] = None,
+    ) -> None:
+        """P0-10: 统一记录控制面写操作审计事件 telegram_operator_action。"""
+        store = self._resolve_audit_store(runner)
+        if store is None:
+            return
+        payload: Dict[str, Any] = {
+            "user_id": int(user_id) if isinstance(user_id, int) else (str(user_id) if user_id is not None else None),
+            "chat_id": str(chat_id),
+            "command": str(command),
+            "target": str(target or ""),
+            "result": _redact_token(str(result or ""), self.config.bot_token)[:500],
+        }
+        eff_acc = str(account_id or getattr(runner, "account_id", None) or "default")
+        append_fn = getattr(store, "append_audit_event", None)
+        try:
+            if callable(append_fn):
+                append_fn("telegram_operator_action", payload, account_id=eff_acc)
+            elif callable(getattr(store, "record_event", None)):
+                store.record_event("__operator__", "telegram_operator_action", payload, account_id=eff_acc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("写入 telegram_operator_action 审计事件失败 (%s): %s", command, exc)
+
+    def _build_resume_confirm_view(
+        self,
+        runner: Any,
+        target: Optional[str],
+        *,
+        now_sec: Optional[float] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        norm_target = str(target or "").strip() or None
+        scope_label = norm_target or ("ALL" if self._is_multi_account(runner) else "default")
+        nonce = self._issue_confirm_nonce(
+            "resume",
+            {"target": norm_target},
+            now_sec=now_sec,
+        )
+        reply = (
+            f"⚠️ 确认恢复运行吗？\n"
+            f"- 目标范围: {scope_label}\n"
+            f"- 有效期: 60 秒（超时需重新发送 /resume）"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "▶️ 确认恢复运行", "callback_data": f"rc:{nonce}"},
+                    {"text": "↩️ 取消", "callback_data": "menu:status"},
+                ]
+            ]
+        }
+        return reply, markup
+
+    def _build_audit_ack_confirm_view(
+        self,
+        runner: Any,
+        *,
+        account_id: Optional[str],
+        operator_note: str,
+        scope: Optional[str],
+        now_sec: Optional[float] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        nonce = self._issue_confirm_nonce(
+            "audit_ack",
+            {
+                "account_id": account_id,
+                "operator_note": operator_note,
+                "scope": scope,
+            },
+            now_sec=now_sec,
+        )
+        reply = (
+            f"⚠️ 确认解除自审 L2 保护吗？\n"
+            f"- 账号: {account_id or 'all'}\n"
+            f"- 范围: {scope or 'account_global'}\n"
+            f"- 复盘说明: {operator_note}\n"
+            f"- 有效期: 60 秒（超时需重新发送 /audit_ack）"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🔓 确认解除自审保护", "callback_data": f"ac:{nonce}"},
+                    {"text": "↩️ 取消", "callback_data": "menu:audit"},
+                ]
+            ]
+        }
+        return reply, markup
 
     def close(self) -> None:
         """停机关闭长轮询与通知连接池（P1-05）。"""
@@ -2381,6 +2548,8 @@ class TelegramBotController:
                     if isinstance(res, Mapping):
                         canceled_val = res.get("canceled")
                         exited_val = res.get("exited")
+                        orphan_canceled_val = res.get("orphan_canceled")
+                        orphan_flattened_val = res.get("orphan_flattened")
                         res_errors: List[str] = []
                         raw_top_errs = res.get("errors")
                         if isinstance(raw_top_errs, (list, tuple)):
@@ -2400,6 +2569,10 @@ class TelegramBotController:
                                     canceled_val = sub.get("canceled")
                                 if exited_val is None and sub.get("exited") is not None:
                                     exited_val = sub.get("exited")
+                                if orphan_canceled_val is None and sub.get("orphan_canceled") is not None:
+                                    orphan_canceled_val = sub.get("orphan_canceled")
+                                if orphan_flattened_val is None and sub.get("orphan_flattened") is not None:
+                                    orphan_flattened_val = sub.get("orphan_flattened")
                                 if isinstance(sub.get("handled_intents"), (list, tuple)):
                                     handled_fallback = len(sub["handled_intents"])
                                 if not res_errors and isinstance(sub.get("errors"), (list, tuple)):
@@ -2412,10 +2585,18 @@ class TelegramBotController:
                                             res_errors.append(str(e))
                         canceled_num = int(canceled_val or 0)
                         exited_num = int(exited_val or 0)
+                        orphan_canceled_num = int(orphan_canceled_val or 0)
+                        orphan_flattened_num = int(orphan_flattened_val or 0)
                         if canceled_val is None and exited_val is None and handled_fallback > 0:
-                            detail = f"已处理={handled_fallback} | 撤单={canceled_num} | 强平={exited_num}"
+                            detail = (
+                                f"已处理={handled_fallback} | 撤单={canceled_num} | 强平={exited_num}"
+                                f" | orphan_canceled={orphan_canceled_num} | orphan_flattened={orphan_flattened_num}"
+                            )
                         else:
-                            detail = f"撤单={canceled_num} | 强平={exited_num}"
+                            detail = (
+                                f"撤单={canceled_num} | 强平={exited_num}"
+                                f" | orphan_canceled={orphan_canceled_num} | orphan_flattened={orphan_flattened_num}"
+                            )
                         if res_errors:
                             redacted_errs = [
                                 _redact_token(str(e), self.config.bot_token) for e in res_errors
@@ -4519,6 +4700,8 @@ class TelegramBotController:
         lock_cm = exclusive_fn() if callable(exclusive_fn) else _noop_lock()
         canceled = 0
         exited = 0
+        orphan_canceled = 0
+        orphan_flattened = 0
         errors: List[str] = []
         async with lock_cm:
             if hasattr(runner, "pause"):
@@ -4541,10 +4724,24 @@ class TelegramBotController:
                         canceled += 1
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{rec.intent_id}: {exc}")
+            # P0-08 Exchange-Truth Sweep：清理完本地非终态意图后，全量清扫交易所孤儿挂单与残留仓位
+            sweep_fn = getattr(runner, "exchange_truth_sweep", None)
+            if callable(sweep_fn):
+                try:
+                    sweep_res = await sweep_fn(reason="telegram_panic")
+                    if isinstance(sweep_res, Mapping):
+                        orphan_canceled = int(sweep_res.get("orphan_canceled", 0) or 0)
+                        orphan_flattened = int(sweep_res.get("orphan_flattened", 0) or 0)
+                        for s_err in sweep_res.get("errors") or ():
+                            errors.append(f"sweep: {s_err}")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("_execute_panic Exchange-Truth Sweep 异常: %s", exc)
+                    errors.append(f"sweep: {exc}")
         lines = [
             "🛑 已执行紧急暂停与清理:",
             "- runner 状态: PAUSED",
             f"- 撤单关闭: {canceled} 笔 | 市价强平: {exited} 笔",
+            f"- 交易所真值清扫: orphan_canceled={orphan_canceled} | orphan_flattened={orphan_flattened}",
         ]
         if errors:
             lines.append(f"- 异常 ({len(errors)}): " + "; ".join(errors[:3]))
@@ -4717,7 +4914,7 @@ class TelegramBotController:
                 else:
                     note_tokens.append(tok)
             ack_note = " ".join(note_tokens).strip() or "telegram_ack"
-            reply, markup = await self._ack_audit_accounts_async(
+            reply, markup = self._build_audit_ack_confirm_view(
                 runner, account_id=ack_acc, operator_note=ack_note, scope=ack_scope
             )
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
@@ -4725,6 +4922,14 @@ class TelegramBotController:
         if cmd == "/pause":
             if is_multi:
                 reply, markup = await self._pause_accounts_async(runner, account_id=arg or None)
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/pause",
+                    target=arg or "all",
+                    result=reply,
+                )
                 await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
                 return reply
             pause_locked_fn = getattr(runner, "pause_locked", None)
@@ -4733,6 +4938,14 @@ class TelegramBotController:
             else:
                 runner.pause(reason="telegram")
             reply = "⏸️ 已手动暂停 exbot（停止轮询对账与新单提交）。发送 /resume 恢复。"
+            self._record_operator_audit(
+                runner,
+                user_id=user_id,
+                chat_id=chat_id,
+                command="/pause",
+                target="default",
+                result=reply,
+            )
             markup = {
                 "inline_keyboard": [
                     [
@@ -4744,20 +4957,7 @@ class TelegramBotController:
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/resume":
-            if is_multi:
-                reply, markup = await self._resume_accounts_async(runner, account_id=arg or None)
-                await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
-                return reply
-            runner.resume(reason="telegram")
-            reply = "▶️ 已手动恢复 exbot 运行。"
-            markup = {
-                "inline_keyboard": [
-                    [
-                        {"text": "📊 状态概览", "callback_data": "menu:status"},
-                        {"text": "📱 主菜单", "callback_data": "menu:home"},
-                    ]
-                ]
-            }
+            reply, markup = self._build_resume_confirm_view(runner, arg or None)
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
         if cmd == "/status":
@@ -4995,6 +5195,15 @@ class TelegramBotController:
                             )
                 else:
                     reply = f"ℹ️ 当前未启用 v3.2 动态路由，无法执行 {cmd}（不影响当前单策略正常运行）。"
+            if is_drain:
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/drain",
+                    target=" ".join(cmd_tokens) or "all",
+                    result=reply,
+                )
             markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
             await self.notifier.send_text(reply, chat_id=str(chat_id), reply_markup=markup)
             return reply
@@ -5054,6 +5263,8 @@ class TelegramBotController:
             "action:resume:",
             "menu:panic_confirm:",
             "px:",
+            "rc:",
+            "ac:",
             "ica:",
             "icd:",
             "iea:",
@@ -5116,6 +5327,14 @@ class TelegramBotController:
                         cb_notice = "🛑 已切换为只减不增"
                     else:
                         cb_notice = "未启用动态路由"
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/drain",
+                    target="all",
+                    result=cb_notice or "drain",
+                )
                 reply, markup = self._build_regime_view(runner)
             elif data == "action:auto_route":
                 target = self._resolve_supervisor(runner) if is_multi else runner
@@ -5306,22 +5525,89 @@ class TelegramBotController:
                     else:
                         runner.pause(reason="telegram")
                     reply, markup = self.build_main_menu(runner)
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/pause",
+                    target="all" if is_multi else "default",
+                    result="paused",
+                )
                 cb_notice = "⏸️ 已暂停运行"
             elif data.startswith("action:pause:") and is_multi:
                 target = data.split(":", 2)[2].strip() or None
                 reply, markup = await self._pause_accounts_async(runner, account_id=target)
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/pause",
+                    target=target or "all",
+                    result="paused",
+                )
                 cb_notice = "⏸️ 已暂停运行"
             elif data == "action:resume":
-                if is_multi:
-                    reply, markup = await self._resume_accounts_async(runner, account_id=None)
-                else:
-                    runner.resume(reason="telegram")
-                    reply, markup = self.build_main_menu(runner)
-                cb_notice = "▶️ 已恢复运行"
+                reply, markup = self._build_resume_confirm_view(runner, None)
+                cb_notice = "请二次确认恢复"
             elif data.startswith("action:resume:") and is_multi:
                 target = data.split(":", 2)[2].strip() or None
-                reply, markup = await self._resume_accounts_async(runner, account_id=target)
-                cb_notice = "▶️ 已恢复运行"
+                reply, markup = self._build_resume_confirm_view(runner, target)
+                cb_notice = "请二次确认恢复"
+            elif data.startswith("rc:"):
+                nonce_payload = self._consume_confirm_nonce("resume", data[3:])
+                if nonce_payload is None:
+                    reply = "⏰ 恢复确认已过期或无效，请重新发送 /resume。"
+                    markup = {"inline_keyboard": [[{"text": "📊 状态概览", "callback_data": "menu:status"}]]}
+                    cb_notice = "确认已过期"
+                else:
+                    target = nonce_payload.get("target")
+                    if is_multi:
+                        reply, markup = await self._resume_accounts_async(runner, account_id=target)
+                    else:
+                        runner.resume(reason="telegram")
+                        reply = "▶️ 已手动恢复 exbot 运行。"
+                        markup = {
+                            "inline_keyboard": [
+                                [
+                                    {"text": "📊 状态概览", "callback_data": "menu:status"},
+                                    {"text": "📱 主菜单", "callback_data": "menu:home"},
+                                ]
+                            ]
+                        }
+                    self._record_operator_audit(
+                        runner,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        command="/resume",
+                        target=target or ("all" if is_multi else "default"),
+                        result=reply,
+                    )
+                    cb_notice = "▶️ 已恢复运行"
+            elif data.startswith("ac:"):
+                nonce_payload = self._consume_confirm_nonce("audit_ack", data[3:])
+                if nonce_payload is None:
+                    reply = "⏰ 自审解除确认已过期或无效，请重新发送 /audit_ack。"
+                    markup = {"inline_keyboard": [[{"text": "🛡️ 自审状态", "callback_data": "menu:audit"}]]}
+                    cb_notice = "确认已过期"
+                else:
+                    ack_acc = nonce_payload.get("account_id")
+                    ack_note = str(nonce_payload.get("operator_note") or "telegram_ack")
+                    ack_scope = nonce_payload.get("scope")
+                    reply, markup = await self._ack_audit_accounts_async(
+                        runner,
+                        account_id=ack_acc,
+                        operator_note=ack_note,
+                        scope=ack_scope,
+                    )
+                    self._record_operator_audit(
+                        runner,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        command="/audit_ack",
+                        target=f"{ack_acc or 'all'}:{ack_scope or 'global'}",
+                        result=reply,
+                    )
+                    cb_notice = "🔓 已解除自审保护"
             elif data == "action:toggle_scan":
                 scanners = self._resolve_scanners(runner)
                 if scanners:
@@ -5342,14 +5628,38 @@ class TelegramBotController:
                     reply, markup = await self._execute_multi_panic_async(runner, "all")
                 else:
                     reply, markup = await self._execute_panic(runner)
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/panic",
+                    target="all" if is_multi else "default",
+                    result=reply,
+                )
                 cb_notice = "🛑 已执行紧急清理"
             elif data.startswith("action:panic_exec:") and is_multi:
                 target = data.split(":", 2)[2].strip() or "all"
                 reply, markup = await self._execute_multi_panic_async(runner, target)
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/panic",
+                    target=target,
+                    result=reply,
+                )
                 cb_notice = "🛑 已执行紧急清理"
             elif data.startswith("px:") and is_multi:
                 target = self._resolve_intent_cb(data[3:], runner)
                 reply, markup = await self._execute_multi_panic_async(runner, target)
+                self._record_operator_audit(
+                    runner,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    command="/panic",
+                    target=target,
+                    result=reply,
+                )
                 cb_notice = "🛑 已执行紧急清理"
             elif data.startswith("iv:"):
                 intent_id = self._resolve_intent_cb(data[3:], runner)
@@ -5372,6 +5682,14 @@ class TelegramBotController:
                     else:
                         rec = await owner_runner.cancel_intent(intent_id)
                     reply = f"❎ 已撤单关闭意图: {rec.intent_id} (status={rec.status})"
+                    self._record_operator_audit(
+                        owner_runner,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        command="/cancel",
+                        target=intent_id,
+                        result=reply,
+                    )
                     cb_notice = "撤单成功"
                 except Exception as exc:  # noqa: BLE001
                     reply = f"🚨 撤单失败 ({intent_id}): {_redact_token(str(exc), self.config.bot_token)}"
@@ -5411,6 +5729,14 @@ class TelegramBotController:
                     reply = (
                         f"🏁 已限价平仓意图: {rec.intent_id} "
                         f"(status={rec.status}, pnl={_format_pnl_value(rec.realized_pnl)})"
+                    )
+                    self._record_operator_audit(
+                        owner_runner,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        command="/exit",
+                        target=intent_id,
+                        result=reply,
                     )
                     cb_notice = "强平完成"
                 except Exception as exc:  # noqa: BLE001
@@ -5492,7 +5818,7 @@ class TelegramBotController:
                             await self.notifier.answer_callback_query(cb_id, text="操作异常")
                 continue
 
-            msg = upd.get("message") or upd.get("edited_message")
+            msg = upd.get("message")
             if not isinstance(msg, Mapping):
                 continue
             chat = msg.get("chat")

@@ -26,8 +26,12 @@ from decimal import Decimal, ROUND_CEILING
 from enum import Enum
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
 
+import hashlib
+import re
+
 from exexec.exchanges.base import (
     GridAuthError,
+    GridDuplicateOrderError,
     GridExchangeError,
     GridNetworkTimeoutError,
     GridNotSupported,
@@ -271,6 +275,14 @@ class RunnerConfig:
     strict_account_pause_on_drift: bool = False
     #: Module 3 (§3.3.3): get_positions_snapshot 共享内存缓存有效期（毫秒，默认 15_000）。
     position_snapshot_ttl_ms: int = 15_000
+    #: P0-04: 是否允许自动化子账号存在交易所外部盈余仓位（默认 False，超容差即停机）。
+    allow_external_surplus_positions: bool = False
+    #: P0-01 红线 #4: 连续 TBV 降级 4h bar 上限（超过即暂停账号）。
+    max_consecutive_tbv_degraded_bars: int = 3
+    #: P0-01 红线 #4: 4h 收线到下单 ACK 最大允许滞后秒数（>= 3600s 拒单并暂停）。
+    max_signal_bar_lag_sec: int = 3600
+    #: P0-01 红线 #4: 4h 收线到下单 ACK 告警阈值秒数（> 900s 告警）。
+    signal_bar_lag_warn_sec: int = 900
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow_mode", bool(self.shadow_mode))
@@ -517,7 +529,41 @@ class AdapterBackend:
     def __init__(self, adapter: Any) -> None:
         self._adapter = adapter
 
+    async def _recover_duplicate_order(
+        self, order: PlannedOrder, exc: Exception
+    ) -> Optional[OrderResult]:
+        cid = str(order.client_id or "").strip()
+        if not cid:
+            return None
+        try:
+            existing = await self.fetch_order_by_client_id(cid, order.symbol)
+        except Exception as lookup_exc:  # noqa: BLE001
+            logger.warning(
+                "GridDuplicateOrderError 幂等回查失败 (symbol=%s, client_id=%s): %s (orig=%s)",
+                order.symbol,
+                cid,
+                lookup_exc,
+                exc,
+            )
+            return None
+        if existing is not None:
+            logger.warning(
+                "下单触发 GridDuplicateOrderError，已按 client_id=%s 幂等回查已有订单 id=%s",
+                cid,
+                getattr(existing, "id", None),
+            )
+        return existing
+
     async def place_order(self, order: PlannedOrder) -> OrderResult:
+        try:
+            return await self._place_order_inner(order)
+        except GridDuplicateOrderError as dup_exc:
+            existing = await self._recover_duplicate_order(order, dup_exc)
+            if existing is not None:
+                return existing
+            raise
+
+    async def _place_order_inner(self, order: PlannedOrder) -> OrderResult:
         if order.order_type == "stop_limit":
             if order.stop_price is None or order.stop_price <= ZERO:
                 raise ValueError(f"stop_limit 订单必须提供有效的 stop_price: {order}")
@@ -714,16 +760,36 @@ class AdapterBackend:
             return [latest] if latest is not None else []
         return []
 
+    @staticmethod
+    def _filter_supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> Dict[str, Any]:
+        if not candidates:
+            return {}
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return {}
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return dict(candidates)
+        return {k: v for k, v in candidates.items() if k in params}
+
     async def fetch_ohlcv(
         self,
         symbol: str,
         *,
         timeframe: str = "4h",
         limit: int = 60,
+        forbid_spot_fallback: Optional[bool] = None,
     ) -> List[List[Any]]:
         fetch_fn = getattr(self._adapter, "fetch_ohlcv", None)
         if callable(fetch_fn):
-            return list(await fetch_fn(symbol, timeframe=timeframe, limit=limit))
+            extra: Dict[str, Any] = {}
+            if forbid_spot_fallback is not None:
+                extra = self._filter_supported_kwargs(
+                    fetch_fn,
+                    {"forbid_spot_fallback": bool(forbid_spot_fallback)},
+                )
+            return list(await fetch_fn(symbol, timeframe=timeframe, limit=limit, **extra))
         ex = getattr(self._adapter, "_ex", None)
         ex_fetch = getattr(ex, "fetch_ohlcv", None) if ex is not None else None
         if callable(ex_fetch):
@@ -736,16 +802,44 @@ class AdapterBackend:
         *,
         timeframe: str = "4h",
         limit: int = 200,
+        forbid_spot_fallback: Optional[bool] = None,
+        require_tbv: bool = False,
     ) -> List[List[Any]]:
         ext_fn = getattr(self._adapter, "fetch_ohlcv_extended", None)
         if callable(ext_fn):
+            opt_kwargs: Dict[str, Any] = {}
+            if forbid_spot_fallback is not None:
+                opt_kwargs["forbid_spot_fallback"] = bool(forbid_spot_fallback)
+            if require_tbv:
+                opt_kwargs["require_tbv"] = True
+            filtered = self._filter_supported_kwargs(ext_fn, opt_kwargs)
             try:
-                return list(await ext_fn(symbol, timeframe=timeframe, limit=limit))
+                return list(await ext_fn(symbol, timeframe=timeframe, limit=limit, **filtered))
             except TypeError:
                 return list(await ext_fn(symbol, timeframe, limit))
-            except Exception:  # noqa: BLE001 - 非合约/不支持时优雅回退
-                pass
-        return await self.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "AdapterBackend.fetch_ohlcv_extended(%s, %s) 失败 (forbid_spot=%s, require_tbv=%s): %s",
+                    symbol,
+                    timeframe,
+                    forbid_spot_fallback,
+                    require_tbv,
+                    exc,
+                )
+                if forbid_spot_fallback or require_tbv:
+                    raise
+        elif require_tbv:
+            logger.warning(
+                "AdapterBackend 底层适配器不支持 fetch_ohlcv_extended(%s, %s) 且 require_tbv=True",
+                symbol,
+                timeframe,
+            )
+        return await self.fetch_ohlcv(
+            symbol,
+            timeframe=timeframe,
+            limit=limit,
+            forbid_spot_fallback=forbid_spot_fallback,
+        )
 
     # -- WebSocket 增量状态 ------------------------------------------------ #
 
@@ -1185,17 +1279,32 @@ class ExecutionRunner:
         #: 连续 API 异常计数（P1-2）。
         self._consecutive_api_errors: int = 0
         self._api_error_paused: bool = False
-        # AUD-RN-P0-01: 启动时从持久化状态恢复暂停/熔断标志，防止进程重启静默解除暂停
+        # AUD-RN-P0-01 / P0-08: 启动时从持久化状态恢复暂停/熔断标志，防止进程重启静默解除暂停
         _get_pause_fn = getattr(self.store, "get_runner_pause_state", None)
         if callable(_get_pause_fn):
             try:
                 _persisted_pause = _get_pause_fn(self.account_id)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("读取 runner_state 失败 (%s): %s", self.account_id, exc)
                 _persisted_pause = None
             if isinstance(_persisted_pause, Mapping) and _persisted_pause.get("paused"):
                 self._paused = True
                 self._pause_reason = _persisted_pause.get("pause_reason")
                 self._api_error_paused = bool(_persisted_pause.get("api_error_paused", False))
+        _get_flag_fn = getattr(self.store, "get_runtime_flag", None)
+        if callable(_get_flag_fn):
+            for _flag_scope in (self.account_id, "global"):
+                try:
+                    _rflag = _get_flag_fn(_flag_scope)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("读取 runtime_flags 失败 (scope=%s): %s", _flag_scope, exc)
+                    _rflag = None
+                if isinstance(_rflag, Mapping) and _rflag.get("paused"):
+                    self._paused = True
+                    _flag_reason = str(_rflag.get("pause_reason") or "").strip()
+                    if _flag_reason:
+                        self._pause_reason = _flag_reason
+                    break
         #: 同一订单连续「查不到」计数：``intent_id:role:order_id`` -> 次数。
         self._not_found_counts: Dict[str, int] = {}
         #: 宏观事件表枯竭告警的最近一次时间（6 小时冷却）。
@@ -1551,10 +1660,55 @@ class ExecutionRunner:
         except Exception as exc:  # noqa: BLE001
             logger.warning("health_server observe_order_latency isolated: %s", exc)
 
+    async def _lookup_order_by_client_id_safe(
+        self, symbol: str, client_id: Optional[str]
+    ) -> Optional[OrderResult]:
+        cid = str(client_id or "").strip()
+        if not cid:
+            return None
+        fetch_fn = getattr(self.backend, "fetch_order_by_client_id", None)
+        if not callable(fetch_fn):
+            return None
+        try:
+            sig = inspect.signature(fetch_fn)
+            param_names = [
+                name
+                for name, param in sig.parameters.items()
+                if param.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+        except (TypeError, ValueError):
+            param_names = []
+        if param_names and param_names[0] == "symbol":
+            return await fetch_fn(symbol, cid)
+        return await fetch_fn(cid, symbol)
+
     async def _place_order_timed(self, order: PlannedOrder) -> Tuple[OrderResult, float]:
-        """封装下单调用并计时上报下单延迟（OBS-P2-1）。"""
+        """封装下单调用并计时上报下单延迟（OBS-P2-1），并处理 GridDuplicateOrderError 幂等回查（P0-05）。"""
         t0 = time.perf_counter()
-        res = await self.backend.place_order(order)
+        try:
+            res = await self.backend.place_order(order)
+        except GridDuplicateOrderError as dup_exc:
+            existing: Optional[OrderResult] = None
+            try:
+                existing = await self._lookup_order_by_client_id_safe(order.symbol, order.client_id)
+            except Exception as lookup_exc:  # noqa: BLE001
+                logger.warning(
+                    "GridDuplicateOrderError 回查已有订单失败 (symbol=%s, client_id=%s): %s",
+                    order.symbol,
+                    order.client_id,
+                    lookup_exc,
+                )
+            if existing is None:
+                raise
+            logger.warning(
+                "下单遇到 GridDuplicateOrderError，已通过 fetch_order_by_client_id 幂等回查已有订单 (symbol=%s, client_id=%s, order_id=%s): %s",
+                order.symbol,
+                order.client_id,
+                getattr(existing, "id", None),
+                dup_exc,
+            )
+            res = existing
         latency_ms = (time.perf_counter() - t0) * 1000.0
         self._observe_order_latency(latency_ms)
         return res, latency_ms
@@ -2247,7 +2401,7 @@ class ExecutionRunner:
         for k in [key for key in self._not_found_counts if key.startswith(prefix)]:
             self._not_found_counts.pop(k, None)
 
-    def pause(self, *, reason: str = "manual") -> None:
+    def pause(self, *, reason: str = "manual", operator: str = "") -> None:
         was_paused = self._paused
         if not was_paused:
             self._paused = True
@@ -2271,13 +2425,24 @@ class ExecutionRunner:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("持久化 runner pause 状态失败: %s", exc)
+        _set_flag_fn = getattr(self.store, "set_runtime_flag", None)
+        if callable(_set_flag_fn):
+            try:
+                _set_flag_fn(
+                    self.account_id,
+                    paused=True,
+                    pause_reason=self._pause_reason or reason,
+                    operator=operator or reason,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("持久化 runtime_flags pause 状态失败: %s", exc)
 
-    async def pause_locked(self, *, reason: str = "manual") -> None:
-        """在 ``_exclusive()`` 锁保护下切换暂停状态（P1-05）。"""
+    async def pause_locked(self, *, reason: str = "manual", operator: str = "") -> None:
+        """在 ``_exclusive()`` 锁保护下切换暂停状态（P1-05 / P0-08）。"""
         async with self._exclusive():
-            self.pause(reason=reason)
+            self.pause(reason=reason, operator=operator)
 
-    def resume(self, *, reason: str = "manual") -> None:
+    def resume(self, *, reason: str = "manual", operator: str = "") -> None:
         # 审计复核：API 异常熔断标志必须随 resume 复位，否则熔断器永久失效
         # （`_record_api_error` 在 `_api_error_paused` 为真时直接 return）。
         self._api_error_paused = False
@@ -2295,6 +2460,17 @@ class ExecutionRunner:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("持久化 runner resume 状态失败: %s", exc)
+        _set_flag_fn = getattr(self.store, "set_runtime_flag", None)
+        if callable(_set_flag_fn):
+            try:
+                _set_flag_fn(
+                    self.account_id,
+                    paused=False,
+                    pause_reason=reason,
+                    operator=operator or reason,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("持久化 runtime_flags resume 状态失败: %s", exc)
         if self._paused:
             self._paused = False
             self.store.record_event(
@@ -2304,10 +2480,269 @@ class ExecutionRunner:
                 account_id=self.account_id,
             )
 
-    async def resume_locked(self, *, reason: str = "manual") -> None:
-        """在 ``_exclusive()`` 锁保护下恢复运行状态（AUD-RN-P1-05）。"""
+    async def resume_locked(self, *, reason: str = "manual", operator: str = "") -> None:
+        """在 ``_exclusive()`` 锁保护下恢复运行状态（AUD-RN-P1-05 / P0-08）。"""
         async with self._exclusive():
-            self.resume(reason=reason)
+            self.resume(reason=reason, operator=operator)
+
+    async def exchange_truth_sweep(
+        self,
+        *,
+        reason: str = "panic",
+        ts_ms: Optional[int] = None,
+        symbols: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """P0-08 Exchange-Truth Sweep：撤销交易所全部孤儿普通单/条件单并市价 reduceOnly 平掉全部残留仓位。"""
+        eff_ts = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        orphan_canceled = 0
+        orphan_flattened = 0
+        errors: List[str] = []
+
+        cand_symbols: List[str] = []
+        seen_syms: Set[str] = set()
+
+        def _add_sym(s: Optional[str]) -> None:
+            text = str(s or "").strip()
+            if text and text not in seen_syms:
+                seen_syms.add(text)
+                cand_symbols.append(text)
+
+        for s in symbols or ():
+            _add_sym(s)
+        for s in self._cached_symbols:
+            _add_sym(s)
+        try:
+            for rec in self.store.list_non_terminal_intents(account_id=self.account_id):
+                _add_sym(rec.intent.symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("exchange_truth_sweep 读取本地意图标的失败: %s", exc)
+
+        # 1. 拉取交易所真实持仓，补齐候选标的集合
+        positions: List[Any] = []
+        fetch_pos_fn = getattr(self.backend, "fetch_positions", None)
+        if callable(fetch_pos_fn):
+            try:
+                raw_positions = await fetch_pos_fn()
+                positions = list(raw_positions or [])
+                for pos in positions:
+                    _add_sym(
+                        pos.get("symbol") if isinstance(pos, Mapping) else getattr(pos, "symbol", None)
+                    )
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"fetch_positions: {exc}"
+                logger.warning("exchange_truth_sweep 拉取持仓失败 (%s): %s", self.account_id, exc)
+                errors.append(err_msg)
+
+        # 2. 撤销交易所所有未成普通单与条件单
+        canceled_order_ids: Set[str] = set()
+        cancel_all_fn = getattr(self.backend, "cancel_all_orders", None)
+        if callable(cancel_all_fn):
+            try:
+                sig = inspect.signature(cancel_all_fn)
+                req_symbol = (
+                    "symbol" in sig.parameters
+                    and sig.parameters["symbol"].default is inspect.Parameter.empty
+                )
+            except (TypeError, ValueError):
+                req_symbol = False
+            if not req_symbol:
+                try:
+                    res = await cancel_all_fn()
+                    if isinstance(res, int):
+                        orphan_canceled += max(0, res)
+                    elif isinstance(res, (list, tuple)):
+                        for item in res:
+                            oid = (
+                                item.get("id")
+                                if isinstance(item, Mapping)
+                                else getattr(item, "id", None)
+                            )
+                            if oid:
+                                canceled_order_ids.add(str(oid))
+                            orphan_canceled += 1
+                    elif isinstance(res, Mapping):
+                        orphan_canceled += int(res.get("canceled", 0) or 0)
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = f"cancel_all_orders: {exc}"
+                    logger.warning("exchange_truth_sweep 全撤单失败 (%s): %s", self.account_id, exc)
+                    errors.append(err_msg)
+            else:
+                for sym in cand_symbols:
+                    try:
+                        res = await cancel_all_fn(sym)
+                        if isinstance(res, int):
+                            orphan_canceled += max(0, res)
+                        elif isinstance(res, (list, tuple)):
+                            for item in res:
+                                oid = (
+                                    item.get("id")
+                                    if isinstance(item, Mapping)
+                                    else getattr(item, "id", None)
+                                )
+                                if oid:
+                                    canceled_order_ids.add(str(oid))
+                                orphan_canceled += 1
+                        elif isinstance(res, Mapping):
+                            orphan_canceled += int(res.get("canceled", 0) or 0)
+                    except Exception as exc:  # noqa: BLE001
+                        err_msg = f"cancel_all_orders({sym}): {exc}"
+                        logger.warning("exchange_truth_sweep 撤单失败 (%s/%s): %s", self.account_id, sym, exc)
+                        errors.append(err_msg)
+
+        fetch_open_fn = getattr(self.backend, "fetch_open_orders", None)
+        cancel_ord_fn = getattr(self.backend, "cancel_order", None)
+        if callable(fetch_open_fn) and callable(cancel_ord_fn):
+            open_targets = list(cand_symbols)
+            if not open_targets:
+                try:
+                    sig = inspect.signature(fetch_open_fn)
+                    if "symbol" not in sig.parameters or sig.parameters["symbol"].default is not inspect.Parameter.empty:
+                        open_targets = [""]
+                except (TypeError, ValueError):
+                    pass
+            for sym in open_targets:
+                try:
+                    open_orders = (
+                        await fetch_open_fn(sym) if sym else await fetch_open_fn()
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "exchange_truth_sweep 查询挂单失败 (%s/%s): %s",
+                        self.account_id,
+                        sym or "*",
+                        exc,
+                    )
+                    errors.append(f"fetch_open_orders({sym or '*'}): {exc}")
+                    continue
+                for ord_obj in open_orders or ():
+                    oid = (
+                        ord_obj.get("id")
+                        if isinstance(ord_obj, Mapping)
+                        else getattr(ord_obj, "id", None)
+                    )
+                    osym = (
+                        ord_obj.get("symbol")
+                        if isinstance(ord_obj, Mapping)
+                        else getattr(ord_obj, "symbol", sym)
+                    ) or sym
+                    if not oid or str(oid) in canceled_order_ids:
+                        continue
+                    try:
+                        await cancel_ord_fn(str(oid), str(osym))
+                        canceled_order_ids.add(str(oid))
+                        orphan_canceled += 1
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "exchange_truth_sweep 撤销孤儿挂单失败 (%s/%s/%s): %s",
+                            self.account_id,
+                            osym,
+                            oid,
+                            exc,
+                        )
+                        errors.append(f"cancel_order({osym}/{oid}): {exc}")
+
+        # 3. 逐个清扫交易所残留仓位（abs(contracts) > 0），使用确定性 client_id 发 reduceOnly 市价单
+        close_mkt_fn = getattr(self.backend, "close_position_market", None)
+        place_fn = getattr(self.backend, "place_order", None)
+        prefix = re.sub(r"[^A-Za-z0-9]", "", str(self.client_id_prefix or "ex"))[:4] or "ex"
+
+        for idx, pos in enumerate(positions):
+            if isinstance(pos, Mapping):
+                sym = str(pos.get("symbol") or "").strip()
+                raw_qty = pos.get("contracts")
+                if raw_qty is None:
+                    raw_qty = pos.get("size")
+                if raw_qty is None:
+                    raw_qty = pos.get("amount")
+                raw_side = pos.get("side")
+            else:
+                sym = str(getattr(pos, "symbol", "") or "").strip()
+                raw_qty = getattr(pos, "contracts", None)
+                if raw_qty is None:
+                    raw_qty = getattr(pos, "size", None)
+                if raw_qty is None:
+                    raw_qty = getattr(pos, "amount", None)
+                raw_side = getattr(pos, "side", None)
+            if not sym or raw_qty is None:
+                continue
+            try:
+                qty_dec = to_decimal(raw_qty)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("exchange_truth_sweep 无法解析仓位数量 (%s): %s", sym, exc)
+                errors.append(f"parse_position({sym}): {exc}")
+                continue
+            abs_qty = abs(qty_dec)
+            if abs_qty <= ZERO:
+                continue
+            side_text = str(getattr(raw_side, "value", raw_side) or "").strip().lower()
+            if side_text in ("short", "sell") or (not side_text and qty_dec < ZERO):
+                exit_side = Side.BUY
+                pos_side_str = "SHORT"
+            else:
+                exit_side = Side.SELL
+                pos_side_str = "LONG"
+
+            seed = f"panic:{self.account_id}:{sym}:{pos_side_str}:{eff_ts // 1000}:{idx}"
+            det_cid = f"{prefix}pnc{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:12]}"
+
+            try:
+                if callable(close_mkt_fn):
+                    close_kw: Dict[str, Any] = {"client_id": det_cid}
+                    if self.hedge_mode:
+                        try:
+                            c_sig = inspect.signature(close_mkt_fn)
+                            if "position_side" in c_sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in c_sig.parameters.values()
+                            ):
+                                close_kw["position_side"] = pos_side_str
+                        except (TypeError, ValueError):
+                            close_kw["position_side"] = pos_side_str
+                    await close_mkt_fn(sym, exit_side, abs_qty, **close_kw)
+                    orphan_flattened += 1
+                elif callable(place_fn):
+                    ord_req = PlannedOrder(
+                        role="panic_flatten",
+                        symbol=sym,
+                        side=exit_side,
+                        order_type="market",
+                        qty=abs_qty,
+                        price=None,
+                        reduce_only=True,
+                        post_only=False,
+                        client_id=det_cid,
+                        position_side=pos_side_str if self.hedge_mode else None,
+                    )
+                    await place_fn(ord_req)
+                    orphan_flattened += 1
+                else:
+                    raise RuntimeError("后端不支持 close_position_market 或 place_order")
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"flatten({sym} {pos_side_str} {abs_qty}): {exc}"
+                logger.warning("exchange_truth_sweep 平仓孤儿仓位失败 (%s): %s", self.account_id, err_msg)
+                errors.append(err_msg)
+
+        try:
+            self.store.record_event(
+                "__runner__",
+                "exchange_truth_sweep",
+                {
+                    "reason": reason,
+                    "orphan_canceled": orphan_canceled,
+                    "orphan_flattened": orphan_flattened,
+                    "errors": errors,
+                },
+                ts_ms=eff_ts,
+                account_id=self.account_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("记录 exchange_truth_sweep 审计事件失败: %s", exc)
+
+        return {
+            "orphan_canceled": orphan_canceled,
+            "orphan_flattened": orphan_flattened,
+            "errors": errors,
+        }
 
     async def _notify(
         self,
@@ -2669,6 +3104,8 @@ class ExecutionRunner:
         available_margin_quote: Optional[Decimal] = None,
         equity_quote: Optional[Decimal] = None,
         account_equity_quote: Optional[Decimal] = None,
+        signal_bar_close_ts_ms: Optional[int] = None,
+        daily_unrealized_pnl: Optional[Decimal] = None,
     ) -> IntentRecord:
         now_ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
 
@@ -2699,6 +3136,8 @@ class ExecutionRunner:
                     available_margin_quote=available_margin_quote,
                     equity_quote=equity_quote,
                     account_equity_quote=account_equity_quote,
+                    signal_bar_close_ts_ms=signal_bar_close_ts_ms,
+                    daily_unrealized_pnl=daily_unrealized_pnl,
                 )
         finally:
             self._inflight_intents.discard(intent.intent_id)
@@ -2715,9 +3154,80 @@ class ExecutionRunner:
         available_margin_quote: Optional[Decimal],
         equity_quote: Optional[Decimal] = None,
         account_equity_quote: Optional[Decimal] = None,
+        signal_bar_close_ts_ms: Optional[int] = None,
+        daily_unrealized_pnl: Optional[Decimal] = None,
     ) -> IntentRecord:
         if precision is not None:
             self._cached_precision_by_symbol[intent.symbol] = precision
+        # P0-01 红线 #4: 4h 收线到下单 ACK 延迟 SLA 硬门控（>900s 告警，>=3600s 拒单并停机）
+        if signal_bar_close_ts_ms is not None and int(signal_bar_close_ts_ms) > 0:
+            _bar_lag_sec = (Decimal(int(now_ms)) - Decimal(int(signal_bar_close_ts_ms))) / Decimal("1000")
+            _sla_hard = Decimal(str(max(1, int(self.config.max_signal_bar_lag_sec))))
+            _sla_warn = Decimal(str(max(1, int(self.config.signal_bar_lag_warn_sec))))
+            if _bar_lag_sec >= _sla_hard:
+                rec = IntentRecord(
+                    intent_id=intent.intent_id,
+                    status=IntentStatus.REJECTED,
+                    intent=intent,
+                    dry_run=intent.dry_run,
+                    suggested_qty="0",
+                    effective_leverage=str(intent.leverage or Decimal("1")),
+                    reject_reason="signal_bar_sla_breach_1h",
+                    created_ts_ms=now_ms,
+                    updated_ts_ms=now_ms,
+                    signal_bar_close_ts_ms=int(signal_bar_close_ts_ms),
+                )
+                self.store.upsert_intent(rec)
+                self.store.record_event(
+                    intent.intent_id,
+                    "signal_bar_sla_breach",
+                    {
+                        "bar_lag_sec": str(_bar_lag_sec),
+                        "max_signal_bar_lag_sec": str(_sla_hard),
+                        "signal_bar_close_ts_ms": int(signal_bar_close_ts_ms),
+                        "now_ms": int(now_ms),
+                    },
+                    ts_ms=now_ms,
+                    account_id=self.account_id,
+                    strategy_id=intent.strategy_id,
+                )
+                self.pause(reason="signal_bar_sla_breach_1h")
+                await self._notify(
+                    "runner_paused",
+                    f"{self._mode_tag()} 信号延迟突破 1h SLA ({_bar_lag_sec}s >= {_sla_hard}s)，拒单并暂停账号",
+                    {
+                        "intent_id": intent.intent_id,
+                        "symbol": intent.symbol,
+                        "bar_lag_sec": str(_bar_lag_sec),
+                        "reason": "signal_bar_sla_breach_1h",
+                    },
+                    now_ms=now_ms,
+                )
+                return rec
+            if _bar_lag_sec > _sla_warn:
+                self.store.record_event(
+                    intent.intent_id,
+                    "signal_bar_sla_warn",
+                    {
+                        "bar_lag_sec": str(_bar_lag_sec),
+                        "warn_sec": str(_sla_warn),
+                        "signal_bar_close_ts_ms": int(signal_bar_close_ts_ms),
+                        "now_ms": int(now_ms),
+                    },
+                    ts_ms=now_ms,
+                    account_id=self.account_id,
+                    strategy_id=intent.strategy_id,
+                )
+                await self._notify(
+                    "warning",
+                    f"{self._mode_tag()} 信号延迟超过 15m 预警线 ({_bar_lag_sec}s > {_sla_warn}s)",
+                    {
+                        "intent_id": intent.intent_id,
+                        "symbol": intent.symbol,
+                        "bar_lag_sec": str(_bar_lag_sec),
+                    },
+                    now_ms=now_ms,
+                )
         # 0.5 手动暂停门控
         if self._paused:
             rec = IntentRecord(
@@ -3236,6 +3746,35 @@ class ExecutionRunner:
                     # Keep None -> RiskGuard enforces strict Fail-Closed when open_cnt > 0
                     pass
 
+        resolved_unrealized_pnl: Optional[Decimal] = (
+            Decimal(str(daily_unrealized_pnl))
+            if daily_unrealized_pnl is not None
+            else None
+        )
+        if resolved_unrealized_pnl is None:
+            if open_cnt <= 0:
+                resolved_unrealized_pnl = ZERO
+            elif hasattr(self.backend, "fetch_positions"):
+                try:
+                    _upnl_positions = await self.get_positions_snapshot(now_ms=now_ms)
+                    if _upnl_positions is not None:
+                        _upnl_sum = ZERO
+                        for _up in _upnl_positions:
+                            _u_raw = getattr(_up, "unrealized_pnl", None)
+                            if _u_raw is not None:
+                                _upnl_sum += Decimal(str(_u_raw))
+                        resolved_unrealized_pnl = _upnl_sum
+                except Exception:  # noqa: BLE001
+                    resolved_unrealized_pnl = None
+            if resolved_unrealized_pnl is None and hasattr(self.backend, "fetch_margin_info"):
+                try:
+                    _minfo = await self.backend.fetch_margin_info(intent.symbol)
+                    _u_m = getattr(_minfo, "unrealized_pnl", None)
+                    if _u_m is not None:
+                        resolved_unrealized_pnl = Decimal(str(_u_m))
+                except Exception:  # noqa: BLE001
+                    resolved_unrealized_pnl = None
+
         ctx = _build_risk_check_context(
             daily_realized_pnl=pnl,
             open_positions_count=open_cnt,
@@ -3263,6 +3802,8 @@ class ExecutionRunner:
             symbol_gross_notional_quote=sym_gross_notional,
             group_gross_notional_quote=grp_gross_notional,
             asset_profile=resolved_profile,
+            daily_unrealized_pnl=resolved_unrealized_pnl,
+            has_open_positions=open_cnt > 0,
         )
         _risk_intent = (
             replace(intent, dry_run=True)
@@ -3348,6 +3889,7 @@ class ExecutionRunner:
             avg_entry_price=None,
             created_ts_ms=now_ms,
             updated_ts_ms=now_ms,
+            signal_bar_close_ts_ms=int(signal_bar_close_ts_ms or 0),
         )
         # P0-07: 落库先于发单（单事务原子写入 client_id 与计划事件）
         self.store.upsert_intent_with_event(
@@ -3579,6 +4121,7 @@ class ExecutionRunner:
                     _ensure_sl_order_accepted(sl_res)
                     sl_order_id = sl_res.id
                     rec.stop_order_id = sl_res.id
+                    rec.sl_covered_qty = str(sl_req.qty)
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent(rec)
 
@@ -4773,6 +5316,8 @@ class ExecutionRunner:
                     not in (OrderStatus.REJECTED, OrderStatus.CANCELED, OrderStatus.EXPIRED)
                 ):
                     rec.stop_order_id = found_sl.id
+                    if getattr(found_sl, "amount", None) is not None and found_sl.amount > ZERO:
+                        rec.sl_covered_qty = str(found_sl.amount)
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent_with_event(
                         rec,
@@ -5025,6 +5570,7 @@ class ExecutionRunner:
                     precision,
                     suffix="a",
                     stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                    client_id_prefix=self.client_id_prefix,
                     hedge_mode=self.hedge_mode,
                 )
                 if sl_req.qty > ZERO:
@@ -5053,6 +5599,7 @@ class ExecutionRunner:
                             return closed
                         raise
                     rec.stop_order_id = sl_res.id
+                    rec.sl_covered_qty = str(sl_req.qty)
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent(rec)
                     self.store.record_event(
@@ -5082,44 +5629,78 @@ class ExecutionRunner:
                         return rec
             elif (
                 rec.stop_order_id is not None
-                and total_filled > prev_filled_dec
                 and not tp_fetch_incomplete
             ):
-                # 止盈单状态未拉全时 rem_qty 会被高估，本轮不扩容止损（下一轮重试）。
+                # P0-02: 以 expected_rem_qty - sl_covered_qty >= amount_step 作为扩容触发条件，
+                # 防止单次扩容失败后下一轮因 total_filled == prev_filled_dec 永不重试形成永久裸仓。
                 total_tp_filled = sum((o.filled for o in tp_ords), ZERO)
-                rem_qty = floor_to_step(max(ZERO, total_filled - total_tp_filled), precision.amount_step)
-                if rem_qty > ZERO:
+                closed_dec = max(Decimal(getattr(rec, "closed_qty", "0") or "0"), total_tp_filled)
+                expected_rem_qty = floor_to_step(max(ZERO, effective_filled - closed_dec), precision.amount_step)
+                sl_covered_dec = Decimal(getattr(rec, "sl_covered_qty", "0") or "0")
+                # 存量旧库迁移后 sl_covered_qty 默认为 0（未知历史覆盖量）：
+                # 仅在已记录有效覆盖量 (sl_covered_dec > 0) 或本轮检测到真实新增成交 (total_filled > prev_filled_dec)
+                # 时才在 _reconcile_intent_impl 直接触发扩容；否则交由 _reconcile_all_impl 查单核验原 open_sl 后决定回填或扩容。
+                _can_resize_sl = sl_covered_dec > ZERO or total_filled > prev_filled_dec
+                if (
+                    expected_rem_qty > ZERO
+                    and _can_resize_sl
+                    and (expected_rem_qty - sl_covered_dec) >= precision.amount_step
+                ):
                     old_sl_id = rec.stop_order_id
                     ev_seq = len(self.store.list_events(intent_id))
                     sl_req = _build_sl_order(
                         rec.intent,
-                        rem_qty,
+                        expected_rem_qty,
                         rec.intent.stop_loss,
                         precision,
                         suffix=f"s{ev_seq}",
                         stop_limit_slippage_pct=self.config.stop_limit_slippage_pct,
+                        client_id_prefix=self.client_id_prefix,
                         hedge_mode=self.hedge_mode,
                     )
-                    new_sl = await self.backend.place_order(sl_req)
-                    _ensure_sl_order_accepted(new_sl)
-                    rec.stop_order_id = new_sl.id
-                    rec.updated_ts_ms = now_ms
-                    self.store.upsert_intent(rec)
                     try:
-                        await self.backend.cancel_order(old_sl_id, rec.intent.symbol)
-                    except Exception as exc:
+                        new_sl = await self.backend.place_order(sl_req)
+                        _ensure_sl_order_accepted(new_sl)
+                    except Exception as sl_exc:
+                        self._record_api_error("reconcile_resize_stop_loss", str(sl_exc), exc=sl_exc)
+                        uncovered_qty = floor_to_step(
+                            max(ZERO, expected_rem_qty - sl_covered_dec),
+                            precision.amount_step,
+                        )
+                        if uncovered_qty > ZERO:
+                            closed = await self._emergency_close_unprotected(
+                                rec,
+                                qty=uncovered_qty,
+                                reason="stop_loss_resize_failed",
+                                error=str(sl_exc),
+                                now_ms=now_ms,
+                                contract_size=precision.contract_size or ONE,
+                                prior_exit_orders=tp_ords,
+                            )
+                            if closed is not None and closed.status == IntentStatus.CLOSED:
+                                return closed
+                            if closed is not None:
+                                rec = closed
+                    else:
+                        rec.stop_order_id = new_sl.id
+                        rec.sl_covered_qty = str(sl_req.qty)
+                        rec.updated_ts_ms = now_ms
+                        self.store.upsert_intent(rec)
+                        try:
+                            await self.backend.cancel_order(old_sl_id, rec.intent.symbol)
+                        except Exception as exc:
+                            self.store.record_event(
+                                intent_id,
+                                "old_stop_cancel_failed",
+                                {"old_stop_order_id": old_sl_id, "new_stop_order_id": new_sl.id, "error": str(exc)},
+                                ts_ms=now_ms,
+                            )
                         self.store.record_event(
                             intent_id,
-                            "old_stop_cancel_failed",
-                            {"old_stop_order_id": old_sl_id, "new_stop_order_id": new_sl.id, "error": str(exc)},
+                            "stop_loss_resized",
+                            {"old_stop_order_id": old_sl_id, "new_stop_order_id": new_sl.id, "qty": str(expected_rem_qty)},
                             ts_ms=now_ms,
                         )
-                    self.store.record_event(
-                        intent_id,
-                        "stop_loss_resized",
-                        {"old_stop_order_id": old_sl_id, "new_stop_order_id": new_sl.id, "qty": str(rem_qty)},
-                        ts_ms=now_ms,
-                    )
 
             if (
                 (
@@ -5171,33 +5752,104 @@ class ExecutionRunner:
                 and rec.intent.take_profits
                 and all(o.status == OrderStatus.OPEN for o in tp_ords)
             ):
-                for tp_id in rec.tp_order_ids:
-                    await self.backend.cancel_order(tp_id, rec.intent.symbol)
+                old_tp_ids = list(rec.tp_order_ids)
                 tp_ids = []
                 new_tp_ords = []
                 ev_seq = len(self.store.list_events(intent_id))
-                for tp_req in _build_tp_orders(
-                    rec.intent,
-                    total_filled,
-                    precision,
-                    suffix=f"r{ev_seq}",
-                    hedge_mode=self.hedge_mode,
-                ):
-                    tp_res = await self.backend.place_order(tp_req)
-                    if tp_res.id:
-                        tp_ids.append(tp_res.id)
-                        new_tp_ords.append(tp_res)
-                rec.tp_order_ids = list(tp_ids)
-                rec.updated_ts_ms = now_ms
-                self.store.upsert_intent(rec)
-                tp_ords = new_tp_ords
-                tp_ord_by_id = {o.id: o for o in new_tp_ords if o.id}
-                self.store.record_event(
-                    intent_id,
-                    "take_profits_resized",
-                    {"tp_order_ids": tp_ids, "qty": str(total_filled)},
-                    ts_ms=now_ms,
-                )
+                try:
+                    for tp_req in _build_tp_orders(
+                        rec.intent,
+                        total_filled,
+                        precision,
+                        suffix=f"r{ev_seq}",
+                        hedge_mode=self.hedge_mode,
+                        client_id_prefix=self.client_id_prefix,
+                    ):
+                        tp_res = await self.backend.place_order(tp_req)
+                        if tp_res.id:
+                            tp_ids.append(tp_res.id)
+                            new_tp_ords.append(tp_res)
+                except Exception as tp_exc:
+                    self._record_api_error("reconcile_resize_take_profits", str(tp_exc), exc=tp_exc)
+                    for partial_id in tp_ids:
+                        try:
+                            await self.backend.cancel_order(partial_id, rec.intent.symbol)
+                        except Exception as rollback_exc:  # noqa: BLE001
+                            logger.warning(
+                                "TP 扩容回滚撤销新建 TP 订单失败: intent_id=%s order_id=%s error=%s",
+                                intent_id,
+                                partial_id,
+                                rollback_exc,
+                            )
+                            self.store.record_event(
+                                intent_id,
+                                "tp_scale_up_rollback_cancel_failed",
+                                {
+                                    "intent_id": intent_id,
+                                    "order_id": partial_id,
+                                    "phase": "cancel_partial_new_tp",
+                                    "error": str(rollback_exc),
+                                },
+                                ts_ms=now_ms,
+                                account_id=self.account_id,
+                                strategy_id=rec.intent.strategy_id,
+                            )
+                    for old_id in old_tp_ids:
+                        try:
+                            await self.backend.cancel_order(old_id, rec.intent.symbol)
+                        except Exception as rollback_exc:  # noqa: BLE001
+                            logger.warning(
+                                "TP 扩容回滚撤销旧 TP 订单失败: intent_id=%s order_id=%s error=%s",
+                                intent_id,
+                                old_id,
+                                rollback_exc,
+                            )
+                            self.store.record_event(
+                                intent_id,
+                                "tp_scale_up_rollback_cancel_failed",
+                                {
+                                    "intent_id": intent_id,
+                                    "order_id": old_id,
+                                    "phase": "cancel_old_tp",
+                                    "error": str(rollback_exc),
+                                },
+                                ts_ms=now_ms,
+                                account_id=self.account_id,
+                                strategy_id=rec.intent.strategy_id,
+                            )
+                    rec.tp_order_ids = []
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
+                    tp_ords = []
+                    tp_ord_by_id = {}
+                    self.store.record_event(
+                        intent_id,
+                        "take_profits_resize_failed",
+                        {"old_tp_order_ids": old_tp_ids, "error": str(tp_exc)},
+                        ts_ms=now_ms,
+                    )
+                else:
+                    for old_id in old_tp_ids:
+                        try:
+                            await self.backend.cancel_order(old_id, rec.intent.symbol)
+                        except Exception as exc:
+                            self.store.record_event(
+                                intent_id,
+                                "old_tp_cancel_failed",
+                                {"old_tp_order_id": old_id, "error": str(exc)},
+                                ts_ms=now_ms,
+                            )
+                    rec.tp_order_ids = list(tp_ids)
+                    rec.updated_ts_ms = now_ms
+                    self.store.upsert_intent(rec)
+                    tp_ords = new_tp_ords
+                    tp_ord_by_id = {o.id: o for o in new_tp_ords if o.id}
+                    self.store.record_event(
+                        intent_id,
+                        "take_profits_resized",
+                        {"tp_order_ids": tp_ids, "qty": str(total_filled)},
+                        ts_ms=now_ms,
+                    )
 
             if just_activated:
                 tp_summary = [
@@ -5349,6 +6001,7 @@ class ExecutionRunner:
                 )
                 if self.config.missing_stop_loss_policy != "none":
                     rec.stop_order_id = None
+                    rec.sl_covered_qty = "0"
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent(rec)
                     healed = await self._heal_missing_stop_loss(rec, precision, now_ms)
@@ -6130,6 +6783,8 @@ class ExecutionRunner:
                             )
                             _ensure_sl_order_accepted(new_sl)
                             rec.stop_order_id = new_sl.id
+                            if getattr(new_sl, "amount", None) is not None and new_sl.amount > ZERO:
+                                rec.sl_covered_qty = str(new_sl.amount)
                             if isinstance(rec.client_order_ids, dict):
                                 rec.client_order_ids["current_stop_price"] = str(target_sl_px)
                             rec.updated_ts_ms = now_ms
@@ -6312,6 +6967,8 @@ class ExecutionRunner:
         )
         _ensure_sl_order_accepted(new_sl)
         rec.stop_order_id = new_sl.id
+        if getattr(new_sl, "amount", None) is not None and new_sl.amount > ZERO:
+            rec.sl_covered_qty = str(new_sl.amount)
         if isinstance(rec.client_order_ids, dict):
             rec.client_order_ids["current_stop_price"] = str(q_trail)
         rec.updated_ts_ms = now_ms
@@ -6472,6 +7129,8 @@ class ExecutionRunner:
         )
         _ensure_sl_order_accepted(new_sl)
         rec.stop_order_id = new_sl.id
+        if getattr(new_sl, "amount", None) is not None and new_sl.amount > ZERO:
+            rec.sl_covered_qty = str(new_sl.amount)
         if isinstance(rec.client_order_ids, dict):
             rec.client_order_ids["current_stop_price"] = str(q_new)
         rec.updated_ts_ms = now_ms
@@ -6528,6 +7187,35 @@ class ExecutionRunner:
             },
         )
         return rec
+
+    async def cancel_entering_intents(
+        self,
+        *,
+        reason: str = "audit_l2_protect",
+        now_ms: Optional[int] = None,
+    ) -> List[str]:
+        """P0-03: L2 保护激活时自动撤销当前账号所有 ENTERING 态在途/追单挂单。"""
+        ts = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        canceled_ids: List[str] = []
+        entering_recs = self.store.list_intents(
+            status=IntentStatus.ENTERING,
+            account_id=self.account_id,
+        )
+        for rec in entering_recs:
+            try:
+                await self.cancel_intent(rec.intent_id)
+                canceled_ids.append(rec.intent_id)
+                self.store.record_event(
+                    rec.intent_id,
+                    "entering_intent_canceled_on_l2",
+                    {"reason": reason},
+                    ts_ms=ts,
+                    account_id=self.account_id,
+                    strategy_id=rec.strategy_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._record_api_error("cancel_entering_intent", str(exc), exc=exc)
+        return canceled_ids
 
     async def cancel_intent(self, intent_id: str) -> IntentRecord:
         """撤销指定意图的所有挂单并将状态置为 CLOSED。"""
@@ -6856,8 +7544,13 @@ class ExecutionRunner:
             current_drift_keys: Set[Tuple[str, str]] = set()
             for item in detected_drifts:
                 is_surplus_item = str(item.get("drift_direction") or "").lower() == "surplus"
-                # Module 3 (§3.3.1): 与 virtual_ledger 双轨对齐，避免对同一盈余仓位产生双轨告警风暴
-                if not (is_surplus_item and self.virtual_ledger is not None):
+                # P0-04: 仅在显式允许外部盈余仓位 (allow_external_surplus_positions=True) 时抑制双轨告警
+                _suppress_surplus_orphan = bool(
+                    is_surplus_item
+                    and self.virtual_ledger is not None
+                    and self.config.allow_external_surplus_positions
+                )
+                if not _suppress_surplus_orphan:
                     orphan_positions.append(item)
                 d_key = (str(item["symbol"]), str(item["side"]))
                 d_fp = (
@@ -6868,7 +7561,7 @@ class ExecutionRunner:
                 current_drift_keys.add(d_key)
                 if self._last_orphan_drift_fingerprints.get(d_key) != d_fp:
                     self._last_orphan_drift_fingerprints[d_key] = d_fp
-                    if not (is_surplus_item and self.virtual_ledger is not None):
+                    if not _suppress_surplus_orphan:
                         self.store.record_event(
                             "__reconcile__",
                             "orphan_position_detected",
@@ -6943,6 +7636,7 @@ class ExecutionRunner:
                         hedge_mode=self.hedge_mode,
                         mark_price=self._last_mark_prices.get(vl_sym),
                         strict_account_pause_on_drift=_eff_strict_pause,
+                        allow_external_surplus_positions=self.config.allow_external_surplus_positions,
                     )
                     rep_dict = vl_report.to_dict()
 
@@ -7014,7 +7708,12 @@ class ExecutionRunner:
                     if vl_report.auto_paused:
                         if first_failed_vl_report is None:
                             first_failed_vl_report = vl_report
-                        self.pause(reason="virtual_ledger_drift")
+                        _vl_pause_reason = (
+                            "virtual_ledger_surplus_drift"
+                            if (surplus_legs and not self.config.allow_external_surplus_positions and not blocked_legs)
+                            else "virtual_ledger_drift"
+                        )
+                        self.pause(reason=_vl_pause_reason)
                         self.store.record_event(
                             "__reconcile__",
                             "virtual_ledger_drift_paused",
@@ -7052,6 +7751,7 @@ class ExecutionRunner:
                     continue
 
                 open_ids = {o.id for o in open_orders}
+                open_orders_by_id = {o.id: o for o in open_orders if o.id}
                 sym_records = [r for r in active_records if r.intent.symbol == sym]
                 known_ids: set[str] = set()
                 for r in sym_records:
@@ -7121,6 +7821,50 @@ class ExecutionRunner:
                                         "reason": "stop_order_not_open_on_exchange",
                                     },
                                 )
+                    elif (
+                        has_open_exposure
+                        and r.stop_order_id is not None
+                        and can_verify_sl
+                        and r.stop_order_id in open_orders_by_id
+                        and r.intent_id not in missing_sl_intent_ids
+                    ):
+                        # P0-02: 核验活跃 SL 覆盖数量 open_sl.amount >= expected_rem_qty - amount_step
+                        _open_sl = open_orders_by_id[r.stop_order_id]
+                        _prec_sl = (
+                            (precision_by_symbol or {}).get(sym)
+                            or default_precision
+                            or default_precision_for_symbol(sym)
+                        )
+                        _exp_rem = r.remaining_qty
+                        if _open_sl.amount < _exp_rem - _prec_sl.amount_step:
+                            r.sl_covered_qty = str(_open_sl.amount)
+                            r.updated_ts_ms = reconcile_now_ms
+                            self.store.upsert_intent(r)
+                            self.store.record_event(
+                                r.intent_id,
+                                "stop_loss_undercovered_detected",
+                                {
+                                    "stop_order_id": r.stop_order_id,
+                                    "open_sl_amount": str(_open_sl.amount),
+                                    "expected_rem_qty": str(_exp_rem),
+                                },
+                                ts_ms=reconcile_now_ms,
+                                account_id=self.account_id,
+                            )
+                            if self.config.missing_stop_loss_policy != "none":
+                                _resized = await self._reconcile_intent_impl(
+                                    r.intent_id,
+                                    precision=_prec_sl,
+                                    ts_ms=reconcile_now_ms,
+                                )
+                                if _resized is not None:
+                                    updated_records[r.intent_id] = _resized
+                        elif Decimal(getattr(r, "sl_covered_qty", "0") or "0") <= ZERO and _open_sl.amount > ZERO:
+                            # 旧库存量意图原 SL 覆盖充足：回填 sl_covered_qty，避免误替换原 SL
+                            r.sl_covered_qty = str(_open_sl.amount)
+                            r.updated_ts_ms = reconcile_now_ms
+                            self.store.upsert_intent(r)
+                            updated_records[r.intent_id] = r
 
                 for o in open_orders:
                     if o.id not in known_ids:
@@ -7313,6 +8057,7 @@ class ExecutionRunner:
                     sl_res_for_check = sl_res
                     _ensure_sl_order_accepted(sl_res)
                     rec.stop_order_id = sl_res.id
+                    rec.sl_covered_qty = str(sl_req.qty)
                     rec.updated_ts_ms = now_ms
                     self.store.upsert_intent(rec)
                     self.store.record_event(
@@ -7858,6 +8603,7 @@ class ExecutionRunner:
                             sl_res = await self.backend.place_order(sl_req)
                             _ensure_sl_order_accepted(sl_res)
                             rec.stop_order_id = sl_res.id
+                            rec.sl_covered_qty = str(sl_req.qty)
                             sl_covered_qty = placed.filled
                         except Exception as sl_exc:  # noqa: BLE001 - P0-04 追价成交后挂止损失败立即紧急平仓
                             self._record_api_error("chase_place_stop_loss", str(sl_exc), exc=sl_exc)
@@ -8097,6 +8843,7 @@ class ExecutionRunner:
                                 sl_res = await self.backend.place_order(sl_req)
                                 _ensure_sl_order_accepted(sl_res)
                                 rec.stop_order_id = sl_res.id
+                                rec.sl_covered_qty = str(sl_req.qty)
                                 sl_covered_qty = new_filled
                             except Exception as sl_exc:  # noqa: BLE001 - P0-04
                                 self._record_api_error("chase_place_stop_loss", str(sl_exc), exc=sl_exc)
@@ -8450,6 +9197,7 @@ class ExecutionRunner:
                                 sl_res = await self.backend.place_order(sl_req)
                                 _ensure_sl_order_accepted(sl_res)
                                 rec.stop_order_id = sl_res.id
+                                rec.sl_covered_qty = str(sl_req.qty)
                                 rec.updated_ts_ms = now_ms
                                 self.store.upsert_intent_with_event(
                                     rec,
@@ -8514,6 +9262,7 @@ class ExecutionRunner:
                                 )
                                 continue
                             rec.stop_order_id = new_sl.id
+                            rec.sl_covered_qty = str(sl_req.qty)
                             rec.updated_ts_ms = now_ms
                             self.store.upsert_intent(rec)
                             try:
@@ -9032,6 +9781,7 @@ class ExecutionRunner:
                         close_pending = True
                         if sl_canceled_before_close:
                             rec.stop_order_id = None
+                            rec.sl_covered_qty = "0"
                 else:
                     if close_res.status != OrderStatus.CLOSED and close_res.filled < rem_qty:
                         close_pending = True
@@ -9091,6 +9841,7 @@ class ExecutionRunner:
                 if sl_canceled_before_close:
                     # AUD-RN-P1-07: Persist cleared stop_order_id and any partial SL fill before re-raising
                     rec.stop_order_id = None
+                    rec.sl_covered_qty = "0"
                     if effective_already_closed > prev_closed_qty:
                         synced_sl_qty = (
                             min(effective_filled, effective_already_closed)
@@ -9173,6 +9924,7 @@ class ExecutionRunner:
                             restore_sl_res = await self.backend.place_order(restore_sl_req)
                             _ensure_sl_order_accepted(restore_sl_res)
                             rec.stop_order_id = restore_sl_res.id
+                            rec.sl_covered_qty = str(restore_sl_req.qty)
                             rec.updated_ts_ms = now_ms
                             self.store.upsert_intent_with_event(
                                 rec,

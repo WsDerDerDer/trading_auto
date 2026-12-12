@@ -150,6 +150,10 @@ class RiskCheckContext:
     group_gross_notional_quote: Optional[Decimal] = None
     #: v4.0 当前标的 AssetProfile（透传给 ExecutionGuard 与分组风控）。
     asset_profile: Optional[Any] = None
+    #: P0-01 红线 #4: 最新未实现盈亏快照（计价币，Decimal；实盘有持仓时缺失触发 Fail-Closed）。
+    daily_unrealized_pnl: Optional[Decimal] = None
+    #: P0-01 红线 #4: 显式标记当前是否存在未平仓位（None 时按传统兼容不强制触发缺失浮亏拦截）。
+    has_open_positions: Optional[bool] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.active_symbols_for_account, frozenset):
@@ -188,7 +192,14 @@ class RiskGuard:
         self.policy = policy
         self.execution_guard = execution_guard
 
-    def validate(self, intent: TradeIntent, ctx: RiskCheckContext) -> RiskCheckResult:
+    def validate(
+        self,
+        intent: TradeIntent,
+        ctx: RiskCheckContext,
+        *,
+        daily_unrealized_pnl: Optional[Decimal] = None,
+        has_open_positions: Optional[bool] = None,
+    ) -> RiskCheckResult:
         """执行全部风控与精度校验，并返回建议仓位。"""
         reasons: List[str] = []
 
@@ -209,6 +220,29 @@ class RiskGuard:
             else ctx.equity_quote
         )
 
+        raw_unrealized = (
+            daily_unrealized_pnl
+            if daily_unrealized_pnl is not None
+            else ctx.daily_unrealized_pnl
+        )
+        eff_unrealized: Optional[Decimal] = (
+            to_decimal(raw_unrealized) if raw_unrealized is not None else None
+        )
+        eff_has_open_positions = (
+            bool(has_open_positions)
+            if has_open_positions is not None
+            else bool(ctx.has_open_positions)
+        )
+        if not intent.dry_run and eff_has_open_positions and eff_unrealized is None:
+            reasons.append(
+                "Fail-Closed: 实盘存在持仓但缺少最新浮亏快照 (daily_unrealized_pnl=None)，拒绝开新仓"
+            )
+        daily_total_pnl = (
+            ctx.daily_realized_pnl + eff_unrealized
+            if eff_unrealized is not None
+            else ctx.daily_realized_pnl
+        )
+
         if self.policy.max_daily_loss_pct is not None:
             if eff_account_equity is None or eff_account_equity <= ZERO:
                 reasons.append(
@@ -217,15 +251,17 @@ class RiskGuard:
                 )
             else:
                 eff_daily_loss_cap = self.policy.effective_daily_loss_quote(eff_account_equity)
-                if ctx.daily_realized_pnl <= -eff_daily_loss_cap:
+                if daily_total_pnl <= -eff_daily_loss_cap:
                     reasons.append(
-                        f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{eff_daily_loss_cap}"
+                        f"触发日内亏损熔断(含浮亏): 当前 {daily_total_pnl} "
+                        f"(已实现={ctx.daily_realized_pnl}, 未实现={eff_unrealized}) <= -{eff_daily_loss_cap}"
                     )
         else:
             eff_daily_loss_cap = self.policy.max_daily_loss_quote
-            if ctx.daily_realized_pnl <= -eff_daily_loss_cap:
+            if daily_total_pnl <= -eff_daily_loss_cap:
                 reasons.append(
-                    f"触发日内亏损熔断: 当前 {ctx.daily_realized_pnl} <= -{eff_daily_loss_cap}"
+                    f"触发日内亏损熔断(含浮亏): 当前 {daily_total_pnl} "
+                    f"(已实现={ctx.daily_realized_pnl}, 未实现={eff_unrealized}) <= -{eff_daily_loss_cap}"
                 )
 
         if ctx.open_positions_count >= self.policy.max_open_positions:

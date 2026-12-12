@@ -37,8 +37,8 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --chown=exbot:exbot configs ./configs
 COPY --chown=exbot:exbot src ./src
 
-RUN mkdir -p /app/data /app/logs && \
-    chown -R exbot:exbot /app/data /app/logs
+RUN mkdir -p /app/data /app/logs /app/state /app/reports && \
+    chown -R exbot:exbot /app/data /app/logs /app/state /app/reports
 
 USER exbot
 

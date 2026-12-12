@@ -278,20 +278,23 @@ class TestAudExP201FormatDecimal:
                     qty=D("1E-7"),
                     price=D("1E-7"),
                     post_only=False,
+                    client_id="testlimit1e7",
                 )
             )
         )
         _run(
             adapter.create_stop_market_order(
-                sym, Side.SELL, D("1E-7"), D("1E-7"), reduce_only=True
+                sym, Side.SELL, D("1E-7"), D("1E-7"), reduce_only=True,
+                client_id="testsm1e7",
             )
         )
         _run(
             adapter.create_stop_limit_order(
-                sym, Side.SELL, D("1E-7"), D("1E-7"), D("2E-7"), reduce_only=True
+                sym, Side.SELL, D("1E-7"), D("1E-7"), D("2E-7"), reduce_only=True,
+                client_id="testsl1e7",
             )
         )
-        _run(adapter.create_market_order(sym, Side.SELL, D("1E-7"), reduce_only=True))
+        _run(adapter.create_market_order(sym, Side.SELL, D("1E-7"), reduce_only=True, client_id="testmkt1e7"))
 
         assert len(client.create_calls) == 4
         # Limit order
@@ -334,30 +337,35 @@ class TestAudExP201FormatDecimal:
                     qty=D("1E-7"),
                     price=D("1E-7"),
                     post_only=False,
+                    client_id="testlimit1e7",
                 )
             )
         )
         _run(
             adapter.create_stop_market_order(
-                sym, Side.SELL, D("1E-7"), D("1E-7"), reduce_only=True
+                sym, Side.SELL, D("1E-7"), D("1E-7"), reduce_only=True,
+                client_id="testsm1e7",
             )
         )
         _run(
             adapter.create_stop_market_order(
-                sym, Side.BUY, D("1E-7"), D("2E-7"), reduce_only=False
+                sym, Side.BUY, D("1E-7"), D("2E-7"), reduce_only=False,
+                client_id="testsm1e7buy",
             )
         )
         _run(
             adapter.create_stop_limit_order(
-                sym, Side.SELL, D("1E-7"), D("1E-7"), D("2E-7"), reduce_only=True
+                sym, Side.SELL, D("1E-7"), D("1E-7"), D("2E-7"), reduce_only=True,
+                client_id="testsl1e7",
             )
         )
         _run(
             adapter.create_stop_limit_order(
-                sym, Side.BUY, D("1E-7"), D("1E-7"), D("2E-7"), reduce_only=False
+                sym, Side.BUY, D("1E-7"), D("1E-7"), D("2E-7"), reduce_only=False,
+                client_id="testsl1e7buy",
             )
         )
-        _run(adapter.create_market_order(sym, Side.SELL, D("1E-7"), reduce_only=True))
+        _run(adapter.create_market_order(sym, Side.SELL, D("1E-7"), reduce_only=True, client_id="testmkt1e7"))
 
         assert len(client.create_calls) == 6
         assert client.create_calls[0]["amount"] == "0.0000001"
@@ -830,14 +838,16 @@ class TestAudExP205MinNotionalAndOkxCodes:
         with pytest.raises(GridOrderRejected):
             _run(
                 adapter.create_stop_market_order(
-                    sym, Side.BUY, D("0.001"), D("50000"), reduce_only=False
+                    sym, Side.BUY, D("0.001"), D("50000"), reduce_only=False,
+                    client_id="testmnsmopen",
                 )
             )
         # Open stop-limit: 0.001 * 50000 = 50 < 100 -> rejected
         with pytest.raises(GridOrderRejected):
             _run(
                 adapter.create_stop_limit_order(
-                    sym, Side.BUY, D("0.001"), D("50000"), D("49900"), reduce_only=False
+                    sym, Side.BUY, D("0.001"), D("50000"), D("49900"), reduce_only=False,
+                    client_id="testmnslopen",
                 )
             )
         # Open market with explicit reference_price: 0.001 * 50000 = 50 < 100 -> rejected
@@ -849,27 +859,30 @@ class TestAudExP205MinNotionalAndOkxCodes:
                     D("0.001"),
                     reduce_only=False,
                     reference_price=D("50000"),
+                    client_id="testmnmktref",
                 )
             )
         assert client.ticker_calls == []
         # Open market via ticker fallback: 0.001 * 50000 = 50 < 100 -> rejected
         with pytest.raises(GridOrderRejected):
-            _run(adapter.create_market_order(sym, Side.BUY, D("0.001"), reduce_only=False))
+            _run(adapter.create_market_order(sym, Side.BUY, D("0.001"), reduce_only=False, client_id="testmnmkttick"))
         assert len(client.ticker_calls) == 1
         assert len(client.create_calls) == 0
 
         # reduce_only=True MUST NOT be blocked (and must NOT call fetch_ticker)
         _run(
             adapter.create_stop_market_order(
-                sym, Side.SELL, D("0.001"), D("50000"), reduce_only=True
+                sym, Side.SELL, D("0.001"), D("50000"), reduce_only=True,
+                client_id="testmnrosm",
             )
         )
         _run(
             adapter.create_stop_limit_order(
-                sym, Side.SELL, D("0.001"), D("50000"), D("50100"), reduce_only=True
+                sym, Side.SELL, D("0.001"), D("50000"), D("50100"), reduce_only=True,
+                client_id="testmnrosl",
             )
         )
-        _run(adapter.create_market_order(sym, Side.SELL, D("0.001"), reduce_only=True))
+        _run(adapter.create_market_order(sym, Side.SELL, D("0.001"), reduce_only=True, client_id="testmnromkt"))
         assert len(client.ticker_calls) == 1
         assert len(client.create_calls) == 3
 
@@ -912,31 +925,35 @@ class TestAudExP205MinNotionalAndOkxCodes:
         with pytest.raises(GridOrderRejected):
             _run(
                 adapter.create_stop_market_order(
-                    sym, Side.BUY, D("0.001"), D("50000"), reduce_only=False
+                    sym, Side.BUY, D("0.001"), D("50000"), reduce_only=False,
+                    client_id="testmnsmopen",
                 )
             )
         with pytest.raises(GridOrderRejected):
             _run(
                 adapter.create_stop_limit_order(
-                    sym, Side.BUY, D("0.001"), D("50000"), D("49900"), reduce_only=False
+                    sym, Side.BUY, D("0.001"), D("50000"), D("49900"), reduce_only=False,
+                    client_id="testmnslopen",
                 )
             )
         with pytest.raises(GridOrderRejected):
-            _run(adapter.create_market_order(sym, Side.BUY, D("0.001"), reduce_only=False))
+            _run(adapter.create_market_order(sym, Side.BUY, D("0.001"), reduce_only=False, client_id="testmnmkttick"))
         assert len(client.create_calls) == 0
 
         # reduce_only=True paths are allowed
         _run(
             adapter.create_stop_market_order(
-                sym, Side.SELL, D("0.001"), D("50000"), reduce_only=True
+                sym, Side.SELL, D("0.001"), D("50000"), reduce_only=True,
+                client_id="testmnrosm",
             )
         )
         _run(
             adapter.create_stop_limit_order(
-                sym, Side.SELL, D("0.001"), D("50000"), D("50100"), reduce_only=True
+                sym, Side.SELL, D("0.001"), D("50000"), D("50100"), reduce_only=True,
+                client_id="testmnrosl",
             )
         )
-        _run(adapter.create_market_order(sym, Side.SELL, D("0.001"), reduce_only=True))
+        _run(adapter.create_market_order(sym, Side.SELL, D("0.001"), reduce_only=True, client_id="testmnromkt"))
         assert len(client.create_calls) == 3
 
         # OKX _ORDER_NOT_FOUND_CODES completeness & deduplication

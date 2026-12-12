@@ -561,7 +561,7 @@ def test_okx_create_order_quantizes_unadjusted_tick():
     adapter._ex.privatePostTradeBatchOrders = fake_batch
     req = OrderRequest(
         symbol="BTC/USDT", side=Side.BUY, qty=Decimal("0.000019999"),
-        price=Decimal("50000.07"), post_only=False,
+        price=Decimal("50000.07"), post_only=False, client_id="gb-quantize-1",
     )
     try:
         _run(adapter.create_order(req))
@@ -691,7 +691,7 @@ def test_binance_min_notional_rejected_by_adapter():
     adapter._ex.privatePostOrder = fake_spot
     req = OrderRequest(
         symbol="BTC/USDT", side=Side.BUY, qty=Decimal("0.00001"),
-        price=Decimal("100"), post_only=True,   # 0.00001 * 100 = 0.001 USDT < 5
+        price=Decimal("100"), post_only=True, client_id="gb-min-notional",   # 0.00001 * 100 = 0.001 USDT < 5
     )
     try:
         with pytest.raises(GridOrderRejected) as info:

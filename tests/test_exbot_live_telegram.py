@@ -574,18 +574,19 @@ async def test_telegram_notifier_receives_signals_entries_sl_tp_exits_and_errors
 @pytest.mark.asyncio
 async def test_telegram_controller_pause_resume_and_status(tmp_path: Path) -> None:
     sent: List[tuple[str, str]] = []
-    cfg = TelegramConfig(bot_token="123:ABC", chat_id="1001")
+    sent_markups: List[tuple[str, str, Optional[Dict[str, Any]]]] = []
+    cfg = TelegramConfig(bot_token="123:ABC", chat_id="1001", allowed_user_ids={1001})
 
     updates_queue: List[List[Dict[str, Any]]] = [
         [
-            {"update_id": 1, "message": {"chat": {"id": 9999}, "text": "/pause"}},  # unauthorized
-            {"update_id": 2, "message": {"chat": {"id": 1001}, "text": "/pause"}},
+            {"update_id": 1, "message": {"chat": {"id": 9999}, "from": {"id": 9999}, "text": "/pause"}},  # unauthorized
+            {"update_id": 2, "message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/pause"}},
         ],
         [
-            {"update_id": 3, "message": {"chat": {"id": 1001}, "text": "/status"}},
+            {"update_id": 3, "message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/status"}},
         ],
         [
-            {"update_id": 4, "message": {"chat": {"id": 1001}, "text": "/resume"}},
+            {"update_id": 4, "message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/resume"}},
         ],
     ]
 
@@ -594,7 +595,10 @@ async def test_telegram_controller_pause_resume_and_status(tmp_path: Path) -> No
 
     ctrl = TelegramBotController(
         cfg,
-        send_fn=lambda cid, txt: sent.append((cid, txt)),
+        send_markup_fn=lambda cid, txt, rm: (
+            sent.append((cid, txt)),
+            sent_markups.append((cid, txt, dict(rm) if rm else None)),
+        ),
         poll_fn=_poll,
     )
     store = IntentStore(tmp_path / "tg_ctrl.sqlite")
@@ -635,7 +639,24 @@ async def test_telegram_controller_pause_resume_and_status(tmp_path: Path) -> No
     await ctrl.poll_once(runner)
     assert any("PAUSED" in msg for _, msg in sent)
 
-    # Batch 3: /resume unpauses runner
+    # Batch 3: /resume requires 60s nonce inline confirmation (P0-10)
+    await ctrl.poll_once(runner)
+    assert runner.paused is True
+    rc_cb = sent_markups[-1][2]["inline_keyboard"][0][0]["callback_data"]
+    assert rc_cb.startswith("rc:")
+    updates_queue.append(
+        [
+            {
+                "update_id": 5,
+                "callback_query": {
+                    "id": "cb-resume-ok",
+                    "from": {"id": 1001},
+                    "message": {"message_id": 20, "chat": {"id": 1001}},
+                    "data": rc_cb,
+                },
+            }
+        ]
+    )
     await ctrl.poll_once(runner)
     assert runner.paused is False
     assert any("恢复" in msg for _, msg in sent)
@@ -681,7 +702,6 @@ async def test_async_fill_breakeven_expire_notifications_and_tg_get_updates_json
     assert isinstance(captured_params["allowed_updates"], str)
     assert json_mod.loads(captured_params["allowed_updates"]) == [
         "message",
-        "edited_message",
         "callback_query",
     ]
 
@@ -814,7 +834,7 @@ async def test_telegram_interactive_menu_callbacks_and_two_step_actions(
     edited_markups: List[tuple[str, int, str, Optional[Dict[str, Any]]]] = []
     answered_cbs: List[tuple[str, Optional[str], bool]] = []
 
-    cfg = TelegramConfig(bot_token="123:ABC", chat_id="1001")
+    cfg = TelegramConfig(bot_token="123:ABC", chat_id="1001", allowed_user_ids={1001})
     long_id = "intent-very-long-identifier-" + ("x" * 60)
 
     updates_queue: List[List[Dict[str, Any]]] = []
@@ -926,6 +946,7 @@ async def test_telegram_interactive_menu_callbacks_and_two_step_actions(
                 "update_id": 14,
                 "callback_query": {
                     "id": "cb-ica",
+                    "from": {"id": 1001},
                     "message": {"message_id": 51, "chat": {"id": 1001}},
                     "data": ica_cb,
                 },
@@ -943,6 +964,7 @@ async def test_telegram_interactive_menu_callbacks_and_two_step_actions(
                 "update_id": 15,
                 "callback_query": {
                     "id": "cb-icd",
+                    "from": {"id": 1001},
                     "message": {"message_id": 51, "chat": {"id": 1001}},
                     "data": icd_cb,
                 },
@@ -967,6 +989,7 @@ async def test_telegram_interactive_menu_callbacks_and_two_step_actions(
                 "update_id": 18,
                 "callback_query": {
                     "id": "cb-panic",
+                    "from": {"id": 1001},
                     "message": {"message_id": 52, "chat": {"id": 1001}},
                     "data": "action:panic_exec",
                 },
@@ -1019,7 +1042,7 @@ async def test_telegram_positions_pagination_and_active_force_exit_flow(
     answered_cbs: List[tuple[str, Optional[str], bool]] = []
     updates_queue: List[List[Dict[str, Any]]] = []
 
-    cfg = TelegramConfig(bot_token="123:ABC", chat_id="1001")
+    cfg = TelegramConfig(bot_token="123:ABC", chat_id="1001", allowed_user_ids={1001})
     ctrl = TelegramBotController(
         cfg,
         send_markup_fn=lambda cid, txt, rm: sent_markups.append(
@@ -1092,8 +1115,8 @@ async def test_telegram_positions_pagination_and_active_force_exit_flow(
     # 3. /exit <id> requires two-step confirmation; unknown id is safely reported
     updates_queue.append(
         [
-            {"update_id": 3, "message": {"chat": {"id": 1001}, "text": "/exit missing-id"}},
-            {"update_id": 4, "message": {"chat": {"id": 1001}, "text": "/exit page-int-00"}},
+            {"update_id": 3, "message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/exit missing-id"}},
+            {"update_id": 4, "message": {"chat": {"id": 1001}, "from": {"id": 1001}, "text": "/exit page-int-00"}},
         ]
     )
     await ctrl.poll_once(runner)
@@ -1110,6 +1133,7 @@ async def test_telegram_positions_pagination_and_active_force_exit_flow(
                 "update_id": 5,
                 "callback_query": {
                     "id": "cb-ied",
+                    "from": {"id": 1001},
                     "message": {"message_id": 89, "chat": {"id": 1001}},
                     "data": ied_cb,
                 },
@@ -1127,6 +1151,7 @@ async def test_telegram_positions_pagination_and_active_force_exit_flow(
                 "update_id": 6,
                 "callback_query": {
                     "id": "cb-panic-active",
+                    "from": {"id": 1001},
                     "message": {"message_id": 90, "chat": {"id": 1001}},
                     "data": "action:panic_exec",
                 },

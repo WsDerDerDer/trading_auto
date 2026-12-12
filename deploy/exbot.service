@@ -29,7 +29,8 @@ ExecStart=/opt/trading_auto/.venv/bin/exbot multi-watch \
   --live --confirm-live --ws-enabled --tg-enable \
   --state-db /opt/trading_auto/data/exbot_state.sqlite \
   --log-file /opt/trading_auto/logs/exbot.jsonl \
-  --telemetry-db /opt/trading_auto/state/telemetry.db
+  --telemetry-db /opt/trading_auto/state/telemetry.db \
+  --audit-db /opt/trading_auto/state/self_audit.db
 
 # Graceful shutdown coordinated with exbot SIGTERM handler
 KillSignal=SIGTERM

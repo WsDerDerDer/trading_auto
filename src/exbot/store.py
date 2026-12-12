@@ -103,6 +103,8 @@ class IntentRecord:
     account_id: str = "default"
     strategy_id: Optional[str] = None
     version: int = 0
+    sl_covered_qty: str = "0"
+    signal_bar_close_ts_ms: int = 0
 
     def __post_init__(self) -> None:
         if self.tp_order_ids is None:
@@ -201,6 +203,8 @@ class IntentRecord:
             "account_id": self.account_id,
             "strategy_id": self.strategy_id,
             "version": self.version,
+            "sl_covered_qty": self.sl_covered_qty,
+            "signal_bar_close_ts_ms": self.signal_bar_close_ts_ms,
         }
 
 
@@ -244,6 +248,35 @@ class IntentStore:
     def close(self) -> None:
         self._conn.close()
 
+    def get_scanner_state(self, state_key: str) -> Optional[str]:
+        """读取持久化扫盘运行时状态（P0-01: 跨重启保留连续 TBV 降级计数等）。"""
+        row = self._conn.execute(
+            "SELECT state_value FROM scanner_runtime_state WHERE state_key = ?",
+            (str(state_key),),
+        ).fetchone()
+        return str(row["state_value"]) if row is not None else None
+
+    def set_scanner_state(
+        self,
+        state_key: str,
+        state_value: str,
+        *,
+        updated_at_ms: Optional[int] = None,
+    ) -> None:
+        """幂等写入持久化扫盘运行时状态。"""
+        ts_val = int(updated_at_ms) if updated_at_ms is not None else int(time.time() * 1000)
+        with self._write_tx():
+            self._conn.execute(
+                """
+                INSERT INTO scanner_runtime_state (state_key, state_value, updated_at_ms)
+                VALUES (?, ?, ?)
+                ON CONFLICT(state_key) DO UPDATE SET
+                    state_value = excluded.state_value,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (str(state_key), str(state_value), ts_val),
+            )
+
     def _init_schema(self) -> None:
         with self._write_tx():
             self._conn.execute(
@@ -271,7 +304,9 @@ class IntentStore:
                     close_order_id TEXT,
                     account_id TEXT NOT NULL DEFAULT 'default',
                     strategy_id TEXT,
-                    version INTEGER NOT NULL DEFAULT 0
+                    version INTEGER NOT NULL DEFAULT 0,
+                    sl_covered_qty TEXT NOT NULL DEFAULT '0',
+                    signal_bar_close_ts_ms INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -288,6 +323,8 @@ class IntentStore:
                 ("strategy_id", "TEXT"),
                 ("version", "INTEGER NOT NULL DEFAULT 0"),
                 ("closed_qty", "TEXT NOT NULL DEFAULT '0'"),
+                ("sl_covered_qty", "TEXT NOT NULL DEFAULT '0'"),
+                ("signal_bar_close_ts_ms", "INTEGER NOT NULL DEFAULT 0"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in cols:
@@ -350,6 +387,15 @@ class IntentStore:
             )
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS scanner_runtime_state (
+                    state_key TEXT PRIMARY KEY,
+                    state_value TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS runner_state (
                     account_id TEXT PRIMARY KEY,
                     paused INTEGER NOT NULL DEFAULT 0,
@@ -396,6 +442,17 @@ class IntentStore:
                     last_error              TEXT,
                     updated_ts_ms           INTEGER NOT NULL,
                     PRIMARY KEY (account_id, symbol, strategy_id, side)
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS runtime_flags (
+                    scope           TEXT PRIMARY KEY,
+                    paused          INTEGER NOT NULL DEFAULT 0,
+                    pause_reason    TEXT DEFAULT '',
+                    updated_at_ms   INTEGER NOT NULL,
+                    operator        TEXT DEFAULT ''
                 )
                 """
             )
@@ -572,7 +629,9 @@ class IntentStore:
                     close_order_id=?,
                     account_id=?,
                     strategy_id=?,
-                    version=?
+                    version=?,
+                    sl_covered_qty=?,
+                    signal_bar_close_ts_ms=?
                 WHERE intent_id=? AND version=?
                 """,
                 (
@@ -597,6 +656,8 @@ class IntentStore:
                     eff_acc,
                     rec.strategy_id,
                     next_version,
+                    str(getattr(rec, "sl_covered_qty", "0") or "0"),
+                    int(getattr(rec, "signal_bar_close_ts_ms", 0) or 0),
                     rec.intent_id,
                     exp_v,
                 ),
@@ -617,8 +678,8 @@ class IntentStore:
                 tp_order_ids_json, filled_qty, closed_qty, avg_entry_price,
                 realized_pnl, reject_reason, activated_ts_ms, created_ts_ms, updated_ts_ms,
                 client_order_ids_json, entry_order_ids_json, close_order_id,
-                account_id, strategy_id, version
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                account_id, strategy_id, version, sl_covered_qty, signal_bar_close_ts_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(intent_id) DO UPDATE SET
                 status=excluded.status,
                 dry_run=excluded.dry_run,
@@ -640,7 +701,9 @@ class IntentStore:
                 close_order_id=excluded.close_order_id,
                 account_id=excluded.account_id,
                 strategy_id=excluded.strategy_id,
-                version=excluded.version
+                version=excluded.version,
+                sl_covered_qty=excluded.sl_covered_qty,
+                signal_bar_close_ts_ms=excluded.signal_bar_close_ts_ms
             """,
             (
                 rec.intent_id,
@@ -666,6 +729,8 @@ class IntentStore:
                 eff_acc,
                 rec.strategy_id,
                 next_version,
+                str(getattr(rec, "sl_covered_qty", "0") or "0"),
+                int(getattr(rec, "signal_bar_close_ts_ms", 0) or 0),
             ),
         )
         rec.version = next_version
@@ -752,6 +817,26 @@ class IntentStore:
                 strategy_id=strategy_id,
             )
 
+    def append_audit_event(
+        self,
+        event_type: str,
+        payload: Optional[Mapping[str, Any]] = None,
+        *,
+        intent_id: str = "__operator__",
+        account_id: str = "default",
+        ts_ms: Optional[int] = None,
+        strategy_id: Optional[str] = None,
+    ) -> None:
+        """记录控制面/运维审计事件（P0-10）。"""
+        self.record_event(
+            intent_id,
+            event_type,
+            dict(payload) if payload is not None else None,
+            ts_ms=ts_ms,
+            account_id=account_id,
+            strategy_id=strategy_id,
+        )
+
     def _row_to_record(self, row: sqlite3.Row) -> IntentRecord:
         intent = TradeIntent.from_dict(json.loads(row["intent_json"]))
         keys = set(row.keys())
@@ -798,6 +883,8 @@ class IntentStore:
             account_id=str(row["account_id"]) if ("account_id" in keys and row["account_id"]) else "default",
             strategy_id=row["strategy_id"] if "strategy_id" in keys else None,
             version=int(row["version"]) if ("version" in keys and row["version"] is not None) else 0,
+            sl_covered_qty=str(row["sl_covered_qty"]) if ("sl_covered_qty" in keys and row["sl_covered_qty"] is not None) else "0",
+            signal_bar_close_ts_ms=int(row["signal_bar_close_ts_ms"]) if ("signal_bar_close_ts_ms" in keys and row["signal_bar_close_ts_ms"] is not None) else 0,
         )
 
     def get_intent(self, intent_id: str) -> Optional[IntentRecord]:
@@ -990,6 +1077,61 @@ class IntentStore:
                     reason,
                     1 if api_error_paused else 0,
                     now_ms,
+                ),
+            )
+
+    # -- 持久化运行控制标志 / kill_switch（P0-08）--------------------------- #
+
+    def get_runtime_flag(self, scope: str) -> Optional[Dict[str, Any]]:
+        """读取指定作用域的持久化 ``runtime_flags``；无记录返回 ``None``。"""
+        norm_scope = str(scope or "default").strip() or "default"
+        row = self._conn.execute(
+            """
+            SELECT scope, paused, pause_reason, updated_at_ms, operator
+            FROM runtime_flags
+            WHERE scope = ?
+            """,
+            (norm_scope,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "scope": str(row["scope"]),
+            "paused": bool(row["paused"]),
+            "pause_reason": str(row["pause_reason"] or ""),
+            "updated_at_ms": int(row["updated_at_ms"]),
+            "operator": str(row["operator"] or ""),
+        }
+
+    def set_runtime_flag(
+        self,
+        scope: str,
+        paused: bool,
+        pause_reason: str = "",
+        operator: str = "",
+        *,
+        updated_at_ms: Optional[int] = None,
+    ) -> None:
+        """幂等持久化 ``runtime_flags``（支持账号级与全局 kill_switch）。"""
+        norm_scope = str(scope or "default").strip() or "default"
+        now_ms = int(updated_at_ms) if updated_at_ms is not None else int(time.time() * 1000)
+        with self._write_tx():
+            self._conn.execute(
+                """
+                INSERT INTO runtime_flags (scope, paused, pause_reason, updated_at_ms, operator)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(scope) DO UPDATE SET
+                    paused=excluded.paused,
+                    pause_reason=excluded.pause_reason,
+                    updated_at_ms=excluded.updated_at_ms,
+                    operator=excluded.operator
+                """,
+                (
+                    norm_scope,
+                    1 if paused else 0,
+                    str(pause_reason or ""),
+                    now_ms,
+                    str(operator or ""),
                 ),
             )
 

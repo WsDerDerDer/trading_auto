@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import replace
 from decimal import Decimal
 import logging
@@ -58,6 +59,7 @@ from .common import (
     scrub_secrets,
     split_symbol,
     translate_error,
+    validate_client_id,
 )
 
 if TYPE_CHECKING:
@@ -671,8 +673,8 @@ class OkxAdapter(ExchangeAdapter):
                 params["ordType"] = "fok"
             elif tif == "GTX":
                 params["ordType"] = "post_only"
-        if req.client_id:
-            params["clientOrderId"] = req.client_id
+        cid = validate_client_id(req.client_id, exchange=self.id, operation="create_order")
+        params["clientOrderId"] = cid
         # AUD-EX-P0-04: 合约市场统一按 net_mode / long_short_mode 处理 posSide 与 reduceOnly
         self._apply_position_mode_params(
             params,
@@ -754,11 +756,13 @@ class OkxAdapter(ExchangeAdapter):
             )
 
     async def _place(self, req: OrderRequest, *, post_only: bool) -> OrderResult:
+        validate_client_id(req.client_id, exchange=self.id, operation="create_order")
         precision = await self.market_precision(req.symbol)
         price, qty = quantize_order(req.price, req.qty, precision)
 
         min_amount = self.min_order_amount(req.symbol)
-        if min_amount is not None and qty < min_amount:
+        # P0-06: reduce_only=True 放行本地 < min_amount 拦截以允许平掉残余粉尘仓位（qty <= 0 仍拦截）
+        if not req.reduce_only and min_amount is not None and qty < min_amount:
             raise GridOrderRejected(
                 self.id, "create_order",
                 f"数量 {qty} 小于交易所最小下单量 {min_amount}",
@@ -845,7 +849,8 @@ class OkxAdapter(ExchangeAdapter):
         client_id: Optional[str] = None,
         position_side: Optional[str] = None,
     ) -> OrderResult:
-        """提交 OKX 原生 Stop-Market 条件止损单；仅合约市场传递 ``reduceOnly``（P0-09）。"""
+        """提交 OKX 原生 Stop-Market 条件止损单；仅合约市场传递 ``reduceOnly``（P0-05/P0-06/P0-09）。"""
+        cid = validate_client_id(client_id, exchange=self.id, operation="create_stop_market_order")
         precision = await self.market_precision(symbol)
         q_stop, q_qty = quantize_order(stop_price, qty, precision)
         if q_stop <= ZERO:
@@ -856,7 +861,7 @@ class OkxAdapter(ExchangeAdapter):
                 payload={"stop_price": str(q_stop), "symbol": symbol},
             )
         min_amount = self.min_order_amount(symbol)
-        if min_amount is not None and q_qty < min_amount:
+        if not reduce_only and min_amount is not None and q_qty < min_amount:
             raise GridOrderRejected(
                 self.id,
                 "create_stop_market_order",
@@ -910,9 +915,8 @@ class OkxAdapter(ExchangeAdapter):
             position_side=position_side,
             operation="create_stop_market_order",
         )
-        if client_id:
-            params["algoClOrdId"] = client_id
-            params["clientOrderId"] = client_id
+        params["algoClOrdId"] = cid
+        params["clientOrderId"] = cid
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
@@ -951,7 +955,8 @@ class OkxAdapter(ExchangeAdapter):
         client_id: Optional[str] = None,
         position_side: Optional[str] = None,
     ) -> OrderResult:
-        """提交 OKX 原生 Stop-Limit 条件止损限价单；仅合约市场传递 ``reduceOnly``（P0-09）。"""
+        """提交 OKX 原生 Stop-Limit 条件止损限价单；仅合约市场传递 ``reduceOnly``（P0-05/P0-06/P0-09）。"""
+        cid = validate_client_id(client_id, exchange=self.id, operation="create_stop_limit_order")
         precision = await self.market_precision(symbol)
         q_price, q_qty = quantize_order(price, qty, precision)
         q_stop, _ = quantize_order(stop_price, qty, precision)
@@ -970,7 +975,7 @@ class OkxAdapter(ExchangeAdapter):
                 payload={"stop_price": str(q_stop), "symbol": symbol},
             )
         min_amount = self.min_order_amount(symbol)
-        if min_amount is not None and q_qty < min_amount:
+        if not reduce_only and min_amount is not None and q_qty < min_amount:
             raise GridOrderRejected(
                 self.id,
                 "create_stop_limit_order",
@@ -1024,9 +1029,8 @@ class OkxAdapter(ExchangeAdapter):
             position_side=position_side,
             operation="create_stop_limit_order",
         )
-        if client_id:
-            params["algoClOrdId"] = client_id
-            params["clientOrderId"] = client_id
+        params["algoClOrdId"] = cid
+        params["clientOrderId"] = cid
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
@@ -1101,7 +1105,8 @@ class OkxAdapter(ExchangeAdapter):
         position_side: Optional[str] = None,
         reference_price: Optional[Decimal] = None,
     ) -> OrderResult:
-        """提交市价单；支持现货杠杆 ``tdMode``（P0-09），仅合约市场传 ``reduceOnly``。"""
+        """提交市价单；支持现货杠杆 ``tdMode``（P0-05/P0-06/P0-09），仅合约市场传 ``reduceOnly``。"""
+        cid = validate_client_id(client_id, exchange=self.id, operation="create_market_order")
         precision = await self.market_precision(symbol)
         q_qty = floor_to_step(qty, precision.amount_step)
         if q_qty <= ZERO:
@@ -1112,7 +1117,9 @@ class OkxAdapter(ExchangeAdapter):
                 payload={"qty": str(qty), "symbol": symbol},
             )
         min_amount = self.min_order_amount(symbol)
-        if min_amount is not None and q_qty < min_amount:
+        is_dust_reduce_only = bool(reduce_only and min_amount is not None and q_qty < min_amount)
+        # P0-06: reduce_only=True 放行本地 < min_amount 拦截以允许清理粉尘仓位（保留 q_qty <= 0 拦截）
+        if not reduce_only and min_amount is not None and q_qty < min_amount:
             raise GridOrderRejected(
                 self.id,
                 "create_market_order",
@@ -1163,15 +1170,60 @@ class OkxAdapter(ExchangeAdapter):
             position_side=position_side,
             operation="create_market_order",
         )
-        if client_id:
-            params["clientOrderId"] = client_id
+        params["clientOrderId"] = cid
         await self._acquire_limit(is_order=True)
         try:
             payload = await self._ex.create_order(
                 symbol, "market", str(side), format_decimal(q_qty), None, params
             )
         except Exception as exc:  # noqa: BLE001
-            raise self._fail("create_market_order", exc) from exc
+            translated = self._fail("create_market_order", exc)
+            close_pos_fn = getattr(self._ex, "privatePostTradeClosePosition", None)
+            if (
+                is_dust_reduce_only
+                and is_contract
+                and isinstance(translated, GridOrderRejected)
+                and callable(close_pos_fn)
+            ):
+                _LOG.warning(
+                    "okx.create_market_order(%s) 粉尘平仓 qty=%s 被拒，改走 /api/v5/trade/close-position 兜底: %s",
+                    symbol,
+                    q_qty,
+                    translated,
+                )
+                _, inst_id = self._market_id(symbol, "create_market_order")
+                cp_req: Dict[str, Any] = {
+                    "instId": inst_id,
+                    "mgnMode": td_mode,
+                    "clOrdId": cid,
+                }
+                if params.get("posSide"):
+                    cp_req["posSide"] = params["posSide"]
+                await self._acquire_limit(is_order=True)
+                try:
+                    cp_resp = await close_pos_fn(cp_req)
+                except Exception as cp_exc:  # noqa: BLE001
+                    raise self._fail("create_market_order", cp_exc) from cp_exc
+                finally:
+                    self._report_rate_headers()
+                ensure_okx_response_ok(cp_resp, operation="create_market_order", symbol=symbol)
+                return self._cache_order(
+                    OrderResult(
+                        id=cid,
+                        client_id=cid,
+                        status=OrderStatus.CLOSED,
+                        side=side,
+                        price=None,
+                        amount=q_qty,
+                        filled=q_qty,
+                        remaining=ZERO,
+                        symbol=symbol,
+                        order_type="market",
+                        reduce_only=True,
+                        raw={"close_position_fallback": True, "response": dict(cp_resp)},
+                    )
+                )
+            raise translated from exc
         finally:
             self._report_rate_headers()
         if not isinstance(payload, Mapping):
@@ -2080,7 +2132,7 @@ class OkxAdapter(ExchangeAdapter):
             return [await self.fetch_funding_rate(symbol)]
         finally:
             self._report_rate_headers()
-        if not isinstance(rows, Sequence) or not rows:
+        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or not rows:
             return [await self.fetch_funding_rate(symbol)]
         out: List[FundingRate] = []
         for item in rows:

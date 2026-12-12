@@ -763,7 +763,11 @@ def test_telegram_menu_data_status_and_manual_collect() -> None:
                         "error_count": 0,
                     }
 
-            cfg = TelegramConfig(bot_token="123:abc", chat_id="1001")
+            cfg = TelegramConfig(
+                bot_token="123:abc",
+                chat_id="1001",
+                allowed_user_ids=(42,),
+            )
             notifier = TelegramNotifier(
                 cfg,
                 send_fn=_send_fn,
@@ -802,6 +806,7 @@ def test_telegram_menu_data_status_and_manual_collect() -> None:
                     1,
                     "action:collect_now",
                     callback_query_id="cq1",
+                    user_id=42,
                 )
                 assert cb_reply is not None
                 assert "手动数据归集" in cb_reply

@@ -130,9 +130,11 @@ class _StubRouter:
 class _FakeNotifier:
     def __init__(self) -> None:
         self.messages: List[str] = []
+        self.last_kwargs: Dict[str, Any] = {}
 
     async def send_text(self, text: str, **kwargs: Any) -> bool:
         self.messages.append(str(text))
+        self.last_kwargs = dict(kwargs)
         return True
 
 
@@ -1325,7 +1327,8 @@ class TestMultiAssetFrameworkV40(unittest.TestCase):
     # Scenario 14 (P1-NEW-1 / ATK-5a3): Single-account /audit_ack <scope>
     # ------------------------------------------------------------------ #
     def test_14_p1_new_1_single_account_audit_ack_scoped_isolation(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        # ignore_cleanup_errors: Windows 下 SQLite WAL 句柄可能在 rmtree 时仍被占用
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             tp = Path(td)
             mon = SelfAuditMonitor(
                 account_id="single_acc",
@@ -1365,9 +1368,26 @@ class TestMultiAssetFrameworkV40(unittest.TestCase):
             )
             self.assertIsNotNone(reply)
             self.assertIn("reviewed_soxl", reply or "")
+            # P0-10: /audit_ack 改为两步确认（60s nonce + 内联按钮），首包只下发确认视图，不得直接解除保护
+            self.assertIn("确认解除自审 L2 保护", reply or "")
+            self.assertEqual(mon.draining_scopes, ("BTC/USDT:USDT", "SOXL/USDT:USDT"))
+            # 点击「确认解除」回调后，仅清除指定 scope
+            buttons = (tg.notifier.last_kwargs.get("reply_markup") or {}).get("inline_keyboard") or []
+            confirm_data = buttons[0][0]["callback_data"]
+            self.assertTrue(str(confirm_data).startswith("ac:"))
+            ack_reply = asyncio.run(
+                tg.handle_callback(runner_single, "1001", None, str(confirm_data), user_id=42)
+            )
+            self.assertIsNotNone(ack_reply)
             self.assertEqual(mon.draining_scopes, ("BTC/USDT:USDT",))
             self.assertNotIn("SOXL/USDT:USDT", mon.draining_scopes)
             self.assertIn("BTC/USDT:USDT", mon.draining_scopes)
+            # Windows: release the journal SQLite handle before tempdir cleanup.
+            mon.close()
+            try:
+                mon.journal.close()
+            except Exception:
+                pass
             self.assertTrue(mon.draining_active)
             # Windows: release the journal SQLite handle before tempdir cleanup.
             mon.close()

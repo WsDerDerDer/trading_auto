@@ -175,6 +175,7 @@ class SelfAuditConfig:
     bar_stale_warn_multiplier: float = 2.5
     bar_stale_protect_multiplier: float = 6.0
     bar_stale_triggers_l2: bool = False  # Major-2: avoid L2 false trips on US market close/weekend
+    max_signal_bar_lag_sec: Optional[float] = None  # P0-01 红线 #4: 显式 1h (3600s) 信号滞后硬上限
     portfolio_signal_drought_warn_days: float = 45.0
     strategy_signal_drought_warn_days: Mapping[str, float] = field(
         default_factory=lambda: {
@@ -1686,6 +1687,68 @@ class SelfAuditMonitor:
             self._persist_state_locked(ts_ms, force=True)
             return self._build_result_locked(emitted, dd_pct=dd_pct)
 
+    def record_intraday_equity_snapshot(
+        self,
+        *,
+        ts_ms: int,
+        equity: float,
+        market_context: Optional[Mapping[str, Any]] = None,
+    ) -> AuditEvaluationResult:
+        """P0-01 红线 #4: 分钟级日内净值回撤采样，实时更新 peak_equity 并触发 dd_protect_pct L2。"""
+        with self._state_lock:
+            cfg = self.config
+            emitted: List[AuditEvent] = []
+            try:
+                eq_val = float(equity)
+            except (TypeError, ValueError):
+                return self._build_result_locked(emitted)
+            if not math.isfinite(eq_val) or eq_val <= 0.0:
+                return self._build_result_locked(emitted)
+            mctx = dict(market_context) if market_context else dict(self._last_market_context)
+            if self._peak_equity <= 0.0:
+                self._peak_equity = eq_val
+            elif eq_val > self._peak_equity:
+                self._peak_equity = eq_val
+            dd_pct = (
+                max(0.0, (1.0 - eq_val / self._peak_equity) * 100.0)
+                if self._peak_equity > 0.0
+                else 0.0
+            )
+            if dd_pct >= cfg.dd_protect_pct:
+                ev = self._maybe_emit(
+                    ts_ms=ts_ms,
+                    strategy_id="PORTFOLIO",
+                    level=AuditLevel.L2_PROTECT,
+                    category=AuditCategory.STRATEGY,
+                    rule_id="STRAT_DD_HARD_PROTECT",
+                    summary=f"日内净值回撤达 {dd_pct:.2f}%，突破硬回撤保护线 ({cfg.dd_protect_pct:.1f}%)",
+                    reason_detail=f"intraday_drawdown={dd_pct:.2f}% >= {cfg.dd_protect_pct:.1f}%",
+                    metrics={"dd_pct": round(dd_pct, 2), "peak_equity": round(self._peak_equity, 2), "equity": round(eq_val, 2)},
+                    thresholds={"protect_dd_pct": cfg.dd_protect_pct},
+                    market_context=mctx,
+                )
+                if ev:
+                    emitted.append(ev)
+            elif dd_pct >= cfg.dd_warn_pct:
+                ev = self._maybe_emit(
+                    ts_ms=ts_ms,
+                    strategy_id="PORTFOLIO",
+                    level=AuditLevel.L1_WARN,
+                    category=AuditCategory.STRATEGY,
+                    rule_id="STRAT_DD_WARN",
+                    summary=f"日内净值回撤达 {dd_pct:.2f}%（进入警戒区）",
+                    reason_detail=f"intraday_drawdown={dd_pct:.2f}% >= {cfg.dd_warn_pct:.1f}%",
+                    metrics={"dd_pct": round(dd_pct, 2), "peak_equity": round(self._peak_equity, 2), "equity": round(eq_val, 2)},
+                    thresholds={"warn_dd_pct": cfg.dd_warn_pct},
+                    market_context=mctx,
+                )
+                if ev:
+                    emitted.append(ev)
+            elif dd_pct <= cfg.dd_recovery_pct:
+                self._clear_rule_if_active("STRAT_DD_WARN")
+            self._persist_state_locked(ts_ms, force=bool(emitted))
+            return self._build_result_locked(emitted, dd_pct=dd_pct)
+
     def _evaluate_trade_ledger_locked(
         self,
         *,
@@ -2114,8 +2177,11 @@ class SelfAuditMonitor:
                     bar_lag_sec = max(0.0, (int(ts_ms) - bar_close_ts_ms) / 1000.0)
                     warn_bound = max(cfg.data_feed_stale_warn_sec, cfg.bar_stale_warn_multiplier * interval_s)
                     protect_bound = max(cfg.data_feed_stale_protect_sec, cfg.bar_stale_protect_multiplier * interval_s)
+                    if cfg.max_signal_bar_lag_sec is not None and float(cfg.max_signal_bar_lag_sec) > 0.0:
+                        protect_bound = float(cfg.max_signal_bar_lag_sec)
+                        warn_bound = min(warn_bound, min(900.0, protect_bound))
 
-                    if bar_lag_sec > protect_bound and cfg.bar_stale_triggers_l2:
+                    if bar_lag_sec >= protect_bound and cfg.bar_stale_triggers_l2:
                         ev = self._maybe_emit(
                             ts_ms=ts_ms,
                             strategy_id=sid,

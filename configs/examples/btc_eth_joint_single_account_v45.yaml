@@ -53,7 +53,7 @@ accounts:
       max_open_positions: 8              # 3 BTC + 3 ETH + 2 buffer
       max_single_risk_pct: "0.30"        # Audit Condition #1: 相对 alloc_equity，覆盖 BTC 15% / ETH 30%
       max_single_risk_quote: 25000.0     # 按账户资金规模同步调整
-      max_daily_loss_pct: 0.20
+      max_daily_loss_pct: "0.10"
       max_daily_loss_quote: 25000.0
     runner:
       confirm_live: false                # Git 基线恒为 false，实盘切换为 true
@@ -65,6 +65,8 @@ accounts:
       stop_limit_slippage_pct: "0.0035"
       stop_limit_failsafe_pct: "0.0080"
       missing_stop_loss_policy: "replace"
+      allow_external_surplus_positions: false
+      max_consecutive_tbv_degraded_bars: 3
     # Stage A calibrated Joint PRA account-level SelfAuditMonitor profile (P1-1 fix)
     audit_profile:
       baseline_daily_std: 0.01759
@@ -76,6 +78,10 @@ accounts:
       cusum_protect_sigma: 10.63
       cusum_recovery_sigma: 3.36
       max_underwater_days_warn: 350
+      margin_ratio_warn_pct: 1200.0
+      margin_ratio_protect_pct: 1000.0
+      bar_stale_triggers_l2: true
+      max_signal_bar_lag_sec: 3600
 
 portfolio_risk:
   max_total_open_positions: 8

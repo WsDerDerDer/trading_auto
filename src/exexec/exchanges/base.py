@@ -48,6 +48,7 @@ __all__ = [
     "GridNetworkTimeoutError",
     "GridTemporaryNetworkError",
     "GridOrderNotFoundError",
+    "GridDuplicateOrderError",
     "ExchangeAdapter",
     "MarginModeMixin",
 ]
@@ -142,6 +143,13 @@ class GridTemporaryNetworkError(GridExchangeError):
 
 class GridOrderNotFoundError(GridExchangeError):
     """交易所明确返回订单不存在。"""
+
+
+class GridDuplicateOrderError(GridExchangeError):
+    """交易所返回客户端单号重复（如 OKX 51016、Binance -2010 Duplicate order sent / -4116）。
+
+    调用方应据此触发 ``fetch_order_by_client_id`` 幂等反查，而非盲目重发。
+    """
 
 
 # --------------------------------------------------------------------------- #

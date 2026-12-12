@@ -180,6 +180,10 @@ class StrategyScannerConfig:
     shadow_execution: str = "intercept"
     #: AUD-SC-P1-05: 主周期 OHLCV 最大允许陈旧秒数（None 时默认为 2.5 * bar_sec）。
     max_ohlcv_staleness_sec: Optional[float] = None
+    #: P0-07: 禁止合约策略静默回退现货 OHLCV（None 时合约策略默认 True）。
+    forbid_spot_ohlcv_fallback: Optional[bool] = None
+    #: P0-07: 是否显式要求 taker_buy_base_volume 扩展 K 线（None 时按策略元数据自动判定）。
+    require_tbv: Optional[bool] = None
 
     def __post_init__(self) -> None:
         registry = _strategy_registry()
@@ -320,6 +324,8 @@ class StrategyScanner:
         self.telemetry_store = telemetry_store
         self._last_scan_ts_ms: Optional[int] = None
         self._last_eval_bar_ts: Optional[int] = None
+        self._tbv_degraded_streak_by_key: Dict[str, int] = {}
+        self._tbv_last_counted_bar_ts_by_key: Dict[str, int] = {}
         self._bar_close_retry_bucket_ts: Optional[int] = None
         self._bar_close_retry_count: int = 0
         self._ohlcv_cache: Optional[Dict[Tuple[str, str, int, int, bool], List[List[Any]]]] = ohlcv_cache
@@ -339,7 +345,15 @@ class StrategyScanner:
             self._timeframes = _STRATEGY_TIMEFRAMES.get(
                 config.strategy_name, (self.exec_timeframe,)
             )
-        self._requires_tbv: bool = bool(entry.get("requires_taker_buy_volume", False))
+        _meta_tbv = bool(entry.get("requires_taker_buy_volume", False)) or (
+            str(self.config.strategy_name or "") in ("BTC_FLOW_D", "TRACK_D_ETH_OFI_FUND")
+            or str(self.config.strategy_id or "") in ("BTC_FLOW_D", "TRACK_D_ETH_OFI_FUND")
+        )
+        self._requires_tbv: bool = (
+            bool(self.config.require_tbv)
+            if self.config.require_tbv is not None
+            else _meta_tbv
+        )
         self._fail_closed_no_tbv: bool = bool(
             entry.get("fail_closed_without_taker_buy_volume", False)
         )
@@ -1595,19 +1609,55 @@ class StrategyScanner:
             if inspect.isawaitable(res):
                 res = await res
             return list(res or [])
+        def _filter_supported_kwargs(fn: Any, candidates: Mapping[str, Any]) -> Dict[str, Any]:
+            if not candidates:
+                return {}
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return {}
+            params = sig.parameters
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return dict(candidates)
+            return {k: v for k, v in candidates.items() if k in params}
+
+        if self.config.forbid_spot_ohlcv_fallback is not None:
+            eff_forbid_spot = bool(self.config.forbid_spot_ohlcv_fallback)
+        else:
+            runner_cfg_forbid = getattr(
+                getattr(runner, "config", None), "forbid_spot_ohlcv_fallback", None
+            )
+            if runner_cfg_forbid is not None:
+                eff_forbid_spot = bool(runner_cfg_forbid)
+            else:
+                # P0-07: 合约策略默认 True
+                eff_forbid_spot = bool(
+                    ":" in eff_sym or self.config.market_type != MarginMode.SPOT
+                )
+
         tbv_degraded = False
         if use_tbv:
             ext_fn = getattr(runner.backend, "fetch_ohlcv_extended", None)
             if callable(ext_fn):
+                ext_extra = _filter_supported_kwargs(
+                    ext_fn,
+                    {
+                        "forbid_spot_fallback": eff_forbid_spot,
+                        "require_tbv": True,
+                    },
+                )
                 try:
                     rows = list(
                         await ext_fn(
                             eff_sym,
                             timeframe=tf,
                             limit=eff_limit,
+                            **ext_extra,
                         )
                     )
-                except Exception as exc:  # noqa: BLE001 - 回退标准 fetch_ohlcv
+                except Exception as exc:  # noqa: BLE001
+                    if "spot_ohlcv_fallback_forbidden" in str(exc):
+                        raise
                     tbv_degraded = True
                     logger.warning(
                         "fetch_ohlcv_extended(%s, %s) 失败，回退标准 fetch_ohlcv: %s",
@@ -1623,11 +1673,16 @@ class StrategyScanner:
             fetch_fn = getattr(runner.backend, "fetch_ohlcv", None)
             if not callable(fetch_fn):
                 raise RuntimeError("当前执行后端不支持 fetch_ohlcv，无法运行自动策略扫盘")
+            fetch_extra = _filter_supported_kwargs(
+                fetch_fn,
+                {"forbid_spot_fallback": eff_forbid_spot},
+            )
             rows = list(
                 await fetch_fn(
                     eff_sym,
                     timeframe=tf,
                     limit=eff_limit,
+                    **fetch_extra,
                 )
             )
         # AUD-SC-P1-06: When use_tbv=True falls back to standard fetch_ohlcv or returns < 7 columns,
@@ -2689,32 +2744,120 @@ class StrategyScanner:
                 _latest_tbv is not None
                 and Decimal(str(_latest_tbv)) > ZERO
             )
-            if _tbv_missing_3 or (allow_tbv_recovery_probe and not _latest_tbv_valid):
-                self._set_data_degradation_reason(
-                    _canon_s, "missing_taker_buy_volume", True, now_ms=now_ms
-                )
-                await self._emit_v32_notify(
-                    runner,
-                    "data_degraded_skip",
-                    f"{self._mode_badge(runner)} {strat_key} 缺失 taker_buy_volume，触发 Fail-Closed 降级",
-                    {
-                        "strategy_id": strat_key,
-                        "symbol": self.config.symbol,
-                        "bar_ts": latest_bar.ts,
-                        "reason": "missing_taker_buy_volume",
-                    },
-                )
-                if open_pos is None:
-                    self._last_eval_bar_ts = latest_bar.ts
-                    return _finish(
-                        ScanResult(
-                            status="data_degraded_skip",
-                            bar_ts=latest_bar.ts,
-                            detail="missing_taker_buy_volume",
-                            **base_kw,
-                        )
+            _tbv_key = f"{self.config.account_id}:{self.config.symbol}:{_canon_s}"
+            _tbv_state_key = f"tbv_degraded:{_tbv_key}"
+            _store_ref = getattr(runner, "store", None)
+            if _tbv_key not in self._tbv_degraded_streak_by_key and _store_ref is not None:
+                _get_state_fn = getattr(_store_ref, "get_scanner_state", None)
+                if callable(_get_state_fn):
+                    try:
+                        _raw_st = _get_state_fn(_tbv_state_key)
+                        if _raw_st:
+                            _parsed_st = json.loads(_raw_st)
+                            if isinstance(_parsed_st, dict):
+                                self._tbv_degraded_streak_by_key[_tbv_key] = int(_parsed_st.get("streak", 0) or 0)
+                                _persisted_ts = _parsed_st.get("last_bar_ts")
+                                if _persisted_ts is not None:
+                                    self._tbv_last_counted_bar_ts_by_key[_tbv_key] = int(_persisted_ts)
+                    except Exception as _st_exc:  # noqa: BLE001
+                        logger.warning("读取 TBV 降级持久化状态失败 (%s): %s", _tbv_state_key, _st_exc)
+            if _tbv_missing_3 or (allow_tbv_recovery_probe and not _latest_tbv_valid) or not _latest_tbv_valid:
+                if self._tbv_last_counted_bar_ts_by_key.get(_tbv_key) != int(latest_bar.ts):
+                    self._tbv_last_counted_bar_ts_by_key[_tbv_key] = int(latest_bar.ts)
+                    self._tbv_degraded_streak_by_key[_tbv_key] = (
+                        self._tbv_degraded_streak_by_key.get(_tbv_key, 0) + 1
                     )
+                    _set_state_fn = getattr(_store_ref, "set_scanner_state", None) if _store_ref is not None else None
+                    if callable(_set_state_fn):
+                        try:
+                            _set_state_fn(
+                                _tbv_state_key,
+                                json.dumps(
+                                    {
+                                        "streak": int(self._tbv_degraded_streak_by_key[_tbv_key]),
+                                        "last_bar_ts": int(latest_bar.ts),
+                                    }
+                                ),
+                                updated_at_ms=now_ms,
+                            )
+                        except Exception as _st_exc:  # noqa: BLE001
+                            logger.warning("写入 TBV 降级持久化状态失败 (%s): %s", _tbv_state_key, _st_exc)
+                _tbv_streak = self._tbv_degraded_streak_by_key.get(_tbv_key, 0)
+                _max_tbv_streak = int(
+                    getattr(getattr(runner, "config", None), "max_consecutive_tbv_degraded_bars", 3) or 3
+                )
+                if _tbv_streak > _max_tbv_streak:
+                    _pause_fn = getattr(runner, "pause", None)
+                    if callable(_pause_fn):
+                        _pause_fn(reason="consecutive_tbv_degraded_gt_3")
+                    if hasattr(runner, "store") and hasattr(runner.store, "record_event"):
+                        runner.store.record_event(
+                            "__scanner__",
+                            "consecutive_tbv_degraded_paused",
+                            {
+                                "strategy_id": strat_key,
+                                "symbol": self.config.symbol,
+                                "bar_ts": latest_bar.ts,
+                                "consecutive_tbv_degraded_bars": _tbv_streak,
+                                "threshold": _max_tbv_streak,
+                            },
+                            ts_ms=now_ms,
+                            account_id=self.config.account_id,
+                            strategy_id=strat_key,
+                        )
+                    await self._emit_v32_notify(
+                        runner,
+                        "runner_paused",
+                        f"{self._mode_badge(runner)} {strat_key} 连续 {_tbv_streak} 根 bar TBV 降级 (>{_max_tbv_streak})，触发账号级熔断暂停",
+                        {
+                            "strategy_id": strat_key,
+                            "symbol": self.config.symbol,
+                            "bar_ts": latest_bar.ts,
+                            "consecutive_tbv_degraded_bars": _tbv_streak,
+                            "reason": "consecutive_tbv_degraded_gt_3",
+                        },
+                    )
+                if _tbv_missing_3 or (allow_tbv_recovery_probe and not _latest_tbv_valid):
+                    self._set_data_degradation_reason(
+                        _canon_s, "missing_taker_buy_volume", True, now_ms=now_ms
+                    )
+                    await self._emit_v32_notify(
+                        runner,
+                        "data_degraded_skip",
+                        f"{self._mode_badge(runner)} {strat_key} 缺失 taker_buy_volume，触发 Fail-Closed 降级",
+                        {
+                            "strategy_id": strat_key,
+                            "symbol": self.config.symbol,
+                            "bar_ts": latest_bar.ts,
+                            "consecutive_tbv_degraded_bars": _tbv_streak,
+                            "reason": "missing_taker_buy_volume",
+                        },
+                    )
+                    if open_pos is None:
+                        self._last_eval_bar_ts = latest_bar.ts
+                        return _finish(
+                            ScanResult(
+                                status="data_degraded_skip",
+                                bar_ts=latest_bar.ts,
+                                detail="missing_taker_buy_volume",
+                                **base_kw,
+                            )
+                        )
             elif _latest_tbv_valid:
+                _prev_streak = self._tbv_degraded_streak_by_key.get(_tbv_key, 0)
+                self._tbv_degraded_streak_by_key[_tbv_key] = 0
+                self._tbv_last_counted_bar_ts_by_key[_tbv_key] = int(latest_bar.ts)
+                if _prev_streak > 0 and _store_ref is not None:
+                    _set_state_fn = getattr(_store_ref, "set_scanner_state", None)
+                    if callable(_set_state_fn):
+                        try:
+                            _set_state_fn(
+                                _tbv_state_key,
+                                json.dumps({"streak": 0, "last_bar_ts": int(latest_bar.ts)}),
+                                updated_at_ms=now_ms,
+                            )
+                        except Exception as _st_exc:  # noqa: BLE001
+                            logger.warning("重置 TBV 降级持久化状态失败 (%s): %s", _tbv_state_key, _st_exc)
                 self._set_data_degradation_reason(
                     _canon_s, "missing_taker_buy_volume", False, now_ms=now_ms
                 )
@@ -3718,6 +3861,82 @@ class StrategyScanner:
             return _finish(ScanResult(status="invalid_geometry", bar_ts=latest_bar.ts, **base_kw))
         eval_leverage = float(intent.leverage)
 
+        _signal_bar_close_ts_ms = int(latest_bar.ts) + int(_bar_ms)
+        _sig_bar_lag_sec = (Decimal(int(now_ms)) - Decimal(_signal_bar_close_ts_ms)) / Decimal("1000")
+        _sla_hard_sec = Decimal(
+            str(max(1, int(getattr(getattr(runner, "config", None), "max_signal_bar_lag_sec", 3600) or 3600)))
+        )
+        _sla_warn_sec = Decimal(
+            str(max(1, int(getattr(getattr(runner, "config", None), "signal_bar_lag_warn_sec", 900) or 900)))
+        )
+        if _sig_bar_lag_sec >= _sla_hard_sec:
+            if hasattr(runner, "store") and hasattr(runner.store, "record_event"):
+                runner.store.record_event(
+                    intent.intent_id,
+                    "signal_bar_sla_breach",
+                    {
+                        "strategy_id": strat_key,
+                        "symbol": self.config.symbol,
+                        "bar_lag_sec": str(_sig_bar_lag_sec),
+                        "max_signal_bar_lag_sec": str(_sla_hard_sec),
+                        "signal_bar_close_ts_ms": _signal_bar_close_ts_ms,
+                        "now_ms": int(now_ms),
+                    },
+                    ts_ms=now_ms,
+                    account_id=self.config.account_id,
+                    strategy_id=strat_key,
+                )
+            _pause_fn = getattr(runner, "pause", None)
+            if callable(_pause_fn):
+                _pause_fn(reason="signal_bar_sla_breach_1h")
+            await self._emit_v32_notify(
+                runner,
+                "runner_paused",
+                f"{self._mode_badge(runner)} {strat_key} 信号延迟突破 1h SLA ({_sig_bar_lag_sec}s >= {_sla_hard_sec}s)，拒单并暂停",
+                {
+                    "strategy_id": strat_key,
+                    "symbol": self.config.symbol,
+                    "bar_lag_sec": str(_sig_bar_lag_sec),
+                    "reason": "signal_bar_sla_breach_1h",
+                },
+            )
+            return _finish(
+                ScanResult(
+                    status="signal_bar_sla_breach",
+                    bar_ts=latest_bar.ts,
+                    direction=str(intent.direction),
+                    detail="signal_bar_sla_breach_1h",
+                    **base_kw,
+                )
+            )
+        if _sig_bar_lag_sec > _sla_warn_sec:
+            if hasattr(runner, "store") and hasattr(runner.store, "record_event"):
+                runner.store.record_event(
+                    intent.intent_id,
+                    "signal_bar_sla_warn",
+                    {
+                        "strategy_id": strat_key,
+                        "symbol": self.config.symbol,
+                        "bar_lag_sec": str(_sig_bar_lag_sec),
+                        "warn_sec": str(_sla_warn_sec),
+                        "signal_bar_close_ts_ms": _signal_bar_close_ts_ms,
+                        "now_ms": int(now_ms),
+                    },
+                    ts_ms=now_ms,
+                    account_id=self.config.account_id,
+                    strategy_id=strat_key,
+                )
+            await self._emit_v32_notify(
+                runner,
+                "warning",
+                f"{self._mode_badge(runner)} {strat_key} 信号延迟超过 15m 预警 ({_sig_bar_lag_sec}s > {_sla_warn_sec}s)",
+                {
+                    "strategy_id": strat_key,
+                    "symbol": self.config.symbol,
+                    "bar_lag_sec": str(_sig_bar_lag_sec),
+                },
+            )
+
         submit_kwargs: Dict[str, Any] = {
             "precision": prec,
             "reference_price": intent.entry_price,
@@ -3727,10 +3946,13 @@ class StrategyScanner:
         }
         try:
             _sub_params = inspect.signature(runner.submit_intent).parameters
-            if "account_equity_quote" in _sub_params or any(
+            _has_varkw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in _sub_params.values()
-            ):
+            )
+            if "account_equity_quote" in _sub_params or _has_varkw:
                 submit_kwargs["account_equity_quote"] = equity
+            if "signal_bar_close_ts_ms" in _sub_params or _has_varkw:
+                submit_kwargs["signal_bar_close_ts_ms"] = _signal_bar_close_ts_ms
         except (TypeError, ValueError):
             submit_kwargs["account_equity_quote"] = equity
         rec = await runner.submit_intent(intent, **submit_kwargs)

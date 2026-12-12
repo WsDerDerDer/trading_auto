@@ -39,7 +39,10 @@ __all__ = [
     "check_min_amount",
     "make_client_id",
     "derive_fallback_client_id",
+    "validate_client_id",
     "CLIENT_ID_MAX_LEN",
+    "BINANCE_CLIENT_ID_MAX_LEN",
+    "OKX_CLIENT_ID_MAX_LEN",
     # 缓存与脱敏
     "BoundedOrderCache",
     "CcxtSecretLogScrubber",
@@ -72,6 +75,12 @@ CLIENT_ID_MAX_LEN = 32
 
 #: 两家都接受的字符集 = 纯字母数字。
 _ALLOWED_CHARS = re.compile(r"[^A-Za-z0-9]")
+
+#: P0-05: 交易所级 client_id 长度与字符集规则
+BINANCE_CLIENT_ID_MAX_LEN = 36
+OKX_CLIENT_ID_MAX_LEN = 32
+_BINANCE_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+_OKX_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 # --------------------------------------------------------------------------- #
@@ -264,6 +273,61 @@ def derive_fallback_client_id(
             : CLIENT_ID_MAX_LEN - len(head)
         ]
     return derived
+
+
+def validate_client_id(
+    client_id: Optional[str],
+    *,
+    exchange: str,
+    operation: str,
+) -> str:
+    """P0-05: 写操作强制校验确定性 ``client_id`` 非空、长度与合法字符集。
+
+    * 为空/空白：抛出 ``GridOrderRejected(exchange, operation, "client_id_required", ...)``；
+    * 长度或字符集非法：抛出 ``GridOrderRejected``（Binance <= 36，OKX <= 32）。
+    """
+    from .base import GridOrderRejected
+
+    if client_id is None or not isinstance(client_id, str) or not client_id.strip():
+        raise GridOrderRejected(
+            exchange,
+            operation,
+            "client_id_required",
+            payload={"reason": "client_id_required"},
+        )
+    cid = client_id.strip()
+    ex_norm = str(exchange or "").strip().lower()
+    if ex_norm == "binance":
+        max_len = BINANCE_CLIENT_ID_MAX_LEN
+        pattern = _BINANCE_CLIENT_ID_RE
+    elif ex_norm == "okx":
+        max_len = OKX_CLIENT_ID_MAX_LEN
+        pattern = _OKX_CLIENT_ID_RE
+    else:
+        max_len = CLIENT_ID_MAX_LEN
+        pattern = _OKX_CLIENT_ID_RE
+    if len(cid) > max_len:
+        raise GridOrderRejected(
+            exchange,
+            operation,
+            f"client_id_too_long: 长度 {len(cid)} 超过 {ex_norm or exchange} 上限 {max_len}",
+            payload={
+                "reason": "client_id_invalid",
+                "client_id": cid,
+                "max_len": max_len,
+            },
+        )
+    if not pattern.match(cid):
+        raise GridOrderRejected(
+            exchange,
+            operation,
+            f"client_id_invalid_chars: {cid!r} 包含 {ex_norm or exchange} 不允许的字符",
+            payload={
+                "reason": "client_id_invalid",
+                "client_id": cid,
+            },
+        )
+    return cid
 
 
 # --------------------------------------------------------------------------- #
@@ -688,12 +752,25 @@ def _is_order_write_operation(operation: str) -> bool:
     return op in _ORDER_WRITE_OPERATIONS or op.startswith(("create_", "close_position"))
 
 
+_AMBIGUOUS_TIMEOUT_CODE_RE = re.compile(
+    r"(?:(?<!\d)-1001\b|(?<!\d)-1007\b|\b50001\b|\b50004\b|\b50013\b)"
+)
+_HTTP_GATEWAY_TIMEOUT_RE = re.compile(
+    r"(?:\bhttp\s*(?:status\s*)?(?:502|503|504)\b|\b(?:502|503|504)\s+(?:bad gateway|service unavailable|gateway time-?out)\b|\bstatus\s*[:=]?\s*(?:502|503|504)\b)",
+    re.IGNORECASE,
+)
+_DUPLICATE_ORDER_CODE_RE = re.compile(r"(?:\b51016\b|(?<!\d)-4116\b)")
+_BINANCE_DUP_2010_RE = re.compile(r"(?<!\d)-2010\b")
+_OKX_RATE_LIMIT_50011_RE = re.compile(r"\b50011\b")
+_OKX_NOT_FOUND_51603_RE = re.compile(r"\b51603\b")
+
 def translate_error(exc: BaseException, exchange: str, operation: str,
                     *, secrets: Optional["Secrets"] = None,
                     post_only: bool = False) -> "GridExchangeError":
-    """ccxt / 网络异常 -> :class:`GridExchangeError` 精确子类（消息已掩码，P0-06）。"""
+    """ccxt / 网络异常 -> :class:`GridExchangeError` 精确子类（消息已掩码，P0-05/P0-06）。"""
     from .base import (
         GridAuthError,
+        GridDuplicateOrderError,
         GridExchangeError,
         GridNetworkTimeoutError,
         GridNotSupported,
@@ -712,6 +789,8 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
     if exc.args and isinstance(exc.args[0], str):
         detail = exc.args[0]
     message = scrub_secrets(detail, secrets)
+    msg_str = str(message)
+    text = msg_str.lower()
     payload: Dict[str, Any] = {
         "ccxt_error": type(exc).__name__,
         "detail": message,
@@ -719,14 +798,31 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
 
     # 1. 认证与不支持
     if _is_ccxt_instance(exc, ccxt_mod, "AuthenticationError", "PermissionDenied"):
-        return GridAuthError(exchange, operation, str(message), payload=payload)
+        return GridAuthError(exchange, operation, msg_str, payload=payload)
     if _is_ccxt_instance(exc, ccxt_mod, "NotSupported"):
-        return GridNotSupported(exchange, operation, str(message), payload=payload)
+        return GridNotSupported(exchange, operation, msg_str, payload=payload)
 
     # 2. 限频（必须在 NetworkError 之前判定，因为 ccxt 中 RateLimitExceeded/DDoSProtection 是 NetworkError 子类）
-    if _is_ccxt_instance(exc, ccxt_mod, "RateLimitExceeded", "DDoSProtection"):
+    if _is_ccxt_instance(exc, ccxt_mod, "RateLimitExceeded", "DDoSProtection") or _OKX_RATE_LIMIT_50011_RE.search(msg_str):
         payload["reason"] = "rate_limit"
-        return GridRateLimitError(exchange, operation, str(message), payload=payload)
+        return GridRateLimitError(exchange, operation, msg_str, payload=payload)
+
+    # 2.5 P0-05 显式重复单号错误码（必须在 InvalidOrder 之前判定，因 ccxt 常把 -2010/-4116/51016 归为 InvalidOrder）
+    if (
+        _DUPLICATE_ORDER_CODE_RE.search(msg_str)
+        or (_BINANCE_DUP_2010_RE.search(msg_str) and "duplicate order sent" in text)
+        or "duplicate order sent" in text
+        or "clientorderid is duplicated" in text
+        or "client order id already exists" in text
+    ):
+        payload["reason"] = "duplicate_order"
+        return GridDuplicateOrderError(exchange, operation, msg_str, payload=payload)
+
+    # 2.6 P0-05 显式模糊超时错误码（Binance -1001/-1007, OKX 50001/50004/50013）
+    if _AMBIGUOUS_TIMEOUT_CODE_RE.search(msg_str):
+        payload["reason"] = "ambiguous_timeout"
+        payload["outcome_unknown"] = True
+        return GridNetworkTimeoutError(exchange, operation, msg_str, payload=payload)
 
     # 3. 超时（必须在 NetworkError 之前判定；状态未知，需按 client_id 对账）
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or _is_ccxt_instance(
@@ -735,7 +831,7 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
         payload["reason"] = "timeout"
         if _is_order_write_operation(operation):
             payload["outcome_unknown"] = True
-        return GridNetworkTimeoutError(exchange, operation, str(message), payload=payload)
+        return GridNetworkTimeoutError(exchange, operation, msg_str, payload=payload)
 
     # 4. 临时网络错误 / 交易所短暂不可用（写操作发送后断连结果未知，升级为 GridNetworkTimeoutError）
     if (
@@ -752,23 +848,32 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
             "BrokenPipeError",
         )
     ):
-        err_text_lower = str(message).lower()
         is_maintenance = _is_ccxt_instance(exc, ccxt_mod, "OnMaintenance")
         is_pre_send_connect = isinstance(exc, ConnectionRefusedError) or any(
-            marker in err_text_lower for marker in _PRE_SEND_CONNECT_MARKERS
+            marker in text for marker in _PRE_SEND_CONNECT_MARKERS
         )
         if _is_order_write_operation(operation) and not is_maintenance and not is_pre_send_connect:
             payload["reason"] = "network_outcome_unknown"
             payload["outcome_unknown"] = True
-            return GridNetworkTimeoutError(exchange, operation, str(message), payload=payload)
+            return GridNetworkTimeoutError(exchange, operation, msg_str, payload=payload)
         payload["reason"] = "network"
         payload["outcome_unknown"] = False
-        return GridTemporaryNetworkError(exchange, operation, str(message), payload=payload)
+        return GridTemporaryNetworkError(exchange, operation, msg_str, payload=payload)
 
-    # 5. 订单不存在（必须在 InvalidOrder 之前判定，因为 ccxt 中 OrderNotFound 是 InvalidOrder 子类）
-    if _is_ccxt_instance(exc, ccxt_mod, "OrderNotFound"):
+    # 4.5 P0-05 HTTP 502/503/504 兜底（非 NetworkError 包装的网关异常）
+    if _HTTP_GATEWAY_TIMEOUT_RE.search(msg_str):
+        if _is_order_write_operation(operation) or "504" in msg_str:
+            payload["reason"] = "http_gateway_timeout_unknown"
+            payload["outcome_unknown"] = True
+            return GridNetworkTimeoutError(exchange, operation, msg_str, payload=payload)
+        payload["reason"] = "network"
+        payload["outcome_unknown"] = False
+        return GridTemporaryNetworkError(exchange, operation, msg_str, payload=payload)
+
+    # 5. 订单不存在（必须在 InvalidOrder 之前判定，因为 ccxt 中 OrderNotFound 是 InvalidOrder 子类；含 OKX 51603）
+    if _is_ccxt_instance(exc, ccxt_mod, "OrderNotFound") or _OKX_NOT_FOUND_51603_RE.search(msg_str):
         payload["reason"] = "order_not_found"
-        return GridOrderNotFoundError(exchange, operation, str(message), payload=payload)
+        return GridOrderNotFoundError(exchange, operation, msg_str, payload=payload)
 
     # 6. 业务性拒绝（InsufficientFunds / OperationRejected）
     for name, reason in (
@@ -777,10 +882,9 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
     ):
         if _is_ccxt_instance(exc, ccxt_mod, name):
             payload.setdefault("reason", reason)
-            return GridOrderRejected(exchange, operation, str(message), payload=payload)
+            return GridOrderRejected(exchange, operation, msg_str, payload=payload)
 
     # 7. Post-Only 被拒
-    text = str(message).lower()
     looks_post_only = (
         "post only" in text
         or "post_only" in text
@@ -790,14 +894,14 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
     )
     if post_only and _is_ccxt_instance(exc, ccxt_mod, "OrderImmediatelyFillable", "OrderNotFillable"):
         payload["reason"] = "post_only"
-        return GridOrderRejected(exchange, operation, str(message), payload=payload)
+        return GridOrderRejected(exchange, operation, msg_str, payload=payload)
     if post_only and looks_post_only:
         payload["reason"] = "post_only"
-        return GridOrderRejected(exchange, operation, str(message), payload=payload)
+        return GridOrderRejected(exchange, operation, msg_str, payload=payload)
 
     # 8. 其余无效订单
     if _is_ccxt_instance(exc, ccxt_mod, "InvalidOrder"):
-        return GridOrderRejected(exchange, operation, str(message), payload=payload)
+        return GridOrderRejected(exchange, operation, msg_str, payload=payload)
 
     # 9. 文本特征兜底：限频码（429 / 418 / OKX 50011）
     if (
@@ -809,9 +913,9 @@ def translate_error(exc: BaseException, exchange: str, operation: str,
         or "status 418" in text
     ):
         payload["reason"] = "rate_limit"
-        return GridRateLimitError(exchange, operation, str(message), payload=payload)
+        return GridRateLimitError(exchange, operation, msg_str, payload=payload)
 
-    return GridExchangeError(exchange, operation, str(message), payload=payload)
+    return GridExchangeError(exchange, operation, msg_str, payload=payload)
 
 
 def is_post_only_rejection(exc: BaseException) -> bool:
@@ -848,9 +952,9 @@ def parse_order_result(order: Mapping[str, Any], *,
     order_id = first_present(order, "id")
     if order_id is None and info:
         order_id = first_present(info, "ordId", "algoId", "orderId")
-    client_id = first_present(order, "clientOrderId")
+    client_id = first_present(order, "clientOrderId", "clientAlgoId", "newClientOrderId")
     if (client_id is None or (isinstance(client_id, str) and not client_id.strip())) and info:
-        client_id = next((v for k in ("algoClOrdId", "clientAlgoId", "clOrdId", "clientOrderId", "origClientOrderId") for v in (info.get(k),) if isinstance(v, str) and v.strip()), None)
+        client_id = next((v for k in ("algoClOrdId", "clientAlgoId", "clOrdId", "clientOrderId", "newClientOrderId", "origClientOrderId") for v in (info.get(k),) if isinstance(v, str) and v.strip()), None)
     if isinstance(client_id, str) and not client_id.strip():
         client_id = None
 
@@ -1002,8 +1106,14 @@ def parse_fill(trade: Mapping[str, Any], *, exchange: str = "",
 
 def ensure_okx_response_ok(response: Any, *, operation: str,
                            symbol: str = "") -> Mapping[str, Any]:
-    """校验 OKX 原生调用的 ``code`` 字段；非 ``0`` 抛 :class:`GridExchangeError`。"""
-    from .base import GridExchangeError
+    """校验 OKX 原生调用的 ``code`` / ``sCode`` 字段；非 ``0`` 抛精确 :class:`GridExchangeError` 子类（P0-05）。"""
+    from .base import (
+        GridDuplicateOrderError,
+        GridExchangeError,
+        GridNetworkTimeoutError,
+        GridOrderNotFoundError,
+        GridRateLimitError,
+    )
 
     if not isinstance(response, Mapping):
         raise GridExchangeError(
@@ -1013,16 +1123,31 @@ def ensure_okx_response_ok(response: Any, *, operation: str,
         )
     code = response.get("code")
     code_text = "" if code is None else str(code).strip()
-    if code_text in ("", "0"):
-        return response
     data = response.get("data")
     first = data[0] if isinstance(data, list) and data and isinstance(data[0], Mapping) else {}
-    detail = {
+    s_code = str(first.get("sCode") or "").strip()
+    if code_text in ("", "0") and s_code in ("", "0"):
+        return response
+    detail: Dict[str, Any] = {
         "code": code_text,
         "msg": str(response.get("msg") or ""),
-        "sCode": str(first.get("sCode") or ""),
+        "sCode": s_code,
         "sMsg": str(first.get("sMsg") or ""),
         "symbol": symbol,
     }
-    message = detail["sMsg"] or detail["msg"] or f"OKX code={code_text}"
+    message = detail["sMsg"] or detail["msg"] or f"OKX code={code_text or s_code}"
+    codes = {c for c in (code_text, s_code) if c and c != "0"}
+    if codes & {"50001", "50004", "50013"}:
+        detail["reason"] = "ambiguous_timeout"
+        detail["outcome_unknown"] = True
+        raise GridNetworkTimeoutError("okx", operation, message, payload=detail)
+    if "51016" in codes:
+        detail["reason"] = "duplicate_order"
+        raise GridDuplicateOrderError("okx", operation, message, payload=detail)
+    if "50011" in codes:
+        detail["reason"] = "rate_limit"
+        raise GridRateLimitError("okx", operation, message, payload=detail)
+    if "51603" in codes:
+        detail["reason"] = "order_not_found"
+        raise GridOrderNotFoundError("okx", operation, message, payload=detail)
     raise GridExchangeError("okx", operation, message, payload=detail)

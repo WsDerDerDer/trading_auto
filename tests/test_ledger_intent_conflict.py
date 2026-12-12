@@ -699,6 +699,7 @@ async def test_d4_binance_adapter_oneway_strips_position_side_and_keeps_reduce_o
             post_only=False,
             reduce_only=False,
             position_side="SHORT",
+            client_id="d4-ow-1",
         )
     )
     # 2. limit reduce-only TP
@@ -711,6 +712,7 @@ async def test_d4_binance_adapter_oneway_strips_position_side_and_keeps_reduce_o
             post_only=False,
             reduce_only=True,
             position_side="SHORT",
+            client_id="d4-ow-2",
         )
     )
     # 3. market reduce-only close
@@ -720,6 +722,7 @@ async def test_d4_binance_adapter_oneway_strips_position_side_and_keeps_reduce_o
         Decimal("1.00"),
         reduce_only=True,
         position_side="SHORT",
+        client_id="d4-ow-3",
     )
     # 4. stop_limit reduce-only SL
     await adapter.create_stop_limit_order(
@@ -730,6 +733,7 @@ async def test_d4_binance_adapter_oneway_strips_position_side_and_keeps_reduce_o
         Decimal("32.54"),
         reduce_only=True,
         position_side="SHORT",
+        client_id="d4-ow-4",
     )
     # 5. stop_market reduce-only SL
     await adapter.create_stop_market_order(
@@ -739,6 +743,7 @@ async def test_d4_binance_adapter_oneway_strips_position_side_and_keeps_reduce_o
         Decimal("32.41"),
         reduce_only=True,
         position_side="SHORT",
+        client_id="d4-ow-5",
     )
 
     assert len(mock_ex.created_orders) == 5
@@ -839,6 +844,7 @@ async def test_d4_binance_adapter_hedge_mode_keeps_position_side_and_omits_reduc
             post_only=False,
             reduce_only=False,
             position_side="SHORT",
+            client_id="d4-hdg-1",
         )
     )
     await adapter.create_order(
@@ -850,6 +856,7 @@ async def test_d4_binance_adapter_hedge_mode_keeps_position_side_and_omits_reduc
             post_only=False,
             reduce_only=True,
             position_side="SHORT",
+            client_id="d4-hdg-2",
         )
     )
     await adapter.create_market_order(
@@ -858,6 +865,7 @@ async def test_d4_binance_adapter_hedge_mode_keeps_position_side_and_omits_reduc
         Decimal("1.00"),
         reduce_only=True,
         position_side="SHORT",
+        client_id="d4-hdg-3",
     )
     await adapter.create_stop_limit_order(
         "SOXL/USDT:USDT",
@@ -867,6 +875,7 @@ async def test_d4_binance_adapter_hedge_mode_keeps_position_side_and_omits_reduc
         Decimal("32.54"),
         reduce_only=True,
         position_side="SHORT",
+        client_id="d4-hdg-4",
     )
     await adapter.create_stop_market_order(
         "SOXL/USDT:USDT",
@@ -875,6 +884,7 @@ async def test_d4_binance_adapter_hedge_mode_keeps_position_side_and_omits_reduc
         Decimal("32.41"),
         reduce_only=True,
         position_side="SHORT",
+        client_id="d4-hdg-5",
     )
 
     assert len(mock_ex.created_orders) == 5

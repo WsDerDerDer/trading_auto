@@ -315,9 +315,9 @@ def test_aud_sr_p2_03_audit_state_dir_independent_of_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """未显式传入 audit_state_dir 时，基于 state_db 规范化父目录解析，不受 CWD 切换影响。"""
+    """未显式传入 audit_state_dir 时，按 state_db 文件名隔离为 audit_<stem>，且不受 CWD 切换影响。"""
     db_file = tmp_path / "prod_data" / "exbot_state.sqlite"
-    expected_audit_dir = db_file.resolve().parent / "audit"
+    expected_audit_dir = db_file.resolve().parent / "audit_exbot_state"
 
     dir_a = tmp_path / "cwd_a"
     dir_b = tmp_path / "cwd_b"
@@ -346,7 +346,7 @@ async def test_aud_sr_p2_03_daemon_writes_audit_next_to_state_db_not_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_multi_account_daemon 未显式指定 audit_state_dir 时，自审库落盘在 state_db 同级 audit/ 目录。"""
+    """run_multi_account_daemon 未显式指定 audit_state_dir 时，自审库落盘在 state_db 同级 audit_<stem>/ 目录。"""
     data_dir = tmp_path / "runtime_data"
     data_dir.mkdir()
     db_path = data_dir / "exbot_state.sqlite"
@@ -377,7 +377,7 @@ async def test_aud_sr_p2_03_daemon_writes_audit_next_to_state_db_not_cwd(
         install_signals=False,
     )
 
-    assert (data_dir / "audit" / "self_audit.db").is_file()
+    assert (data_dir / "audit_exbot_state" / "self_audit.db").is_file()
     assert not (other_cwd / "state" / "self_audit.db").exists()
 
 

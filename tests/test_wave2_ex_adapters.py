@@ -468,19 +468,20 @@ def test_aud_ex_p0_04_okx_net_mode_strips_pos_side_and_keeps_reduce_only(monkeyp
                 post_only=False,
                 reduce_only=True,
                 position_side="long",
+                client_id="cidw2net1",
             )
         )
     )
     # 2. create_market_order
     _run(
         adapter.create_market_order(
-            "BTC/USDT:USDT", Side.SELL, D("1"), reduce_only=True, position_side="long"
+            "BTC/USDT:USDT", Side.SELL, D("1"), reduce_only=True, position_side="long", client_id="cidw2net2"
         )
     )
     # 3. create_stop_market_order
     _run(
         adapter.create_stop_market_order(
-            "BTC/USDT:USDT", Side.SELL, D("1"), D("58000"), reduce_only=True, position_side="long"
+            "BTC/USDT:USDT", Side.SELL, D("1"), D("58000"), reduce_only=True, position_side="long", client_id="cidw2net3"
         )
     )
     # 4. create_stop_limit_order
@@ -493,6 +494,7 @@ def test_aud_ex_p0_04_okx_net_mode_strips_pos_side_and_keeps_reduce_only(monkeyp
             D("58000"),
             reduce_only=True,
             position_side="long",
+            client_id="cidw2net4",
         )
     )
 
@@ -519,19 +521,20 @@ def test_aud_ex_p0_04_okx_long_short_mode_sets_pos_side_and_strips_reduce_only(m
                 post_only=False,
                 reduce_only=False,
                 position_side=None,
+                client_id="cidw2hdg1",
             )
         )
     )
     # 2. create_market_order: close long (SELL, reduce_only=True, position_side="BOTH" -> posSide="long")
     _run(
         adapter.create_market_order(
-            "BTC/USDT:USDT", Side.SELL, D("1"), reduce_only=True, position_side="BOTH"
+            "BTC/USDT:USDT", Side.SELL, D("1"), reduce_only=True, position_side="BOTH", client_id="cidw2hdg2"
         )
     )
     # 3. create_stop_market_order: close short (BUY, reduce_only=True, position_side=None -> posSide="short")
     _run(
         adapter.create_stop_market_order(
-            "BTC/USDT:USDT", Side.BUY, D("1"), D("62000"), reduce_only=True
+            "BTC/USDT:USDT", Side.BUY, D("1"), D("62000"), reduce_only=True, client_id="cidw2hdg3"
         )
     )
     # 4. create_stop_limit_order: explicit position_side="SHORT" -> posSide="short"
@@ -544,6 +547,7 @@ def test_aud_ex_p0_04_okx_long_short_mode_sets_pos_side_and_strips_reduce_only(m
             D("62000"),
             reduce_only=True,
             position_side="SHORT",
+            client_id="cidw2hdg4",
         )
     )
 
@@ -559,7 +563,7 @@ def test_aud_ex_p0_04_okx_long_short_mode_sets_pos_side_and_strips_reduce_only(m
     with pytest.raises(GridOrderRejected):
         _run(
             adapter.create_market_order(
-                "BTC/USDT:USDT", Side.BUY, D("1"), reduce_only=False, position_side="sideways"
+                "BTC/USDT:USDT", Side.BUY, D("1"), reduce_only=False, position_side="sideways", client_id="cidw2hdg5"
             )
         )
 

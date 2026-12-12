@@ -124,6 +124,7 @@ async def test_surplus_warning_does_not_pause_account_and_aligns_with_reconciler
         amount_step=Decimal("0.001"),
         mark_price=Decimal("50000"),
         strict_account_pause_on_drift=False,
+        allow_external_surplus_positions=True,
     )
     assert rep.ok is True
     assert rep.auto_paused is False
@@ -144,7 +145,11 @@ async def test_surplus_warning_does_not_pause_account_and_aligns_with_reconciler
             policy=_policy(),
             store=store,
             backend=_SurplusBackend(),
-            config=RunnerConfig(confirm_live=False, shadow_mode=True),
+            config=RunnerConfig(
+                confirm_live=False,
+                shadow_mode=True,
+                allow_external_surplus_positions=True,
+            ),
             account_id="acc_vl",
             hedge_mode=True,
             allow_virtual_subledger_concurrency=True,

@@ -734,6 +734,7 @@ class PersistentVirtualLedger:
         amount_step: Decimal = Decimal("0.01"),
         mark_price: Optional[Union[Decimal, str]] = None,
         strict_account_pause_on_drift: Optional[bool] = None,
+        allow_external_surplus_positions: bool = False,
         rel_tol: Decimal = _DEFAULT_REL_TOL,
         quote_tol: Decimal = _DEFAULT_QUOTE_TOL,
     ) -> VirtualReconcileReport:
@@ -903,11 +904,14 @@ class PersistentVirtualLedger:
 
         has_shortfall = len(blocked_legs) > 0
         has_surplus = len(surplus_legs) > 0
-        ok = not has_shortfall
+        surplus_blocks = has_surplus and not bool(allow_external_surplus_positions)
+        ok = (not has_shortfall) and (not surplus_blocks)
         drift_direction: Optional[Literal["surplus", "shortfall"]] = (
             "shortfall" if has_shortfall else ("surplus" if has_surplus else None)
         )
-        if not has_shortfall:
+        if surplus_blocks:
+            auto_paused = True
+        elif not has_shortfall:
             auto_paused = False
         elif strict_account_pause_on_drift is True:
             auto_paused = True

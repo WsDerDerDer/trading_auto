@@ -501,12 +501,12 @@ def test_p0_04_calc_notional_quote_linear_and_inverse(monkeypatch):
     # OKX _place: price=100, qty=1, contract_size=0.01 -> notional=1 < min_notional=5 -> 必须被拒绝
     okx, _ = _make_okx(monkeypatch)
     with pytest.raises(GridOrderRejected):
-        _run(okx.create_order(OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("100"))))
+        _run(okx.create_order(OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("100"), client_id="cidp004okx")))
 
     # Binance _place 同理
     bn, _ = _make_binance(monkeypatch)
     with pytest.raises(GridOrderRejected):
-        _run(bn.create_order(OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("100"))))
+        _run(bn.create_order(OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("100"), client_id="cidp004bn")))
 
 
 # --------------------------------------------------------------------------- #
@@ -736,25 +736,25 @@ def test_p0_09_binance_fetch_open_orders_raises_on_algo_error(monkeypatch):
 def test_p0_09_spot_margin_tdmode_and_reduce_only_guard(monkeypatch):
     # OKX 现货杠杆 create_market_order 必须带 tdMode=isolated 且不带 reduceOnly
     okx_margin, okx_cli = _make_okx(monkeypatch, symbol="BTC/USDT", margin_mode=MarginMode.ISOLATED)
-    _run(okx_margin.create_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), reduce_only=True))
+    _run(okx_margin.create_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), reduce_only=True, client_id="cidp009okxmkt"))
     call = [c for c in okx_cli.calls if c[0] == "create_order"][-1]
     assert call[6]["tdMode"] == "isolated"
     assert "reduceOnly" not in call[6]
 
     # OKX 现货止损不传 reduceOnly
-    _run(okx_margin.create_stop_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), Decimal("49000"), reduce_only=True))
+    _run(okx_margin.create_stop_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), Decimal("49000"), reduce_only=True, client_id="cidp009okxsm"))
     stop_call = [c for c in okx_cli.calls if c[0] == "create_order"][-1]
     assert "reduceOnly" not in stop_call[6]
 
     # Binance 现货 create_stop_market_order 抛 GridNotSupported
     bn_spot, bn_cli = _make_binance(monkeypatch, symbol="BTC/USDT", margin_mode=MarginMode.SPOT)
     with pytest.raises(GridNotSupported):
-        _run(bn_spot.create_stop_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), Decimal("49000")))
+        _run(bn_spot.create_stop_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), Decimal("49000"), client_id="cidp009bnsm"))
 
     # Binance 现货 create_stop_limit_order 走 STOP_LOSS_LIMIT 且不带 reduceOnly
     _run(
         bn_spot.create_stop_limit_order(
-            "BTC/USDT", Side.SELL, Decimal("0.01"), Decimal("48900"), Decimal("49000"), reduce_only=True
+            "BTC/USDT", Side.SELL, Decimal("0.01"), Decimal("48900"), Decimal("49000"), reduce_only=True, client_id="cidp009bnsl"
         )
     )
     sl_call = [c for c in bn_cli.calls if c[0] == "create_order"][-1]
@@ -762,7 +762,7 @@ def test_p0_09_spot_margin_tdmode_and_reduce_only_guard(monkeypatch):
     assert "reduceOnly" not in sl_call[6]
 
     # Binance 现货 create_market_order 不带 reduceOnly
-    _run(bn_spot.create_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), reduce_only=True))
+    _run(bn_spot.create_market_order("BTC/USDT", Side.SELL, Decimal("0.01"), reduce_only=True, client_id="cidp009bnmkt"))
     mkt_call = [c for c in bn_cli.calls if c[0] == "create_order"][-1]
     assert "reduceOnly" not in mkt_call[6]
 
@@ -880,6 +880,7 @@ def test_p1_04_ccxt_time_sync_timeout_and_okx_params(monkeypatch):
                 price=Decimal("60000"),
                 post_only=False,
                 time_in_force="IOC",
+                client_id="cidp104ioc",
             )
         )
     )
@@ -901,6 +902,7 @@ def test_p1_04_ccxt_time_sync_timeout_and_okx_params(monkeypatch):
                     price=Decimal("60000"),
                     post_only=True,
                     fallback="none",
+                    client_id="cidp104fbnone",
                 )
             )
         )
@@ -1121,12 +1123,12 @@ def test_r1_major_2_dual_layer_rate_limiter_wired_into_binance_and_okx(monkeypat
     # 四类下单方法均消耗 IP 权重桶 + 账号下单桶
     _run(
         bn.create_order(
-            OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("60000"))
+            OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("60000"), client_id="cidr1bn1")
         )
     )
-    _run(bn.create_stop_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("58000")))
-    _run(bn.create_stop_limit_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("57900"), Decimal("58000")))
-    _run(bn.create_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1")))
+    _run(bn.create_stop_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("58000"), client_id="cidr1bn2"))
+    _run(bn.create_stop_limit_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("57900"), Decimal("58000"), client_id="cidr1bn3"))
+    _run(bn.create_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), client_id="cidr1bn4"))
     assert ip_bucket.available_tokens == pytest.approx(94.0)
     assert acc_bucket.available_tokens == pytest.approx(16.0)
 
@@ -1150,12 +1152,12 @@ def test_r1_major_2_dual_layer_rate_limiter_wired_into_binance_and_okx(monkeypat
 
     _run(
         okx.create_order(
-            OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("60000"))
+            OrderRequest(symbol="BTC/USDT:USDT", side=Side.BUY, qty=Decimal("1"), price=Decimal("60000"), client_id="cidr1okx1")
         )
     )
-    _run(okx.create_stop_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("58000")))
-    _run(okx.create_stop_limit_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("57900"), Decimal("58000")))
-    _run(okx.create_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1")))
+    _run(okx.create_stop_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("58000"), client_id="cidr1okx2"))
+    _run(okx.create_stop_limit_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), Decimal("57900"), Decimal("58000"), client_id="cidr1okx3"))
+    _run(okx.create_market_order("BTC/USDT:USDT", Side.SELL, Decimal("1"), client_id="cidr1okx4"))
     # AUD-EX-P1-04: 实盘 OKX post-only 下单后执行异步撤单复查（fetch_order 普通+条件各扣 1 IP 权重），95 - 2 = 93
     assert okx_ip.available_tokens == pytest.approx(93.0)
     assert okx_acc.available_tokens == pytest.approx(16.0)

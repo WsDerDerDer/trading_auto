@@ -2370,6 +2370,7 @@ async def test_adapter_backend_ioc_propagates_time_in_force_to_binance_params() 
         price=Decimal("30.00"),
         post_only=False,
         margin=True,
+        client_id="exbot-gtc-1",
     )
     params_gtc = adapter._order_params(req_gtc, post_only=False)
     assert params_gtc["timeInForce"] == "GTC"
@@ -3000,6 +3001,7 @@ async def test_stop_limit_adapters_and_non_emergency_vs_emergency_exits(tmp_path
         Decimal("27.50"),
         reduce_only=False,
         margin=False,
+        client_id="cid-bn-spot-1",
     )
     bn_spot_args = bn._ex.create_order.call_args[0]
     assert bn_spot_args[1] == "STOP_LOSS_LIMIT"

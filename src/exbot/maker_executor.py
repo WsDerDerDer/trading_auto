@@ -27,7 +27,16 @@ import hashlib
 import re
 from typing import Any, Optional
 
-from exexec.exchanges.base import GridNetworkTimeoutError, GridTemporaryNetworkError
+import inspect
+import logging
+
+from exexec.exchanges.base import (
+    GridDuplicateOrderError,
+    GridNetworkTimeoutError,
+    GridTemporaryNetworkError,
+)
+
+logger = logging.getLogger(__name__)
 from exexec.exchanges.common import is_post_only_rejection
 from exexec.models import ZERO, MarketPrecision, OrderResult, OrderStatus
 
@@ -116,7 +125,21 @@ class MakerEntryExecutor:
         fetch_by_cid = getattr(self.backend, "fetch_order_by_client_id", None)
         if cid and callable(fetch_by_cid):
             try:
-                recovered = await fetch_by_cid(cid, ord_req.symbol)
+                _param_names = []
+                try:
+                    _sig = inspect.signature(fetch_by_cid)
+                    _param_names = [
+                        name
+                        for name, param in _sig.parameters.items()
+                        if param.kind
+                        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    ]
+                except (TypeError, ValueError):
+                    _param_names = []
+                if _param_names and _param_names[0] == "symbol":
+                    recovered = await fetch_by_cid(ord_req.symbol, cid)
+                else:
+                    recovered = await fetch_by_cid(cid, ord_req.symbol)
             except Exception as lookup_exc:  # noqa: BLE001
                 return MakerPlaceOutcome(
                     status=MakerPlaceStatus.RECONCILIATION_REQUIRED,
@@ -226,7 +249,7 @@ class MakerEntryExecutor:
                 )
             last_reason = "post_only_silent_cancel"
         except Exception as exc:  # noqa: BLE001
-            if self._is_transient_network_error(exc):
+            if self._is_transient_network_error(exc) or isinstance(exc, GridDuplicateOrderError):
                 return await self._recover_after_network_error(
                     ord_req,
                     exc,
@@ -302,7 +325,7 @@ class MakerEntryExecutor:
                     )
                 last_reason = "post_only_silent_cancel"
             except Exception as retry_exc:  # noqa: BLE001
-                if self._is_transient_network_error(retry_exc):
+                if self._is_transient_network_error(retry_exc) or isinstance(retry_exc, GridDuplicateOrderError):
                     return await self._recover_after_network_error(
                         retry_req,
                         retry_exc,
@@ -416,7 +439,7 @@ class MakerEntryExecutor:
                     attempts_used=attempts,
                 )
             except Exception as fb_exc:  # noqa: BLE001
-                if self._is_transient_network_error(fb_exc):
+                if self._is_transient_network_error(fb_exc) or isinstance(fb_exc, GridDuplicateOrderError):
                     return await self._recover_after_network_error(
                         fb_req,
                         fb_exc,
