@@ -36,6 +36,7 @@ from exexec.exchanges.binance import BinanceAdapter
 from exexec.models import MarginMode, MarketPrecision, to_decimal
 
 from .account_context import AccountContext, ApiErrorBreaker
+from .daily_briefing import DailyBriefingScheduler
 from .guards import ExecutionGuard, ExecutionGuardConfig
 from .health import HealthMetricsServer
 from .risk import AccountRiskPolicy, PortfolioRiskGuard
@@ -645,6 +646,8 @@ async def run_live_daemon(
     asset_profile: Optional[Any] = None,
     asset_profile_registry: Optional[Any] = None,
     telemetry_db: Optional[Union[str, Path]] = None,
+    enable_daily_briefing: bool = True,
+    daily_briefing_scheduler: Optional[DailyBriefingScheduler] = None,
 ) -> list[ReconcileSummary]:
     """受控实盘轮询守护入口：加载密钥 -> 初始化市场精度 -> 启动 Telegram/健康服务 -> 执行 run_loop。"""
     eff_shadow_exec = (
@@ -713,6 +716,7 @@ async def run_live_daemon(
         )
     resolved_health_port = _resolve_health_port(health_port)
     health_server: Optional[HealthMetricsServer] = None
+    briefing_scheduler: Optional[DailyBriefingScheduler] = None
     try:
         if resolved_health_port is not None:
             health_server = HealthMetricsServer(
@@ -840,6 +844,14 @@ async def run_live_daemon(
                     "ws_poll_interval_sec": float(ws_poll_interval_sec),
                 },
             )
+        if enable_daily_briefing:
+            briefing_scheduler = daily_briefing_scheduler or DailyBriefingScheduler(
+                dry_run_mode="sandbox" if (shadow_mode or sandbox) else "live",
+                state_db=state_db,
+                telemetry_db=telemetry_db,
+                env_path=env_path,
+            )
+            briefing_scheduler.start()
         return await runner.run_loop(
             poll_interval_sec=poll_interval_sec,
             max_iterations=max_iterations,
@@ -855,6 +867,8 @@ async def run_live_daemon(
             strategy_scanner=strategy_scanner,
         )
     finally:
+        if briefing_scheduler is not None:
+            await briefing_scheduler.stop()
         if cleanup_signals is not None:
             cleanup_signals()
         if notifier is not None and eff_stop_event.is_set():
@@ -2257,6 +2271,11 @@ async def run_multi_account_daemon(
             telemetry_store=telemetry_store,
             paper_digest_interval_sec=paper_digest_interval_sec,
             unhealthy_accounts=failed_accounts,
+            daily_briefing_config_path=(
+                str(resolved_strategies)
+                if isinstance(resolved_strategies, (str, Path))
+                else None
+            ),
         )
 
         if telegram_controller is not None:

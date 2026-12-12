@@ -30,6 +30,7 @@ import yaml
 
 from exexec.models import MarginMode, MarketPrecision, to_decimal
 
+from .daily_briefing import DailyBriefingScheduler
 from .guards import ExecutionGuard, ExecutionGuardConfig
 from .intent import TradeIntent
 from .live import (
@@ -726,24 +727,45 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         notifier=notifier,
                         telemetry_store=telemetry_store,
                     )
+                    briefing_scheduler: Optional[DailyBriefingScheduler] = None
+                    if not watch_no_tg:
+                        briefing_scheduler = DailyBriefingScheduler(
+                            dry_run_mode="sandbox" if args.sandbox else "live",
+                            state_db=args.state_db,
+                            telemetry_db=(
+                                str(raw_watch_tdb).strip()
+                                if (
+                                    not bool(getattr(args, "no_telemetry", False))
+                                    and raw_watch_tdb is not None
+                                    and str(raw_watch_tdb).strip()
+                                )
+                                else None
+                            ),
+                            env_path=watch_tg_env,
+                        )
+                        briefing_scheduler.start()
                     now_ms_fn = (lambda: int(args.ts_ms)) if args.ts_ms is not None else None
-                    return await runner.run_loop(
-                        poll_interval_sec=float(args.interval),
-                        max_iterations=args.max_iterations,
-                        stop_event=stop_event,
-                        precision_by_symbol=prec_map,
-                        symbols=target_syms,
-                        now_ms_fn=now_ms_fn,
-                        price_fn=live_price_fn,
-                        atr_fn=live_atr_fn,
-                        macro_regime=args.macro_regime,
-                        kill_switch_fn=kill_switch_fn,
-                        telegram_controller=tg_ctrl,
-                        strategy_scanner=scanner,
-                        data_collector=data_collector,
-                        collect_interval_sec=collect_interval_sec,
-                        collect_daily_time=collect_daily_time,
-                    )
+                    try:
+                        return await runner.run_loop(
+                            poll_interval_sec=float(args.interval),
+                            max_iterations=args.max_iterations,
+                            stop_event=stop_event,
+                            precision_by_symbol=prec_map,
+                            symbols=target_syms,
+                            now_ms_fn=now_ms_fn,
+                            price_fn=live_price_fn,
+                            atr_fn=live_atr_fn,
+                            macro_regime=args.macro_regime,
+                            kill_switch_fn=kill_switch_fn,
+                            telegram_controller=tg_ctrl,
+                            strategy_scanner=scanner,
+                            data_collector=data_collector,
+                            collect_interval_sec=collect_interval_sec,
+                            collect_daily_time=collect_daily_time,
+                        )
+                    finally:
+                        if briefing_scheduler is not None:
+                            await briefing_scheduler.stop()
                 finally:
                     cleanup_signals()
                     if tg_ctrl is not None and hasattr(tg_ctrl, "close"):
@@ -812,7 +834,24 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             cleanup_signals = install_graceful_shutdown_handlers(
                 asyncio.get_running_loop(), stop_event
             )
+            briefing_scheduler: Optional[DailyBriefingScheduler] = None
             try:
+                if not watch_no_tg:
+                    briefing_scheduler = DailyBriefingScheduler(
+                        dry_run_mode="sandbox",
+                        state_db=args.state_db,
+                        telemetry_db=(
+                            str(raw_watch_tdb).strip()
+                            if (
+                                not bool(getattr(args, "no_telemetry", False))
+                                and raw_watch_tdb is not None
+                                and str(raw_watch_tdb).strip()
+                            )
+                            else None
+                        ),
+                        env_path=watch_tg_env,
+                    )
+                    briefing_scheduler.start()
                 return await runner.run_loop(
                     poll_interval_sec=float(args.interval),
                     max_iterations=args.max_iterations,
@@ -830,6 +869,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                     collect_daily_time=collect_daily_time,
                 )
             finally:
+                if briefing_scheduler is not None:
+                    await briefing_scheduler.stop()
                 cleanup_signals()
                 if tg_ctrl is not None and hasattr(tg_ctrl, "close"):
                     tg_ctrl.close()
@@ -1890,3 +1931,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception as exc:  # pragma: no cover
         sys.stderr.write(f"运行异常: {mask_secrets(str(exc))}\n")
         return EXIT_RUNTIME
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

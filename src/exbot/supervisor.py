@@ -37,6 +37,7 @@ import yaml
 from exexec.models import MarketPrecision
 
 from .account_context import AccountContext
+from .daily_briefing import DailyBriefingScheduler
 from .intent import IntentStatus
 from .reconciler import ReconcileSummary
 from .risk import PortfolioRiskGuard, PortfolioRiskPolicy
@@ -204,6 +205,9 @@ class MultiAccountSupervisor:
         telemetry_store: Optional[Any] = None,
         paper_digest_interval_sec: float = 0.0,
         unhealthy_accounts: Optional[Mapping[str, str]] = None,
+        daily_briefing_scheduler: Optional[DailyBriefingScheduler] = None,
+        daily_briefing_config_path: Optional[Union[str, Path]] = None,
+        enable_daily_briefing: bool = True,
     ) -> None:
         if not contexts:
             raise ValueError("MultiAccountSupervisor 至少需要一个 AccountContext")
@@ -253,6 +257,9 @@ class MultiAccountSupervisor:
         self._last_paper_digest_ts: float = 0.0
         self.unhealthy_accounts: Dict[str, str] = dict(unhealthy_accounts or {})
         self._account_errors: Dict[str, Dict[str, Any]] = {}
+        self._daily_briefing_scheduler: Optional[DailyBriefingScheduler] = daily_briefing_scheduler
+        self._daily_briefing_config_path: Optional[Union[str, Path]] = daily_briefing_config_path
+        self._enable_daily_briefing: bool = bool(enable_daily_briefing)
 
         for acc_id, ctx in self._contexts.items():
             if acc_id in self.audit_monitors and ctx.audit_monitor is None:
@@ -2125,11 +2132,34 @@ class MultiAccountSupervisor:
                     maint_ts = now_ms_fn() if now_ms_fn is not None else int(time.time() * 1000)
                     await self._run_maintenance_cycle(maint_ts)
 
+        briefing_scheduler: Optional[DailyBriefingScheduler] = None
+        if self._enable_daily_briefing:
+            if self._daily_briefing_scheduler is not None:
+                briefing_scheduler = self._daily_briefing_scheduler
+            else:
+                dry_flags = [self._ctx_is_dry_run(c) for c in self._contexts.values()]
+                if all(dry_flags):
+                    briefing_dry_mode = "sandbox"
+                elif not any(dry_flags):
+                    briefing_dry_mode = "live"
+                else:
+                    briefing_dry_mode = "all"
+                briefing_scheduler = DailyBriefingScheduler(
+                    dry_run_mode=briefing_dry_mode,
+                    config_path=self._daily_briefing_config_path,
+                    state_db=getattr(self.store, "db_path", None),
+                    telemetry_db=getattr(self.telemetry_store, "db_path", None),
+                    audit_db=getattr(self.audit_journal, "sqlite_path", None),
+                )
+            briefing_scheduler.start()
+
         tasks = [asyncio.create_task(_account_loop(acc_id)) for acc_id in self.list_account_ids()]
         wal_task = asyncio.create_task(_maintenance_loop())
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
+            if briefing_scheduler is not None:
+                await briefing_scheduler.stop()
             for t in tasks:
                 if not t.done():
                     t.cancel()
