@@ -2,9 +2,19 @@
 """策略参数稳健性验证模块（``exbacktest.validation``）。
 
 提供低维粗网格高原扫描（Plateau Analysis）、Fail-Closed 硬门禁、严苛压力测试复核、
-衍生品 2 点消融、严格因果 Walk-Forward 样本外验证与 Monte Carlo 回撤审计。
+衍生品 2 点消融、严格因果 Walk-Forward 样本外验证、Monte Carlo 回撤审计、
+以及回测数据指纹与跨版本对比护栏。
 """
 
+from .comparison import (
+    RunComparisonResult,
+    ValidationFingerprint,
+    build_validation_fingerprint,
+    compare_validation_runs,
+    compute_code_hash,
+    compute_cost_model_hash,
+    compute_data_content_hash,
+)
 from .plateau import PlateauCandidate, rank_plateau_candidates
 from .report import (
     ValidationReport,
@@ -25,6 +35,8 @@ from .runner import (
     AblationComparison,
     EvalSummary,
     StressCheckResult,
+    assemble_validation_report,
+    build_run_fingerprint,
     evaluate_grid,
     extract_bar_returns,
     run_derivatives_ablation,
@@ -79,16 +91,25 @@ __all__ = [
     "ParamGrid",
     "ParamSampler",
     "PlateauCandidate",
+    "RunComparisonResult",
     "SliceEvalResult",
     "SplitMode",
     "SplitSpec",
     "StressCheckResult",
     "TimeRange",
     "ValidationConfig",
+    "ValidationFingerprint",
     "ValidationReport",
     "WalkForwardFold",
     "WalkForwardResult",
+    "assemble_validation_report",
     "build_cscv_score_matrix",
+    "build_run_fingerprint",
+    "build_validation_fingerprint",
+    "compare_validation_runs",
+    "compute_code_hash",
+    "compute_cost_model_hash",
+    "compute_data_content_hash",
     "compute_deflated_sharpe_ratio",
     "compute_file_sha256",
     "compute_monte_carlo_drawdown",

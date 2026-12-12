@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
+from exbacktest.validation.comparison import ValidationFingerprint
 from exbacktest.validation.plateau import PlateauCandidate
 from exbacktest.validation.robustness import DSRResult, PBOResult
 from exbacktest.validation.runner import (
@@ -92,6 +93,7 @@ class ValidationReport:
     dsr: Optional[DSRResult] = None
     cscv_pbo: Optional[PBOResult] = None
     block_bootstrap: Optional[MonteCarloSummary] = None
+    fingerprint: Optional[ValidationFingerprint] = None
 
     def __post_init__(self) -> None:
         if not self.generated_at_utc:
@@ -129,6 +131,9 @@ class ValidationReport:
                 "git_commit": self.git_commit,
                 "generated_at_utc": self.generated_at_utc,
             },
+            "fingerprint": (
+                self.fingerprint.to_dict() if self.fingerprint is not None else None
+            ),
             "overall_verdict": self.overall_verdict,
             "verdict_reasons": list(self.verdict_reasons),
             "robustness_warnings": list(self.robustness_warnings()),
@@ -257,18 +262,24 @@ def render_candidate_yaml(report: ValidationReport) -> str:
     )
     safe_rec = rec if allow_rec else None
 
+    audit_meta: Dict[str, Any] = {
+        "strategy_name": report.strategy_name,
+        "symbol": report.symbol,
+        "exec_timeframe": report.exec_timeframe,
+        "generated_at_utc": report.generated_at_utc,
+        "snapshot_sha256": report.snapshot_sha256,
+        "git_commit": report.git_commit,
+    }
+    if report.fingerprint is not None:
+        audit_meta["code_hash"] = report.fingerprint.code_hash
+        audit_meta["data_content_hash"] = report.fingerprint.data_content_hash
+        audit_meta["cost_model_hash"] = report.fingerprint.cost_model_hash
+
     payload: Dict[str, Any] = {
         "status": "DRAFT_REQUIRES_MANUAL_REVIEW",
         "overall_verdict": report.overall_verdict,
         "verdict_reasons": list(report.verdict_reasons),
-        "audit_metadata": {
-            "strategy_name": report.strategy_name,
-            "symbol": report.symbol,
-            "exec_timeframe": report.exec_timeframe,
-            "generated_at_utc": report.generated_at_utc,
-            "snapshot_sha256": report.snapshot_sha256,
-            "git_commit": report.git_commit,
-        },
+        "audit_metadata": audit_meta,
         "recommended_params": (
             {k: serialize_param_value(v) for k, v in safe_rec.params.items()}
             if safe_rec is not None
@@ -317,10 +328,22 @@ def render_markdown_report(report: ValidationReport) -> str:
         f"- **全量评估窗口**：`{report.full_window.name}` (`{report.full_window.to_dict()['eval_start_iso']}` ~ `{report.full_window.to_dict()['eval_end_iso']}`)",
         f"- **综合结论**：**`{report.overall_verdict}`**（{'；'.join(report.verdict_reasons)}）",
         f"- **审计指纹**：`generated_at={report.generated_at_utc}` | `git={report.git_commit or 'N/A'}` | `snapshot_sha256={(report.snapshot_sha256 or 'N/A')[:12]}`",
-        "",
-        f"## {sec}. 推荐高原参数与压力测试核验",
-        "",
     ]
+    if report.fingerprint is not None:
+        fp = report.fingerprint
+        lines.append(
+            f"- **回测数据指纹**：`code_hash={(fp.code_hash or 'N/A')[:12]}` | "
+            f"`contentHash={(fp.data_content_hash or 'N/A')[:12]}` | "
+            f"`cost_model_hash={(fp.cost_model_hash or 'N/A')[:12]}` | "
+            f"`bars={fp.bar_count}`"
+        )
+    lines.extend(
+        [
+            "",
+            f"## {sec}. 推荐高原参数与压力测试核验",
+            "",
+        ]
+    )
     sec += 1
 
     plateau_by_coords = {c.coords: c for c in report.plateau_candidates}

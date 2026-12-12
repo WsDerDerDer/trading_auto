@@ -7,16 +7,22 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 import math
+from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from exbacktest.metrics import BacktestResult, compute_metrics
+from exbacktest.validation.comparison import (
+    ValidationFingerprint,
+    build_validation_fingerprint,
+)
 from exbacktest.validation.spec import (
     GatePolicy,
     GridPoint,
     ObjectiveSpec,
     ParamGrid,
     TimeRange,
+    ValidationConfig,
     serialize_param_value,
 )
 
@@ -24,6 +30,8 @@ __all__ = [
     "AblationComparison",
     "EvalSummary",
     "StressCheckResult",
+    "assemble_validation_report",
+    "build_run_fingerprint",
     "evaluate_grid",
     "extract_bar_returns",
     "run_derivatives_ablation",
@@ -428,4 +436,170 @@ def run_derivatives_ablation(
         with_disabled=ev_off,
         delta_return_pct=ev_on.total_return_pct - ev_off.total_return_pct,
         delta_max_dd_pct=ev_on.max_drawdown_pct - ev_off.max_drawdown_pct,
+    )
+
+
+def build_run_fingerprint(
+    *,
+    bars: Optional[Sequence[Any]] = None,
+    funding_events: Optional[Sequence[Any]] = None,
+    config: Optional[ValidationConfig] = None,
+    cost_params: Optional[Mapping[str, Any]] = None,
+    maker_fee: Any = None,
+    taker_fee: Any = None,
+    slippage_bp: Any = None,
+    spread_bp: Any = None,
+    funding_enabled: Optional[bool] = None,
+    initial_equity: Any = None,
+    leverage: Any = None,
+    fill_config: Any = None,
+    fee_schedule: Any = None,
+    source_paths: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+    source_code: Optional[str] = None,
+    repo_root: Optional[Union[str, Path]] = None,
+    git_commit: Optional[str] = None,
+    symbol: str = "",
+    timeframe: str = "",
+) -> ValidationFingerprint:
+    """在验证编排阶段根据 bars、ValidationConfig 与成本参数自动构建确定性指纹。"""
+    extra_cost: Dict[str, Any] = {}
+    resolved_fill = fill_config
+    if config is not None:
+        if resolved_fill is None:
+            resolved_fill = config.stress_fill_config
+        else:
+            extra_cost["stress_fill_config"] = config.stress_fill_config
+
+    return build_validation_fingerprint(
+        bars=bars,
+        funding_events=funding_events,
+        cost_params=cost_params,
+        maker_fee=maker_fee,
+        taker_fee=taker_fee,
+        slippage_bp=slippage_bp,
+        spread_bp=spread_bp,
+        funding_enabled=funding_enabled,
+        initial_equity=initial_equity,
+        leverage=leverage,
+        fill_config=resolved_fill,
+        fee_schedule=fee_schedule,
+        extra_cost_params=extra_cost or None,
+        source_paths=source_paths,
+        source_code=source_code,
+        repo_root=repo_root,
+        git_commit=git_commit,
+        symbol=symbol,
+        timeframe=timeframe,
+    )
+
+
+def assemble_validation_report(
+    *,
+    strategy_name: str,
+    symbol: str,
+    exec_timeframe: str,
+    full_window: TimeRange,
+    config: ValidationConfig,
+    grid_evals: Sequence[EvalSummary],
+    plateau_candidates: Sequence[Any],
+    stress_checks: Sequence[StressCheckResult],
+    ablation: Optional[AblationComparison],
+    walk_forward: Optional[Any],
+    rolling_slices: Sequence[Any],
+    recommended_candidate: Optional[StressCheckResult],
+    overall_verdict: str,
+    verdict_reasons: Sequence[str],
+    snapshot_path: Optional[str] = None,
+    snapshot_sha256: Optional[str] = None,
+    git_commit: Optional[str] = None,
+    generated_at_utc: str = "",
+    dsr: Optional[Any] = None,
+    cscv_pbo: Optional[Any] = None,
+    block_bootstrap: Optional[Any] = None,
+    fingerprint: Optional[ValidationFingerprint] = None,
+    bars: Optional[Sequence[Any]] = None,
+    funding_events: Optional[Sequence[Any]] = None,
+    cost_params: Optional[Mapping[str, Any]] = None,
+    maker_fee: Any = None,
+    taker_fee: Any = None,
+    slippage_bp: Any = None,
+    spread_bp: Any = None,
+    funding_enabled: Optional[bool] = None,
+    initial_equity: Any = None,
+    leverage: Any = None,
+    fill_config: Any = None,
+    fee_schedule: Any = None,
+    source_paths: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+    source_code: Optional[str] = None,
+    repo_root: Optional[Union[str, Path]] = None,
+) -> Any:
+    """编排并组装 ``ValidationReport``，当提供 bars/cost/spec 参数时自动计算并填充 ``fingerprint``。"""
+    from exbacktest.validation.report import ValidationReport
+
+    resolved_fp = fingerprint
+    if resolved_fp is None and (
+        bars is not None
+        or cost_params is not None
+        or any(
+            v is not None
+            for v in (
+                maker_fee,
+                taker_fee,
+                slippage_bp,
+                spread_bp,
+                funding_enabled,
+                initial_equity,
+                leverage,
+                fill_config,
+                fee_schedule,
+                source_paths,
+                source_code,
+            )
+        )
+    ):
+        resolved_fp = build_run_fingerprint(
+            bars=bars,
+            funding_events=funding_events,
+            config=config,
+            cost_params=cost_params,
+            maker_fee=maker_fee,
+            taker_fee=taker_fee,
+            slippage_bp=slippage_bp,
+            spread_bp=spread_bp,
+            funding_enabled=funding_enabled,
+            initial_equity=initial_equity,
+            leverage=leverage,
+            fill_config=fill_config,
+            fee_schedule=fee_schedule,
+            source_paths=source_paths,
+            source_code=source_code,
+            repo_root=repo_root,
+            git_commit=git_commit,
+            symbol=symbol,
+            timeframe=exec_timeframe,
+        )
+
+    return ValidationReport(
+        strategy_name=strategy_name,
+        symbol=symbol,
+        exec_timeframe=exec_timeframe,
+        full_window=full_window,
+        config=config,
+        grid_evals=tuple(grid_evals),
+        plateau_candidates=tuple(plateau_candidates),
+        stress_checks=tuple(stress_checks),
+        ablation=ablation,
+        walk_forward=walk_forward,
+        rolling_slices=tuple(rolling_slices),
+        recommended_candidate=recommended_candidate,
+        overall_verdict=overall_verdict,
+        verdict_reasons=tuple(verdict_reasons),
+        snapshot_path=snapshot_path,
+        snapshot_sha256=snapshot_sha256,
+        git_commit=git_commit,
+        generated_at_utc=generated_at_utc,
+        dsr=dsr,
+        cscv_pbo=cscv_pbo,
+        block_bootstrap=block_bootstrap,
+        fingerprint=resolved_fp,
     )

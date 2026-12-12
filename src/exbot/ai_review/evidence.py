@@ -414,6 +414,54 @@ def build_evidence_bundle(
     mod_sec = report.sections.get("model", {})
     stab_sec = report.sections.get("stability", {})
 
+    raw_sig_dev = exe_sec.get("signal_bar_deviation")
+    sig_dev_summary: Dict[str, Any] = {}
+    signal_bar_deviation_items: List[Dict[str, Any]] = []
+    if isinstance(raw_sig_dev, Mapping):
+        sig_dev_summary = {
+            "timeframe_ms": raw_sig_dev.get("timeframe_ms"),
+            "total_fills": raw_sig_dev.get("total_fills", 0),
+            "matched_fills": raw_sig_dev.get("matched_fills", 0),
+            "unmatched_fills": raw_sig_dev.get("unmatched_fills", 0),
+            "coverage_pct": raw_sig_dev.get("coverage_pct"),
+            "avg_slippage_bps": raw_sig_dev.get("avg_slippage_bps"),
+            "p50_slippage_bps": raw_sig_dev.get("p50_slippage_bps"),
+            "p95_slippage_bps": raw_sig_dev.get("p95_slippage_bps"),
+            "avg_latency_sec": raw_sig_dev.get("avg_latency_sec"),
+            "p95_latency_sec": raw_sig_dev.get("p95_latency_sec"),
+            "latency_samples": raw_sig_dev.get("latency_samples", 0),
+            "by_role": raw_sig_dev.get("by_role", {}),
+            "status": raw_sig_dev.get("status", "NO_DATA"),
+        }
+        top_items = raw_sig_dev.get("top_worst_deviations")
+        if isinstance(top_items, list):
+            for idx, item in enumerate(top_items[:50]):
+                if not isinstance(item, Mapping):
+                    continue
+                ev_id = str(item.get("evidence_id") or "").strip()
+                if not ev_id:
+                    fid = item.get("fill_id")
+                    ev_id = f"dev:{fid}" if fid is not None else f"dev:{item.get('order_id') or idx}"
+                signal_bar_deviation_items.append(
+                    {
+                        "evidence_id": ev_id,
+                        "fill_id": item.get("fill_id"),
+                        "order_id": item.get("order_id"),
+                        "symbol": item.get("symbol"),
+                        "strategy_id": item.get("strategy_id"),
+                        "fill_role": item.get("fill_role"),
+                        "side": item.get("side"),
+                        "fill_ts_ms": item.get("fill_ts_ms"),
+                        "bar_close_ts_ms": item.get("bar_close_ts_ms"),
+                        "ref_close": item.get("ref_close"),
+                        "fill_price": item.get("fill_price"),
+                        "slippage_bps": item.get("slippage_bps"),
+                        "latency_ms": item.get("latency_ms"),
+                        "latency_sec": item.get("latency_sec"),
+                        "source": item.get("source"),
+                    }
+                )
+
     return {
         "window": {
             "start_ts_ms": report.window_start_ts_ms,
@@ -429,6 +477,7 @@ def build_evidence_bundle(
             "cost_attribution": exe_sec.get("cost_attribution", {}),
             "funding_total_quote": str(funding_total),
             "exchange_pnl_reconciliation": exe_sec.get("exchange_pnl_reconciliation", {}),
+            "signal_bar_deviation": sig_dev_summary,
             "stability_summary": {
                 "heartbeat_availability_pct": stab_sec.get("heartbeat_availability_pct"),
                 "rate_limit_429_total": stab_sec.get("rate_limit_429_total"),
@@ -438,6 +487,7 @@ def build_evidence_bundle(
         "holding_cohorts": _build_holding_cohorts(trade_fills),
         "exit_role_breakdown": _build_exit_role_breakdown(trade_fills),
         "exchange_pnl_items": exchange_pnl_items,
+        "signal_bar_deviation_items": signal_bar_deviation_items,
         "audit_items": audit_items,
         "alerts": [
             {"evidence_id": f"alert:{i}", **a.to_dict()}
@@ -453,6 +503,7 @@ def build_evidence_bundle(
             "trade_fills_count": len(trade_fills),
             "funding_payments_count": len(funding_payments),
             "exchange_order_pnl_count": len(exchange_pnl_rows),
+            "signal_bar_deviation_matched_count": int(sig_dev_summary.get("matched_fills") or 0),
             "audit_events_count": len(audit_events),
             "self_audit_events_count": len(self_audit_events),
             "config_available": config_snapshot["available"],

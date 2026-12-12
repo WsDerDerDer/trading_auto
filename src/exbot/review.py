@@ -17,7 +17,9 @@ Implements ``src/exbot/review.py`` strictly following
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
+import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -28,7 +30,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 from .telemetry_store import TelemetryStore
 
@@ -36,6 +38,7 @@ __all__ = [
     "ReviewAlert",
     "ReviewConfig",
     "ReviewReport",
+    "compute_signal_bar_slippage_bps",
     "generate_review_report",
     "parse_window_to_ms",
 ]
@@ -113,10 +116,32 @@ _RATE_LIMIT_429_CRITICAL = 5  # > 5 triggers CRITICAL
 _RSS_GROWTH_WARN_PCT = 15.0
 _RSS_GROWTH_CRITICAL_PCT = 30.0
 
-# §4.2 Reconciliation Threshold
+# §4.2 Reconciliation & Signal Bar Deviation Thresholds
 _EQUITY_RECON_WARN_PCT = 0.5
 _EXCHANGE_PNL_DIFF_WARN_QUOTE = Decimal("5.0")
 _EXCHANGE_PNL_DIFF_CRITICAL_QUOTE = Decimal("50.0")
+_SIGNAL_BAR_DEFAULT_TIMEFRAME_MS = 14_400_000  # 4h
+_SIGNAL_DEV_SLIPPAGE_P95_WARN_BPS = 25.0
+_SIGNAL_DEV_SLIPPAGE_P95_CRITICAL_BPS = 60.0
+_SIGNAL_DEV_LATENCY_P95_WARN_SEC = 300.0  # > 300s violates 4h close -> ACK < 5m SLA
+_SIGNAL_DEV_LATENCY_P95_CRITICAL_SEC = 600.0
+_SIGNAL_DEV_TOP_WORST_LIMIT = 10
+_TF_MS_TO_LABEL: Dict[int, str] = {
+    60_000: "1m",
+    180_000: "3m",
+    300_000: "5m",
+    900_000: "15m",
+    1_800_000: "30m",
+    3_600_000: "1h",
+    7_200_000: "2h",
+    14_400_000: "4h",
+    21_600_000: "6h",
+    28_800_000: "8h",
+    43_200_000: "12h",
+    86_400_000: "1d",
+}
+_BUY_SIDES = frozenset({"buy", "b", "open_long", "add_long", "close_short", "reduce_short"})
+_SELL_SIDES = frozenset({"sell", "s", "open_short", "add_short", "close_long", "reduce_long"})
 
 # §4.3 HMM Switch Thresholds
 _HMM_SWITCH_14D_WARN = 5
@@ -159,6 +184,9 @@ class ReviewConfig:
     telemetry_db: Optional[Union[str, Path]] = Path("state/telemetry.db")
     audit_db: Optional[Union[str, Path]] = Path("state/self_audit.db")
     now_ms: Optional[int] = None
+    signal_bar_timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS
+    signal_bar_lookup: Optional[Callable[..., Any]] = None
+    signal_bar_cache_dir: Optional[Union[str, Path]] = None
 
 
 @dataclass
@@ -987,6 +1015,564 @@ def _build_exchange_pnl_reconciliation(
     }
 
 
+
+def compute_signal_bar_slippage_bps(
+    side: str,
+    ref_close: Any,
+    fill_price: Any,
+) -> Optional[Decimal]:
+    """Compute direction-normalized slippage in bps using pure Decimal arithmetic.
+
+    Positive values represent adverse slippage (execution cost); negative values
+    represent favorable fills (price improvement):
+    - buy:  (fill_price - ref_close) / ref_close * 10000
+    - sell: (ref_close - fill_price) / ref_close * 10000
+    """
+    ref = _parse_decimal(ref_close)
+    fill = _parse_decimal(fill_price)
+    if ref is None or fill is None or ref <= Decimal("0") or fill <= Decimal("0"):
+        return None
+    s = str(side or "").strip().lower()
+    if s in _BUY_SIDES:
+        return ((fill - ref) / ref) * Decimal("10000")
+    if s in _SELL_SIDES:
+        return ((ref - fill) / ref) * Decimal("10000")
+    return None
+
+
+def _normalize_symbol_key(symbol: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(symbol or "").strip().upper())
+
+
+def _normalize_ts_ms(raw_ts: Any) -> Optional[int]:
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    try:
+        val = int(float(raw_ts))
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    # Heuristic: values < 1e12 are Unix seconds; convert to milliseconds
+    if val < 1_000_000_000_000:
+        val *= 1_000
+    return val
+
+
+def _extract_bar_close_and_ts(
+    raw_bar: Any,
+    timeframe_ms: int,
+) -> Optional[Tuple[Decimal, int]]:
+    """Normalize a bar record into ``(ref_close, bar_close_ts_ms)``."""
+    if raw_bar is None:
+        return None
+    if isinstance(raw_bar, (tuple, list)) and len(raw_bar) == 2 and not isinstance(raw_bar[0], Mapping):
+        close_px = _parse_decimal(raw_bar[0])
+        close_ts = _normalize_ts_ms(raw_bar[1])
+        if close_px is not None and close_px > Decimal("0") and close_ts is not None:
+            return (close_px, close_ts)
+        return None
+    if not isinstance(raw_bar, Mapping):
+        return None
+    if raw_bar.get("closed") is False:
+        return None
+
+    close_px: Optional[Decimal] = None
+    for k in ("ref_close", "close", "close_price", "c"):
+        if k in raw_bar and raw_bar.get(k) is not None:
+            close_px = _parse_decimal(raw_bar.get(k))
+            if close_px is not None:
+                break
+    if close_px is None or close_px <= Decimal("0"):
+        return None
+
+    close_ts: Optional[int] = None
+    for k in ("bar_close_ts_ms", "close_ts_ms", "close_time_ms", "close_time"):
+        if k in raw_bar and raw_bar.get(k) is not None:
+            close_ts = _normalize_ts_ms(raw_bar.get(k))
+            if close_ts is not None:
+                break
+    if close_ts is None:
+        for k in ("bar_open_ts_ms", "open_ts_ms", "bar_ts_ms", "ts_ms", "ts", "time", "timestamp", "open_time"):
+            if k in raw_bar and raw_bar.get(k) is not None:
+                open_ts = _normalize_ts_ms(raw_bar.get(k))
+                if open_ts is not None:
+                    close_ts = open_ts + max(1, int(timeframe_ms))
+                    break
+    if close_ts is None:
+        return None
+    return (close_px, close_ts)
+
+
+def _select_latest_closed_bar(
+    indexed_bars: Sequence[Tuple[int, Decimal]],
+    fill_ts_ms: int,
+) -> Optional[Tuple[Decimal, int]]:
+    """Binary-search rightmost bar with ``bar_close_ts_ms <= fill_ts_ms`` (anti-lookahead)."""
+    if not indexed_bars:
+        return None
+    close_ts_list = [item[0] for item in indexed_bars]
+    pos = bisect_right(close_ts_list, int(fill_ts_ms)) - 1
+    if pos < 0:
+        return None
+    close_ts, close_px = indexed_bars[pos]
+    return (close_px, close_ts)
+
+
+def _index_bar_records(
+    bars: Iterable[Any],
+    timeframe_ms: int,
+) -> List[Tuple[int, Decimal]]:
+    by_ts: Dict[int, Decimal] = {}
+    for b in bars:
+        parsed = _extract_bar_close_and_ts(b, timeframe_ms)
+        if parsed is not None:
+            close_px, close_ts = parsed
+            by_ts[close_ts] = close_px
+    return sorted(by_ts.items(), key=lambda x: x[0])
+
+
+def _load_local_bar_cache(
+    cache_dir: Optional[Union[str, Path]],
+    timeframe_ms: int,
+) -> Dict[str, List[Tuple[int, Decimal]]]:
+    """Load local offline K-line JSON/CSV cache files without any network calls."""
+    if cache_dir is None:
+        return {}
+    root = Path(cache_dir)
+    if not root.exists():
+        return {}
+
+    tf_label = _TF_MS_TO_LABEL.get(int(timeframe_ms), "4h")
+    files: List[Path] = []
+    if root.is_file():
+        files.append(root)
+    elif root.is_dir():
+        for ext in ("*.json", "*.csv"):
+            files.extend(sorted(root.glob(ext))[:64])
+
+    raw_by_sym: Dict[str, List[Any]] = defaultdict(list)
+
+    def _register_bars(sym_candidates: Sequence[str], rows: Iterable[Any]) -> None:
+        keys = set()
+        for sc in sym_candidates:
+            s_clean = str(sc or "").strip()
+            if not s_clean:
+                continue
+            keys.add(s_clean.upper())
+            norm = _normalize_symbol_key(s_clean)
+            if norm:
+                keys.add(norm)
+        if not keys:
+            return
+        row_list = list(rows)
+        for k in keys:
+            raw_by_sym[k].extend(row_list)
+
+    for fp in files:
+        try:
+            suffix = fp.suffix.lower()
+            if suffix == ".json":
+                payload = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(payload, list):
+                    _register_bars([fp.stem], payload)
+                elif isinstance(payload, Mapping):
+                    sym_cands: List[str] = []
+                    for meta_key in ("metadata", "instrument_spec"):
+                        meta = payload.get(meta_key)
+                        if isinstance(meta, Mapping):
+                            for sk in ("ccxt_symbol", "symbol", "native_symbol"):
+                                if meta.get(sk):
+                                    sym_cands.append(str(meta[sk]))
+                    if payload.get("symbol"):
+                        sym_cands.append(str(payload["symbol"]))
+                    if not sym_cands:
+                        sym_cands.append(fp.stem)
+
+                    klines_obj = payload.get("klines")
+                    if isinstance(klines_obj, Mapping):
+                        tf_rows = klines_obj.get(tf_label) or klines_obj.get(tf_label.lower())
+                        if isinstance(tf_rows, list):
+                            _register_bars(sym_cands, tf_rows)
+                    elif isinstance(klines_obj, list):
+                        _register_bars(sym_cands, klines_obj)
+                    elif isinstance(payload.get("bars"), list):
+                        _register_bars(sym_cands, payload["bars"])
+            elif suffix == ".csv":
+                with fp.open("r", encoding="utf-8", newline="") as fh:
+                    reader = csv.DictReader(fh)
+                    grouped_csv: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+                    for row in reader:
+                        row_sym = str(row.get("symbol") or fp.stem).strip()
+                        grouped_csv[row_sym].append(dict(row))
+                    for row_sym, rows in grouped_csv.items():
+                        _register_bars([row_sym], rows)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load local signal bar cache %s: %s", fp, exc)
+
+    return {k: _index_bar_records(v, timeframe_ms) for k, v in raw_by_sym.items() if v}
+
+
+def _index_signal_evaluations_bars(
+    signal_evaluations: Sequence[Dict[str, Any]],
+    default_timeframe_ms: int,
+) -> Dict[str, List[Tuple[int, Decimal]]]:
+    """Index closed bars from ``signal_evaluations`` table by symbol (offline)."""
+    by_sym: Dict[str, Dict[int, Decimal]] = defaultdict(dict)
+    for ev in signal_evaluations:
+        sym = str(ev.get("symbol") or "").strip()
+        if not sym:
+            continue
+        close_px = _parse_decimal(ev.get("close_price"))
+        open_ts = _normalize_ts_ms(ev.get("bar_ts_ms"))
+        if close_px is None or close_px <= Decimal("0") or open_ts is None:
+            continue
+        tf_ms = default_timeframe_ms
+        exec_tf = str(ev.get("exec_timeframe") or "").strip()
+        if exec_tf:
+            try:
+                tf_ms = parse_window_to_ms(exec_tf)
+            except ValueError:
+                tf_ms = default_timeframe_ms
+        close_ts = open_ts + max(1, int(tf_ms))
+        for key in (sym.upper(), _normalize_symbol_key(sym)):
+            if key:
+                by_sym[key][close_ts] = close_px
+    return {k: sorted(v.items(), key=lambda x: x[0]) for k, v in by_sym.items()}
+
+
+def _lookup_bar_from_callback(
+    callback: Callable[..., Any],
+    *,
+    symbol: str,
+    fill_ts_ms: int,
+    timeframe_ms: int,
+) -> Optional[Tuple[Decimal, int]]:
+    """Invoke pluggable ``signal_bar_lookup`` with strict anti-lookahead validation."""
+    try:
+        try:
+            raw = callback(symbol, int(fill_ts_ms), int(timeframe_ms))
+        except TypeError:
+            raw = callback(symbol, int(fill_ts_ms))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("signal_bar_lookup failed for %s @ %s: %s", symbol, fill_ts_ms, exc)
+        return None
+
+    if raw is None:
+        return None
+    if isinstance(raw, list) and (not raw or isinstance(raw[0], Mapping)):
+        indexed = _index_bar_records(raw, timeframe_ms)
+        return _select_latest_closed_bar(indexed, fill_ts_ms)
+    parsed = _extract_bar_close_and_ts(raw, timeframe_ms)
+    if parsed is None:
+        return None
+    close_px, close_ts = parsed
+    # Strict anti-lookahead guard: never accept a future bar
+    if close_ts > int(fill_ts_ms):
+        return None
+    return (close_px, close_ts)
+
+
+def _lookup_bar_from_fill_fallback(
+    fill: Mapping[str, Any],
+    *,
+    fill_ts_ms: int,
+    timeframe_ms: int,
+) -> Optional[Tuple[Decimal, Optional[int]]]:
+    """Reuse existing ``trade_fills.ref_price`` (and optional bar close ts in ``extra_json``)."""
+    ref_px = _parse_decimal(fill.get("ref_price"))
+    if ref_px is None or ref_px <= Decimal("0"):
+        return None
+    bar_close_ts: Optional[int] = None
+    raw_extra = fill.get("extra_json")
+    if raw_extra:
+        try:
+            extra = json.loads(raw_extra) if isinstance(raw_extra, str) else raw_extra
+            if isinstance(extra, Mapping):
+                for k in ("signal_bar_close_ts_ms", "bar_close_ts_ms", "close_ts_ms"):
+                    if extra.get(k) is not None:
+                        cand = _normalize_ts_ms(extra.get(k))
+                        if cand is not None and cand <= int(fill_ts_ms):
+                            bar_close_ts = cand
+                            break
+                if bar_close_ts is None:
+                    for k in ("signal_bar_ts_ms", "bar_ts_ms", "bar_open_ts_ms"):
+                        if extra.get(k) is not None:
+                            open_ts = _normalize_ts_ms(extra.get(k))
+                            if open_ts is not None:
+                                cand = open_ts + max(1, int(timeframe_ms))
+                                if cand <= int(fill_ts_ms):
+                                    bar_close_ts = cand
+                                    break
+        except Exception:  # noqa: BLE001
+            pass
+    return (ref_px, bar_close_ts)
+
+
+def _build_signal_bar_deviation(
+    *,
+    trade_fills: Sequence[Dict[str, Any]],
+    signal_evaluations: Sequence[Dict[str, Any]],
+    alerts: List[ReviewAlert],
+    account_scope: str = "all",
+    timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS,
+    bar_lookup: Optional[Callable[..., Any]] = None,
+    cache_dir: Optional[Union[str, Path]] = None,
+    slippage_p95_warn_bps: float = _SIGNAL_DEV_SLIPPAGE_P95_WARN_BPS,
+    slippage_p95_critical_bps: float = _SIGNAL_DEV_SLIPPAGE_P95_CRITICAL_BPS,
+    latency_p95_warn_sec: float = _SIGNAL_DEV_LATENCY_P95_WARN_SEC,
+    latency_p95_critical_sec: float = _SIGNAL_DEV_LATENCY_P95_CRITICAL_SEC,
+) -> Dict[str, Any]:
+    """Compare live fills against the most recent closed signal K-line bar (offline-only)."""
+    eff_tf_ms = max(1, int(timeframe_ms or _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS))
+    total_fills = len(trade_fills)
+
+    local_cache = _load_local_bar_cache(cache_dir, eff_tf_ms) if bar_lookup is None else {}
+    eval_index = (
+        _index_signal_evaluations_bars(signal_evaluations, eff_tf_ms)
+        if bar_lookup is None and signal_evaluations
+        else {}
+    )
+
+    role_totals: Counter[str] = Counter()
+    role_slips: Dict[str, List[float]] = defaultdict(list)
+    role_lats: Dict[str, List[float]] = defaultdict(list)
+
+    all_slips: List[float] = []
+    all_lats: List[float] = []
+    matched_records: List[Dict[str, Any]] = []
+
+    for idx, fill in enumerate(trade_fills):
+        role = str(fill.get("fill_role") or "UNKNOWN").strip().upper()
+        role_totals[role] += 1
+
+        fill_ts = _normalize_ts_ms(fill.get("ts_ms"))
+        fill_price = _parse_decimal(fill.get("fill_price"))
+        symbol = str(fill.get("symbol") or "").strip()
+        side = str(fill.get("side") or "").strip().lower()
+        if fill_ts is None or fill_price is None or fill_price <= Decimal("0") or not symbol:
+            continue
+
+        ref_close: Optional[Decimal] = None
+        bar_close_ts_ms: Optional[int] = None
+        bar_source: Optional[str] = None
+
+        if bar_lookup is not None:
+            found = _lookup_bar_from_callback(
+                bar_lookup,
+                symbol=symbol,
+                fill_ts_ms=fill_ts,
+                timeframe_ms=eff_tf_ms,
+            )
+            if found is not None:
+                ref_close, bar_close_ts_ms = found
+                bar_source = "custom_lookup"
+        else:
+            sym_keys = (symbol.upper(), _normalize_symbol_key(symbol))
+            # 1. Local cache files
+            for sk in sym_keys:
+                if sk in local_cache:
+                    found = _select_latest_closed_bar(local_cache[sk], fill_ts)
+                    if found is not None:
+                        ref_close, bar_close_ts_ms = found
+                        bar_source = "local_cache"
+                        break
+            # 2. signal_evaluations table (offline telemetry)
+            if ref_close is None and eval_index:
+                for sk in sym_keys:
+                    if sk in eval_index:
+                        found = _select_latest_closed_bar(eval_index[sk], fill_ts)
+                        if found is not None:
+                            ref_close, bar_close_ts_ms = found
+                            bar_source = "signal_evaluations"
+                            break
+            # 3. trade_fills.ref_price fallback
+            if ref_close is None:
+                fb = _lookup_bar_from_fill_fallback(
+                    fill,
+                    fill_ts_ms=fill_ts,
+                    timeframe_ms=eff_tf_ms,
+                )
+                if fb is not None:
+                    ref_close, bar_close_ts_ms = fb
+                    bar_source = "fill_ref_price"
+
+        if ref_close is None:
+            continue
+
+        slip_dec = compute_signal_bar_slippage_bps(side, ref_close, fill_price)
+        if slip_dec is None:
+            continue
+
+        slip_float = float(slip_dec)
+        if not math.isfinite(slip_float):
+            continue
+
+        latency_ms: Optional[int] = None
+        latency_sec: Optional[float] = None
+        if bar_close_ts_ms is not None and bar_close_ts_ms <= fill_ts:
+            latency_ms = max(0, int(fill_ts) - int(bar_close_ts_ms))
+            latency_sec = round(latency_ms / 1000.0, 3)
+
+        all_slips.append(slip_float)
+        role_slips[role].append(slip_float)
+        if latency_sec is not None:
+            all_lats.append(latency_sec)
+            role_lats[role].append(latency_sec)
+
+        raw_fill_id = fill.get("id")
+        fill_id_token = (
+            str(raw_fill_id)
+            if raw_fill_id is not None and str(raw_fill_id).strip()
+            else str(fill.get("order_id") or idx)
+        )
+        matched_records.append(
+            {
+                "evidence_id": f"dev:{fill_id_token}",
+                "fill_id": raw_fill_id,
+                "order_id": fill.get("order_id"),
+                "intent_id": fill.get("intent_id"),
+                "account_id": str(fill.get("account_id") or "default"),
+                "symbol": symbol,
+                "strategy_id": fill.get("strategy_id"),
+                "fill_role": role,
+                "side": side,
+                "fill_ts_ms": int(fill_ts),
+                "bar_close_ts_ms": int(bar_close_ts_ms) if bar_close_ts_ms is not None else None,
+                "ref_close": _dec_str(ref_close, 8),
+                "fill_price": _dec_str(fill_price, 8),
+                "slippage_bps": _dec_str(slip_dec, 4),
+                "slippage_bps_float": _round_opt(slip_float, 4),
+                "latency_ms": latency_ms,
+                "latency_sec": latency_sec,
+                "source": bar_source,
+            }
+        )
+
+    matched_fills = len(matched_records)
+    coverage_pct: Optional[float] = (
+        (matched_fills / total_fills) * 100.0 if total_fills > 0 else None
+    )
+
+    ordered_roles = list(CANONICAL_FILL_ROLES) + sorted(
+        r for r in role_totals.keys() if r not in CANONICAL_FILL_ROLES
+    )
+    by_role: Dict[str, Dict[str, Any]] = {}
+    for role in ordered_roles:
+        r_total = int(role_totals.get(role, 0))
+        r_slips = role_slips.get(role, [])
+        r_lats = role_lats.get(role, [])
+        r_matched = len(r_slips)
+        by_role[role] = {
+            "total_fills": r_total,
+            "matched_fills": r_matched,
+            "coverage_pct": _round_opt((r_matched / r_total) * 100.0, 2) if r_total > 0 else None,
+            "avg_slippage_bps": _round_opt(_mean(r_slips), 3),
+            "p50_slippage_bps": _round_opt(_percentile(r_slips, 50.0), 3),
+            "p95_slippage_bps": _round_opt(_percentile(r_slips, 95.0), 3),
+            "avg_latency_sec": _round_opt(_mean(r_lats), 3),
+            "p95_latency_sec": _round_opt(_percentile(r_lats, 95.0), 3),
+        }
+
+    # Sort worst adverse slippage first (highest positive slippage_bps first)
+    top_worst = sorted(
+        matched_records,
+        key=lambda r: (
+            -(r["slippage_bps_float"] if r["slippage_bps_float"] is not None else -1e18),
+            -(r["latency_ms"] if r["latency_ms"] is not None else -1),
+            r["fill_ts_ms"],
+        ),
+    )[:_SIGNAL_DEV_TOP_WORST_LIMIT]
+
+    avg_slip = _mean(all_slips)
+    p50_slip = _percentile(all_slips, 50.0)
+    p95_slip = _percentile(all_slips, 95.0)
+    avg_lat = _mean(all_lats)
+    p95_lat = _percentile(all_lats, 95.0)
+
+    status = "NO_DATA" if matched_fills == 0 else "OK"
+    if p95_slip is not None:
+        if p95_slip > slippage_p95_critical_bps:
+            status = "CRITICAL"
+            alerts.append(
+                ReviewAlert(
+                    level="CRITICAL",
+                    section="execution",
+                    metric="signal_bar_slippage_p95_bps",
+                    message=(
+                        f"实盘-信号K线方向归一化滑点 P95={p95_slip:.2f} bps "
+                        f"> CRITICAL 阈值 {slippage_p95_critical_bps:.1f} bps "
+                        f"(matched={matched_fills}/{total_fills})"
+                    ),
+                    account_id=account_scope,
+                )
+            )
+        elif p95_slip > slippage_p95_warn_bps:
+            status = "WARN"
+            alerts.append(
+                ReviewAlert(
+                    level="WARN",
+                    section="execution",
+                    metric="signal_bar_slippage_p95_bps",
+                    message=(
+                        f"实盘-信号K线方向归一化滑点 P95={p95_slip:.2f} bps "
+                        f"> WARN 阈值 {slippage_p95_warn_bps:.1f} bps "
+                        f"(matched={matched_fills}/{total_fills})"
+                    ),
+                    account_id=account_scope,
+                )
+            )
+
+    if p95_lat is not None:
+        if p95_lat > latency_p95_critical_sec:
+            status = "CRITICAL"
+            alerts.append(
+                ReviewAlert(
+                    level="CRITICAL",
+                    section="execution",
+                    metric="signal_bar_latency_p95_sec",
+                    message=(
+                        f"实盘-信号K线执行延迟 P95={p95_lat:.1f}s "
+                        f"> CRITICAL 阈值 {latency_p95_critical_sec:.0f}s "
+                        f"(严重违背 <5m SLA, n={len(all_lats)})"
+                    ),
+                    account_id=account_scope,
+                )
+            )
+        elif p95_lat > latency_p95_warn_sec:
+            if status != "CRITICAL":
+                status = "WARN"
+            alerts.append(
+                ReviewAlert(
+                    level="WARN",
+                    section="execution",
+                    metric="signal_bar_latency_p95_sec",
+                    message=(
+                        f"实盘-信号K线执行延迟 P95={p95_lat:.1f}s "
+                        f"> {latency_p95_warn_sec:.0f}s (违背 <5m SLA, n={len(all_lats)})"
+                    ),
+                    account_id=account_scope,
+                )
+            )
+
+    return {
+        "timeframe_ms": eff_tf_ms,
+        "total_fills": total_fills,
+        "matched_fills": matched_fills,
+        "unmatched_fills": total_fills - matched_fills,
+        "coverage_pct": _round_opt(coverage_pct, 2),
+        "avg_slippage_bps": _round_opt(avg_slip, 3),
+        "p50_slippage_bps": _round_opt(p50_slip, 3),
+        "p95_slippage_bps": _round_opt(p95_slip, 3),
+        "avg_latency_sec": _round_opt(avg_lat, 3),
+        "p95_latency_sec": _round_opt(p95_lat, 3),
+        "latency_samples": len(all_lats),
+        "by_role": by_role,
+        "top_worst_deviations": top_worst,
+        "status": status,
+    }
+
+
 def _build_execution_section(
     *,
     trade_fills: Sequence[Dict[str, Any]],
@@ -995,6 +1581,11 @@ def _build_execution_section(
     audit_events: Sequence[Dict[str, Any]],
     alerts: List[ReviewAlert],
     exchange_order_pnl: Sequence[Dict[str, Any]] = (),
+    signal_evaluations: Sequence[Dict[str, Any]] = (),
+    account_scope: str = "all",
+    signal_bar_timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS,
+    signal_bar_lookup: Optional[Callable[..., Any]] = None,
+    signal_bar_cache_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     # 1. Slippage grouped by fill_role
     fills_by_role: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -1266,6 +1857,15 @@ def _build_execution_section(
         "exchange_pnl_reconciliation": _build_exchange_pnl_reconciliation(
             exchange_order_pnl=exchange_order_pnl,
             alerts=alerts,
+        ),
+        "signal_bar_deviation": _build_signal_bar_deviation(
+            trade_fills=trade_fills,
+            signal_evaluations=signal_evaluations,
+            alerts=alerts,
+            account_scope=account_scope,
+            timeframe_ms=signal_bar_timeframe_ms,
+            bar_lookup=signal_bar_lookup,
+            cache_dir=signal_bar_cache_dir,
         ),
     }
 
@@ -1820,6 +2420,38 @@ def _render_sections_markdown_body(
             lines.append("- 当前窗口内无 `exchange_order_pnl` 记录，跳过双轨核对。")
         lines.append("")
 
+    sig_dev = exe.get("signal_bar_deviation")
+    if isinstance(sig_dev, Mapping):
+        lines.extend([
+            f"{h3} 2.5 实盘-信号 K 线偏差归因 (`signal_bar_deviation`)",
+            "",
+        ])
+        matched_cnt = int(sig_dev.get("matched_fills") or 0)
+        total_cnt = int(sig_dev.get("total_fills") or 0)
+        if matched_cnt > 0:
+            lines.append(
+                f"- **匹配覆盖**：`{matched_cnt}/{total_cnt}` ({_fmt_pct(sig_dev.get('coverage_pct'))}) | "
+                f"**状态**：`{sig_dev.get('status', 'OK')}` | "
+                f"**方向归一化滑点 Avg/P50/P95**：`{_fmt_num(sig_dev.get('avg_slippage_bps'), 2)} / "
+                f"{_fmt_num(sig_dev.get('p50_slippage_bps'), 2)} / {_fmt_num(sig_dev.get('p95_slippage_bps'), 2)} bp` | "
+                f"**执行延迟 Avg/P95**：`{_fmt_num(sig_dev.get('avg_latency_sec'), 1)} / {_fmt_num(sig_dev.get('p95_latency_sec'), 1)} s`"
+            )
+            top_worst = sig_dev.get("top_worst_deviations") or []
+            if top_worst:
+                lines.append("")
+                lines.append("| 证据 ID | 标的 | 角色 | 方向 | 信号收盘价 | 成交价 | 滑点 (bp) | 延迟 (s) |")
+                lines.append("| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |")
+                for item in top_worst[:5]:
+                    lat_s = _fmt_num(item.get("latency_sec"), 1)
+                    lines.append(
+                        f"| `{item.get('evidence_id')}` | `{item.get('symbol')}` | `{item.get('fill_role')}` | "
+                        f"`{item.get('side')}` | {item.get('ref_close')} | {item.get('fill_price')} | "
+                        f"{item.get('slippage_bps')} | {lat_s} |"
+                    )
+        else:
+            lines.append(f"- 当前窗口内无匹配信号 K 线记录（`matched=0/{total_cnt}`），跳过偏差归因。")
+        lines.append("")
+
     # §4.3 Model & Routing
     port = mod["performance"]["portfolio"]
     by_strat = mod["performance"]["by_strategy"]
@@ -2025,6 +2657,9 @@ def _build_sections_for_mode(
     window_ms: int,
     effective_scope: str,
     account_filter: Optional[str],
+    signal_bar_timeframe_ms: int = _SIGNAL_BAR_DEFAULT_TIMEFRAME_MS,
+    signal_bar_lookup: Optional[Callable[..., Any]] = None,
+    signal_bar_cache_dir: Optional[Union[str, Path]] = None,
 ) -> Tuple[Dict[str, Any], List[ReviewAlert]]:
     mode_alerts: List[ReviewAlert] = []
     stability_section = _build_stability_section(
@@ -2043,6 +2678,11 @@ def _build_sections_for_mode(
         audit_events=audit_events,
         alerts=mode_alerts,
         exchange_order_pnl=telemetry.get("exchange_order_pnl", ()),
+        signal_evaluations=telemetry.get("signal_evaluations", ()),
+        account_scope=effective_scope,
+        signal_bar_timeframe_ms=signal_bar_timeframe_ms,
+        signal_bar_lookup=signal_bar_lookup,
+        signal_bar_cache_dir=signal_bar_cache_dir,
     )
     model_section = _build_model_section(
         trade_fills=telemetry["trade_fills"],
@@ -2136,6 +2776,9 @@ def generate_review_report(
             window_ms=window_ms,
             effective_scope=effective_scope,
             account_filter=account_filter,
+            signal_bar_timeframe_ms=config.signal_bar_timeframe_ms,
+            signal_bar_lookup=config.signal_bar_lookup,
+            signal_bar_cache_dir=config.signal_bar_cache_dir,
         )
         mode_records.append((mode_dry, sections, alerts))
     else:
@@ -2168,6 +2811,9 @@ def generate_review_report(
                 window_ms=window_ms,
                 effective_scope=effective_scope,
                 account_filter=account_filter,
+                signal_bar_timeframe_ms=config.signal_bar_timeframe_ms,
+                signal_bar_lookup=config.signal_bar_lookup,
+                signal_bar_cache_dir=config.signal_bar_cache_dir,
             )
             by_dry_run[m_key] = _sanitize_json(
                 {
@@ -2215,6 +2861,9 @@ def generate_review_report(
                 window_ms=window_ms,
                 effective_scope=effective_scope,
                 account_filter=account_filter,
+                signal_bar_timeframe_ms=config.signal_bar_timeframe_ms,
+                signal_bar_lookup=config.signal_bar_lookup,
+                signal_bar_cache_dir=config.signal_bar_cache_dir,
             )
             sections["by_dry_run"] = {}
 
