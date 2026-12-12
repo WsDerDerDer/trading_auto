@@ -16,6 +16,7 @@ import inspect
 import logging
 import random
 import time
+import zlib
 from collections import OrderedDict
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -29,6 +30,7 @@ __all__ = [
     "WsStateBridge",
     "PublicMarketWsPool",
     "PrivateAccountWsBridge",
+    "L2OrderBookCache",
 ]
 
 logger = logging.getLogger(__name__)
@@ -1562,4 +1564,458 @@ class PrivateAccountWsBridge:
             "last_heartbeat_ts_ms": self._last_heartbeat_ts_ms,
             "reconnect_count": self._reconnect_count,
             "errors": dict(self._errors),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# P2-07C: L2 Top-N 盘口缓存（OKX CRC32 + Binance lastUpdateId 校验 + 纯 Decimal 滑点估算）
+# --------------------------------------------------------------------------- #
+
+_ZERO = Decimal("0")
+_TEN_THOUSAND = Decimal("10000")
+_TWO = Decimal("2")
+
+
+def _to_dec(val: Any) -> Decimal:
+    if isinstance(val, Decimal):
+        return val
+    return Decimal(str(val))
+
+
+def _raw_str(val: Any) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, Decimal):
+        return format(val, "f")
+    return str(val)
+
+
+class _L2BookState:
+    __slots__ = (
+        "bids",
+        "asks",
+        "bid_raw",
+        "ask_raw",
+        "last_update_id",
+        "initialized",
+        "needs_resync",
+        "last_ts_ms",
+        "last_checksum",
+        "exchange",
+    )
+
+    def __init__(self, exchange: str = "binance") -> None:
+        # Decimal price -> Decimal qty
+        self.bids: Dict[Decimal, Decimal] = {}
+        self.asks: Dict[Decimal, Decimal] = {}
+        # Decimal price -> (raw_px_str, raw_qty_str) for exact OKX CRC32 verification
+        self.bid_raw: Dict[Decimal, Tuple[str, str]] = {}
+        self.ask_raw: Dict[Decimal, Tuple[str, str]] = {}
+        self.last_update_id: Optional[int] = None
+        self.initialized: bool = False
+        self.needs_resync: bool = False
+        self.last_ts_ms: int = 0
+        self.last_checksum: Optional[int] = None
+        self.exchange: str = exchange
+
+
+class L2OrderBookCache:
+    """带完整性校验的 L2 Top-N 盘口缓存（P2-07C，全 ``Decimal`` 精度）。
+
+    支持：
+    - Binance ``lastUpdateId`` 连续性校验（``U <= lastUpdateId + 1 <= u`` 或 ``pu == lastUpdateId``），
+      发现断序立即标记 ``needs_resync=True`` 并拒绝污染本地盘口；
+    - OKX 官方前 25 档交错 CRC32 校验（有符号 32 位整型），校验不通过自动回滚并标记 ``needs_resync=True``；
+    - 纯 ``Decimal`` 滑点估算 ``estimate_slippage(side, qty)``。
+    """
+
+    def __init__(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        depth: int = 25,
+        exchange: str = "binance",
+    ) -> None:
+        self._default_symbol: str = str(symbol or "DEFAULT").strip() or "DEFAULT"
+        self._depth: int = max(1, int(depth))
+        self._default_exchange: str = str(exchange or "binance").strip().lower()
+        self._books: Dict[str, _L2BookState] = {}
+
+    def _resolve_sym(self, symbol: Optional[str]) -> str:
+        if symbol is not None and str(symbol).strip():
+            return str(symbol).strip()
+        return self._default_symbol
+
+    def _get_book(self, symbol: Optional[str], exchange: Optional[str] = None) -> _L2BookState:
+        sym = self._resolve_sym(symbol)
+        book = self._books.get(sym)
+        if book is None:
+            book = _L2BookState(exchange=str(exchange or self._default_exchange).strip().lower())
+            self._books[sym] = book
+        elif exchange:
+            book.exchange = str(exchange).strip().lower()
+        return book
+
+    @staticmethod
+    def _trim_book(book: _L2BookState, depth: int) -> None:
+        if len(book.bids) > depth:
+            keep_bids = sorted(book.bids.keys(), reverse=True)[:depth]
+            keep_set = set(keep_bids)
+            for k in list(book.bids.keys()):
+                if k not in keep_set:
+                    book.bids.pop(k, None)
+                    book.bid_raw.pop(k, None)
+        if len(book.asks) > depth:
+            keep_asks = sorted(book.asks.keys())[:depth]
+            keep_set = set(keep_asks)
+            for k in list(book.asks.keys()):
+                if k not in keep_set:
+                    book.asks.pop(k, None)
+                    book.ask_raw.pop(k, None)
+
+    @staticmethod
+    def compute_okx_crc32(
+        bids: Sequence[Tuple[Any, Any]],
+        asks: Sequence[Tuple[Any, Any]],
+        *,
+        depth: int = 25,
+    ) -> int:
+        """按 OKX 官方规范计算 Top-25 买/卖盘交错字符串的有符号 32 位 CRC32 校验和。"""
+        limit = max(1, int(depth))
+        b_list = list(bids[:limit])
+        a_list = list(asks[:limit])
+        parts: List[str] = []
+        max_len = max(len(b_list), len(a_list))
+        for i in range(max_len):
+            if i < len(b_list):
+                parts.append(f"{_raw_str(b_list[i][0])}:{_raw_str(b_list[i][1])}")
+            if i < len(a_list):
+                parts.append(f"{_raw_str(a_list[i][0])}:{_raw_str(a_list[i][1])}")
+        raw_bytes = ":".join(parts).encode("utf-8")
+        crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+        return crc - 0x100000000 if crc >= 0x80000000 else crc
+
+    def _compute_book_okx_crc32(self, book: _L2BookState, *, depth: int = 25) -> int:
+        sorted_bids = [
+            book.bid_raw[p] for p in sorted(book.bids.keys(), reverse=True)[:depth]
+        ]
+        sorted_asks = [
+            book.ask_raw[p] for p in sorted(book.asks.keys())[:depth]
+        ]
+        return self.compute_okx_crc32(sorted_bids, sorted_asks, depth=depth)
+
+    def apply_snapshot(
+        self,
+        bids: Sequence[Tuple[Any, Any]],
+        asks: Sequence[Tuple[Any, Any]],
+        *,
+        symbol: Optional[str] = None,
+        last_update_id: Optional[int] = None,
+        checksum: Optional[int] = None,
+        exchange: Optional[str] = None,
+        ts_ms: Optional[int] = None,
+    ) -> bool:
+        """应用全量盘口快照；若提供 OKX ``checksum`` 则先做 CRC32 校验再提交。"""
+        sym = self._resolve_sym(symbol)
+        ex_name = str(exchange or self._default_exchange).strip().lower()
+        candidate = _L2BookState(exchange=ex_name)
+        for lvl in bids or ():
+            px = _to_dec(lvl[0])
+            qty = _to_dec(lvl[1])
+            if px > _ZERO and qty > _ZERO:
+                candidate.bids[px] = qty
+                candidate.bid_raw[px] = (_raw_str(lvl[0]), _raw_str(lvl[1]))
+        for lvl in asks or ():
+            px = _to_dec(lvl[0])
+            qty = _to_dec(lvl[1])
+            if px > _ZERO and qty > _ZERO:
+                candidate.asks[px] = qty
+                candidate.ask_raw[px] = (_raw_str(lvl[0]), _raw_str(lvl[1]))
+
+        if checksum is not None:
+            expected_crc = int(checksum)
+            actual_crc = self._compute_book_okx_crc32(candidate, depth=25)
+            if actual_crc != expected_crc:
+                book = self._get_book(sym, exchange=ex_name)
+                book.needs_resync = True
+                logger.warning(
+                    "L2OrderBookCache(%s) OKX 快照 CRC32 校验失败: expected=%s actual=%s，已标记 needs_resync",
+                    sym,
+                    expected_crc,
+                    actual_crc,
+                )
+                return False
+            candidate.last_checksum = expected_crc
+
+        self._trim_book(candidate, self._depth)
+        candidate.last_update_id = int(last_update_id) if last_update_id is not None else None
+        candidate.initialized = True
+        candidate.needs_resync = False
+        candidate.last_ts_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        self._books[sym] = candidate
+        return True
+
+    def apply_binance_diff(
+        self,
+        bids: Sequence[Tuple[Any, Any]],
+        asks: Sequence[Tuple[Any, Any]],
+        *,
+        first_update_id: int,
+        final_update_id: int,
+        prev_final_update_id: Optional[int] = None,
+        symbol: Optional[str] = None,
+        ts_ms: Optional[int] = None,
+    ) -> bool:
+        """应用 Binance 增量深度更新并校验 ``lastUpdateId`` 连续性。
+
+        规则：
+        - 未初始化快照时返回 ``False`` 并标记 ``needs_resync``；
+        - 陈旧事件（``final_update_id <= last_update_id``）安全忽略返回 ``True``；
+        - 若提供 ``prev_final_update_id``（合约 ``pu`` 字段），要求 ``pu == last_update_id``
+          或首包满足 ``U <= last_update_id + 1 <= u``；否则要求 ``U <= last_update_id + 1 <= u``；
+        - 出现序列号断层时拒绝更新并标记 ``needs_resync = True``，返回 ``False``。
+        """
+        sym = self._resolve_sym(symbol)
+        book = self._get_book(sym, exchange="binance")
+        if not book.initialized or book.last_update_id is None:
+            book.needs_resync = True
+            logger.warning("L2OrderBookCache(%s) 尚未初始化快照，无法应用 Binance diff", sym)
+            return False
+
+        u_first = int(first_update_id)
+        u_final = int(final_update_id)
+        cur_id = int(book.last_update_id)
+
+        if u_final <= cur_id:
+            # 陈旧事件安全丢弃
+            return True
+
+        contiguous = False
+        if prev_final_update_id is not None:
+            pu = int(prev_final_update_id)
+            contiguous = (pu == cur_id) or (u_first <= cur_id + 1 <= u_final)
+        else:
+            contiguous = u_first <= cur_id + 1 <= u_final
+
+        if not contiguous:
+            book.needs_resync = True
+            logger.warning(
+                "L2OrderBookCache(%s) Binance lastUpdateId 断层: cur=%d, U=%d, u=%d, pu=%s，已标记 needs_resync",
+                sym,
+                cur_id,
+                u_first,
+                u_final,
+                prev_final_update_id,
+            )
+            return False
+
+        for lvl in bids or ():
+            px = _to_dec(lvl[0])
+            qty = _to_dec(lvl[1])
+            if qty <= _ZERO:
+                book.bids.pop(px, None)
+                book.bid_raw.pop(px, None)
+            elif px > _ZERO:
+                book.bids[px] = qty
+                book.bid_raw[px] = (_raw_str(lvl[0]), _raw_str(lvl[1]))
+        for lvl in asks or ():
+            px = _to_dec(lvl[0])
+            qty = _to_dec(lvl[1])
+            if qty <= _ZERO:
+                book.asks.pop(px, None)
+                book.ask_raw.pop(px, None)
+            elif px > _ZERO:
+                book.asks[px] = qty
+                book.ask_raw[px] = (_raw_str(lvl[0]), _raw_str(lvl[1]))
+
+        self._trim_book(book, self._depth)
+        book.last_update_id = u_final
+        book.needs_resync = False
+        book.last_ts_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        return True
+
+    def apply_okx_update(
+        self,
+        bids: Sequence[Tuple[Any, Any]],
+        asks: Sequence[Tuple[Any, Any]],
+        *,
+        checksum: int,
+        is_snapshot: bool = False,
+        symbol: Optional[str] = None,
+        ts_ms: Optional[int] = None,
+    ) -> bool:
+        """应用 OKX 快照或增量盘口更新并强制校验 Top-25 CRC32；校验失败时原子回滚并标记 ``needs_resync``。"""
+        sym = self._resolve_sym(symbol)
+        if is_snapshot:
+            return self.apply_snapshot(
+                bids,
+                asks,
+                symbol=sym,
+                checksum=checksum,
+                exchange="okx",
+                ts_ms=ts_ms,
+            )
+
+        book = self._get_book(sym, exchange="okx")
+        if not book.initialized:
+            book.needs_resync = True
+            logger.warning("L2OrderBookCache(%s) 尚未初始化快照，无法应用 OKX 增量更新", sym)
+            return False
+
+        # 在副本上应用更新，校验 CRC32 通过后才提交，失败则零污染回滚
+        next_book = _L2BookState(exchange="okx")
+        next_book.bids = dict(book.bids)
+        next_book.asks = dict(book.asks)
+        next_book.bid_raw = dict(book.bid_raw)
+        next_book.ask_raw = dict(book.ask_raw)
+        next_book.last_update_id = book.last_update_id
+
+        for lvl in bids or ():
+            px = _to_dec(lvl[0])
+            qty = _to_dec(lvl[1])
+            if qty <= _ZERO:
+                next_book.bids.pop(px, None)
+                next_book.bid_raw.pop(px, None)
+            elif px > _ZERO:
+                next_book.bids[px] = qty
+                next_book.bid_raw[px] = (_raw_str(lvl[0]), _raw_str(lvl[1]))
+        for lvl in asks or ():
+            px = _to_dec(lvl[0])
+            qty = _to_dec(lvl[1])
+            if qty <= _ZERO:
+                next_book.asks.pop(px, None)
+                next_book.ask_raw.pop(px, None)
+            elif px > _ZERO:
+                next_book.asks[px] = qty
+                next_book.ask_raw[px] = (_raw_str(lvl[0]), _raw_str(lvl[1]))
+
+        expected_crc = int(checksum)
+        actual_crc = self._compute_book_okx_crc32(next_book, depth=25)
+        if actual_crc != expected_crc:
+            book.needs_resync = True
+            logger.warning(
+                "L2OrderBookCache(%s) OKX 增量 CRC32 校验失败: expected=%s actual=%s，已回滚并标记 needs_resync",
+                sym,
+                expected_crc,
+                actual_crc,
+            )
+            return False
+
+        self._trim_book(next_book, self._depth)
+        next_book.initialized = True
+        next_book.needs_resync = False
+        next_book.last_checksum = expected_crc
+        next_book.last_ts_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        self._books[sym] = next_book
+        return True
+
+    def get_top_n(
+        self,
+        n: Optional[int] = None,
+        *,
+        symbol: Optional[str] = None,
+    ) -> Tuple[Tuple[Tuple[Decimal, Decimal], ...], Tuple[Tuple[Decimal, Decimal], ...]]:
+        """返回 ``(bids_desc, asks_asc)`` Top-N 档位元组（全 ``Decimal``）。"""
+        sym = self._resolve_sym(symbol)
+        book = self._books.get(sym)
+        if book is None:
+            return ((), ())
+        limit = self._depth if n is None else max(1, int(n))
+        bids = tuple((p, book.bids[p]) for p in sorted(book.bids.keys(), reverse=True)[:limit])
+        asks = tuple((p, book.asks[p]) for p in sorted(book.asks.keys())[:limit])
+        return (bids, asks)
+
+    def needs_resync(self, symbol: Optional[str] = None) -> bool:
+        sym = self._resolve_sym(symbol)
+        book = self._books.get(sym)
+        return True if book is None else bool(book.needs_resync)
+
+    def last_update_id(self, symbol: Optional[str] = None) -> Optional[int]:
+        sym = self._resolve_sym(symbol)
+        book = self._books.get(sym)
+        return None if book is None else book.last_update_id
+
+    def estimate_slippage(
+        self,
+        side: str,
+        qty: Any,
+        *,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """纯 ``Decimal`` 撮合盘口深度并估算执行均价与滑点（bps）。
+
+        参数
+        ----
+        side:
+            ``"buy"`` / ``"long"`` 吃卖盘（asks 升序）；``"sell"`` / ``"short"`` 吃买盘（bids 降序）。
+        qty:
+            下单数量（基准币/合约数量，全 ``Decimal`` 精度）。
+        """
+        sym = self._resolve_sym(symbol)
+        book = self._books.get(sym)
+        req_qty = _to_dec(qty)
+        if req_qty <= _ZERO:
+            raise ValueError(f"qty 必须 > 0，收到 {qty!r}")
+        if book is None or not book.initialized:
+            raise ValueError(f"L2OrderBookCache({sym}) 尚未初始化盘口快照")
+
+        norm_side = str(side or "").strip().lower()
+        if norm_side in ("buy", "long"):
+            is_buy = True
+            levels = [(p, book.asks[p]) for p in sorted(book.asks.keys())]
+        elif norm_side in ("sell", "short"):
+            is_buy = False
+            levels = [(p, book.bids[p]) for p in sorted(book.bids.keys(), reverse=True)]
+        else:
+            raise ValueError(f"不支持的 side={side!r}，仅支持 buy/long/sell/short")
+
+        if not levels:
+            raise ValueError(f"L2OrderBookCache({sym}) 目标方向盘口为空 (side={side})")
+
+        best_bid = max(book.bids.keys()) if book.bids else None
+        best_ask = min(book.asks.keys()) if book.asks else None
+        best_price = levels[0][0]
+        if best_bid is not None and best_ask is not None:
+            mid_price = (best_bid + best_ask) / _TWO
+        else:
+            mid_price = best_price
+
+        remaining = req_qty
+        filled = _ZERO
+        total_notional = _ZERO
+        levels_consumed = 0
+
+        for px, lvl_qty in levels:
+            if remaining <= _ZERO:
+                break
+            take = lvl_qty if lvl_qty <= remaining else remaining
+            total_notional += take * px
+            filled += take
+            remaining -= take
+            levels_consumed += 1
+
+        if filled <= _ZERO:
+            raise ValueError(f"L2OrderBookCache({sym}) 盘口无可用流动性")
+
+        vwap = total_notional / filled
+        if is_buy:
+            slippage_bps = ((vwap - best_price) / best_price) * _TEN_THOUSAND
+            mid_slippage_bps = ((vwap - mid_price) / mid_price) * _TEN_THOUSAND
+        else:
+            slippage_bps = ((best_price - vwap) / best_price) * _TEN_THOUSAND
+            mid_slippage_bps = ((mid_price - vwap) / mid_price) * _TEN_THOUSAND
+
+        return {
+            "symbol": sym,
+            "side": "buy" if is_buy else "sell",
+            "requested_qty": req_qty,
+            "filled_qty": filled,
+            "unfilled_qty": remaining,
+            "fully_filled": remaining <= _ZERO,
+            "best_price": best_price,
+            "mid_price": mid_price,
+            "vwap_price": vwap,
+            "slippage_bps": slippage_bps,
+            "mid_slippage_bps": mid_slippage_bps,
+            "levels_consumed": levels_consumed,
         }

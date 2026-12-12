@@ -330,23 +330,41 @@ def _symbol_slug(symbol: str) -> str:
 
 
 def _rewrite_virtual_ledger_atomically(
-    virtual_ledger_path: Union[str, Path],
+    virtual_ledger_path: Optional[Union[str, Path]],
     account_id: str,
     adopted_entries: Sequence[Tuple[str, str, Decimal, Decimal, str, str]],
     *,
     now_ms: int,
+    store: Optional[Any] = None,
+    virtual_ledger_backend: str = "json",
 ) -> None:
-    """使用 ``PersistentVirtualLedger`` 原子重建或清空 ``virtual_ledger.json``。"""
+    """使用 ``PersistentVirtualLedger`` 原子重建或清空虚拟账本（支持 JSON 与 SQLite 双源同步）。
+
+    当 ``virtual_ledger_backend == "sqlite"`` 且传入 ``store`` 时：
+    - 在单个事务内先清空 ``account_id`` 的旧 ``virtual_positions`` 行，再写入新真值；
+    - 同步导出只读 ``virtual_ledger.json`` 快照（若提供了 ``virtual_ledger_path``），杜绝脑裂。
+    """
     from .virtual_ledger import PersistentVirtualLedger
 
+    norm_backend = str(virtual_ledger_backend or "json").strip().lower()
+    if norm_backend not in ("json", "sqlite"):
+        raise ValueError(
+            f"不支持的 virtual_ledger_backend={virtual_ledger_backend!r}，仅支持 'json' 或 'sqlite'"
+        )
+    use_sqlite = norm_backend == "sqlite" and store is not None
+
     primary_sym = adopted_entries[0][0] if adopted_entries else "BTC/USDT:USDT"
-    strategy_ids = sorted({entry[4] for entry in adopted_entries} or {"RECONCILE_ADOPT"})
+    strategy_ids: Sequence[str] = (
+        () if use_sqlite else sorted({entry[4] for entry in adopted_entries} or {"RECONCILE_ADOPT"})
+    )
     vl = PersistentVirtualLedger(
         state_path=virtual_ledger_path,
         symbol=primary_sym,
         account_id=account_id,
         strategy_ids=strategy_ids,
         auto_load=False,
+        store=store if use_sqlite else None,
+        export_json_snapshot=True,
     )
     for sym, side_str, abs_qty, entry_px, strat_id, intent_id in adopted_entries:
         signed_qty = abs_qty if side_str == "long" else -abs_qty
@@ -358,6 +376,16 @@ def _rewrite_virtual_ledger_atomically(
             intent_id=intent_id,
             ts_ms=now_ms,
         )
+    if use_sqlite and not adopted_entries:
+        del_fn = getattr(store, "delete_virtual_positions_for_account", None)
+        if callable(del_fn):
+            del_fn(account_id)
+        else:
+            vl.save()
+            return
+        if virtual_ledger_path is not None:
+            vl.export_snapshot(virtual_ledger_path)
+        return
     vl.save()
 
 
@@ -438,6 +466,7 @@ async def repair_account_state(
     account_id: str = "default",
     symbols: Optional[Sequence[str]] = None,
     virtual_ledger_path: Optional[Union[str, Path]] = None,
+    virtual_ledger_backend: Optional[str] = None,
     state_db_path: Optional[Union[str, Path]] = None,
     check_lock: bool = True,
     hedge_mode: bool = True,
@@ -452,6 +481,17 @@ async def repair_account_state(
 
     ts_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
     resolved_db_path = state_db_path if state_db_path is not None else getattr(store, "db_path", None)
+    if virtual_ledger_backend is not None:
+        resolved_vl_backend = str(virtual_ledger_backend).strip().lower()
+        if resolved_vl_backend not in ("json", "sqlite"):
+            raise ValueError(
+                f"不支持的 virtual_ledger_backend={virtual_ledger_backend!r}，仅支持 'json' 或 'sqlite'"
+            )
+    else:
+        list_vp_fn = getattr(store, "list_virtual_positions", None)
+        has_sqlite_vp = bool(callable(list_vp_fn) and list_vp_fn(account_id=account_id))
+        resolved_vl_backend = "sqlite" if has_sqlite_vp else "json"
+    should_sync_vl = virtual_ledger_path is not None or resolved_vl_backend == "sqlite"
 
     lock_cm = acquire_repair_state_lock(resolved_db_path) if check_lock else _null_lock_cm()
     with lock_cm:
@@ -606,12 +646,13 @@ async def repair_account_state(
                     actions_planned.append(plan)
                     adopt_leg_plans.append({"kind": "create", "intent_id": new_id, "qty": abs_qty, "px": entry_px, "side": side_str, "symbol": sym})
 
-            if virtual_ledger_path is not None:
+            if should_sync_vl:
                 actions_planned.append(
                     {
                         "action": "rebuild_virtual_ledger",
-                        "path": str(virtual_ledger_path),
+                        "path": str(virtual_ledger_path) if virtual_ledger_path is not None else None,
                         "legs_count": len(ex_by_key),
+                        "backend": resolved_vl_backend,
                     }
                 )
 
@@ -712,15 +753,21 @@ async def repair_account_state(
                             {"action": "create_adopted_intent", "intent_id": lp["intent_id"], "qty": str(abs_qty)}
                         )
 
-                if virtual_ledger_path is not None:
+                if should_sync_vl:
                     _rewrite_virtual_ledger_atomically(
                         virtual_ledger_path,
                         account_id,
                         adopted_vl_entries,
                         now_ms=ts_ms,
+                        store=store,
+                        virtual_ledger_backend=resolved_vl_backend,
                     )
                     actions_executed.append(
-                        {"action": "rebuild_virtual_ledger", "path": str(virtual_ledger_path)}
+                        {
+                            "action": "rebuild_virtual_ledger",
+                            "path": str(virtual_ledger_path) if virtual_ledger_path is not None else None,
+                            "backend": resolved_vl_backend,
+                        }
                     )
 
         else:
@@ -753,11 +800,12 @@ async def repair_account_state(
                         "reason": "reconcile_repair_flatten",
                     }
                 )
-            if virtual_ledger_path is not None:
+            if should_sync_vl:
                 actions_planned.append(
                     {
                         "action": "clear_virtual_ledger",
-                        "path": str(virtual_ledger_path),
+                        "path": str(virtual_ledger_path) if virtual_ledger_path is not None else None,
+                        "backend": resolved_vl_backend,
                     }
                 )
 
@@ -842,16 +890,22 @@ async def repair_account_state(
                         {"action": "close_local_intent", "intent_id": rec.intent_id}
                     )
 
-                # 4. Atomically clear virtual_ledger.json
-                if virtual_ledger_path is not None:
+                # 4. Atomically clear virtual_positions (SQLite when enabled) & virtual_ledger.json
+                if should_sync_vl:
                     _rewrite_virtual_ledger_atomically(
                         virtual_ledger_path,
                         account_id,
                         (),
                         now_ms=ts_ms,
+                        store=store,
+                        virtual_ledger_backend=resolved_vl_backend,
                     )
                     actions_executed.append(
-                        {"action": "clear_virtual_ledger", "path": str(virtual_ledger_path)}
+                        {
+                            "action": "clear_virtual_ledger",
+                            "path": str(virtual_ledger_path) if virtual_ledger_path is not None else None,
+                            "backend": resolved_vl_backend,
+                        }
                     )
 
         return RepairResult(

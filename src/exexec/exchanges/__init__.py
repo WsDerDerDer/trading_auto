@@ -24,7 +24,14 @@ from .base import (
 )
 from .binance import BinanceAdapter
 from .common import (
+    AccountMarginGovernanceSnapshot,
     CLIENT_ID_MAX_LEN,
+    DEFAULT_BINANCE_LEVERAGE_TIERS,
+    LeverageBracketTier,
+    compute_account_margin_governance,
+    compute_tiered_maint_margin,
+    normalize_leverage_tiers,
+    select_leverage_tier,
     BoundedOrderCache,
     CcxtSecretLogScrubber,
     attach_secret_log_guard,
@@ -83,6 +90,13 @@ __all__ = [
     "scrub_secrets",
     "translate_error",
     "validate_client_id",
+    "LeverageBracketTier",
+    "AccountMarginGovernanceSnapshot",
+    "DEFAULT_BINANCE_LEVERAGE_TIERS",
+    "normalize_leverage_tiers",
+    "select_leverage_tier",
+    "compute_tiered_maint_margin",
+    "compute_account_margin_governance",
 ]
 
 #: 交易所名 -> 适配器类。键是小写，与 ``exchange.name`` 一致。

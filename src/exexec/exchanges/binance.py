@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import replace
 from decimal import Decimal
 import logging
+import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..models import (
@@ -37,6 +38,12 @@ from .base import (
     Secrets,
 )
 from .common import (
+    AccountMarginGovernanceSnapshot,
+    DEFAULT_BINANCE_LEVERAGE_TIERS,
+    LeverageBracketTier,
+    compute_account_margin_governance,
+    compute_tiered_maint_margin,
+    normalize_leverage_tiers,
     BoundedOrderCache,
     _attach_secret_log_guard,
     coerce_int_ts,
@@ -159,6 +166,19 @@ class BinanceAdapter(ExchangeAdapter):
         _attach_secret_log_guard(self._ex, self._secrets)
         # P1-01: 有界 LRU 订单缓存（上限 2000）
         self._order_cache: BoundedOrderCache = BoundedOrderCache(maxsize=2000)
+        # P2-07A: 盘中分层 MMR 缓存（symbol -> Tuple[LeverageBracketTier, ...]）
+        self._leverage_tiers_cache: Dict[str, Tuple[LeverageBracketTier, ...]] = {}
+        self._leverage_tiers_cache_ts: Dict[str, float] = {}
+        self._leverage_tiers_ttl_sec: float = max(
+            60.0, float(getattr(exchange_cfg, "leverage_tiers_ttl_sec", 3600.0) or 3600.0)
+        )
+        raw_fallback_brackets = getattr(exchange_cfg, "leverage_brackets_fallback", None)
+        self._leverage_brackets_fallback: Dict[str, Tuple[LeverageBracketTier, ...]] = {}
+        if isinstance(raw_fallback_brackets, Mapping):
+            for fb_sym, fb_tiers in raw_fallback_brackets.items():
+                norm_fb = normalize_leverage_tiers(fb_tiers)
+                if norm_fb:
+                    self._leverage_brackets_fallback[str(fb_sym)] = norm_fb
         if self.sandbox:
             if hasattr(self._ex, "enable_demo_trading"):
                 self._ex.enable_demo_trading(True)
@@ -2872,3 +2892,148 @@ class BinanceAdapter(ExchangeAdapter):
                 )
             )
         return results
+
+    # -- P2-07A: 盘中分层 MMR / Leverage Bracket 缓存 ----------------------- #
+
+    def _fallback_leverage_tiers(
+        self,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, Tuple[LeverageBracketTier, ...]]:
+        """无密钥或权限不足时降级返回配置/默认保守分层维持保证金表（全 Decimal）。"""
+        combined: Dict[str, Tuple[LeverageBracketTier, ...]] = dict(DEFAULT_BINANCE_LEVERAGE_TIERS)
+        combined.update(self._leverage_brackets_fallback)
+        if symbol is None:
+            return {k: v for k, v in combined.items() if k != "DEFAULT"}
+        if symbol in combined:
+            return {symbol: combined[symbol]}
+        compact = symbol.replace("/", "").split(":", 1)[0].upper()
+        for k, v in combined.items():
+            if k == "DEFAULT":
+                continue
+            if k.replace("/", "").split(":", 1)[0].upper() == compact:
+                return {symbol: v}
+        return {symbol: combined["DEFAULT"]}
+
+    def _resolve_ccxt_symbol_from_market_id(self, raw_sym: str) -> str:
+        """将 Binance 原始市场 ID（如 ``BTCUSDT``）映射回统一合约符号（如 ``BTC/USDT:USDT``）。"""
+        markets_by_id = getattr(self._ex, "markets_by_id", None) or {}
+        if raw_sym in markets_by_id:
+            entry = markets_by_id[raw_sym]
+            if isinstance(entry, list) and entry:
+                for m in entry:
+                    if isinstance(m, Mapping) and m.get("contract") and m.get("symbol"):
+                        return str(m["symbol"])
+                if isinstance(entry[0], Mapping) and entry[0].get("symbol"):
+                    return str(entry[0]["symbol"])
+            elif isinstance(entry, Mapping) and entry.get("symbol"):
+                return str(entry["symbol"])
+        if raw_sym.endswith("USDT") and "/" not in raw_sym:
+            return f"{raw_sym[:-4]}/USDT:USDT"
+        return raw_sym
+
+    async def fetch_leverage_brackets(
+        self,
+        symbol: Optional[str] = None,
+        *,
+        force_refresh: bool = False,
+    ) -> Dict[str, Tuple[LeverageBracketTier, ...]]:
+        """获取并缓存 Binance 合约分层维持保证金（P2-07A）。
+
+        优先调用官方认证端点 ``/fapi/v1/leverageBracket``（``fapiPrivateGetLeverageBracket`` /
+        ``fetch_leverage_tiers``）；无密钥或权限不足时明确记录 ``WARNING`` 并降级为配置/公开保守分层表。
+        """
+        now_mono = time.monotonic()
+        if not force_refresh:
+            if symbol is not None:
+                cached = self._leverage_tiers_cache.get(symbol)
+                ts = self._leverage_tiers_cache_ts.get(symbol, 0.0)
+                if cached and (now_mono - ts) < self._leverage_tiers_ttl_sec:
+                    return {symbol: cached}
+            elif self._leverage_tiers_cache:
+                oldest = min(self._leverage_tiers_cache_ts.values(), default=0.0)
+                if (now_mono - oldest) < self._leverage_tiers_ttl_sec:
+                    return dict(self._leverage_tiers_cache)
+
+        has_keys = bool(
+            (self._secrets.api_key or "").strip() and (self._secrets.secret or "").strip()
+        )
+        parsed: Dict[str, Tuple[LeverageBracketTier, ...]] = {}
+        fallback_reason: Optional[str] = None
+
+        if not has_keys:
+            fallback_reason = "missing_api_credentials"
+        else:
+            params: Dict[str, Any] = {}
+            if symbol is not None:
+                market = (getattr(self._ex, "markets", None) or {}).get(symbol)
+                if isinstance(market, Mapping) and market.get("id"):
+                    params["symbol"] = str(market["id"])
+                else:
+                    params["symbol"] = symbol.replace("/", "").split(":", 1)[0].upper()
+
+            fapi_fn = getattr(self._ex, "fapiPrivateGetLeverageBracket", None)
+            ccxt_tiers_fn = getattr(self._ex, "fetch_leverage_tiers", None)
+            try:
+                if callable(fapi_fn):
+                    await self._acquire_limit()
+                    try:
+                        raw = await fapi_fn(params)
+                    finally:
+                        self._report_rate_headers()
+                    items = [raw] if isinstance(raw, Mapping) else list(raw or ())
+                    for entry in items:
+                        if not isinstance(entry, Mapping):
+                            continue
+                        raw_s = str(entry.get("symbol") or "").strip()
+                        brackets = entry.get("brackets") or ()
+                        norm = normalize_leverage_tiers(brackets)
+                        if not norm:
+                            continue
+                        key_sym = (
+                            symbol
+                            if (symbol is not None and len(items) == 1)
+                            else self._resolve_ccxt_symbol_from_market_id(raw_s)
+                        )
+                        parsed[key_sym] = norm
+                elif callable(ccxt_tiers_fn):
+                    await self._acquire_limit()
+                    try:
+                        raw = await ccxt_tiers_fn([symbol] if symbol is not None else None)
+                    finally:
+                        self._report_rate_headers()
+                    if isinstance(raw, Mapping):
+                        for k_sym, raw_list in raw.items():
+                            norm = normalize_leverage_tiers(raw_list or ())
+                            if norm:
+                                parsed[str(k_sym)] = norm
+                else:
+                    fallback_reason = "leverageBracket_endpoint_unavailable"
+            except Exception as exc:  # noqa: BLE001
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+
+        if not parsed:
+            _LOG.warning(
+                "binance.fetch_leverage_brackets(%s) 无法调用官方 /fapi/v1/leverageBracket（原因: %s），"
+                "已降级使用保守分层维持保证金表",
+                symbol or "ALL",
+                fallback_reason or "empty_response",
+            )
+            parsed = self._fallback_leverage_tiers(symbol)
+
+        for k_sym, tiers in parsed.items():
+            self._leverage_tiers_cache[k_sym] = tiers
+            self._leverage_tiers_cache_ts[k_sym] = now_mono
+
+        if symbol is not None and symbol in parsed:
+            return {symbol: parsed[symbol]}
+        return parsed
+
+    def get_cached_leverage_tiers(
+        self,
+        symbol: Optional[str] = None,
+    ) -> Dict[str, Tuple[LeverageBracketTier, ...]]:
+        """返回当前缓存的 ``leverage_tiers``（不触发网络调用）。"""
+        if symbol is not None:
+            tiers = self._leverage_tiers_cache.get(symbol)
+            return {symbol: tiers} if tiers else {}
+        return dict(self._leverage_tiers_cache)

@@ -1313,6 +1313,8 @@ def build_routing_v32_components(
     multi_symbol_scoped: bool = False,
     shadow_mode: bool = False,
     on_snapshot_recorded: Optional[Callable[[Dict[str, Any]], None]] = None,
+    store: Optional[Any] = None,
+    virtual_ledger_backend: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[Any], Optional[Any]]:
     """从 strategies.yaml 的 ``routing_v32`` 段构造 (regime_bridge, virtual_ledger, leverage_controller)。
 
@@ -1438,11 +1440,33 @@ def build_routing_v32_components(
         min_dwell_days=min_dwell_days,
         on_snapshot_recorded=on_snapshot_recorded,
     )
+    raw_vl_backend = (
+        virtual_ledger_backend
+        if virtual_ledger_backend is not None
+        else (
+            sym_routing_cfg.get("virtual_ledger_backend")
+            or routing_cfg.get("virtual_ledger_backend")
+            or raw.get("virtual_ledger_backend")
+            or "json"
+        )
+    )
+    resolved_vl_backend = str(raw_vl_backend or "json").strip().lower()
+    if resolved_vl_backend not in ("json", "sqlite"):
+        raise ValueError(
+            f"不支持的 virtual_ledger_backend={raw_vl_backend!r}，仅支持 'json' 或 'sqlite'"
+        )
+    if resolved_vl_backend == "sqlite" and store is None:
+        raise ValueError(
+            "virtual_ledger_backend='sqlite' 需要显式传入 SQLite store 实例"
+        )
+    vl_store = store if resolved_vl_backend == "sqlite" else None
     virtual_ledger = PersistentVirtualLedger(
         state_path=vl_path,
         symbol=symbol,
         account_id=account_id,
         strategy_ids=routing_policy.strategy_ids if routing_policy is not None else ("RBOT", "DMRR", "BBSS"),
+        store=vl_store,
+        export_json_snapshot=True,
     )
 
     dyn_raw = sym_routing_cfg.get("dynamic_leverage") or routing_cfg.get("dynamic_leverage")
@@ -2370,6 +2394,7 @@ async def run_multi_account_daemon(
                         multi_symbol_scoped=is_multi_sym_acc,
                         shadow_mode=shadow_only,
                         on_snapshot_recorded=acc_regime_cb,
+                        store=store,
                     )
                     if sym_vl is not None:
                         _vl_state_path = getattr(sym_vl, "state_path", None)

@@ -1088,12 +1088,15 @@ class PersistentVirtualLedger:
         """持久化虚拟账本：若绑定 SQLite store 则以单事务 ``virtual_positions`` 为主权威源，
         同时按需导出向后兼容 JSON 快照（P2-05 / AUD-RN-P2-04）。"""
         if self.store is not None:
+            rows = [
+                self.to_sqlite_row(pos)
+                for _, pos in sorted(self.positions.items())
+            ]
+            replace_fn = getattr(self.store, "replace_virtual_positions_for_account", None)
             upsert_batch = getattr(self.store, "upsert_virtual_positions_batch", None)
-            if callable(upsert_batch):
-                rows = [
-                    self.to_sqlite_row(pos)
-                    for _, pos in sorted(self.positions.items())
-                ]
+            if callable(replace_fn):
+                replace_fn(self.account_id, rows)
+            elif callable(upsert_batch):
                 upsert_batch(self.account_id, rows, replace_account=True)
             if self.state_path is not None and self.export_json_snapshot:
                 self.export_snapshot(self.state_path)

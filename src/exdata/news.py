@@ -24,7 +24,12 @@ import re
 import threading
 import time
 import urllib.parse
-import xml.etree.ElementTree as ET
+import logging
+import defusedxml.ElementTree as ET
+from defusedxml import DefusedXmlException
+
+logger = logging.getLogger(__name__)
+_SECURITY_BLOCKED_XML_COUNT = 0
 
 from . import errors
 from . import transport
@@ -79,6 +84,21 @@ def _cache_put(key, val, ttl):
 def clear_cache():
     with _CACHE_LOCK:
         _CACHE.clear()
+
+
+def cache_stats():
+    """返回本地 TTL 缓存状态与 XML 安全拦截统计。"""
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        active = sum(1 for _, (ts, _, ttl) in _CACHE.items() if (now - ts) <= ttl)
+        total = len(_CACHE)
+    return {
+        "entries": total,
+        "active_entries": active,
+        "maxsize": _CACHE_MAXSIZE,
+        "ttl_sec": dict(_TTL),
+        "security_blocked_xml_count": _SECURITY_BLOCKED_XML_COUNT,
+    }
 
 
 # Google News 搜索：可当通用新闻搜索用
@@ -157,8 +177,19 @@ def _local_tag(tag):
     return tag
 
 
+def parse_xml_strict(body):
+    """使用 ``defusedxml.ElementTree`` 严格解析 XML，遇到 XXE/DTD/实体扩展攻击直接抛出 ``DefusedXmlException``。"""
+    if not body or not isinstance(body, str):
+        return None
+    text = body.strip()
+    if not text:
+        return None
+    return ET.fromstring(text)
+
+
 def _parse_xml_root(body):
-    """使用 xml.etree.ElementTree 解析 XML；容忍少量未转义 `&` 字符。"""
+    """使用 ``defusedxml.ElementTree`` 安全解析 XML（防 XXE / 实体扩展攻击）；容忍少量未转义 `&` 字符。"""
+    global _SECURITY_BLOCKED_XML_COUNT
     if not body or not isinstance(body, str):
         return None
     text = body.strip()
@@ -166,11 +197,19 @@ def _parse_xml_root(body):
         return None
     try:
         return ET.fromstring(text)
+    except DefusedXmlException as exc:
+        _SECURITY_BLOCKED_XML_COUNT += 1
+        logger.warning("exdata.news 拦截不安全 XML（防 XXE/实体扩展）: %s", exc)
+        return None
     except ET.ParseError:
         # 容忍部分源未转义孤立的 `&`
         sanitized = re.sub(r"&(?!#?\w+;)", "&amp;", text)
         try:
             return ET.fromstring(sanitized)
+        except DefusedXmlException as exc:
+            _SECURITY_BLOCKED_XML_COUNT += 1
+            logger.warning("exdata.news 拦截不安全 XML（sanitized 后防 XXE/实体扩展）: %s", exc)
+            return None
         except ET.ParseError:
             return None
 

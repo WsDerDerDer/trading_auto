@@ -11,6 +11,7 @@
 # --- Core Production Dependencies (pyproject.toml [project.dependencies]) ---
 ccxt==4.5.92
 mcp==1.9.4
+defusedxml==0.7.1
 PyYAML==6.0
 python-dotenv==1.2.4
 requests==2.32.5

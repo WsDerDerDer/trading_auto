@@ -11,6 +11,7 @@ from collections import OrderedDict
 import hashlib
 import logging
 import re
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -1230,3 +1231,276 @@ def ensure_okx_response_ok(response: Any, *, operation: str,
         detail["reason"] = "order_not_found"
         raise GridOrderNotFoundError("okx", operation, message, payload=detail)
     raise GridExchangeError("okx", operation, message, payload=detail)
+
+
+# --------------------------------------------------------------------------- #
+# P2-07A: 盘中分层 MMR 治理器（全 Decimal 精度）
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class LeverageBracketTier:
+    """交易所合约维持保证金分层（纯 Decimal 精度）。"""
+
+    tier: int
+    notional_floor: Decimal
+    notional_cap: Decimal
+    maint_margin_ratio: Decimal
+    cum_maint_amount: Decimal = ZERO
+    max_leverage: Optional[Decimal] = None
+
+
+#: 无密钥/权限降级时的保守默认 Binance USDT-M 分层维持保证金表（全 Decimal）。
+DEFAULT_BINANCE_LEVERAGE_TIERS: Dict[str, Tuple[LeverageBracketTier, ...]] = {
+    "BTC/USDT:USDT": (
+        LeverageBracketTier(1, Decimal("0"), Decimal("50000"), Decimal("0.004"), Decimal("0"), Decimal("125")),
+        LeverageBracketTier(2, Decimal("50000"), Decimal("250000"), Decimal("0.005"), Decimal("50"), Decimal("100")),
+        LeverageBracketTier(3, Decimal("250000"), Decimal("1000000"), Decimal("0.01"), Decimal("1300"), Decimal("50")),
+        LeverageBracketTier(4, Decimal("1000000"), Decimal("10000000"), Decimal("0.025"), Decimal("16300"), Decimal("20")),
+        LeverageBracketTier(5, Decimal("10000000"), Decimal("50000000"), Decimal("0.05"), Decimal("266300"), Decimal("10")),
+    ),
+    "ETH/USDT:USDT": (
+        LeverageBracketTier(1, Decimal("0"), Decimal("10000"), Decimal("0.005"), Decimal("0"), Decimal("100")),
+        LeverageBracketTier(2, Decimal("10000"), Decimal("100000"), Decimal("0.0065"), Decimal("15"), Decimal("75")),
+        LeverageBracketTier(3, Decimal("100000"), Decimal("500000"), Decimal("0.01"), Decimal("365"), Decimal("50")),
+        LeverageBracketTier(4, Decimal("500000"), Decimal("2000000"), Decimal("0.02"), Decimal("5365"), Decimal("25")),
+        LeverageBracketTier(5, Decimal("2000000"), Decimal("10000000"), Decimal("0.05"), Decimal("65365"), Decimal("10")),
+    ),
+    "DEFAULT": (
+        LeverageBracketTier(1, Decimal("0"), Decimal("10000"), Decimal("0.01"), Decimal("0"), Decimal("50")),
+        LeverageBracketTier(2, Decimal("10000"), Decimal("50000"), Decimal("0.025"), Decimal("150"), Decimal("20")),
+        LeverageBracketTier(3, Decimal("50000"), Decimal("250000"), Decimal("0.05"), Decimal("1400"), Decimal("10")),
+        LeverageBracketTier(4, Decimal("250000"), Decimal("1000000"), Decimal("0.10"), Decimal("13900"), Decimal("5")),
+    ),
+}
+
+
+def normalize_leverage_tiers(
+    raw_tiers: Sequence[Any],
+) -> Tuple[LeverageBracketTier, ...]:
+    """将 Binance ``/fapi/v1/leverageBracket``、CCXT ``leverage_tiers`` 或字典列表归一化为 ``LeverageBracketTier`` 元组。"""
+    parsed: List[LeverageBracketTier] = []
+    for idx, item in enumerate(raw_tiers or (), start=1):
+        if isinstance(item, LeverageBracketTier):
+            parsed.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        tier_num = int(first_present(item, "tier", "bracket") or idx)
+        floor_d = decimal_str(first_present(item, "notional_floor", "notionalFloor", "minNotional")) or ZERO
+        cap_d = decimal_str(first_present(item, "notional_cap", "notionalCap", "maxNotional"))
+        if cap_d is None or cap_d <= ZERO:
+            cap_d = Decimal("1000000000000")
+        mmr_d = decimal_str(
+            first_present(item, "maint_margin_ratio", "maintMarginRatio", "maintenanceMarginRate")
+        )
+        if mmr_d is None or mmr_d < ZERO:
+            continue
+        cum_d = decimal_str(first_present(item, "cum_maint_amount", "cum", "cumMaintAmount")) or ZERO
+        max_lev_d = decimal_str(first_present(item, "max_leverage", "initialLeverage", "maxLeverage"))
+        parsed.append(
+            LeverageBracketTier(
+                tier=tier_num,
+                notional_floor=floor_d,
+                notional_cap=cap_d,
+                maint_margin_ratio=mmr_d,
+                cum_maint_amount=cum_d,
+                max_leverage=max_lev_d,
+            )
+        )
+    parsed.sort(key=lambda t: (t.notional_floor, t.notional_cap, t.tier))
+    return tuple(parsed)
+
+
+def select_leverage_tier(
+    notional: Any,
+    tiers: Sequence[Any],
+) -> Optional[LeverageBracketTier]:
+    """根据绝对名义价值（纯 Decimal）匹配对应的维持保证金分层。"""
+    abs_n = abs(decimal_str(notional) or ZERO)
+    norm = normalize_leverage_tiers(tiers)
+    if not norm:
+        return None
+    for t in norm:
+        if abs_n <= t.notional_cap:
+            return t
+    return norm[-1]
+
+
+def compute_tiered_maint_margin(
+    notional: Any,
+    tiers: Sequence[Any],
+    *,
+    fallback_mmr: Decimal = Decimal("0.01"),
+) -> Decimal:
+    """纯 Decimal 分层维持保证金计算：``max(0, |notional| * maint_margin_ratio - cum_maint_amount)``。"""
+    abs_n = abs(decimal_str(notional) or ZERO)
+    if abs_n <= ZERO:
+        return ZERO
+    tier = select_leverage_tier(abs_n, tiers)
+    if tier is None:
+        mm = abs_n * Decimal(str(fallback_mmr))
+        return mm if mm > ZERO else ZERO
+    mm = abs_n * tier.maint_margin_ratio - tier.cum_maint_amount
+    return mm if mm > ZERO else ZERO
+
+
+@dataclass(frozen=True)
+class AccountMarginGovernanceSnapshot:
+    """全账户盘中分层 MMR 与精确强平距离治理快照（全 Decimal 精度）。"""
+
+    equity: Decimal
+    total_notional: Decimal
+    total_tiered_mm: Decimal
+    eq_to_mm_ratio: Optional[Decimal]
+    margin_ratio_pct: Optional[Decimal]
+    net_crypto_beta_notional: Decimal
+    net_crypto_beta_to_equity: Optional[Decimal]
+    liquidation_prices: Dict[str, Decimal] = field(default_factory=dict)
+    liq_distances_pct: Dict[str, Decimal] = field(default_factory=dict)
+    min_liq_distance_pct: Optional[Decimal] = None
+    tier_mm_by_symbol: Dict[str, Decimal] = field(default_factory=dict)
+
+
+def _lookup_tiers_for_symbol(
+    symbol: str,
+    tiers_by_symbol: Optional[Mapping[str, Sequence[Any]]],
+) -> Tuple[LeverageBracketTier, ...]:
+    if tiers_by_symbol:
+        if symbol in tiers_by_symbol and tiers_by_symbol[symbol]:
+            return normalize_leverage_tiers(tiers_by_symbol[symbol])
+        # 兼容无斜杠格式（如 BTCUSDT <-> BTC/USDT:USDT）
+        compact = symbol.replace("/", "").split(":", 1)[0].upper()
+        for k, v in tiers_by_symbol.items():
+            if not v:
+                continue
+            k_compact = str(k).replace("/", "").split(":", 1)[0].upper()
+            if k_compact == compact:
+                return normalize_leverage_tiers(v)
+    if symbol in DEFAULT_BINANCE_LEVERAGE_TIERS:
+        return DEFAULT_BINANCE_LEVERAGE_TIERS[symbol]
+    compact = symbol.replace("/", "").split(":", 1)[0].upper()
+    if compact.startswith("BTC"):
+        return DEFAULT_BINANCE_LEVERAGE_TIERS["BTC/USDT:USDT"]
+    if compact.startswith("ETH"):
+        return DEFAULT_BINANCE_LEVERAGE_TIERS["ETH/USDT:USDT"]
+    return DEFAULT_BINANCE_LEVERAGE_TIERS["DEFAULT"]
+
+
+def compute_account_margin_governance(
+    equity: Any,
+    positions: Sequence[Any],
+    tiers_by_symbol: Optional[Mapping[str, Sequence[Any]]] = None,
+    *,
+    fallback_mmr: Decimal = Decimal("0.01"),
+) -> AccountMarginGovernanceSnapshot:
+    """纯 Decimal 计算全账户分层维持保证金、``Eq/MM``、``net_crypto_beta_notional / equity`` 与精确强平价。"""
+    eq_dec = decimal_str(equity) or ZERO
+    parsed_legs: List[Tuple[str, str, Decimal, Decimal, Decimal, Decimal, Decimal]] = []
+    # Each leg: (leg_key, symbol, signed_qty, mark_price, abs_notional, mmr, leg_mm)
+    total_notional = ZERO
+    total_tiered_mm = ZERO
+    net_beta_notional = ZERO
+    tier_mm_by_symbol: Dict[str, Decimal] = {}
+
+    for pos in positions or ():
+        if isinstance(pos, Mapping):
+            sym = str(pos.get("symbol") or "").strip()
+            raw_contracts = decimal_str(pos.get("contracts")) or ZERO
+            raw_cs = decimal_str(pos.get("contract_size")) or Decimal("1")
+            raw_mark = decimal_str(pos.get("mark_price") or pos.get("entry_price")) or ZERO
+            raw_side = str(pos.get("side") or "").strip().lower()
+        else:
+            sym = str(getattr(pos, "symbol", "") or "").strip()
+            raw_contracts = decimal_str(getattr(pos, "contracts", None)) or ZERO
+            raw_cs = decimal_str(getattr(pos, "contract_size", None)) or Decimal("1")
+            raw_mark = (
+                decimal_str(getattr(pos, "mark_price", None))
+                or decimal_str(getattr(pos, "entry_price", None))
+                or ZERO
+            )
+            raw_side = str(getattr(pos, "side", "") or "").strip().lower()
+
+        if not sym or raw_contracts == ZERO or raw_mark <= ZERO:
+            continue
+        if raw_cs <= ZERO:
+            raw_cs = Decimal("1")
+        abs_qty = abs(raw_contracts) * raw_cs
+        if raw_side == "short":
+            signed_qty = -abs_qty
+            side_label = "short"
+        elif raw_side == "long":
+            signed_qty = abs_qty
+            side_label = "long"
+        else:
+            signed_qty = raw_contracts * raw_cs
+            side_label = "long" if signed_qty >= ZERO else "short"
+
+        abs_notional = abs_qty * raw_mark
+        tiers = _lookup_tiers_for_symbol(sym, tiers_by_symbol)
+        tier = select_leverage_tier(abs_notional, tiers)
+        mmr = tier.maint_margin_ratio if tier is not None else Decimal(str(fallback_mmr))
+        leg_mm = compute_tiered_maint_margin(abs_notional, tiers, fallback_mmr=fallback_mmr)
+
+        total_notional += abs_notional
+        total_tiered_mm += leg_mm
+        net_beta_notional += signed_qty * raw_mark
+        tier_mm_by_symbol[sym] = tier_mm_by_symbol.get(sym, ZERO) + leg_mm
+        leg_key = f"{sym}:{side_label}"
+        parsed_legs.append((leg_key, sym, signed_qty, raw_mark, abs_notional, mmr, leg_mm))
+
+    eq_to_mm: Optional[Decimal] = None
+    margin_ratio_pct: Optional[Decimal] = None
+    if total_tiered_mm > ZERO:
+        eq_to_mm = eq_dec / total_tiered_mm
+        margin_ratio_pct = eq_to_mm * Decimal("100")
+
+    net_beta_to_eq: Optional[Decimal] = None
+    if eq_dec > ZERO:
+        net_beta_to_eq = net_beta_notional / eq_dec
+
+    liq_prices: Dict[str, Decimal] = {}
+    liq_dists: Dict[str, Decimal] = {}
+    buffer = eq_dec - total_tiered_mm
+
+    for leg_key, _sym, signed_qty, mark_px, _abs_n, mmr, _leg_mm in parsed_legs:
+        abs_qty = abs(signed_qty)
+        if abs_qty <= ZERO or mark_px <= ZERO:
+            continue
+        if signed_qty > ZERO:
+            denom = abs_qty * (Decimal("1") - mmr)
+            if denom <= ZERO:
+                continue
+            liq_px = mark_px - (buffer / denom)
+            if liq_px <= ZERO:
+                liq_px = ZERO
+                dist_pct = Decimal("100")
+            else:
+                dist_pct = (abs(mark_px - liq_px) / mark_px) * Decimal("100")
+        else:
+            denom = abs_qty * (Decimal("1") + mmr)
+            if denom <= ZERO:
+                continue
+            liq_px = mark_px + (buffer / denom)
+            if liq_px <= ZERO:
+                liq_px = ZERO
+                dist_pct = ZERO
+            else:
+                dist_pct = (abs(liq_px - mark_px) / mark_px) * Decimal("100")
+        liq_prices[leg_key] = liq_px
+        liq_dists[leg_key] = dist_pct
+
+    min_liq_dist = min(liq_dists.values()) if liq_dists else None
+
+    return AccountMarginGovernanceSnapshot(
+        equity=eq_dec,
+        total_notional=total_notional,
+        total_tiered_mm=total_tiered_mm,
+        eq_to_mm_ratio=eq_to_mm,
+        margin_ratio_pct=margin_ratio_pct,
+        net_crypto_beta_notional=net_beta_notional,
+        net_crypto_beta_to_equity=net_beta_to_eq,
+        liquidation_prices=liq_prices,
+        liq_distances_pct=liq_dists,
+        min_liq_distance_pct=min_liq_dist,
+        tier_mm_by_symbol=tier_mm_by_symbol,
+    )

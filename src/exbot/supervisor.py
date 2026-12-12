@@ -264,6 +264,7 @@ class MultiAccountSupervisor:
         self._margin_sample_interval_ms: int = 30_000
         self.auto_deleverage_on_margin_l2: bool = bool(auto_deleverage_on_margin_l2)
         self._last_margin_metrics: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        self._last_margin_governance: Dict[str, Any] = {}
         self._last_funding_sync_ts_ms: Dict[str, int] = {}
         self._funding_sync_interval_ms: int = 3_600_000
         self._last_reconcile_duration_ms: Dict[str, float] = {}
@@ -1090,9 +1091,15 @@ class MultiAccountSupervisor:
                                 break
         self._sync_health_audit_state(ctx)
 
+    def get_account_margin_governance(self, account_id: str) -> Optional[Any]:
+        """返回指定账号最近一次盘中分层 MMR 治理快照（P2-07A）。"""
+        return self._last_margin_governance.get(str(account_id))
+
     async def _sample_account_margin_audit(self, ctx: AccountContext, mon: Any, ts_ms: int) -> None:
         """Blocker-1 + Major-3: 采样全仓保证金覆盖率与所有活跃腿最小强平距离。"""
         from .audit_monitor import safe_audit_invoke
+
+        ZERO = Decimal("0")
 
         fetch_margin_fn = getattr(ctx.runner.backend, "fetch_margin_info", None)
         if not callable(fetch_margin_fn):
@@ -1122,48 +1129,97 @@ class MultiAccountSupervisor:
         self._last_margin_sample_ts_ms[ctx.account_id] = ts_ms
 
         symbol = ctx.symbols[0] if ctx.symbols else "SOXL/USDT:USDT"
-        margin_ratio_pct: Optional[float] = None
+        minfo: Optional[Any] = None
+        margin_ratio_dec: Optional[Decimal] = None
+        equity_dec: Optional[Decimal] = None
         try:
             minfo = await fetch_margin_fn(symbol)
             raw_mr = getattr(minfo, "margin_ratio", None)
             if raw_mr is not None:
-                val = float(raw_mr)
-                if val > 0.0:
-                    margin_ratio_pct = val
+                val_dec = Decimal(str(raw_mr))
+                if val_dec > ZERO:
+                    margin_ratio_dec = val_dec
+            raw_eq = getattr(minfo, "equity", None)
+            if raw_eq is not None:
+                eq_val = Decimal(str(raw_eq))
+                if eq_val > ZERO:
+                    equity_dec = eq_val
         except Exception as exc:  # noqa: BLE001
             logger.debug("账号 %s fetch_margin_info 异常: %s", ctx.account_id, exc)
-            margin_ratio_pct = None
+            margin_ratio_dec = None
 
-        min_liq_dist_pct: Optional[float] = None
+        min_liq_dist_dec: Optional[Decimal] = None
+        positions: List[Any] = []
         snap_fn = getattr(ctx.runner, "get_positions_snapshot", None)
         fetch_pos_fn = getattr(ctx.runner.backend, "fetch_positions", None)
         if callable(snap_fn) or callable(fetch_pos_fn):
             try:
-                positions = (
+                raw_positions = (
                     await snap_fn(now_ms=ts_ms)
                     if callable(snap_fn)
                     else await fetch_pos_fn()
                 )
-                dists: List[float] = []
-                for pos in positions or ():
+                positions = list(raw_positions or ())
+                dists_dec: List[Decimal] = []
+                for pos in positions:
                     try:
-                        contracts = float(getattr(pos, "contracts", 0) or 0)
-                        if abs(contracts) <= 0.0:
+                        contracts_dec = Decimal(str(getattr(pos, "contracts", 0) or 0))
+                        if abs(contracts_dec) <= ZERO:
                             continue
-                        mark = float(getattr(pos, "mark_price", 0) or 0)
+                        mark_dec = Decimal(str(getattr(pos, "mark_price", 0) or 0))
                         liq_raw = getattr(pos, "liquidation_price", None)
-                        if liq_raw is None or mark <= 0.0:
+                        if liq_raw is None or mark_dec <= ZERO:
                             continue
-                        liq = float(liq_raw)
-                        if liq <= 0.0:
+                        liq_dec = Decimal(str(liq_raw))
+                        if liq_dec <= ZERO:
                             continue
-                        dists.append(abs(mark - liq) / mark * 100.0)
-                    except (TypeError, ValueError):
+                        dists_dec.append((abs(mark_dec - liq_dec) / mark_dec) * Decimal("100"))
+                    except Exception:  # noqa: BLE001
                         continue
-                if dists:
-                    min_liq_dist_pct = min(dists)
+                if dists_dec:
+                    min_liq_dist_dec = min(dists_dec)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("账号 %s fetch_positions 强平距离采样异常: %s", ctx.account_id, exc)
+
+        # P2-07A: 盘中分层 MMR 治理器（全 Decimal 计算 Eq/MM、net_crypto_beta/equity 与精确强平价）
+        gov_snap: Optional[Any] = None
+        if equity_dec is not None and equity_dec > ZERO and positions:
+            from exexec.exchanges.common import compute_account_margin_governance
+
+            tiers_map: Dict[str, Any] = {}
+            fetch_brackets_fn = getattr(ctx.runner.backend, "fetch_leverage_brackets", None)
+            if callable(fetch_brackets_fn):
+                try:
+                    fetched_tiers = await fetch_brackets_fn()
+                    if isinstance(fetched_tiers, Mapping):
+                        tiers_map.update(fetched_tiers)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "账号 %s fetch_leverage_brackets 异常，降级保守分层表: %s",
+                        ctx.account_id,
+                        exc,
+                    )
+            gov_snap = compute_account_margin_governance(
+                equity=equity_dec,
+                positions=positions,
+                tiers_by_symbol=tiers_map or None,
+            )
+            self._last_margin_governance[ctx.account_id] = gov_snap
+            if gov_snap.margin_ratio_pct is not None and gov_snap.margin_ratio_pct > ZERO:
+                margin_ratio_dec = (
+                    min(margin_ratio_dec, gov_snap.margin_ratio_pct)
+                    if margin_ratio_dec is not None
+                    else gov_snap.margin_ratio_pct
+                )
+            if gov_snap.min_liq_distance_pct is not None:
+                min_liq_dist_dec = (
+                    min(min_liq_dist_dec, gov_snap.min_liq_distance_pct)
+                    if min_liq_dist_dec is not None
+                    else gov_snap.min_liq_distance_pct
+                )
+
+        margin_ratio_pct: Optional[float] = float(margin_ratio_dec) if margin_ratio_dec is not None else None
+        min_liq_dist_pct: Optional[float] = float(min_liq_dist_dec) if min_liq_dist_dec is not None else None
 
         self._last_margin_metrics[ctx.account_id] = (margin_ratio_pct, min_liq_dist_pct)
         res = await safe_audit_invoke(
@@ -1174,9 +1230,70 @@ class MultiAccountSupervisor:
             min_liq_distance_pct=min_liq_dist_pct,
             has_open_position=True,
         )
+        already_deleveraged = False
+        if res is not None:
+            for _ev in tuple(getattr(res, "emitted_events", ()) or ()):
+                if getattr(_ev, "rule_id", None) == "EXEC_MARGIN_RATIO_PROTECT":
+                    raw_ev_mr = (getattr(_ev, "metrics", None) or {}).get("margin_ratio_pct")
+                    if raw_ev_mr is not None and Decimal(str(raw_ev_mr)) < Decimal("500"):
+                        already_deleveraged = True
+                        break
         await self._apply_audit_result(ctx, res)
+
+        # P2-07A: 当分层 MMR 治理器判定 Eq/MM < 10 (margin_ratio_pct < 1000%) 时联动 L2 保护/减仓
+        if (
+            gov_snap is not None
+            and gov_snap.eq_to_mm_ratio is not None
+            and gov_snap.eq_to_mm_ratio < Decimal("10")
+        ):
+            if not ctx.audit_draining:
+                ctx.enter_audit_draining(reason="tiered_mmr_eq_to_mm_lt_10")
+            cancel_entering_fn = getattr(ctx.runner, "cancel_entering_intents", None)
+            if callable(cancel_entering_fn):
+                try:
+                    await cancel_entering_fn(reason="tiered_mmr_eq_to_mm_lt_10")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("账号 %s 分层 MMR L2 撤在途单异常: %s", ctx.account_id, exc)
+            ctx.runner.store.record_event(
+                "__audit__",
+                "tiered_mmr_l2_protect",
+                {
+                    "eq_to_mm_ratio": str(gov_snap.eq_to_mm_ratio),
+                    "margin_ratio_pct": str(gov_snap.margin_ratio_pct),
+                    "total_tiered_mm": str(gov_snap.total_tiered_mm),
+                    "net_crypto_beta_notional": str(gov_snap.net_crypto_beta_notional),
+                    "net_crypto_beta_to_equity": (
+                        str(gov_snap.net_crypto_beta_to_equity)
+                        if gov_snap.net_crypto_beta_to_equity is not None
+                        else None
+                    ),
+                    "min_liq_distance_pct": (
+                        str(gov_snap.min_liq_distance_pct)
+                        if gov_snap.min_liq_distance_pct is not None
+                        else None
+                    ),
+                    "liquidation_prices": {
+                        k: str(v) for k, v in gov_snap.liquidation_prices.items()
+                    },
+                },
+                ts_ms=ts_ms,
+                account_id=ctx.account_id,
+            )
+            if (
+                self.auto_deleverage_on_margin_l2
+                and not already_deleveraged
+                and gov_snap.eq_to_mm_ratio < Decimal("5")
+                and gov_snap.margin_ratio_pct is not None
+            ):
+                await self._auto_deleverage_margin_l2(
+                    ctx,
+                    margin_ratio_pct=gov_snap.margin_ratio_pct,
+                    ts_ms=ts_ms,
+                )
+            self._sync_health_audit_state(ctx)
+
         # P0-01 红线 #4: 复用 margin_sample_interval 进行分钟级日内净值回撤采样
-        await self._sample_account_intraday_equity_audit(ctx, mon, ts_ms, margin_info=locals().get("minfo"))
+        await self._sample_account_intraday_equity_audit(ctx, mon, ts_ms, margin_info=minfo)
 
     async def _sample_account_intraday_equity_audit(
         self,

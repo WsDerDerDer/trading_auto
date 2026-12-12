@@ -1531,3 +1531,270 @@ def leverage_tiers(inst):
     return {"symbol": inst["symbol"], "exchange": "binance",
             "source": "binance.com bapi brackets (公开)",
             "size_unit": "base_notional" if coinm else "quote_notional", "tiers": tiers}
+
+
+# --------------------------------------------------------------------------- #
+# P2-07C: 跨所健康度打分器与主备报价仲裁（ExchangeHealthArbiter）
+# --------------------------------------------------------------------------- #
+
+from collections import deque as _deque
+from decimal import Decimal as _Decimal
+
+
+class ExchangeHealthArbiter:
+    """跨交易所健康度动态打分器与主备报价仲裁熔断器（P2-07C）。
+
+    综合三大维度为每个交易所打分（``0..100``，纯 ``Decimal`` 运算）：
+    1. 延迟（latency_ms）；
+    2. 滚动错误率与连续错误次数；
+    3. 跨所报价偏离度（bps，相对跨所中位参考价）。
+
+    当某交易所连续错误达到阈值或报价偏离超过熔断阈值时，触发熔断冷却（``cooldown_sec``），
+    自动将主路由切换至健康度最高的备用交易所。
+    """
+
+    def __init__(
+        self,
+        *,
+        window_size: int = 20,
+        latency_baseline_ms: _Decimal = _Decimal("150"),
+        max_latency_penalty: _Decimal = _Decimal("30"),
+        max_error_penalty: _Decimal = _Decimal("45"),
+        max_deviation_penalty: _Decimal = _Decimal("35"),
+        max_deviation_bps: _Decimal = _Decimal("150"),
+        consecutive_errors_trip: int = 3,
+        cooldown_sec: float = 60.0,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._window_size = max(1, int(window_size))
+        self._latency_baseline_ms = _Decimal(str(latency_baseline_ms))
+        self._max_latency_penalty = _Decimal(str(max_latency_penalty))
+        self._max_error_penalty = _Decimal(str(max_error_penalty))
+        self._max_deviation_penalty = _Decimal(str(max_deviation_penalty))
+        self._max_deviation_bps = _Decimal(str(max_deviation_bps))
+        self._consecutive_errors_trip = max(1, int(consecutive_errors_trip))
+        self._cooldown_sec = max(1.0, float(cooldown_sec))
+        self._states = {}
+
+    def _ensure_state_locked(self, exchange: str) -> dict:
+        ex_key = str(exchange or "").strip().lower()
+        st = self._states.get(ex_key)
+        if st is None:
+            st = {
+                "latencies_ms": _deque(maxlen=self._window_size),
+                "outcomes": _deque(maxlen=self._window_size),  # True=ok, False=err
+                "deviations_bps": _deque(maxlen=self._window_size),
+                "consecutive_errors": 0,
+                "circuit_open_until": 0.0,
+                "circuit_reason": "",
+                "last_error": "",
+                "last_quote_price": None,
+            }
+            self._states[ex_key] = st
+        return st
+
+    def record_success(
+        self,
+        exchange: str,
+        *,
+        latency_ms: float = 0.0,
+        quote_price=None,
+        reference_price=None,
+        now_sec=None,
+    ) -> None:
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        lat_dec = max(_Decimal("0"), _Decimal(str(latency_ms)))
+        with self._lock:
+            st = self._ensure_state_locked(exchange)
+            st["latencies_ms"].append(lat_dec)
+            st["outcomes"].append(True)
+            st["consecutive_errors"] = 0
+            if quote_price is not None:
+                q_dec = _Decimal(str(quote_price))
+                st["last_quote_price"] = q_dec
+                if reference_price is not None:
+                    ref_dec = _Decimal(str(reference_price))
+                    if ref_dec > _Decimal("0"):
+                        dev_bps = (abs(q_dec - ref_dec) / ref_dec) * _Decimal("10000")
+                        st["deviations_bps"].append(dev_bps)
+                        if dev_bps >= self._max_deviation_bps:
+                            st["circuit_open_until"] = now + self._cooldown_sec
+                            st["circuit_reason"] = f"quote_deviation_{dev_bps:.2f}bps"
+
+    def record_error(
+        self,
+        exchange: str,
+        *,
+        error: str = "",
+        latency_ms=None,
+        now_sec=None,
+    ) -> None:
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        with self._lock:
+            st = self._ensure_state_locked(exchange)
+            st["outcomes"].append(False)
+            if latency_ms is not None:
+                st["latencies_ms"].append(max(_Decimal("0"), _Decimal(str(latency_ms))))
+            st["consecutive_errors"] += 1
+            st["last_error"] = str(error or "")
+            if st["consecutive_errors"] >= self._consecutive_errors_trip:
+                st["circuit_open_until"] = now + self._cooldown_sec
+                st["circuit_reason"] = f"consecutive_errors_{st['consecutive_errors']}"
+
+    def is_circuit_open(self, exchange: str, *, now_sec=None) -> bool:
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        with self._lock:
+            st = self._states.get(str(exchange or "").strip().lower())
+            if st is None:
+                return False
+            return now < float(st["circuit_open_until"])
+
+    def _score_locked(self, ex_key: str, now: float) -> _Decimal:
+        st = self._states.get(ex_key)
+        if st is None:
+            return _Decimal("100")
+        if now < float(st["circuit_open_until"]):
+            return _Decimal("0")
+        score = _Decimal("100")
+        # 1. 延迟惩罚
+        if st["latencies_ms"]:
+            avg_lat = sum(st["latencies_ms"], _Decimal("0")) / _Decimal(len(st["latencies_ms"]))
+            if avg_lat > self._latency_baseline_ms and self._latency_baseline_ms > _Decimal("0"):
+                excess_ratio = (avg_lat - self._latency_baseline_ms) / self._latency_baseline_ms
+                lat_pen = min(self._max_latency_penalty, excess_ratio * _Decimal("10"))
+                score -= lat_pen
+        # 2. 错误率惩罚
+        if st["outcomes"]:
+            err_cnt = sum(1 for ok in st["outcomes"] if not ok)
+            err_rate = _Decimal(err_cnt) / _Decimal(len(st["outcomes"]))
+            score -= min(self._max_error_penalty, err_rate * self._max_error_penalty)
+        # 3. 报价偏离惩罚
+        if st["deviations_bps"]:
+            avg_dev = sum(st["deviations_bps"], _Decimal("0")) / _Decimal(len(st["deviations_bps"]))
+            if self._max_deviation_bps > _Decimal("0"):
+                dev_ratio = avg_dev / self._max_deviation_bps
+                score -= min(self._max_deviation_penalty, dev_ratio * self._max_deviation_penalty)
+        return max(_Decimal("0"), score.quantize(_Decimal("0.01")))
+
+    def score(self, exchange: str, *, now_sec=None) -> _Decimal:
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        with self._lock:
+            return self._score_locked(str(exchange or "").strip().lower(), now)
+
+    def select_exchange(self, candidates=("binance", "okx"), *, now_sec=None) -> str:
+        """在候选交易所中按健康度打分选择最优主源；已熔断交易所自动降级回避。"""
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        norm_cands = [str(c).strip().lower() for c in candidates if str(c or "").strip()]
+        if not norm_cands:
+            raise errors.bad_argument("candidates 不能为空")
+        with self._lock:
+            scored = []
+            for idx, ex_name in enumerate(norm_cands):
+                st = self._states.get(ex_name)
+                tripped = bool(st is not None and now < float(st["circuit_open_until"]))
+                sc = self._score_locked(ex_name, now)
+                scored.append((0 if not tripped else 1, -sc, idx, ex_name))
+            scored.sort()
+            return scored[0][3]
+
+    def arbitrate_quotes(
+        self,
+        quotes_by_exchange,
+        *,
+        preferred_order=("binance", "okx"),
+        reference_price=None,
+        now_sec=None,
+    ) -> dict:
+        """跨所报价仲裁：计算跨所参考中位价、各所偏离 bps、健康度打分并选出主报价与是否触发容灾切换。"""
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        parsed_quotes = {}
+        for ex_name, payload in (quotes_by_exchange or {}).items():
+            ex_key = str(ex_name or "").strip().lower()
+            if not ex_key or payload is None:
+                continue
+            if isinstance(payload, dict):
+                raw_px = payload.get("price")
+                if raw_px is None:
+                    raw_px = payload.get("last")
+                if raw_px is None:
+                    raw_px = payload.get("mark_price")
+                lat_ms = payload.get("latency_ms", 0.0)
+            else:
+                raw_px = payload
+                lat_ms = 0.0
+            if raw_px is None:
+                continue
+            px_dec = _Decimal(str(raw_px))
+            if px_dec <= _Decimal("0"):
+                continue
+            parsed_quotes[ex_key] = (px_dec, float(lat_ms or 0.0))
+
+        if not parsed_quotes:
+            raise errors.ExDataError("upstream_error", "无任何有效交易所报价可供仲裁")
+
+        if reference_price is not None:
+            ref_px = _Decimal(str(reference_price))
+        else:
+            sorted_px = sorted(v[0] for v in parsed_quotes.values())
+            mid = len(sorted_px) // 2
+            if len(sorted_px) % 2 == 1:
+                ref_px = sorted_px[mid]
+            else:
+                ref_px = (sorted_px[mid - 1] + sorted_px[mid]) / _Decimal("2")
+
+        deviations_bps = {}
+        for ex_key, (px_dec, lat_ms) in parsed_quotes.items():
+            dev_bps = (
+                (abs(px_dec - ref_px) / ref_px) * _Decimal("10000")
+                if ref_px > _Decimal("0")
+                else _Decimal("0")
+            )
+            deviations_bps[ex_key] = dev_bps.quantize(_Decimal("0.01"))
+            self.record_success(
+                ex_key,
+                latency_ms=lat_ms,
+                quote_price=px_dec,
+                reference_price=ref_px,
+                now_sec=now,
+            )
+
+        ordered_cands = [
+            c for c in [str(x).strip().lower() for x in preferred_order]
+            if c in parsed_quotes
+        ]
+        for ex_key in sorted(parsed_quotes.keys()):
+            if ex_key not in ordered_cands:
+                ordered_cands.append(ex_key)
+
+        selected = self.select_exchange(ordered_cands, now_sec=now)
+        primary_pref = str(preferred_order[0]).strip().lower() if preferred_order else ordered_cands[0]
+        scores = {ex_key: self.score(ex_key, now_sec=now) for ex_key in ordered_cands}
+        circuit_open = {ex_key: self.is_circuit_open(ex_key, now_sec=now) for ex_key in ordered_cands}
+
+        return {
+            "selected_exchange": selected,
+            "selected_price": parsed_quotes[selected][0],
+            "reference_price": ref_px,
+            "failover_triggered": selected != primary_pref,
+            "scores": scores,
+            "deviations_bps": deviations_bps,
+            "circuit_open": circuit_open,
+        }
+
+    def snapshot(self, *, now_sec=None) -> dict:
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        with self._lock:
+            out = {}
+            for ex_key, st in self._states.items():
+                out[ex_key] = {
+                    "score": str(self._score_locked(ex_key, now)),
+                    "circuit_open": now < float(st["circuit_open_until"]),
+                    "circuit_reason": st["circuit_reason"],
+                    "consecutive_errors": int(st["consecutive_errors"]),
+                    "last_error": st["last_error"],
+                    "samples": len(st["outcomes"]),
+                }
+            return out
+
+
+DEFAULT_EXCHANGE_ARBITER = ExchangeHealthArbiter()

@@ -17,6 +17,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import Enum
 import json
 import logging
@@ -41,6 +42,11 @@ class AuditCategory(str, Enum):
     STRATEGY = "STRATEGY"
     EXECUTION = "EXECUTION"
     INTEGRITY = "INTEGRITY"
+
+
+class StrategyGovernanceStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    QUARANTINE = "QUARANTINE"
 
 
 _CANON_STRATEGY_MAP: Dict[str, str] = {
@@ -191,6 +197,14 @@ class SelfAuditConfig:
     liq_distance_warn_pct: float = 20.0
     liq_distance_protect_pct: float = 12.0
     margin_missing_warn_streak: int = 3
+
+    # --- Per-Strategy QUARANTINE Governance (P2-07B, pure Decimal) ---
+    quarantine_scale: Decimal = Decimal("0.25")
+    quarantine_slippage_threshold_bp: Decimal = Decimal("25.0")
+    quarantine_slippage_consec_count: int = 3
+    quarantine_rolling_trade_window: int = 30
+    quarantine_rolling_pf_floor: Decimal = Decimal("0.80")
+    quarantine_rolling_net_pnl_floor: Decimal = Decimal("0")
 
     # --- Anti-Spam, Persistence & Governance ---
     warn_cooldown_sec: float = 6.0 * 3600.0
@@ -815,6 +829,10 @@ class SelfAuditMonitor:
         self._draining_by_scope: Dict[str, str] = {}
         self._persisted_circuit_scopes: Dict[str, str] = {}
         self._slippage_bps_by_symbol: Dict[str, Deque[float]] = {}
+        # P2-07B: 分策略 QUARANTINE 隔离状态机
+        self._quarantined_strategies: Dict[str, Dict[str, Any]] = {}
+        self._strategy_slippage_breach_streak: Dict[str, int] = {}
+        self._strategy_quarantine_trades: Dict[str, Deque[Decimal]] = {}
         self._last_market_context: Dict[str, Any] = {}
         self._last_persist_ts_ms: int = 0
 
@@ -924,6 +942,191 @@ class SelfAuditMonitor:
         s.add(intent_id)
         return True
 
+    # ------------------------------------------------------------------ #
+    # P2-07B: 分策略 QUARANTINE 隔离状态机
+    # ------------------------------------------------------------------ #
+
+    def _quarantine_key(self, strategy_id: str, symbol: Optional[str] = None) -> str:
+        if symbol:
+            return normalize_audit_scope(strategy_id, symbol)
+        raw = str(strategy_id or "").strip()
+        if "::" in raw:
+            sym_part, sid_part = raw.split("::", 1)
+            return normalize_audit_scope(sid_part, sym_part)
+        return normalize_audit_strategy_id(raw)
+
+    def _activate_quarantine_locked(
+        self,
+        *,
+        strategy_key: str,
+        reason: str,
+        rule_id: str,
+        ts_ms: int,
+        scale: Optional[Decimal] = None,
+        metrics: Optional[Mapping[str, Any]] = None,
+        thresholds: Optional[Mapping[str, Any]] = None,
+        summary: Optional[str] = None,
+        reason_detail: Optional[str] = None,
+        category: AuditCategory = AuditCategory.STRATEGY,
+    ) -> Tuple[Dict[str, Any], Optional[AuditEvent]]:
+        eff_scale = (
+            Decimal(str(scale))
+            if scale is not None
+            else Decimal(str(self.config.quarantine_scale))
+        )
+        if eff_scale < Decimal("0"):
+            eff_scale = Decimal("0")
+        elif eff_scale > Decimal("1"):
+            eff_scale = Decimal("1")
+
+        already = strategy_key in self._quarantined_strategies
+        record: Dict[str, Any] = {
+            "status": StrategyGovernanceStatus.QUARANTINE.value,
+            "strategy_id": strategy_key,
+            "scale": str(eff_scale),
+            "reason": str(reason),
+            "rule_id": str(rule_id),
+            "quarantined_ts_ms": int(ts_ms),
+            "metrics": dict(metrics or {}),
+        }
+        self._quarantined_strategies[strategy_key] = record
+
+        ev: Optional[AuditEvent] = None
+        if not already:
+            ev = AuditEvent(
+                ts_ms=int(ts_ms),
+                account_id=self.account_id,
+                strategy_id=strategy_key,
+                level=AuditLevel.L1_WARN,
+                category=category,
+                rule_id=str(rule_id),
+                summary=summary or f"[{strategy_key}] 触发分策略 QUARANTINE 隔离，仓位缩放降至 {eff_scale}",
+                reason_detail=reason_detail or f"strategy={strategy_key}, reason={reason}, scale={eff_scale}",
+                action_taken=StrategyGovernanceStatus.QUARANTINE.value,
+                metrics=dict(metrics or {}),
+                thresholds=dict(thresholds or {}),
+                market_context=dict(self._last_market_context),
+            )
+            self._active_rules[f"{rule_id}:{strategy_key}"] = AuditLevel.L1_WARN
+            self._last_emitted_ts_ms[f"{rule_id}:{strategy_key}"] = int(ts_ms)
+            self.journal.record(ev)
+        return dict(record), ev
+
+    def quarantine_strategy(
+        self,
+        strategy_id: str,
+        *,
+        reason: str = "manual_quarantine",
+        ts_ms: Optional[int] = None,
+        scale: Optional[Decimal] = None,
+        rule_id: str = "STRAT_QUARANTINE_MANUAL",
+        symbol: Optional[str] = None,
+        metrics: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """显式将指定策略标记为 ``QUARANTINE`` 并降权至试运行底仓比例。"""
+        now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        with self._state_lock:
+            key = self._quarantine_key(strategy_id, symbol=symbol)
+            rec, _ = self._activate_quarantine_locked(
+                strategy_key=key,
+                reason=reason,
+                rule_id=rule_id,
+                ts_ms=now_ms,
+                scale=scale,
+                metrics=metrics,
+            )
+            self._persist_state_locked(now_ms, force=True)
+            return rec
+
+    def release_strategy_quarantine(
+        self,
+        strategy_id: str,
+        *,
+        operator: str = "manual",
+        note: str = "",
+        ts_ms: Optional[int] = None,
+        symbol: Optional[str] = None,
+    ) -> bool:
+        """解除指定策略的 ``QUARANTINE`` 隔离状态并恢复目标仓位缩放系数至 ``1``。"""
+        now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        with self._state_lock:
+            key = self._quarantine_key(strategy_id, symbol=symbol)
+            canon = normalize_audit_strategy_id(strategy_id)
+            removed_keys: List[str] = []
+            for cand in (key, canon, str(strategy_id or "").strip().upper()):
+                if cand and cand in self._quarantined_strategies:
+                    self._quarantined_strategies.pop(cand, None)
+                    removed_keys.append(cand)
+                if cand:
+                    self._strategy_slippage_breach_streak.pop(cand, None)
+            if not removed_keys:
+                return False
+            for rk in removed_keys:
+                for active_k in list(self._active_rules.keys()):
+                    if active_k.endswith(f":{rk}") and active_k.startswith("STRAT_QUARANTINE_"):
+                        self._active_rules.pop(active_k, None)
+            ev = AuditEvent(
+                ts_ms=now_ms,
+                account_id=self.account_id,
+                strategy_id=key,
+                level=AuditLevel.OK,
+                category=AuditCategory.STRATEGY,
+                rule_id="STRAT_QUARANTINE_RELEASED",
+                summary=f"[{key}] 已解除分策略 QUARANTINE 隔离，恢复正常仓位缩放 1.0",
+                reason_detail=f"operator={operator}, note={note or 'released'}",
+                action_taken="RECOVERED",
+                metrics={"released_keys": removed_keys},
+                thresholds={},
+                market_context=dict(self._last_market_context),
+            )
+            self.journal.record(ev)
+            self._persist_state_locked(now_ms, force=True)
+            return True
+
+    def get_strategy_quarantine_state(
+        self,
+        strategy_id: str,
+        *,
+        symbol: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """查询指定策略的 ``QUARANTINE`` 状态记录（未隔离返回 ``None``）。"""
+        with self._state_lock:
+            key = self._quarantine_key(strategy_id, symbol=symbol)
+            canon = normalize_audit_strategy_id(strategy_id)
+            raw_upper = str(strategy_id or "").strip().upper()
+            for cand in (key, canon, raw_upper):
+                if cand and cand in self._quarantined_strategies:
+                    return dict(self._quarantined_strategies[cand])
+            return None
+
+    def is_strategy_quarantined(
+        self,
+        strategy_id: str,
+        *,
+        symbol: Optional[str] = None,
+    ) -> bool:
+        return self.get_strategy_quarantine_state(strategy_id, symbol=symbol) is not None
+
+    def get_strategy_quarantine_scale(
+        self,
+        strategy_id: str,
+        *,
+        symbol: Optional[str] = None,
+    ) -> Decimal:
+        """返回策略目标仓位缩放系数（纯 ``Decimal``）：未隔离返回 ``Decimal('1')``，隔离中返回底仓比例（默认 ``0.25``）。"""
+        state = self.get_strategy_quarantine_state(strategy_id, symbol=symbol)
+        if state is None:
+            return Decimal("1")
+        try:
+            return Decimal(str(state.get("scale", self.config.quarantine_scale)))
+        except Exception:  # noqa: BLE001
+            return Decimal(str(self.config.quarantine_scale))
+
+    def list_quarantined_strategies(self) -> Dict[str, Dict[str, Any]]:
+        """返回当前所有处于 ``QUARANTINE`` 状态的策略映射副本。"""
+        with self._state_lock:
+            return {k: dict(v) for k, v in self._quarantined_strategies.items()}
+
     def _serialize_state_locked(self, ts_ms: int) -> Dict[str, Any]:
         return {
             "schema_version": 3,
@@ -943,6 +1146,11 @@ class SelfAuditMonitor:
                 "draining_active": self._draining_active,
                 "draining_reason": self._draining_reason,
                 "draining_by_scope": dict(self._draining_by_scope),
+                "quarantined_strategies": {k: dict(v) for k, v in self._quarantined_strategies.items()},
+                "strategy_slippage_breach_streak": dict(self._strategy_slippage_breach_streak),
+                "strategy_quarantine_trades": {
+                    k: [str(x) for x in dq] for k, dq in self._strategy_quarantine_trades.items()
+                },
                 "active_rules": {k: v.value for k, v in self._active_rules.items()},
                 "last_emitted_ts_ms": dict(self._last_emitted_ts_ms),
             },
@@ -1055,6 +1263,30 @@ class SelfAuditMonitor:
                             self._draining_by_scope = {
                                 str(k): str(v) for k, v in raw_scoped.items() if v is not None
                             }
+                        raw_q = prot.get("quarantined_strategies")
+                        if isinstance(raw_q, dict):
+                            self._quarantined_strategies = {
+                                str(k): dict(v)
+                                for k, v in raw_q.items()
+                                if str(k).strip() and isinstance(v, Mapping)
+                            }
+                        raw_q_streak = prot.get("strategy_slippage_breach_streak")
+                        if isinstance(raw_q_streak, dict):
+                            self._strategy_slippage_breach_streak = {
+                                str(k): max(0, int(v))
+                                for k, v in raw_q_streak.items()
+                                if str(k).strip() and v is not None
+                            }
+                        raw_q_trades = prot.get("strategy_quarantine_trades")
+                        if isinstance(raw_q_trades, dict):
+                            q_win = max(int(self.config.quarantine_rolling_trade_window), 30)
+                            self._strategy_quarantine_trades = {}
+                            for k, vals in raw_q_trades.items():
+                                if str(k).strip() and isinstance(vals, list):
+                                    self._strategy_quarantine_trades[str(k)] = deque(
+                                        [Decimal(str(x)) for x in vals[-q_win:]],
+                                        maxlen=q_win,
+                                    )
 
                     ledgers_raw = st.get("trade_ledgers") or {}
                     if isinstance(ledgers_raw, dict):
@@ -1980,6 +2212,57 @@ class SelfAuditMonitor:
                     draining_scope=d_scope,
                 )
 
+            # P2-07B: 单策略滚动 N 笔（默认 30 笔）盈亏比 / 净收益统计下界自动 QUARANTINE
+            if canon_sid != "PORTFOLIO":
+                cfg_q = self._config_for_symbol(symbol)
+                q_key = self._quarantine_key(strategy_id, symbol=symbol)
+                q_win = max(1, int(cfg_q.quarantine_rolling_trade_window))
+                pnl_dec = Decimal(str(realized_pnl))
+                dq = self._strategy_quarantine_trades.get(q_key)
+                if dq is None or dq.maxlen != q_win:
+                    dq = deque(dq or (), maxlen=q_win)
+                    self._strategy_quarantine_trades[q_key] = dq
+                dq.append(pnl_dec)
+                if len(dq) >= q_win:
+                    gross_profit = sum((x for x in dq if x > Decimal("0")), Decimal("0"))
+                    gross_loss = sum((-x for x in dq if x < Decimal("0")), Decimal("0"))
+                    net_pnl = sum(dq, Decimal("0"))
+                    pf_dec = (gross_profit / gross_loss) if gross_loss > Decimal("0") else Decimal("999")
+                    pf_floor = Decimal(str(cfg_q.quarantine_rolling_pf_floor))
+                    net_floor = Decimal(str(cfg_q.quarantine_rolling_net_pnl_floor))
+                    pf_breach = pf_dec < pf_floor
+                    net_breach = net_pnl < net_floor
+                    if pf_breach or net_breach:
+                        _rec, q_ev = self._activate_quarantine_locked(
+                            strategy_key=q_key,
+                            reason="rolling_30_trade_edge_breach",
+                            rule_id="STRAT_QUARANTINE_ROLLING_EDGE",
+                            ts_ms=ts_ms,
+                            scale=cfg_q.quarantine_scale,
+                            metrics={
+                                "window": q_win,
+                                "rolling_pf": str(pf_dec.quantize(Decimal("0.0001"))),
+                                "rolling_net_pnl": str(net_pnl),
+                                "gross_profit": str(gross_profit),
+                                "gross_loss": str(gross_loss),
+                            },
+                            thresholds={
+                                "pf_floor": str(pf_floor),
+                                "net_pnl_floor": str(net_floor),
+                            },
+                            summary=(
+                                f"[{q_key}] 近 {q_win} 笔滚动盈亏比 PF={pf_dec:.3f} / "
+                                f"净收益={net_pnl} 跌破下界，自动进入 QUARANTINE（仓位缩放 {cfg_q.quarantine_scale}）"
+                            ),
+                            reason_detail=(
+                                f"window={q_win}, pf={pf_dec:.4f} (< {pf_floor}), "
+                                f"net_pnl={net_pnl} (< {net_floor})"
+                            ),
+                            category=AuditCategory.STRATEGY,
+                        )
+                        if q_ev is not None:
+                            emitted.append(q_ev)
+
             self._persist_state_locked(ts_ms, force=True)
             return self._build_result_locked(emitted)
 
@@ -2041,6 +2324,50 @@ class SelfAuditMonitor:
                     else ((ref_price - fill_price) / ref_price * 10_000.0)
                 )
                 self._slippage_bps.append(adverse_bp)
+                # P2-07B: 单策略连续 Implementation Shortfall（滑点 bps）超标自动 QUARANTINE（纯 Decimal）
+                if canon_sid != "PORTFOLIO":
+                    ref_dec = Decimal(str(ref_price))
+                    fill_dec = Decimal(str(fill_price))
+                    adverse_bp_dec = (
+                        ((fill_dec - ref_dec) / ref_dec * Decimal("10000"))
+                        if is_buy
+                        else ((ref_dec - fill_dec) / ref_dec * Decimal("10000"))
+                    )
+                    q_key = self._quarantine_key(strategy_id, symbol=symbol)
+                    slip_thr = Decimal(str(cfg.quarantine_slippage_threshold_bp))
+                    if adverse_bp_dec >= slip_thr:
+                        streak = int(self._strategy_slippage_breach_streak.get(q_key, 0)) + 1
+                        self._strategy_slippage_breach_streak[q_key] = streak
+                        if streak >= max(1, int(cfg.quarantine_slippage_consec_count)):
+                            _rec, q_ev = self._activate_quarantine_locked(
+                                strategy_key=q_key,
+                                reason="consecutive_implementation_shortfall_breach",
+                                rule_id="STRAT_QUARANTINE_SLIPPAGE",
+                                ts_ms=ts_ms,
+                                scale=cfg.quarantine_scale,
+                                metrics={
+                                    "adverse_bp": str(adverse_bp_dec.quantize(Decimal("0.01"))),
+                                    "consec_breach_count": streak,
+                                    "fill_role": role_norm,
+                                },
+                                thresholds={
+                                    "slippage_threshold_bp": str(slip_thr),
+                                    "consec_count": int(cfg.quarantine_slippage_consec_count),
+                                },
+                                summary=(
+                                    f"[{q_key}] 连续 {streak} 笔实盘滑点 >= {slip_thr}bp，"
+                                    f"自动进入 QUARANTINE（仓位缩放 {cfg.quarantine_scale}）"
+                                ),
+                                reason_detail=(
+                                    f"strategy={q_key}, consec_breach={streak}, "
+                                    f"last_adverse_bp={adverse_bp_dec:.2f}bp >= {slip_thr}bp"
+                                ),
+                                category=AuditCategory.EXECUTION,
+                            )
+                            if q_ev is not None:
+                                emitted.append(q_ev)
+                    else:
+                        self._strategy_slippage_breach_streak[q_key] = 0
                 if symbol:
                     sym_dq = self._slippage_bps_by_symbol.setdefault(
                         symbol, deque(maxlen=max(cfg.slippage_window_size, 20))
@@ -2478,6 +2805,7 @@ class SelfAuditMonitor:
             "draining_by_scope": dict(self._draining_by_scope),
             "persisted_circuit_scopes": sorted(self._persisted_circuit_scopes.keys()),
             "persisted_circuit_by_scope": dict(self._persisted_circuit_scopes),
+            "quarantined_strategies": {k: dict(v) for k, v in self._quarantined_strategies.items()},
             "peak_equity": round(self._peak_equity, 2),
             "last_equity": round(self._last_equity, 2) if self._last_equity is not None else None,
             "dd_pct": round(computed_dd, 2) if computed_dd is not None else None,

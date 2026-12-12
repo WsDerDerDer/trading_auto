@@ -528,3 +528,74 @@ def health():
 def _now_ms():
     import time as _t
     return int(_t.time() * 1000)
+
+
+# ---------------------------------------------------------------- 跨所容灾仲裁报价（P2-07C）
+def arbitrated_ticker(
+    symbol,
+    market_type="futures",
+    candidates=("binance", "okx"),
+    arbiter=None,
+    reference_price=None,
+):
+    """基于 ``ExchangeHealthArbiter`` 进行多交易所行情拉取、健康度打分、异常熔断与主备报价仲裁。"""
+    import time as _t
+
+    arb = arbiter if arbiter is not None else ex.DEFAULT_EXCHANGE_ARBITER
+    norm_cands = [str(c).strip().lower() for c in (candidates or ("binance", "okx")) if str(c or "").strip()]
+    if not norm_cands:
+        raise errors.bad_argument("candidates 不能为空")
+
+    quotes = {}
+    raw_tickers = {}
+    failures = {}
+    for ex_name in norm_cands:
+        if arb.is_circuit_open(ex_name):
+            failures[ex_name] = {"code": "circuit_open", "message": "exchange circuit breaker open"}
+            continue
+        t0 = _t.monotonic()
+        try:
+            inst = _resolve(symbol, ex_name, market_type)
+            tk_list = ex.tickers(ex_name, [inst])
+            tk = tk_list[0] if tk_list else {}
+            lat_ms = (_t.monotonic() - t0) * 1000.0
+            px = tk.get("last") if tk.get("last") is not None else tk.get("mark_price")
+            if px is None:
+                raise errors.ExDataError("upstream_error", f"{ex_name} 返回空报价")
+            quotes[ex_name] = {"price": str(px), "latency_ms": lat_ms}
+            raw_tickers[ex_name] = tk
+        except Exception as exc:  # noqa: BLE001
+            lat_ms = (_t.monotonic() - t0) * 1000.0
+            arb.record_error(ex_name, error=str(exc), latency_ms=lat_ms)
+            failures[ex_name] = {
+                "code": getattr(exc, "code", "upstream_error"),
+                "message": str(exc),
+            }
+
+    if not quotes:
+        raise errors.ExDataError(
+            "upstream_error",
+            f"全部候选交易所行情拉取失败: {list(failures.keys())}",
+            failures=failures,
+        )
+
+    arb_res = arb.arbitrate_quotes(
+        quotes,
+        preferred_order=tuple(norm_cands),
+        reference_price=reference_price,
+    )
+    sel_ex = arb_res["selected_exchange"]
+    return {
+        "ok": True,
+        "symbol": symbol,
+        "market_type": market_type,
+        "selected_exchange": sel_ex,
+        "selected_price": str(arb_res["selected_price"]),
+        "reference_price": str(arb_res["reference_price"]),
+        "failover_triggered": bool(arb_res["failover_triggered"]),
+        "scores": {k: str(v) for k, v in arb_res["scores"].items()},
+        "deviations_bps": {k: str(v) for k, v in arb_res["deviations_bps"].items()},
+        "circuit_open": dict(arb_res["circuit_open"]),
+        "ticker": raw_tickers[sel_ex],
+        "failures": failures or None,
+    }

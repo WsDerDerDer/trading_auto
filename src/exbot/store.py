@@ -1684,6 +1684,27 @@ class IntentStore:
             )
             return cur.rowcount > 0
 
+    def delete_virtual_positions_for_account(self, account_id: str) -> int:
+        """在单个 ``BEGIN IMMEDIATE`` 事务内原子清空指定账号的全部 ``virtual_positions`` 记录。"""
+        with self._write_tx():
+            cur = self._conn.execute(
+                "DELETE FROM virtual_positions WHERE account_id = ?",
+                (str(account_id),),
+            )
+            return int(cur.rowcount or 0)
+
+    def replace_virtual_positions_for_account(
+        self,
+        account_id: str,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """在单个 ``BEGIN IMMEDIATE`` 事务内先清空该账号旧 ``virtual_positions`` 行，再原子写入新真值。"""
+        return self.upsert_virtual_positions_batch(
+            account_id,
+            rows,
+            replace_account=True,
+        )
+
     def commit_intent_and_virtual_position(
         self,
         record: IntentRecord,
